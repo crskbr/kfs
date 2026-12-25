@@ -3,7 +3,8 @@
 # needs Linux and its own tests. The image does not wait for the Mac.
 #
 #   Image: ghcr.io/<owner>/<repo>, tagged sha-<commit>, plus latest on main
-#   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page
+#   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page.
+#          On main, also in the "latest" pre-release.
 #
 # GitHub is often short of Mac runners and gives up on a job after 15 minutes in
 # the queue. So there is one Mac job, and it only queues once Linux has passed.
@@ -62,6 +63,40 @@ jobs:
           # Download the .dmg itself, not a zip around it.
           archive: false
           if-no-files-found: error
+
+  # Puts the app from main at a fixed address that needs no GitHub login:
+  # https://github.com/<owner>/<repo>/releases/download/latest/KFS.dmg
+  release:
+    needs: macos
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: KFS.dmg
+      # The release is updated in place, so the link is only missing for a moment
+      # while the new file replaces the old one.
+      - run: |
+          cat > notes.md <<EOF
+          The Mac app built from the newest commit on main that passed its tests: $GITHUB_SHA
+
+          It needs an Apple silicon Mac with macOS 14 or later. It is not notarized, so macOS
+          blocks it the first time. Allow it under System Settings > Privacy & Security.
+          EOF
+          if gh release view latest > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true
+            gh release upload latest KFS.dmg --clobber
+            gh release edit latest --notes-file notes.md
+          else
+            gh release create latest KFS.dmg --prerelease --target "$GITHUB_SHA" \
+              --title "Latest build" --notes-file notes.md
+          fi
 
   docker:
     needs: linux

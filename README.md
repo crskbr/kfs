@@ -19,17 +19,21 @@ as your normal user, not root.
 
 ## Mac app
 
+Download [KFS.dmg](https://github.com/crskbr/kfs/releases/download/latest/KFS.dmg), the
+newest build of `main` for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
+
     macos/build.sh
 
-This builds `dist/KFS.dmg`. Drag KFS to Applications and launch it. The app creates
+Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old
 versions, changes settings and leaves pools. A new pool's recovery code is shown once.
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
-The app needs macOS 14 and runs on the kind of Mac that built it. Without a Developer ID
-certificate, other Macs block a downloaded copy until you allow it under System Settings >
-Privacy & Security. `macos/build.sh` explains how to sign and notarize it.
+The app needs macOS 14 and runs on the kind of Mac that built it. The download is not
+notarized. Without a Developer ID certificate, other Macs block a downloaded copy until
+you allow it under System Settings > Privacy & Security. `macos/build.sh` explains how to
+sign and notarize it.
 
 ## Start from the command line
 
