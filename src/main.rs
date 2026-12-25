@@ -100,6 +100,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show which devices hold a file, whether a storage device has it, and its versions
+    ///
+    /// For a folder, counts the files in it that are on a storage device and lists the rest.
+    Info {
+        /// A path inside the pool, or the full path of something in a mounted pool
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Bring back an older version of a file, or every deleted file in a folder
     Restore {
         /// A path inside the pool
@@ -301,6 +310,7 @@ async fn main() -> Result<()> {
     };
     match cli.cmd {
         Cmd::Create { name, device, json } => {
+            let name = layout::nfc(&name);
             layout::validate(&name)?;
             let home = layout::new_home(&home, &name, cli.pool.as_deref())?;
             let root = SecretKey::generate();
@@ -352,6 +362,12 @@ async fn main() -> Result<()> {
         Cmd::History { path, json } => {
             let reply = request(&first, &Request::History { path }).await?;
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_history(&reply) }
+        }
+        Cmd::Info { path, json } => {
+            let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };
+            let mut reply = request(&home, &Request::Info { path }).await?;
+            reply["pool"] = Config::load(&home)?.name.into();
+            if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_info(&reply) }
         }
         Cmd::Restore { path, version } => say(request(&first, &Request::Restore { path, version }).await?),
         Cmd::Invite { role, uses, days } => {
@@ -530,6 +546,54 @@ fn print_history(reply: &Value) {
         let what = if f["deleted"] == true { "deleted" } else { "changed" };
         println!("{what} {} by {}: {} ({})", when(f, "replaced"), text(f, "replaced_by"), text(f, "path"), size(f));
     }
+}
+
+fn print_info(reply: &Value) {
+    let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    println!("{}\n{}", text(reply, "summary"), text(reply, "detail"));
+    for path in reply["pending"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        println!("  {path}");
+    }
+    if let Some(devices) = reply["devices"].as_array() {
+        println!("\nCopies:");
+        for d in devices {
+            let holds = match d["holds"].as_str() {
+                Some("full") => "full copy",
+                Some("part") => "part of it",
+                _ => "no copy",
+            };
+            let heard = match d["heard"].as_u64() {
+                _ if d["online"] == true => String::new(),
+                Some(at) => format!(", offline, last heard from {}", ago(at)),
+                None => ", offline".into(),
+            };
+            println!("  {} ({}): {holds}{heard}", text(d, "name"), text(d, "role"));
+        }
+    }
+    if reply["versions"].as_array().is_some_and(|v| !v.is_empty()) {
+        println!("\nVersions:");
+        print_history(reply);
+    }
+}
+
+/// The running pool that shows a full path, and the path inside that pool.
+fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
+    let given = Path::new(path);
+    // Follow links in the folder's name, but not a dead mount.
+    let real = given.parent().and_then(|p| p.canonicalize().ok()).zip(given.file_name()).map(|(p, n)| p.join(n));
+    for home in layout::private_homes(base)? {
+        let Some(mount) = read_status(&home).ok().and_then(|s| s.mount) else { continue };
+        for p in [Some(given), real.as_deref()].into_iter().flatten() {
+            let inside = p.strip_prefix(&mount).map(Path::to_path_buf).or_else(|_| {
+                let plain = |p: &Path| PathBuf::from(layout::nfc(&p.to_string_lossy()));
+                plain(p).strip_prefix(plain(&mount)).map(Path::to_path_buf)
+            });
+            if let Ok(inside) = inside {
+                return Ok((home, inside.to_str().context("the name is not valid text")?.to_string()));
+            }
+        }
+    }
+    bail!("{path:?} is not in a pool that is mounted now")
 }
 
 /// The pool `kfs leave` acts on when no --pool is given: only if there is exactly one.

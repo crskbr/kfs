@@ -256,9 +256,18 @@ final class Engine: ObservableObject {
 
     /// Brings back the version listed by `history`. Returns kfs's line saying what was restored.
     func restore(_ pool: Pool, _ change: FileChange) async throws -> String {
-        let text = try await run(["--pool=\(pool.name)", "restore", "--", change.path, change.version])
+        try await restore(pool: pool.name, path: change.path, version: change.version)
+    }
+
+    func restore(pool: String, path: String, version: String) async throws -> String {
+        let text = try await run(["--pool=\(pool)", "restore", "--", path, version])
         await refresh()
         return text
+    }
+
+    /// Copies and versions of a file or folder, given its full path in a mounted pool.
+    func info(_ path: String) async throws -> FileInfo {
+        try decode(FileInfo.self, try await run("info", "--json", "--", path))
     }
 
     /// The device gets no further changes, but may keep what it already has.

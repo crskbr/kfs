@@ -501,6 +501,23 @@ impl Core {
         found.iter().filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta))).count()
     }
 
+    /// Files on disk whose latest contents are not what the pool shows, with their sizes.
+    pub(super) async fn unsaved(&self) -> Result<HashMap<String, u64>> {
+        let work = self.set.work.clone();
+        let found = tokio::task::spawn_blocking(move || scan(&work)).await??;
+        let tree = self.tree.read().unwrap();
+        let st = self.state.read().unwrap();
+        let saved = |p: &str, meta: &Meta| {
+            // Just after a save the tree may still show the version before it.
+            let shown = tree.find(p).and_then(|n| match &n.kind {
+                crate::index::Kind::File(f) => Some(f.plain),
+                _ => None,
+            });
+            st.staged.get(p).is_some_and(|s| s.clean == Some(*meta) && s.base == shown)
+        };
+        Ok(found.iter().filter(|(p, meta)| !saved(p, meta)).map(|(p, meta)| (p.clone(), meta.0)).collect())
+    }
+
     /// Files on disk that are not shared yet, as of right now.
     pub(super) async fn unshared(&self) -> Result<usize> {
         let work = self.set.work.clone();

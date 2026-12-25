@@ -1,9 +1,15 @@
+import FinderSync
 import ServiceManagement
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_: Notification) {
         Engine.shared.start()
+    }
+
+    /// Links from the Finder extension.
+    func application(_: NSApplication, open urls: [URL]) {
+        urls.forEach(InfoWindow.show(link:))
     }
 
     /// Pools stay mounted while the window is closed.
@@ -58,6 +64,10 @@ struct MenuContent: View {
                 let actual = SMAppService.mainApp.status == .enabled
                 if actual != atLogin { atLogin = actual }
             }
+        // macOS leaves a new Finder extension off until the user turns it on.
+        if !FIFinderSyncController.isExtensionEnabled {
+            Button("Turn On Finder Menu…") { FIFinderSyncController.showExtensionManagementInterface() }
+        }
         Button("Show Log") { NSWorkspace.shared.open(Engine.log) }
         Divider()
         Button("Quit KFS") { NSApp.terminate(nil) }

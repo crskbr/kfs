@@ -3,6 +3,13 @@ use crate::config::Config;
 use anyhow::{Result, bail};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
+
+/// One spelling for names that look the same. An accented letter can be one character or a
+/// letter and an accent, and macOS programs often pass on the other one than they were given.
+pub fn nfc(name: &str) -> String {
+    name.nfc().collect()
+}
 
 pub fn validate(name: &str) -> Result<()> {
     if name.is_empty()
@@ -19,7 +26,7 @@ pub fn validate(name: &str) -> Result<()> {
 
 // Keep the original private pool in place. Additional pools have independent identities.
 pub fn private_home(base: &Path, name: &str) -> Result<PathBuf> {
-    if base.join("config.json").try_exists()? && Config::load(base)?.name == name {
+    if base.join("config.json").try_exists()? && nfc(&Config::load(base)?.name) == nfc(name) {
         return Ok(base.to_owned());
     }
     Ok(base.join("pools").join(name))

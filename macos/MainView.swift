@@ -46,6 +46,11 @@ struct MainView: View {
             }
         }
         .frame(minWidth: 440, minHeight: 400)
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL).prefix(10)
+            files.forEach { InfoWindow.show(path: $0.path) }
+            return !files.isEmpty
+        }
         .toolbar {
             Menu {
                 Button("New Pool…") { adding = .create }
@@ -116,6 +121,7 @@ struct PoolRow: View {
                 Menu {
                     Button("Settings…") { showSettings = true }
                     if role != nil && role != "storage" {
+                        Button("File Info…", action: chooseFile).disabled(pool.folder == nil)
                         Button("History…") { showHistory = true }
                     }
                     if role != nil {
@@ -224,6 +230,15 @@ struct PoolRow: View {
     }
 
     private func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
+
+    private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = pool.folder
+        panel.canChooseDirectories = true
+        panel.message = "Choose a file or folder to see where its copies are."
+        panel.prompt = "Show Info"
+        if panel.runModal() == .OK, let url = panel.url { InfoWindow.show(path: url.path) }
+    }
 
     private func copyAddress() {
         Task {
