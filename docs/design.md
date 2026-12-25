@@ -38,6 +38,12 @@ Replaced and deleted versions are kept for 90 days, up to 30 per file. The numbe
 an operation in the member log, so that every device applies the same one. The record of a
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
+Each device saves its index as blobs. Before replacing `index.json`, it commits the local
+file blobs, index buckets, root and their tags to the store in its power-loss mode. The
+index pointer, keys and member log are each written to a private file and synced before
+rename, then the directory is synced. If the directory sync fails, kfs tries to restore
+the previous file and reports the failure. Either index points to committed blobs.
+
 ## The mounted folder
 
 The mount shows the pool's tree with the `work` folder on top. A file being written or edited
@@ -48,8 +54,10 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 - Folder changes, deletes and renames are recorded at once. A rename moves no data.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
-- The readable copy goes away about a minute after the last change. This spares editors that
-  save often from encrypting and decrypting each time.
+- The readable copy normally goes away about a minute after the last change. This spares
+  editors that save often from encrypting and decrypting each time. An edit stays until
+  its index is safely on disk. Failed publications are retried. After a restart the scan
+  checks the files again if the list of edits in `work.json` was lost.
 
 macOS mounts an NFS server on localhost and Linux uses FUSE, because only root may mount NFS
 on Linux.

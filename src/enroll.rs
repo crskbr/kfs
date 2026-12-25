@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    config::{Config, Invite, Ticket, write_private},
+    config::{Config, Invite, Ticket, write_durable},
     device_name, layout, leave,
     members::{Log, Role},
     node::now_ms,
@@ -80,7 +80,7 @@ fn replace_invite(home: &Path, old: Config, t: Ticket, invite: Invite) -> Result
     let role = invite.role;
     let mut cfg = Config::new(old.pool, old.name.clone(), device_name(None)?);
     (cfg.peers, cfg.joining) = (t.peers, Some(invite));
-    write_private(&members, &Log::new(old.pool).encode())?;
+    write_durable(&members, &Log::new(old.pool).encode())?;
     cfg.save(home)?;
     Ok(Some((old.name, role)))
 }

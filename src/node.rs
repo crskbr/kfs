@@ -26,7 +26,7 @@ use iroh_blobs::{
     api::Store,
     store::{
         GcConfig,
-        fs::{FsStore, options::Options},
+        fs::{FsStore, options::{CrashConsistency, Options}},
     },
 };
 use iroh_gossip::{Event, Gossip, GossipSender, TopicId};
@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::{
-    config::{Config, alpn, write_private},
+    config::{Config, alpn, write_durable, write_private},
     crypto::{self, Key, SealKey},
     gate::Gate,
     index::{Body, Index, Keep, Record, TAG_PREFIX, Tree},
@@ -159,6 +159,7 @@ pub struct Core {
     // Whoever needs several of these at once takes them in this order: members, tree,
     // state. Any other order can end in a deadlock.
     members: RwLock<Membership>,
+    member_writer: Mutex<()>,
     cache_gate: tokio::sync::Mutex<()>,
     tree: RwLock<Tree>,
     state: RwLock<State>,
@@ -202,11 +203,22 @@ pub async fn open_store(home: &std::path::Path) -> Result<Store> {
     let dir = home.join("blobs");
     std::fs::create_dir_all(&dir)?;
     let mut opts = Options::new(&dir);
+    opts.crash_consistency = CrashConsistency::PowerLoss;
     opts.gc = Some(GcConfig { interval: Duration::from_secs(30), add_protected: None });
-    Ok(FsStore::load_with_opts(dir.join("blobs.db"), opts)
+    let store = FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await
-        .context("opening the blob store (is another kfs using this --home?)")?
-        .into())
+        .context("opening the blob store (is another kfs using this --home?)")?;
+    // The database and data directory, and the blobs directory itself, may be new.
+    std::fs::File::open(&dir)?.sync_all()?;
+    std::fs::File::open(home)?.sync_all()?;
+    Ok(store.into())
+}
+
+async fn save_index(store: &Store, home: &std::path::Path, id: KeyId, hash: Hash) -> Result<()> {
+    // Acknowledged imports and tags can still be in an open transaction. Commit
+    // them before even exposing the new root, outside the mount and state locks.
+    store.sync_db().await.context("committing the blob store")?;
+    write_durable(&home.join("index.json"), &serde_json::to_vec(&(id, hash))?)
 }
 
 /// Where the last published index is, and the key it is encrypted with.
@@ -308,6 +320,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         lookup,
         swarm: swarm.clone(),
         gossip: sender,
+        member_writer: Default::default(),
         members: RwLock::new(Membership {
             role: view.role(&ep.id()),
             ring: view.unlock(&ep.id(), &seal),
@@ -426,11 +439,15 @@ impl Core {
 
     /// Change the member list, then act on the result.
     fn change_members<T>(&self, f: impl FnOnce(&mut Log, &Ring) -> Result<T>) -> Result<T> {
-        let mut m = self.members.write().unwrap();
+        // Serialize writers, but let the mount read the current role during the sync.
+        let _writer = self.member_writer.lock().unwrap();
+        let m = self.members.read().unwrap();
         let mut log = m.log.clone();
         let out = f(&mut log, &m.ring)?;
         // On disk first: an operation others have seen must never be forgotten here.
-        write_private(&self.set.home.join("members.bin"), &log.encode())?;
+        drop(m);
+        write_durable(&self.set.home.join("members.bin"), &log.encode())?;
+        let mut m = self.members.write().unwrap();
         let keep = m.view.keep();
         m.view = log.view();
         if m.view.keep() != keep {
@@ -823,7 +840,7 @@ impl Core {
         if let Some((generation, id, key, parts)) = index {
             let parts = parts.into_iter().map(|p| p.map(|b| crypto::seal_bytes(&key, b"index", &b))).collect();
             let (root, hash) = self.store_root(parts, &mut used).await?;
-            write_private(&self.set.home.join("index.json"), &serde_json::to_vec(&(id, hash))?)?;
+            save_index(&self.store, &self.set.home, id, hash).await?;
             last.index_blobs = root.buckets.iter().flatten().copied().collect();
             last.index = Some((generation, id, hash));
             self.mark_published(generation, &last.index_blobs).await;
