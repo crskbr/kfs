@@ -41,8 +41,8 @@ deletion is kept for good: forgetting it would let a device that was away bring 
 Each device saves its index as blobs. Before replacing `index.json`, it commits the local
 file blobs, index buckets, root and their tags to the store in its power-loss mode. The
 index pointer, keys and member log are each written to a private file and synced before
-rename, then the directory is synced. If the directory sync fails, kfs tries to restore
-the previous file and reports the failure. Either index points to committed blobs.
+rename, then the directory is synced. If a sync fails, the publication failed and is tried
+again. The old and the new index both point to committed blobs.
 
 ## The mounted folder
 

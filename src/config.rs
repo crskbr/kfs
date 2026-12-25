@@ -161,33 +161,10 @@ fn write_private_with(
         let Some(sync_dir) = sync_dir else { return Ok(fs::rename(&tmp, path)?) };
         // Unlike an individual mount write, this commit must flush the drive cache on macOS.
         f.sync_all()?;
-        let parent = path.parent().context("no parent directory")?;
-        let dir = File::open(parent)?;
-        // Keep the old inode for rollback without allocating new data blocks. Put
-        // the link in the private scratch directory so a crash cannot leave a
-        // second copy of the keys behind after the next start or leave.
-        let had_old = path.try_exists()?;
-        let scratch = parent.join("tmp");
-        let old = scratch.join(tmp.file_name().unwrap());
-        if had_old {
-            use std::os::unix::fs::DirBuilderExt;
-            if scratch.is_symlink() {
-                bail!("the temporary folder cannot be a symbolic link");
-            }
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(&scratch)?;
-            fs::hard_link(path, &old)?;
-        }
-        let renamed = fs::rename(&tmp, path);
-        if renamed.is_ok() && let Err(e) = sync_dir(&dir) {
-            let restore = if had_old { fs::rename(&old, path) } else { fs::remove_file(path) };
-            restore.and_then(|_| dir.sync_all())
-                .with_context(|| format!("directory sync failed ({e}) and could not roll back {}", path.display()))?;
-            return Err(e.into());
-        }
-        if had_old {
-            let _ = fs::remove_file(old);
-        }
-        Ok(renamed?)
+        fs::rename(&tmp, path)?;
+        // If this fails, either version may be found after a power cut. Both are complete,
+        // so report the failure and let the caller write again.
+        Ok(sync_dir(&File::open(path.parent().context("no parent directory")?)?)?)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -243,23 +220,18 @@ mod tests {
     }
 
     #[test]
-    fn failed_directory_sync_rolls_back_publication() {
+    fn failed_directory_sync_is_reported_and_can_be_retried() {
         let dir = std::env::temp_dir().join(format!("kfs-sync-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("index.json");
-        for previous in [None, Some(b"first".to_vec())] {
-            let err = write_private_with(&path, |f| f.write_all(b"second"), Some(|_| {
-                Err(io::ErrorKind::StorageFull.into())
-            })).unwrap_err();
-            assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::StorageFull);
-            assert_eq!(fs::read(&path).ok(), previous);
-            if previous.is_some() {
-                assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);
-            }
-            write_durable(&path, b"first").unwrap();
-        }
-        write_durable(&path, b"second").unwrap();
+        write_durable(&path, b"first").unwrap();
+        let fail = |_: &File| Err(io::ErrorKind::StorageFull.into());
+        let err = write_private_with(&path, |f| f.write_all(b"second"), Some(fail)).unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read(&path).unwrap(), b"second");
+        write_durable(&path, b"third").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
