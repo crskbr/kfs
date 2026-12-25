@@ -1,0 +1,50 @@
+# Security
+
+What kfs protects, what it does not, and which rules a change must keep. How the parts work
+is in [docs/design.md](docs/design.md).
+
+**Encryption has not had an outside review.** It uses established libraries, but how kfs
+combines them is its own code. Keep another copy of anything important.
+
+To report a problem, open an issue that asks for a private contact. Leave the details out.
+
+## Who can do what
+
+| Who | Can | Cannot |
+| --- | --- | --- |
+| Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
+| Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
+| Storage device | Keep and serve encrypted files, and let in devices that have an invite. See blob sizes, when they change, device names, roles and which device holds what | Read file names, folders or contents, or hold a key |
+| Reader | Read everything in the pool | Change files |
+| Editor | Also change, delete and restore any file | Invite or remove others |
+| Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
+| Holder of the recovery code | Read everything, make any device an admin, remove any device | |
+
+## Threats
+
+| Threat | Protected? |
+| --- | --- |
+| Someone reads the disk of a storage device | Yes. It never has a key |
+| Someone copies a pool's data from a member's disk | No. The keys are beside it in `config.json`, readable only by the user. Disk encryption helps |
+| A removed device reads files added later | Yes, once the other members have heard of the removal. The pool key changes |
+| A removed device keeps files it already had | No. Nothing can take them back |
+| A device that left on its own keeps the pool key | No. Remove a device that held the key, which changes it, if this matters |
+| Malware running as the user | No. It can open the mounted folder too |
+| Someone with the pool key checks whether the pool has a known file | No. The same contents always encrypt to the same bytes |
+| Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
+
+## What counts as a vulnerability
+
+1. A device that is not a member gets anything beyond an answer to its request to join.
+2. A storage device gets a key, a file name or readable contents.
+3. A device does more than its role allows, or a removed device still gets new changes from
+   a member that knows of the removal.
+4. An invite works after it has expired, or after a removal has changed the pool key.
+5. Two different contents are encrypted under one key and nonce.
+6. Data from another device writes outside the pool's folders, crashes kfs or uses unlimited
+   memory or disk.
+7. Keys, invites or recovery codes end up in logs or in files other users can read.
+
+These are known limits, not findings: the rows marked No above, members seeing each other's
+IP addresses, and one invite letting in an extra device when two members that are out of
+contact both accept it.
