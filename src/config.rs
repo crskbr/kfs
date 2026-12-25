@@ -123,18 +123,133 @@ impl Config {
 
 /// Atomically write a file only the current user can read.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    use std::io::Write;
+    write_private_with(path, |file| file.write_all(data))
+}
+
+fn write_private_with(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // A concurrent writer must never unlink or publish our partially written file.
+    let tmp = path.with_file_name(format!(".kfs-{:032x}.tmp", rand::random::<u128>()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    f.write_all(data)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let result = write(&mut f).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::io::{self, Write};
+
+    // Accept a short first write, fail the next call, then behave normally.
+    struct Fault<'a> {
+        file: &'a mut std::fs::File,
+        error: io::ErrorKind,
+        calls: usize,
+    }
+
+    impl Write for Fault<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            match self.calls {
+                1 => self.file.write(&buf[..buf.len().min(3)]),
+                2 => Err(self.error.into()),
+                _ => self.file.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    fn inject(path: &Path, error: io::ErrorKind) -> Result<()> {
+        write_private_with(path, |file| Fault { file, error, calls: 0 }.write_all(b"complete payload"))
+    }
+
+    #[test]
+    fn disk_full_after_short_write_preserves_the_previous_index() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("kfs-full-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("index.json");
+        fs::write(&path, b"old contents").unwrap();
+        let err = inject(&path, io::ErrorKind::StorageFull).unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), b"old contents");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        write_private(&path, b"retry").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"retry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_write_resumes_after_the_written_prefix() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("kfs-interrupt-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("work.json");
+        inject(&path, io::ErrorKind::Interrupted).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete payload");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_private_writes_publish_whole_files() {
+        use std::{fs, os::unix::fs::PermissionsExt, sync::Barrier, thread};
+
+        let dir = std::env::temp_dir().join(format!("kfs-race-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("work.json");
+        let start = Barrier::new(4);
+        thread::scope(|scope| {
+            for byte in 1..=4 {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let contents = vec![byte; 64 * 1024];
+                    start.wait();
+                    for _ in 0..8 {
+                        write_private(path, &contents).unwrap();
+                        // Any writer may have won the race, but readers must see
+                        // exactly one writer's complete payload.
+                        let seen = fs::read(path).unwrap();
+                        assert_eq!(seen.len(), contents.len());
+                        assert!((1..=4).contains(&seen[0]));
+                        assert!(seen.iter().all(|b| *b == seen[0]));
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn private_writes_leave_other_files_alone() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("kfs-write-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("work.json");
+        let sibling = dir.join("work.tmp");
+        fs::write(&sibling, b"unrelated").unwrap();
+        write_private(&path, b"old contents").unwrap();
+        write_private(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&sibling).unwrap(), b"unrelated");
+        fs::create_dir(dir.join("blocked")).unwrap();
+        assert!(write_private(&dir.join("blocked"), b"cannot replace a directory").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ticket_roundtrip_and_rejects_garbage() {

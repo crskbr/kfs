@@ -42,6 +42,7 @@ use crate::{
 /// How long one NFS call may wait. Afterwards the kernel is told to retry, which
 /// frees the request slot while the pieces keep downloading.
 const WAIT: Duration = Duration::from_secs(8);
+const MAX_TRANSFER: u32 = 1 << 20;
 
 type Res<T> = Result<T, nfsstat3>;
 
@@ -66,6 +67,8 @@ struct Ids {
     paths: HashMap<u64, Option<Place>>,
     /// Sorted, so that everything below a folder is found without a full search.
     ids: BTreeMap<Place, u64>,
+    /// Last content and submillisecond timestamp reported to the NFS client.
+    versions: HashMap<u64, (crate::crypto::Key, u32)>,
 }
 
 /// A path, and whether it is a folder.
@@ -74,7 +77,11 @@ type Place = (String, bool);
 impl Ids {
     fn new() -> Self {
         let root = (String::new(), true);
-        Self { paths: HashMap::from([(ROOT, Some(root.clone()))]), ids: BTreeMap::from([(root, ROOT)]) }
+        Self {
+            paths: HashMap::from([(ROOT, Some(root.clone()))]),
+            ids: BTreeMap::from([(root, ROOT)]),
+            versions: HashMap::new(),
+        }
     }
 
     fn id(&mut self, dir: bool, path: &str) -> u64 {
@@ -89,6 +96,18 @@ impl Ids {
         self.paths.insert(id, Some(key.clone()));
         self.ids.insert(key, id);
         id
+    }
+
+    // NFS reuses cached bytes when size and mtime match. The pool stores
+    // milliseconds, so use the remaining nanoseconds to distinguish successive
+    // contents of the same handle. Zero is reserved for local files.
+    fn sub_ms(&mut self, id: u64, plain: &crate::crypto::Key) -> u32 {
+        let (last, tick) = self.versions.entry(id).or_insert((*plain, 1));
+        if last != plain {
+            *last = *plain;
+            *tick = *tick % 999_999 + 1;
+        }
+        *tick
     }
 
     fn path(&self, id: u64) -> Option<Place> {
@@ -107,6 +126,7 @@ impl Ids {
         for key in self.below(path) {
             if let Some(id) = self.ids.remove(&key) {
                 self.paths.insert(id, None);
+                self.versions.remove(&id);
             }
         }
     }
@@ -162,16 +182,20 @@ impl Kfs {
 
     /// The file or folder with exactly this name in the work folder. The disk may
     /// ignore case where the pool does not. Links are never followed or shown.
-    fn local(&self, path: &str) -> Option<(PathBuf, fs::Metadata)> {
+    fn local(&self, path: &str) -> Res<Option<(PathBuf, fs::Metadata)>> {
         let full = self.work(path);
-        let meta = fs::symlink_metadata(&full).ok()?;
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(error(e)),
+        };
         if !(meta.is_file() || meta.is_dir()) {
-            return None;
+            return Ok(None);
         }
-        if cfg!(target_os = "macos") && !path.is_empty() && !full.canonicalize().ok()?.ends_with(path) {
-            return None;
+        if cfg!(target_os = "macos") && !path.is_empty() && !full.canonicalize().map_err(error)?.ends_with(path) {
+            return Ok(None);
         }
-        Some((full, meta))
+        Ok(Some((full, meta)))
     }
 
     fn look(&self, path: &str) -> Res<Option<Item>> {
@@ -185,7 +209,7 @@ impl Kfs {
             return Ok(shown(&tree));
         }
         let remote = self.core.with_tree(shown);
-        Ok(match (self.local(path), remote) {
+        Ok(match (self.local(path)?, remote) {
             (Some((path, meta)), _) if meta.is_file() => Some(Item::Local { path, meta }),
             (Some((_, meta)), Some(Item::Dir { mtime })) => Some(Item::Dir { mtime: mtime.max(mtime_ms(&meta)) }),
             (Some((_, meta)), _) => Some(Item::Dir { mtime: mtime_ms(&meta) }),
@@ -231,10 +255,11 @@ impl Kfs {
             return Ok(shown(&tree));
         }
         let mut out = self.core.with_tree(shown);
-        if let Some((dir, _)) = self.local(path) {
+        if let Some((dir, _)) = self.local(path)? {
             for entry in fs::read_dir(dir).map_err(error)? {
                 let entry = entry.map_err(error)?;
-                let (Ok(name), Ok(ty)) = (entry.file_name().into_string(), entry.file_type()) else { continue };
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                let ty = entry.file_type().map_err(error)?;
                 if (ty.is_file() || ty.is_dir()) && crate::index::path_ok(&name) {
                     out.insert(name, ty.is_dir());
                 }
@@ -259,7 +284,11 @@ impl Kfs {
             }
         };
         let secs = u32::try_from(mtime / 1000).unwrap_or(u32::MAX);
-        let time = nfstime3 { seconds: secs, nseconds: (mtime % 1000) as u32 * 1_000_000 };
+        let sub_ms = match item {
+            Item::Remote { body, .. } if cfg!(target_os = "macos") => self.ids.lock().unwrap().sub_ms(id, &body.plain),
+            _ => 0,
+        };
+        let time = nfstime3 { seconds: secs, nseconds: (mtime % 1000) as u32 * 1_000_000 + sub_ms };
         fattr3 {
             type_,
             mode: if self.writable() { mode } else { mode & !0o222 },
@@ -321,6 +350,7 @@ impl NfsReadFileSystem for Kfs {
     }
 
     async fn lookup(&self, dir: &FileHandleU64, name: &filename3<'_>) -> Result<FileHandleU64, nfsstat3> {
+        let _gate = self.core.mount_gate.read().await;
         let folder = self.folder(dir.as_u64())?;
         let name = std::str::from_utf8(name.0.as_ref()).map_err(|_| NFS3ERR_NOENT)?;
         match name {
@@ -341,6 +371,9 @@ impl NfsReadFileSystem for Kfs {
     }
 
     async fn read(&self, id: &FileHandleU64, offset: u64, count: u32) -> Result<(Bytes, bool), nfsstat3> {
+        // A client may ask for more than the advertised maximum.
+        let count = count.min(MAX_TRANSFER);
+        let gate = self.core.mount_gate.read().await;
         let (_, item) = self.node(id.as_u64())?;
         match item {
             Item::Dir { .. } => Err(NFS3ERR_ISDIR),
@@ -355,10 +388,11 @@ impl NfsReadFileSystem for Kfs {
                 Err(e) => Err(error(e)),
             },
             Item::Remote { body, .. } => {
+                drop(gate);
                 let start = offset.min(body.size);
                 let end = offset.saturating_add(u64::from(count)).min(body.size);
                 if start == end {
-                    return Ok((Bytes::new(), true));
+                    return Ok((Bytes::new(), end == body.size));
                 }
                 Ok((self.fetch(&body, start..end).await?, end == body.size))
             }
@@ -370,6 +404,7 @@ impl NfsReadFileSystem for Kfs {
         dir: &FileHandleU64,
         cookie: u64,
     ) -> Result<impl ReadDirPlusIterator<FileHandleU64>, nfsstat3> {
+        let _gate = self.core.mount_gate.read().await;
         let folder = self.folder(dir.as_u64())?;
         // Order by id and use it as the cookie: a listing can then resume at the
         // right place even if entries came or went between two pages.
@@ -380,19 +415,17 @@ impl NfsReadFileSystem for Kfs {
         };
         ids.retain(|(id, _)| *id > cookie);
         ids.sort_unstable();
-        let entries: Vec<_> = ids
-            .into_iter()
-            .filter_map(|(id, name)| {
-                let item = self.look(&join(&folder, &name)).ok()??;
-                Some(DirEntryPlus {
-                    fileid: id,
-                    name: filename3::from(name.into_bytes()),
-                    cookie: id,
-                    name_attributes: Some(self.attr(id, &item)),
-                    name_handle: Some(FileHandleU64::new(id)),
-                })
-            })
-            .collect();
+        let mut entries = Vec::with_capacity(ids.len());
+        for (id, name) in ids {
+            let Some(item) = self.look(&join(&folder, &name))? else { continue };
+            entries.push(DirEntryPlus {
+                fileid: id,
+                name: filename3::from(name.into_bytes()),
+                cookie: id,
+                name_attributes: Some(self.attr(id, &item)),
+                name_handle: Some(FileHandleU64::new(id)),
+            });
+        }
         Ok(DirIter(entries.into_iter()))
     }
 
@@ -401,14 +434,13 @@ impl NfsReadFileSystem for Kfs {
     }
 
     async fn fsinfo(&self, root: &FileHandleU64) -> Result<FSINFO3resok, nfsstat3> {
-        const M: u32 = 1 << 20;
         Ok(FSINFO3resok {
             obj_attributes: post_op_attr::Some(self.getattr(root).await?),
-            rtmax: M,
-            rtpref: M,
+            rtmax: MAX_TRANSFER,
+            rtpref: MAX_TRANSFER,
             rtmult: 4096,
-            wtmax: M,
-            wtpref: M,
+            wtmax: MAX_TRANSFER,
+            wtpref: MAX_TRANSFER,
             wtmult: 4096,
             dtpref: 64 * 1024,
             maxfilesize: i64::MAX as u64,
@@ -434,6 +466,48 @@ pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn positional_reads_stop_at_eof_and_follow_the_open_file() {
+        use std::io::Seek;
+        let path = std::env::temp_dir().join(format!("kfs-read-{}", rand::random::<u64>()));
+        let mut file = fs::File::options().create_new(true).read(true).write(true).open(&path).unwrap();
+        file.write_all_at(b"abcdef", 0).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::File::create_new(&path).unwrap().write_all_at(b"replacement", 0).unwrap();
+        assert_eq!(&read_at(&file, 2, 3).unwrap()[..], b"cde");
+        assert_eq!(&read_at(&file, 4, 100).unwrap()[..], b"ef");
+        assert!(read_at(&file, 6, 1).unwrap().is_empty());
+        assert!(read_at(&file, 99, 1).unwrap().is_empty());
+        assert!(read_at(&file, 1, 0).unwrap().is_empty());
+        assert_eq!(file.stream_position().unwrap(), 0);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn nfs_version_wrap_never_uses_the_local_timestamp() {
+        let mut ids = Ids::new();
+        let id = ids.id(false, "file");
+        ids.versions.insert(id, ([1; 32], 999_999));
+        assert_eq!(ids.sub_ms(id, &[2; 32]), 1);
+        assert_eq!(ids.sub_ms(id, &[2; 32]), 1);
+        assert_eq!(ids.sub_ms(id, &[3; 32]), 2);
+    }
+
+    #[test]
+    fn nfs_distinguishes_successive_versions_with_the_same_mtime() {
+        let mut ids = Ids::new();
+        let id = ids.id(false, "a");
+        let first = ids.sub_ms(id, &[1; 32]);
+        assert_eq!(first, ids.sub_ms(id, &[1; 32]));
+        ids.rename("a", "b");
+        assert_eq!(first, ids.sub_ms(id, &[1; 32]));
+        let next = ids.sub_ms(id, &[2; 32]);
+        assert_ne!(first, next);
+        assert_ne!(next, ids.sub_ms(id, &[1; 32]));
+        ids.remove("b");
+        assert!(ids.versions.is_empty());
+    }
 
     #[test]
     fn ids_follow_renames_and_are_never_reused() {
