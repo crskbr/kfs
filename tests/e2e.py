@@ -13,7 +13,8 @@ Environment:
     KFS_LOG         the log level kfs runs with [error,kfs=debug]
 
 Every kfs process gets its own HOME inside the temporary folder, and every command
-gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs.
+gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs. The binary is
+copied there first, so a build that finishes during the run does not change what is tested.
 
 Files are written into a node's work folder when the node is not mounted: they are
 imported and shared, and the readable copy goes away about a minute later. Files
@@ -23,12 +24,13 @@ import errno, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, t
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BIN = os.environ.get("KFS_BIN", str(ROOT / "target/debug/kfs"))
+BUILT = os.environ.get("KFS_BIN", str(ROOT / "target/debug/kfs"))
 # On Linux /tmp is often held in memory, which these files would fill. /var/tmp is on disk.
 TMP = pathlib.Path(tempfile.mkdtemp(
     prefix="kfs-e2e-", dir="/var/tmp" if sys.platform == "linux" and "TMPDIR" not in os.environ else None)).resolve()
 MB = 1 << 20
 SEGMENT = 64 << 10
+BIN = str(TMP / "bin/kfs")
 POOL = "e2e"
 MEMORY = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 # Scenarios mostly wait, so a machine with room for more finishes much sooner.
@@ -1223,6 +1225,8 @@ if __name__ == "__main__":
     unknown = set(sys.argv[1:]) - {s.__name__ for s in SCENARIOS}
     if unknown:
         sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
+    os.mkdir(TMP / "bin")
+    shutil.copy2(BUILT, BIN)
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))
