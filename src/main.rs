@@ -1,32 +1,40 @@
 mod config;
+mod crypto;
+mod enroll;
+mod gate;
 mod index;
 mod layout;
-mod rendezvous;
+mod leave;
+mod members;
 mod mount;
 mod node;
+mod report;
+mod settings;
 mod supervisor;
 mod swarm;
+mod wire;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use config::{Config, Ticket, write_private};
-use iroh::RelayMode;
+use index::Keep;
+use iroh::{RelayMode, SecretKey};
+use members::{Log, Role};
+use node::control::{Request, request};
+use serde_json::Value;
 use tokio::sync::watch;
 
-/// A peer-to-peer pool of files, mounted as one volume.
+/// A peer-to-peer pool of files, encrypted and mounted as one folder.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Where this member keeps its identity and cache [default: ~/.kfs]
+    /// Where this device keeps its identity and encrypted data [default: ~/.kfs]
     #[arg(long, global = true)]
     home: Option<PathBuf>,
-    /// Select only the public pool (start or status only)
+    /// Select a named pool
     #[arg(long, global = true)]
-    global: bool,
-    /// Select a named private pool
-    #[arg(long, global = true, conflicts_with = "global")]
     pool: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -34,30 +42,141 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a new pool
-    Create { name: String },
-    /// Join a pool using an invite from any member
-    Join { ticket: String },
-    /// Mount the public pool and every pool you belong to (runs until Ctrl-C)
+    /// Create a new pool and print its recovery code
+    ///
+    /// Write the code down and keep it offline. It is the only way back in if you lose
+    /// every admin device, and anyone who has it controls the pool.
+    Create {
+        name: String,
+        /// What other members see this device as [default: the computer's name]
+        #[arg(long = "name")]
+        device: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Join a pool using an invite from an admin
+    Join {
+        ticket: String,
+        /// What other members see this device as [default: the computer's name]
+        #[arg(long = "name")]
+        device: Option<String>,
+    },
+    /// Get back into a pool with its recovery code, as an admin
+    ///
+    /// One device of the pool must be online. Run `kfs address` there and pass its output
+    /// to --from. The code is read from standard input.
+    Recover {
+        #[arg(long)]
+        from: String,
+        /// What other members see this device as [default: the computer's name]
+        #[arg(long = "name")]
+        device: Option<String>,
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[arg(long, hide = true)]
+        no_discovery: bool,
+    },
+    /// Mount every pool you belong to (runs until Ctrl-C)
     ///
     /// Pools created or joined while this runs are mounted automatically. Use
-    /// --pool or --global to run a single pool instead.
+    /// --pool to run a single pool instead.
     Start(StartArgs),
-    /// List, create or delete a snapshot of the indexed pool
+    /// List, create or delete a snapshot of the pool
     Tag {
-        /// Delete a tag created by this member
+        /// Delete a snapshot
         #[arg(short, long, requires = "name")]
         delete: bool,
         name: Option<String>,
     },
-    /// Show a read-only tag or return to writable HEAD
+    /// Show a snapshot read-only, or return to the live pool with HEAD
     Checkout { version: String },
-    /// Print an invite (the pool must be running)
-    Invite,
+    /// List older versions of a file, or what was changed and deleted in a folder
+    ///
+    /// Replaced and deleted versions are kept for 90 days, or as `kfs set --history` says.
+    History {
+        /// A path inside the pool, e.g. photos/cat.jpg [default: the whole pool]
+        #[arg(default_value = "")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring back an older version of a file, or every deleted file in a folder
+    Restore {
+        /// A path inside the pool
+        path: String,
+        /// Which version, as listed by `kfs history` [default: the latest one replaced]
+        version: Option<String>,
+    },
+    /// Print an invite for one device (admins only)
+    ///
+    /// Send it over something private: whoever has it can join until it is used or expires.
+    Invite {
+        /// admin, editor, reader, or storage, which holds encrypted copies it cannot read
+        #[arg(long, default_value = "editor")]
+        role: Role,
+        /// How many devices may join with it
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        /// Days until it expires
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
+    /// Print where to find this pool, for `kfs recover --from` (lets nobody in by itself)
+    Address,
+    /// List the devices in a pool
+    Members {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a device from a pool and change the pool's key
+    Remove {
+        /// Its name or id, as listed by `kfs members`
+        device: String,
+        /// Use the recovery code, read from standard input, to remove any device
+        #[arg(long)]
+        recovery: bool,
+    },
+    /// List every pool you belong to, running or not
+    Pools {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show peers and transfer totals
     Status {
         #[arg(long)]
         json: bool,
+    },
+    /// Show or change a pool's settings; a running pool applies them within seconds
+    ///
+    /// With no options, prints the current values. --cache and --replicas are for this
+    /// device, and one given to `kfs start` takes precedence until that kfs stops.
+    /// --history is for the whole pool.
+    Set {
+        /// Disk space for other members' files, e.g. 500M or 20G [default: 5G]
+        #[arg(long, value_parser = parse_size)]
+        cache: Option<u64>,
+        /// Copies to keep of every file across the pool [default: 2, storage devices: all].
+        /// 0 turns copying off
+        #[arg(long)]
+        replicas: Option<usize>,
+        /// Days every device in the pool keeps replaced and deleted versions, 1 to 3650, or
+        /// "forever" [default: 90]. Admins only, while kfs is running
+        ///
+        /// Older versions are removed for good. The current version of a file always stays.
+        #[arg(long, value_name = "DAYS")]
+        history: Option<Keep>,
+    },
+    /// Leave a pool and delete its data from this device
+    ///
+    /// Every file stored on this device is saved to ~/<pool> (left kfs) first. Refuses
+    /// while files exist only on this device, unless --force is given.
+    Leave {
+        /// Leave even if files would be lost or stop being available
+        #[arg(long)]
+        force: bool,
+        /// Folder to save your files in, instead of your home folder
+        #[arg(long, hide = true)]
+        files_to: Option<PathBuf>,
     },
 }
 
@@ -69,22 +188,49 @@ struct StartArgs {
     /// Take part without mounting anything
     #[arg(long, conflicts_with = "mount")]
     no_mount: bool,
-    /// Name shown to other members; only used in the public pool with --global
-    #[arg(long)]
-    name: Option<String>,
-    /// Disk space per pool for other members' files, e.g. 500M or 20G
-    #[arg(long, default_value = "5G", value_parser = parse_size)]
-    cache: u64,
-    /// Copies to keep of every file across a private pool [default: 2]; the
-    /// public pool keeps none unless this is combined with --global
+    /// Disk space per pool for other members' files, e.g. 500M or 20G [default: 5G, or `kfs set`]
+    ///
+    /// A value given here takes precedence over `kfs set` until this kfs stops.
+    #[arg(long, value_parser = parse_size)]
+    cache: Option<u64>,
+    /// Copies to keep of every file across a pool [default: 2, storage devices: all, or `kfs set`]
+    ///
+    /// A value given here takes precedence over `kfs set` until this kfs stops.
     #[arg(long)]
     replicas: Option<usize>,
     /// "default", "none", or the URL of your own iroh relay
     #[arg(long, default_value = "default", value_parser = parse_relay)]
     relay: RelayMode,
-    /// Do not use the local network or the DHT to find members; leaves out the public pool
+    /// Do not use the local network or the DHT to find members
     #[arg(long)]
     no_discovery: bool,
+    /// Invites to pools to join first, separated by spaces
+    ///
+    /// Pools this device is already in are left alone, so the same value can be given at
+    /// every start. Set it in the environment to keep it out of the process list.
+    #[arg(long, value_name = "TICKETS", env = "KFS_JOIN", hide_env_values = true)]
+    join: Option<String>,
+    /// Stop when standard input closes, so that kfs cannot outlive the app running it
+    #[arg(long, hide = true)]
+    exit_with_stdin: bool,
+}
+
+/// One line of `kfs pools`.
+#[derive(serde::Serialize)]
+struct PoolInfo {
+    name: String,
+    /// Absent unless the pool is running.
+    status: Option<node::Status>,
+    /// Why the running kfs could not start this pool; it keeps retrying.
+    error: Option<String>,
+}
+
+fn pool_info(base: &Path, home: &Path) -> Result<PoolInfo> {
+    let name = Config::load(home)?.name;
+    let status = read_status(home).ok();
+    let failed = status.is_none() && supervisor::running(base);
+    let error = failed.then(|| supervisor::last_error(home)).flatten();
+    Ok(PoolInfo { name, status, error })
 }
 
 fn parse_relay(s: &str) -> Result<RelayMode, String> {
@@ -139,46 +285,115 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
-    let global = cli.global;
     // Without a selection, start and status cover every pool.
-    let all = !global && cli.pool.is_none();
+    let all = cli.pool.is_none();
     let home = if let Some(name) = &cli.pool {
         layout::validate(name)?;
         layout::private_home(&base, name)?
-    } else if global {
-        if !matches!(cli.cmd, Cmd::Start { .. } | Cmd::Status { .. }) {
-            bail!("use `kfs start --global` or `kfs status --global`; no invite is needed");
-        }
-        layout::global_home(&base)
     } else {
         base.clone()
     };
+    // The first pool usually lives in the base folder, but it may have been left.
+    let first = if all && !base.join("config.json").is_file() {
+        layout::private_homes(&base)?.into_iter().next().unwrap_or_else(|| home.clone())
+    } else {
+        home.clone()
+    };
     match cli.cmd {
-        Cmd::Create { name } => {
+        Cmd::Create { name, device, json } => {
             layout::validate(&name)?;
             let home = layout::new_home(&home, &name, cli.pool.as_deref())?;
-            Config::init(&home, Ticket { name: name.clone(), secret: rand::random(), peers: vec![] })?;
-            println!("Pool created. {}", next_step(&base, &name));
-        }
-        Cmd::Join { ticket } => {
-            let t = Ticket::decode(&ticket)?;
-            if t.is_global() {
-                bail!("the public pool needs no invite; run `kfs start`");
+            let root = SecretKey::generate();
+            let cfg = Config::new(root.public(), name.clone(), device_name(device)?);
+            let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms())?;
+            cfg.init(&home, &log)?;
+            let code = crypto::recovery_encode(&root.to_bytes());
+            if json {
+                println!("{}", serde_json::json!({ "name": name, "recovery": code }));
+                return Ok(());
             }
+            println!(
+                "Pool created. {}\n\nRecovery code:\n\n    {code}\n\n\
+                 Write it down and keep it offline. It is shown only once. If you lose every admin\n\
+                 device, it is the only way back in. Anyone who has it controls the pool.",
+                next_step(&base, &name)
+            );
+        }
+        Cmd::Join { ticket, device } => {
+            let (name, role) = enroll::join(&home, cli.pool.as_deref(), &ticket, device)?;
+            println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
+        }
+        Cmd::Recover { from, device, relay, no_discovery } => {
+            let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
             let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
-            let cfg = Config::init(&home, t)?;
-            println!("Joined {:?}. {}", cfg.ticket.name, next_step(&base, &cfg.ticket.name));
+            let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
+            let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
+            cfg.peers = t.peers;
+            node::recover(&cfg, &home, &root, relay, no_discovery).await?;
+            println!("This device is now an admin of {:?}. {}", t.name, next_step(&base, &t.name));
         }
-        Cmd::Tag { name, delete } => {
-            node::tags::request(&home, if delete { "delete" } else { "tag" }, name.as_deref()).await?
+        Cmd::Tag { name: None, .. } => {
+            let reply = request(&first, &Request::Tags).await?;
+            let active = reply["active"].as_str();
+            println!("{} HEAD", if active.is_none() { "*" } else { " " });
+            let mut names: Vec<&str> = reply["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if let Some(a) = active.filter(|a| !names.contains(a)) {
+                println!("* {a} (deleted)");
+            }
+            names.sort_unstable();
+            for n in names {
+                println!("{} {n}", if active == Some(n) { "*" } else { " " });
+            }
         }
-        Cmd::Checkout { version } => node::tags::request(&home, "checkout", Some(&version)).await?,
-        Cmd::Invite => {
-            // Tell "no private pool" apart from "not running".
-            Config::load(&home)?;
-            read_status(&home)?;
-            println!("{}", std::fs::read_to_string(home.join("invite"))?);
+        Cmd::Tag { name: Some(name), delete: false } => say(request(&first, &Request::Tag { name }).await?),
+        Cmd::Tag { name: Some(name), delete: true } => say(request(&first, &Request::DeleteTag { name }).await?),
+        Cmd::Checkout { version } => say(request(&first, &Request::Checkout { name: version }).await?),
+        Cmd::History { path, json } => {
+            let reply = request(&first, &Request::History { path }).await?;
+            if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_history(&reply) }
+        }
+        Cmd::Restore { path, version } => say(request(&first, &Request::Restore { path, version }).await?),
+        Cmd::Invite { role, uses, days } => {
+            // Tell "no pool" apart from "not running".
+            Config::load(&first)?;
+            say(request(&first, &Request::Invite { role, uses, days }).await?)
+        }
+        Cmd::Address => say(request(&first, &Request::Address).await?),
+        Cmd::Members { json } => {
+            let reply = request(&first, &Request::Members).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+                return Ok(());
+            }
+            let s = read_status(&first)?;
+            println!("{}  {} ({}), this device", s.id, s.device, s.role.as_deref().unwrap_or("waiting"));
+            for p in serde_json::from_value::<Vec<node::PeerStatus>>(reply)? {
+                println!("{}  {} ({}), {}", p.id, p.name, p.role, if p.online { "online" } else { "offline" });
+            }
+        }
+        Cmd::Remove { device, recovery } => {
+            let recovery = recovery.then(read_code).transpose()?;
+            say(request(&first, &Request::Remove { device, recovery }).await?)
+        }
+        Cmd::Pools { json } => {
+            let mut pools = layout::private_homes(&base)?
+                .iter()
+                .map(|h| pool_info(&base, h))
+                .collect::<Result<Vec<_>>>()?;
+            pools.sort_by(|a, b| a.name.cmp(&b.name));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&pools)?);
+                return Ok(());
+            }
+            for p in pools {
+                let state = match (&p.status, &p.error) {
+                    (Some(s), _) => s.mount.as_ref().map_or("running".into(), |m| format!("mounted at {}", m.display())),
+                    (None, Some(e)) => format!("failed: {e}"),
+                    (None, None) => "not running".into(),
+                };
+                println!("{}: {state}", p.name);
+            }
         }
         Cmd::Status { json } => {
             if !all {
@@ -190,8 +405,7 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let mut homes = layout::private_homes(&base)?;
-            homes.push(layout::global_home(&base));
+            let homes = layout::private_homes(&base)?;
             let running: Vec<_> = homes.iter().filter_map(|h| read_status(h).ok()).collect();
             if running.is_empty() {
                 bail!("kfs is not running");
@@ -202,20 +416,143 @@ async fn main() -> Result<()> {
                 running.iter().for_each(print_status);
             }
         }
+        Cmd::Set { cache, replicas, history } => {
+            let cfg = Config::load(&first)?;
+            let name = &cfg.name;
+            // First, because it can be refused, and then nothing should have changed.
+            if let Some(keep) = history {
+                say(request(&first, &Request::KeepHistory { keep }).await?);
+            }
+            let changing = cache.is_some() || replicas.is_some();
+            if changing {
+                settings::save(&first, cache, replicas)?;
+            }
+            println!("Pool {name:?}: {}", describe(settings::load(&first)?));
+            let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
+            let view = log.view();
+            let source = if view.keep_set().is_some() { "set by an admin" } else { "default" };
+            println!("Old versions are kept {} on every device ({source})", view.keep());
+            if changing {
+                println!("A running pool applies this within a few seconds.");
+            }
+        }
+        Cmd::Leave { force, files_to } => {
+            let home = if all { only_pool(&base)? } else { home };
+            println!("{}", leave::leave(&base, &home, &user, force, files_to.as_deref())?);
+        }
         Cmd::Start(args) => {
             if all && args.mount.is_some() {
-                bail!("--mount applies to one pool; add --pool <name> or --global");
+                bail!("--mount applies to one pool; add --pool <name>");
             }
-            let stop = stop_signal()?;
+            let stop = stop_signal(args.exit_with_stdin)?;
             println!("Press Ctrl-C to stop.");
+            tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
             if all {
                 supervisor::run(base, user, args, stop).await?;
             } else {
-                start_pool(&home, &user, global, args, stop).await?;
+                if let Some(tickets) = &args.join {
+                    enroll::join_all(&home, cli.pool.as_deref(), tickets);
+                }
+                start_pool(&home, &user, args, stop).await?;
             }
         }
     }
     Ok(())
+}
+
+fn say(reply: Value) {
+    println!("{}", reply.as_str().map_or_else(|| reply.to_string(), str::to_string));
+}
+
+fn read_code() -> Result<String> {
+    use std::io::{IsTerminal, Write};
+    if std::io::stdin().is_terminal() {
+        print!("Recovery code: ");
+        std::io::stdout().flush()?;
+    }
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line)
+}
+
+/// The name given, or the one in KFS_NAME, or what this computer is called.
+fn device_name(given: Option<String>) -> Result<String> {
+    let set = || std::env::var("KFS_NAME").ok().filter(|n| !n.trim().is_empty());
+    let name = given.or_else(set).unwrap_or_else(|| {
+        let ask = |program: &str, args: &[&str]| {
+            let out = std::process::Command::new(program).args(args).output().ok().filter(|o| o.status.success())?;
+            let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (!name.is_empty()).then_some(name)
+        };
+        ask("/usr/sbin/scutil", &["--get", "ComputerName"])
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
+            .or_else(|| ask("hostname", &[]))
+            .unwrap_or_else(|| "device".into())
+    });
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 64 && !name.chars().any(char::is_control),
+        "a device name is 1–64 bytes without line breaks"
+    );
+    Ok(name.trim().to_string())
+}
+
+fn ago(ms: u64) -> String {
+    let s = node::now_ms().saturating_sub(ms) / 1000;
+    let (n, unit) = match s {
+        0..60 => return "just now".into(),
+        60..3600 => (s / 60, "minute"),
+        3600..86400 => (s / 3600, "hour"),
+        _ => (s / 86400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+fn print_history(reply: &Value) {
+    let text = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
+    let when = |v: &Value, key: &str| ago(v[key].as_u64().unwrap_or(0));
+    let size = |v: &Value| human(v["size"].as_u64().unwrap_or(0));
+    if let Some(versions) = reply["versions"].as_array() {
+        for v in versions {
+            let fate = if v["current"] == true {
+                "current".into()
+            } else {
+                format!("replaced or deleted {} by {}", when(v, "replaced"), text(v, "replaced_by"))
+            };
+            println!("{}  {}, changed {} by {}, {fate}", text(v, "version"), size(v), when(v, "modified"), text(v, "by"));
+        }
+        return;
+    }
+    let files = reply["files"].as_array().map_or(&[][..], |f| f);
+    if files.is_empty() {
+        println!("No old versions or deleted files. This pool keeps them {}", text(reply, "kept"));
+    }
+    for f in files {
+        let what = if f["deleted"] == true { "deleted" } else { "changed" };
+        println!("{what} {} by {}: {} ({})", when(f, "replaced"), text(f, "replaced_by"), text(f, "path"), size(f));
+    }
+}
+
+/// The pool `kfs leave` acts on when no --pool is given: only if there is exactly one.
+fn only_pool(base: &Path) -> Result<PathBuf> {
+    let mut homes = layout::private_homes(base)?;
+    match homes.len() {
+        1 => Ok(homes.remove(0)),
+        0 => bail!("you have no pools"),
+        n => bail!("you have {n} pools; choose one with --pool NAME (see `kfs pools`)"),
+    }
+}
+
+/// Saved values, and where each comes from.
+fn describe(saved: settings::Saved) -> String {
+    let cache = match saved.cache {
+        Some(c) => format!("{} (saved)", human(c)),
+        None => format!("{} (default)", human(settings::DEFAULT_CACHE)),
+    };
+    let replicas = match saved.replicas {
+        Some(r) => format!("{r} (saved)"),
+        None => format!("{} (default)", settings::DEFAULT_REPLICAS),
+    };
+    format!("cache {cache}, replicas {replicas}")
 }
 
 fn next_step(base: &Path, name: &str) -> String {
@@ -226,21 +563,63 @@ fn next_step(base: &Path, name: &str) -> String {
     }
 }
 
+/// Whether this device could be turned off without taking its own files away from
+/// the pool. None when there is nothing to say.
+fn copies_line(s: &node::Status) -> Option<String> {
+    if s.only_here == 0 && s.unindexed == 0 {
+        return (s.shared > 0).then(|| "All your files have a copy on another device".into());
+    }
+    if s.only_here == 0 {
+        let files = if s.unindexed == 1 { "1 file".to_string() } else { format!("{} files", s.unindexed) };
+        return Some(format!("{files} still being indexed"));
+    }
+    let (count, verb) = if s.only_here == 1 { ("1 file".to_string(), "exists") } else { (format!("{} files", s.only_here), "exist") };
+    let mut line = format!("{count} ({}) {verb} only on this device", human(s.only_here_bytes));
+    if s.unindexed > 0 {
+        line.push_str(&format!(", {} still being indexed", s.unindexed));
+    }
+    Some(line)
+}
+
 fn print_status(s: &node::Status) {
-    println!("Pool {:?}: {} files", s.pool, s.files);
-    println!("Publishing {} files", s.shared);
+    println!("Pool {:?}: {} files, this device is {}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"));
+    if let Some(w) = &s.waiting {
+        println!("Note: {w}");
+    }
+    println!("Added {} files", s.shared);
+    if let Some(line) = copies_line(s) {
+        println!("{line}");
+    }
+    match s.last_copies {
+        0 => {}
+        1 => println!("1 file from another member has its last copy on this device"),
+        n => println!("{n} files from other members have their last copy on this device"),
+    }
+    match s.unavailable {
+        0 => {}
+        1 => println!("1 file is unavailable until the device holding it comes online"),
+        n => println!("{n} files are unavailable until the devices holding them come online"),
+    }
     println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}): shares {} files, sent you {}", p.name, p.id, p.files, human(p.downloaded));
+        println!("  {state} {} ({}, {}): holds {} files, sent you {}", p.name, p.role, p.id, p.files, human(p.downloaded));
     }
 }
 
-/// Becomes true on Ctrl-C or SIGTERM.
-fn stop_signal() -> Result<watch::Receiver<bool>> {
+/// Becomes true on Ctrl-C or SIGTERM, and optionally when standard input closes.
+fn stop_signal(stdin: bool) -> Result<watch::Receiver<bool>> {
     use tokio::signal::unix::{SignalKind, signal};
     let (mut int, mut term) = (signal(SignalKind::interrupt())?, signal(SignalKind::terminate())?);
     let (tx, rx) = watch::channel(false);
+    if stdin {
+        let tx = tx.clone();
+        // A plain thread: a blocked read on the runtime would delay shutdown.
+        std::thread::spawn(move || {
+            std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
+            tx.send_replace(true);
+        });
+    }
     tokio::spawn(async move {
         tokio::select! {
             _ = int.recv() => {}
@@ -252,50 +631,30 @@ fn stop_signal() -> Result<watch::Receiver<bool>> {
 }
 
 /// Run one pool until told to stop.
-async fn start_pool(home: &Path, user: &Path, global: bool, args: StartArgs, stop: watch::Receiver<bool>) -> Result<()> {
-    if global && args.no_discovery {
-        bail!("the global pool requires discovery");
-    }
-    let cfg = if global && !home.join("config.json").try_exists()? {
-        Config::init(home, Ticket::global())?
-    } else {
-        Config::load(home)?
+async fn start_pool(home: &Path, user: &Path, args: StartArgs, stop: watch::Receiver<bool>) -> Result<()> {
+    let cfg = Config::load(home)?;
+    layout::validate(&cfg.name)?;
+    let pool = cfg.name.clone();
+    // Held until this pool has fully stopped, so that `kfs leave` can wait for it.
+    let Some(_lock) = leave::try_lock(home)? else {
+        bail!("{pool:?} is already running");
     };
-    if cfg.ticket.is_global() != global {
-        bail!("pool type mismatch; check --home and --global");
+    if leave::is_leaving(home) {
+        bail!("leaving this pool was interrupted; run `kfs --pool {pool:?} leave --force` to finish");
     }
-    let replicas = args.replicas.unwrap_or(if global { 0 } else { 2 });
-    if !global {
-        layout::validate(&cfg.ticket.name)?;
-    }
-    let share = layout::files(home)?;
+    let work = layout::work(home)?;
     let mount = if args.no_mount {
         None
     } else {
-        let path = args.mount.unwrap_or_else(|| layout::mount_root(user).join(&cfg.ticket.name));
+        let path = args.mount.unwrap_or_else(|| layout::mount_root(user).join(&cfg.name));
         let dir = resolve(&path)?;
-        if dir.starts_with(&share) || share.starts_with(&dir) || dir.is_symlink() {
+        if dir.starts_with(&work) || work.starts_with(&dir) || dir.is_symlink() {
             bail!("invalid mount point {}", path.display());
         }
         Some(dir)
     };
-    let mut name = args.name.or_else(|| if global { None } else { std::env::var("USER").ok() }).unwrap_or_else(|| "anonymous".into());
-    while name.len() > 64 {
-        name.pop();
-    }
-    if global {
-        eprintln!("Public pool: anyone can read files copied here. Opened files may be cached and served.");
-    }
-    let pool = cfg.ticket.name.clone();
-    let set = node::Settings {
-        home: home.to_owned(),
-        share,
-        name,
-        cache: args.cache,
-        replicas,
-        relay: args.relay,
-        no_discovery: args.no_discovery,
-    };
+    let flags = settings::Saved { cache: args.cache, replicas: args.replicas };
+    let set = node::Settings::new(home.to_owned(), work, args.relay, args.no_discovery, flags);
     run(cfg, set, mount, &pool, stop).await
 }
 
@@ -311,20 +670,29 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
     let home = set.home.clone();
     let (core, router) = node::start(cfg, set).await?;
     let mut mounted = None;
+    let mut reporter = report::Reporter::default();
     let result = async {
-        if let Some(dir) = &mount {
-            mounted = Some(mount::mount(core.clone(), dir).await?);
-            println!("Pool {pool:?} is mounted at {}", dir.display());
-        }
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tokio::select! {
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {
-                    write_private(&home.join("status.json"), &serde_json::to_vec(&core.status())?)?;
-                    if !core.is_global() {
-                        write_private(&home.join("invite"), core.invite().as_bytes())?;
+                    // Stop the same way as on Ctrl-C, so `kfs leave` can finish.
+                    if leave::is_leaving(&home) {
+                        tracing::info!("{pool:?} is being left; stopping");
+                        core.farewell().await;
+                        break;
                     }
+                    // Only once there is something to show: a device that is still joining
+                    // cannot read the pool, and a storage device never will.
+                    if let Some(dir) = mount.as_ref().filter(|_| mounted.is_none() && core.readable()) {
+                        mounted = Some(mount::mount(core.clone(), dir).await?);
+                        println!("Pool {pool:?} is mounted at {}", dir.display());
+                    }
+                    core.set.reload();
+                    let status = node::Status { mount: mount.clone().filter(|_| mounted.is_some()), ..core.status() };
+                    reporter.update(&status);
+                    write_private(&home.join("status.json"), &serde_json::to_vec(&status)?)?;
                 }
             }
         }
@@ -345,6 +713,46 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
 
 #[cfg(test)]
 mod tests {
+    pub fn status(only_here: usize, only_here_bytes: u64, unindexed: usize, shared: usize) -> crate::node::Status {
+        crate::node::Status {
+            pid: 0,
+            updated: 0,
+            uptime: 0,
+            pool: String::new(),
+            id: String::new(),
+            device: String::new(),
+            role: None,
+            waiting: None,
+            mount: None,
+            files: 0,
+            shared,
+            only_here,
+            only_here_bytes,
+            last_copies: 0,
+            unindexed,
+            unavailable: 0,
+            cached: 0,
+            cache_limit: 0,
+            replicas: 0,
+            history_days: Some(90),
+            peers: vec![],
+        }
+    }
+
+    #[test]
+    fn copies_lines() {
+        use super::copies_line;
+        assert_eq!(copies_line(&status(0, 0, 0, 3)).unwrap(), "All your files have a copy on another device");
+        assert_eq!(copies_line(&status(0, 0, 0, 0)), None);
+        assert_eq!(copies_line(&status(1, 2048, 0, 1)).unwrap(), "1 file (2.0 KB) exists only on this device");
+        assert_eq!(copies_line(&status(2, 0, 0, 2)).unwrap(), "2 files (0 B) exist only on this device");
+        assert_eq!(
+            copies_line(&status(1, 5, 4, 2)).unwrap(),
+            "1 file (5 B) exists only on this device, 4 still being indexed"
+        );
+        assert_eq!(copies_line(&status(0, 0, 1, 2)).unwrap(), "1 file still being indexed");
+    }
+
     #[test]
     fn sizes() {
         assert_eq!(super::parse_size("500M"), Ok(500 << 20));

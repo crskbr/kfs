@@ -1,107 +1,187 @@
-//! The daemon: shares a folder, keeps the index in sync, replicates and evicts.
-pub mod tags;
+//! The daemon: keeps the member list and the file index in step with other devices.
+//! `storage` holds the blobs and the files being edited, `join` lets devices in, and
+//! `control` answers the command line.
+pub mod control;
+mod join;
+pub mod storage;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops::Range,
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     address_lookup::memory::MemoryLookup, endpoint::{QuicTransportConfig, presets}, protocol::Router,
 };
 use iroh_blobs::{
     BlobFormat, BlobsProtocol, Hash, HashAndFormat,
-    api::{
-        Store,
-        blobs::{AddPathOptions, ImportMode},
-    },
+    api::Store,
     store::{
         GcConfig,
         fs::{FsStore, options::Options},
     },
 };
 use iroh_gossip::{Event, Gossip, GossipSender, TopicId};
-use n0_future::StreamExt;
+use n0_future::{BufferedStreamExt, StreamExt};
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
 use crate::{
-    config::{Config, Ticket, write_private},
-    index::{Announcement, FileEntry, GossipMsg, Holds, Kind, Node, Peer, Signed, Tree},
+    config::{Config, alpn, write_private},
+    crypto::{self, Key, SealKey},
+    gate::Gate,
+    index::{Body, Index, Keep, Record, TAG_PREFIX, Tree},
+    members::{KeyId, Log, Ring, Role, View},
+    settings,
     swarm::Swarm,
+    wire::{self, Announcement, GossipMsg, Holds, MAX_BUCKET, MAX_ROOT, Peer, Root, Signed},
 };
+pub use join::recover;
+pub use storage::export;
 
 const HEARTBEAT: Duration = Duration::from_secs(10);
-pub const OFFLINE_AFTER: Duration = Duration::from_secs(35);
-/// Larger sizes in a listing can only be nonsense.
-const MAX_FILE: u64 = 1 << 50;
-const MAX_LISTING: u64 = 64 << 20;
-/// Cached blobs read this recently are never evicted.
-const RECENT: Duration = Duration::from_secs(60);
+/// Copies a storage member keeps unless told otherwise: of everything.
+const EVERYTHING: usize = 1000;
 
 pub struct Settings {
     pub home: PathBuf,
-    pub share: PathBuf,
-    pub name: String,
-    pub cache: u64,
-    pub replicas: usize,
+    /// Files being written or edited, and names that are never shared.
+    pub work: PathBuf,
     pub relay: RelayMode,
-    /// Only use addresses from the ticket and from other members.
+    /// Only use addresses from the invite and from other members.
     pub no_discovery: bool,
+    /// Given as flags to `kfs start`. They win over settings.json until restart.
+    flags: settings::Saved,
+    saved: RwLock<settings::Saved>,
+    storage: AtomicBool,
+    /// Set while a malformed settings.json is being ignored, so it is reported once.
+    bad: AtomicBool,
 }
 
-/// A shared file as last seen on disk.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-struct Local {
-    size: u64,
-    mtime_ns: u128,
-    hash: Hash,
+impl Settings {
+    pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, no_discovery: bool, flags: settings::Saved) -> Self {
+        let set = Self {
+            home,
+            work,
+            relay,
+            no_discovery,
+            flags,
+            saved: Default::default(),
+            storage: AtomicBool::new(false),
+            bad: AtomicBool::new(false),
+        };
+        set.reload();
+        set
+    }
+
+    /// Bytes for files other members added, on this device, for this pool.
+    pub fn cache_limit(&self) -> u64 {
+        self.flags.cache.or(self.saved.read().unwrap().cache).unwrap_or(settings::DEFAULT_CACHE)
+    }
+
+    /// Copies to keep of every file across the pool. Zero turns copying off.
+    pub fn replicas(&self) -> usize {
+        let default =
+            if self.storage.load(Ordering::Relaxed) { EVERYTHING } else { settings::DEFAULT_REPLICAS };
+        self.flags.replicas.or(self.saved.read().unwrap().replicas).unwrap_or(default)
+    }
+
+    /// Pick up changes made by `kfs set`. A missing file means the defaults. A damaged
+    /// one keeps the current values, and is reported once until it is fixed.
+    pub fn reload(&self) {
+        match settings::load(&self.home) {
+            Ok(saved) => {
+                self.bad.store(false, Ordering::Relaxed);
+                *self.saved.write().unwrap() = saved;
+            }
+            Err(e) if !self.bad.swap(true, Ordering::Relaxed) => tracing::warn!("{e:#}"),
+            Err(_) => {}
+        }
+    }
+}
+
+struct Membership {
+    log: Log,
+    view: View,
+    ring: Ring,
+    role: Option<Role>,
 }
 
 #[derive(Default)]
 struct State {
-    own: BTreeMap<String, Local>,
-    /// Blobs of other peers kept here, with bytes stored and completeness.
-    cache: HashMap<Hash, CacheItem>,
+    index: Index,
+    /// Counts changes to `index`, so that work derived from it knows when it is stale.
+    generation: u64,
+    /// The generation that is safely on disk and announced.
+    published: u64,
+    /// Every blob the pool needs, with its size. Empty until first computed.
+    wanted: HashMap<Hash, u64>,
+    /// False while some listing or snapshot could not be read, so `wanted` has gaps.
+    wanted_known: bool,
+    /// Blobs of files this device added or changed last. These are never evicted.
+    mine: HashSet<Hash>,
+    /// File blobs stored here, whole or in part.
+    blobs: HashMap<Hash, storage::Item>,
+    staged: HashMap<String, storage::Staged>,
+    /// Blobs named by each snapshot manifest read so far.
+    snapshots: HashMap<Hash, Vec<(Hash, u64)>>,
     peers: HashMap<EndpointId, Peer>,
-    replicas: tags::Replicas,
-    deleted: Vec<tags::Deletion>,
     /// Newest sequence number being processed per peer.
     pending: HashMap<EndpointId, u64>,
-}
-
-#[derive(Clone)]
-struct CacheItem {
-    bytes: u64,
-    complete: bool,
-    used: Instant,
+    /// Index buckets already merged. Merging again would change nothing.
+    merged: HashSet<Hash>,
+    /// Listing blobs kept on behalf of each peer, so others can get them from here.
+    kept: HashMap<EndpointId, HashSet<Hash>>,
 }
 
 pub struct Core {
     pub set: Settings,
     key: SecretKey,
-    ticket: Ticket,
-    pool: [u8; 32],
+    seal: SealKey,
+    pool: EndpointId,
+    name: String,
+    device: String,
     ep: Endpoint,
+    gate: Gate,
     lookup: MemoryLookup,
     store: Store,
     swarm: Arc<Swarm>,
     gossip: GossipSender,
-    state: RwLock<State>,
+    // Whoever needs several of these at once takes them in this order: members, tree,
+    // state. Any other order can end in a deadlock.
+    members: RwLock<Membership>,
     cache_gate: tokio::sync::Mutex<()>,
-    tree: RwLock<Arc<Tree>>,
-    versions: RwLock<tags::Versions>,
+    tree: RwLock<Tree>,
+    state: RwLock<State>,
+    /// The snapshot being shown instead of the live pool.
+    checkout: RwLock<Option<control::Checkout>>,
+    /// Held for reading by every change made through the mount.
     pub mount_gate: tokio::sync::RwLock<()>,
-    /// Every file node served so far, so open files survive index changes.
-    seen: Mutex<HashMap<u64, Node>>,
-    /// Replications that failed recently, so one bad file cannot block the rest.
+    /// One lock per file being fetched for editing.
+    staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Files in `work` that a program has open, by inode number.
+    pub pins: Mutex<HashMap<u64, usize>>,
+    /// Copies that failed recently, so one bad file cannot block the rest.
     skip: Mutex<HashMap<Hash, Instant>>,
+    /// Blobs being copied, with their size. Eviction leaves these alone.
+    inflight: Mutex<HashMap<Hash, u64>>,
     dirty: Notify,
     publish: Notify,
+    /// Files on disk that are not published yet, as of the last scan.
+    unindexed: AtomicUsize,
+    /// This pool is being left: announce that nothing is held here any more.
+    leaving: AtomicBool,
+    /// Why this device is not (yet) taking part, in words for the user.
+    waiting: RwLock<Option<String>>,
+    clock: AtomicU64,
     started: Instant,
 }
 
@@ -113,32 +193,45 @@ fn raw(hash: Hash) -> HashAndFormat {
     HashAndFormat { hash, format: BlobFormat::Raw }
 }
 
-fn own_tag(h: &Hash) -> String {
-    format!("own/{}", h.to_hex())
+fn listing_key(pool_key: &Key) -> Key {
+    crypto::derive(pool_key, "listing")
 }
 
-fn cache_tag(h: &Hash) -> String {
-    format!("cache/{}", h.to_hex())
-}
-
-pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
-    let blobs_dir = set.home.join("blobs");
-    std::fs::create_dir_all(&blobs_dir)?;
-    let mut opts = Options::new(&blobs_dir);
+pub async fn open_store(home: &std::path::Path) -> Result<Store> {
+    let dir = home.join("blobs");
+    std::fs::create_dir_all(&dir)?;
+    let mut opts = Options::new(&dir);
     opts.gc = Some(GcConfig { interval: Duration::from_secs(30), add_protected: None });
-    let store: Store = FsStore::load_with_opts(blobs_dir.join("blobs.db"), opts)
+    Ok(FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await
         .context("opening the blob store (is another kfs using this --home?)")?
-        .into();
+        .into())
+}
 
-    // No central directory: addresses come from the ticket, from other members,
-    // from the local network, and from the BitTorrent mainline DHT.
-    let lookup = MemoryLookup::new();
-    for p in &cfg.ticket.peers {
-        lookup.add_endpoint_info(p.clone());
+/// Where the last published index is, and the key it is encrypted with.
+fn saved_index(home: &std::path::Path) -> Option<(KeyId, Hash)> {
+    serde_json::from_slice(&std::fs::read(home.join("index.json")).ok()?).ok()
+}
+
+/// Read the index this device published last. Also returns the bucket hashes.
+async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<(Index, HashSet<Hash>)> {
+    let (mut index, mut seen) = (Index::default(), HashSet::new());
+    let Some((key, root)) = saved_index(home) else { return Ok((index, seen)) };
+    let key = listing_key(ring.get(&key).context("the key of the saved file list is missing")?);
+    let root: Root = wire::read(&store.blobs().get_bytes(root).await?)?;
+    for hash in root.buckets.into_iter().flatten() {
+        let bytes = store.blobs().get_bytes(hash).await?;
+        for (path, record) in Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)? {
+            index.merge(&path, &record);
+        }
+        seen.insert(hash);
     }
-    let mut b = Endpoint::builder(presets::Minimal)
-        .secret_key(cfg.key.clone())
+    Ok((index, seen))
+}
+
+fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, no_discovery: bool) -> Result<iroh::endpoint::Builder> {
+    let b = Endpoint::builder(presets::Minimal)
+        .secret_key(key.clone())
         // Notice vanished peers in seconds rather than half a minute.
         .transport_config(
             QuicTransportConfig::builder()
@@ -146,72 +239,105 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
                 .keep_alive_interval(Duration::from_secs(3))
                 .build(),
         )
-        .relay_mode(set.relay.clone())
+        .relay_mode(relay)
         .address_lookup(lookup.clone());
-    if !set.no_discovery {
-        b = b
-            .address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder())
-            .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
+    if no_discovery {
+        return Ok(b);
     }
-    let ep = b.bind().await.map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+    // No central directory: addresses come from the invite, from other members, from
+    // the local network, and from the BitTorrent mainline DHT.
+    Ok(b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder())
+        .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder()))
+}
 
-    let blob_alpn = cfg.ticket.alpn("blobs");
-    let gossip_alpn = cfg.ticket.alpn("gossip");
+pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
+    let store = open_store(&set.home).await?;
+    let (key, seal, pool) = (cfg.key(), cfg.seal(), cfg.pool);
+    let log = Log::decode(pool, &std::fs::read(set.home.join("members.bin")).context("reading the member list")?)
+        .context("the member list is damaged")?;
+
+    let lookup = MemoryLookup::new();
+    for p in &cfg.peers {
+        lookup.add_endpoint_info(p.clone());
+    }
+    let join_alpn = alpn(&pool, "join");
+    let gate = Gate::new(join_alpn.clone());
+    let ep = endpoint(&key, &lookup, set.relay.clone(), set.no_discovery)?
+        .hooks(gate.clone())
+        .bind()
+        .await
+        .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+
+    let (blob_alpn, gossip_alpn) = (alpn(&pool, "blobs"), alpn(&pool, "gossip"));
     let gossip = Gossip::builder().alpn(&gossip_alpn).max_message_size(8192).spawn(ep.clone());
+    let joins = join::Joins::default();
     let router = Router::builder(ep.clone())
         .accept(&blob_alpn, BlobsProtocol::new(&store, None))
         .accept(&gossip_alpn, gossip.clone())
+        .accept(&join_alpn, joins.clone())
         .spawn();
     let swarm = Swarm::new(store.clone(), ep.clone(), blob_alpn);
 
-    let pool = cfg.ticket.derive("pool-id");
-    let topic = TopicId::from_bytes(cfg.ticket.derive("topic"));
     let known: Vec<Signed> = std::fs::read(set.home.join("peers.bin"))
         .ok()
         .and_then(|b| postcard::from_bytes(&b).ok())
         .unwrap_or_default();
-    let mut boot: HashSet<EndpointId> = cfg.ticket.peers.iter().map(|p| p.id).collect();
+    let view = log.view();
+    let mut boot: HashSet<EndpointId> = cfg.peers.iter().map(|p| p.id).collect();
     for a in known.iter().filter_map(|s| s.open(&pool).ok()) {
         lookup.add_endpoint_info(a.addr.clone());
         boot.insert(a.addr.id);
     }
-    boot.remove(&ep.id());
-    let topic = gossip.subscribe(topic, boot.into_iter().collect()).await?;
-    let (sender, mut events) = topic.split();
+    boot.retain(|id| *id != ep.id() && view.role(id).is_some());
+    gate.set(view.members.keys().copied().collect());
+    let topic = TopicId::from_bytes(blake3::derive_key("kfs 2026 v2 topic", pool.as_bytes()));
+    let (sender, mut events) = gossip.subscribe(topic, boot.into_iter().collect()).await?.split();
 
     let core = Arc::new(Core {
-        set,
-        key: cfg.key,
-        ticket: cfg.ticket,
         pool,
-        ep,
+        name: cfg.name.clone(),
+        device: cfg.device.clone(),
+        gate,
         lookup,
-        store,
         swarm: swarm.clone(),
         gossip: sender,
+        members: RwLock::new(Membership {
+            role: view.role(&ep.id()),
+            ring: view.unlock(&ep.id(), &seal),
+            view,
+            log,
+        }),
+        set,
+        key,
+        seal,
+        ep,
+        store,
         state: Default::default(),
         cache_gate: Default::default(),
-        versions: Default::default(),
+        tree: RwLock::new(Tree::empty()),
+        checkout: Default::default(),
         mount_gate: Default::default(),
-        tree: RwLock::new(Arc::new(Tree::empty())),
-        seen: Default::default(),
+        staging: Default::default(),
+        pins: Default::default(),
         skip: Default::default(),
+        inflight: Default::default(),
         dirty: Notify::new(),
         publish: Notify::new(),
+        unindexed: AtomicUsize::new(0),
+        leaving: AtomicBool::new(false),
+        waiting: Default::default(),
+        clock: AtomicU64::new(0),
         started: Instant::now(),
     });
+    core.role_changed();
     let weak = Arc::downgrade(&core);
-    swarm.set_providers(Arc::new(move |h| {
-        weak.upgrade().map(|c| c.providers(h)).unwrap_or_default()
-    }));
-    core.load_local().await?;
-    if !core.is_global() {
-        core.start_tags().await?;
-        if core.set.replicas > 0 {
-            core.restore_replicas().await?;
-            spawn_loop(&core, |c| async move { c.replicate_tags().await });
-        }
-    }
+    swarm.set_providers(Arc::new(move |h| weak.upgrade().map(|c| c.providers(h)).unwrap_or_default()));
+    core.load_storage().await?;
+    core.refresh_wanted().await;
+    core.rebuild();
+    core.start_control().await?;
+    core.restore_checkout().await;
+    joins.serve(&core);
     for s in known {
         core.accept(s, false, vec![]);
     }
@@ -237,26 +363,24 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
                 Err(e) => tracing::warn!("gossip: {e}"),
             }
         }
-        if !c.ep.is_closed() {
-            tracing::error!("gossip stopped; restart kfs to reconnect");
+        if !c.ep.is_closed() && !c.leaving.load(Ordering::Relaxed) {
+            tracing::debug!("gossip stopped");
         }
     });
-    if core.is_global() {
-        let dht = n0_mainline::Dht::client()?;
-        spawn_loop(&core, |c| async move {
-            crate::rendezvous::run(dht, c.ep.id(), &c.gossip).await;
-        });
+    if let Some(invite) = cfg.joining.clone()
+        && core.role().is_none()
+    {
+        *core.waiting.write().unwrap() = Some("waiting for another device of the pool to come online".into());
+        spawn_loop(&core, |c| async move { c.join_loop(cfg, invite).await });
     }
     spawn_loop(&core, |c| async move { c.scan_loop().await });
     spawn_loop(&core, |c| async move { c.publish_loop().await });
     spawn_loop(&core, |c| async move { c.tree_loop().await });
-    spawn_loop(&core, |c| async move { c.rejoin_loop(&ticket_peers(&c)).await });
+    spawn_loop(&core, |c| async move { c.rejoin_loop().await });
     spawn_loop(&core, |c| async move { c.storage_loop().await });
+    spawn_loop(&core, |c| async move { c.evict_loop().await });
+    spawn_loop(&core, |c| async move { c.keys_loop().await });
     Ok((core, router))
-}
-
-fn ticket_peers(c: &Core) -> Vec<EndpointId> {
-    c.ticket.peers.iter().map(|p| p.id).filter(|p| *p != c.ep.id()).collect()
 }
 
 fn spawn_loop<F: Future<Output = ()> + Send + 'static>(c: &Arc<Core>, f: impl FnOnce(Arc<Core>) -> F) {
@@ -264,46 +388,113 @@ fn spawn_loop<F: Future<Output = ()> + Send + 'static>(c: &Arc<Core>, f: impl Fn
 }
 
 impl Core {
-    pub fn is_global(&self) -> bool {
-        self.ticket.is_global()
+    pub fn role(&self) -> Option<Role> {
+        self.members.read().unwrap().role
     }
 
-    pub fn node(&self, ino: u64) -> Option<Node> {
-        if let Some(tree) = self.checkout() {
-            return tree.nodes.get(&ino).cloned();
+    /// Whether changes made here reach the pool.
+    pub fn edits(&self) -> bool {
+        self.role().is_some_and(Role::edits)
+    }
+
+    /// How long this pool keeps old versions.
+    fn keep_history(&self) -> Keep {
+        self.members.read().unwrap().view.keep()
+    }
+
+    /// The current pool key, if this device has it.
+    fn pool_key(&self) -> Option<(KeyId, Key)> {
+        let m = self.members.read().unwrap();
+        let (_, id) = m.view.epoch()?;
+        m.ring.get(&id).map(|k| (id, *k))
+    }
+
+    /// Wall clock time that never repeats or goes back.
+    fn tick(&self) -> u64 {
+        let now = now_ms();
+        self.clock.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(now.max(c + 1))).unwrap().max(now - 1) + 1
+    }
+
+    // ---- members ----
+
+    /// Change the member list, then act on the result.
+    fn change_members<T>(&self, f: impl FnOnce(&mut Log, &Ring) -> Result<T>) -> Result<T> {
+        let mut m = self.members.write().unwrap();
+        let mut log = m.log.clone();
+        let out = f(&mut log, &m.ring)?;
+        // On disk first: an operation others have seen must never be forgotten here.
+        write_private(&self.set.home.join("members.bin"), &log.encode())?;
+        let keep = m.view.keep();
+        m.view = log.view();
+        if m.view.keep() != keep {
+            // Merged listings may hold versions that were left out under the old setting.
+            self.state.write().unwrap().merged.clear();
         }
-        let tree = self.tree.read().unwrap().clone();
-        if let Some(n) = tree.nodes.get(&ino) {
-            return Some(n.clone());
-        }
-        self.seen.lock().unwrap().get(&ino).cloned()
+        m.log = log;
+        m.ring = m.view.unlock(&self.ep.id(), &self.seal);
+        m.role = m.view.role(&self.ep.id());
+        drop(m);
+        self.role_changed();
+        Ok(out)
     }
 
-    pub async fn read(&self, hash: Hash, size: u64, range: Range<u64>) -> Result<Vec<u8>> {
-        self.keep(hash).await?;
-        self.swarm.read(hash, size, range).await
-    }
-
-    /// Register a remote blob as cached before its first byte arrives, so garbage
-    /// collection leaves it alone and others learn we have parts of it.
-    async fn keep(&self, hash: Hash) -> Result<()> {
+    fn role_changed(&self) {
+        let (members, role, removed) = {
+            let m = self.members.read().unwrap();
+            let members: HashSet<EndpointId> = m.view.members.keys().copied().collect();
+            (members, m.role, m.view.removed.contains(&self.ep.id()))
+        };
+        self.set.storage.store(role == Some(Role::Storage), Ordering::Relaxed);
         {
             let mut st = self.state.write().unwrap();
-            if let Some(c) = st.cache.get_mut(&hash) {
-                c.used = Instant::now();
-                return Ok(());
+            st.peers.retain(|id, _| members.contains(id));
+        }
+        self.gate.set(members);
+        if removed {
+            *self.waiting.write().unwrap() = Some("this device was removed from the pool".into());
+        } else if role.is_some() {
+            let locked = role.is_some_and(Role::trusted) && self.pool_key().is_none();
+            *self.waiting.write().unwrap() =
+                locked.then(|| "waiting for a device that can hand over the pool's key".into());
+        }
+        self.dirty.notify_one();
+        self.publish.notify_one();
+    }
+
+    /// Hand the pool key to members that lack it, and replace it once somebody who had
+    /// it is removed. Several devices may do this at once; that is harmless, and the
+    /// random delay makes it rare.
+    async fn keys_loop(&self) {
+        loop {
+            let delay = rand::rng().random_range(1000..4000);
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if self.leaving.load(Ordering::Relaxed) || !self.role().is_some_and(Role::trusted) {
+                continue;
             }
-            if st.own.values().any(|l| l.hash == hash) {
-                return Ok(());
+            let (rotate, lacking) = {
+                let m = self.members.read().unwrap();
+                (m.view.needs_rotation() && m.role == Some(Role::Admin), m.view.without_key())
+            };
+            let result = if rotate {
+                self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
+            } else if !lacking.is_empty() && self.pool_key().is_some() && !self.needs_rotation() {
+                self.change_members(|log, ring| {
+                    lacking.iter().try_for_each(|to| log.grant(&self.key, *to, ring, now_ms()))
+                })
+            } else {
+                continue;
+            };
+            if let Err(e) = result {
+                tracing::warn!("sharing the pool key: {e:#}");
             }
         }
-        let _gate = self.cache_gate.lock().await;
-        self.store.tags().set(cache_tag(&hash), raw(hash)).await?;
-        let item = CacheItem { bytes: 0, complete: false, used: Instant::now() };
-        self.state.write().unwrap().cache.entry(hash).or_insert(item);
-        self.publish.notify_one();
-        Ok(())
     }
+
+    fn needs_rotation(&self) -> bool {
+        self.members.read().unwrap().view.needs_rotation()
+    }
+
+    // ---- hearing from others ----
 
     fn providers(&self, hash: &Hash) -> crate::swarm::Providers {
         let st = self.state.read().unwrap();
@@ -326,24 +517,32 @@ impl Core {
             Err(e) => return tracing::debug!("announcement rejected: {e:#}"),
         };
         let id = a.addr.id;
-        if id == self.ep.id() {
+        if id == self.ep.id() || self.role().is_none() {
             return;
         }
+        // Fetching the listings can take a while, so note the time now.
+        let heard = live.then(Instant::now);
         {
             let mut st = self.state.write().unwrap();
             let newest = st.peers.get(&id).map_or(0, |p| p.ann.seq);
             if a.seq <= newest.max(st.pending.get(&id).copied().unwrap_or(0)) {
+                // It may have come second-hand first.
+                if live
+                    && a.seq == newest
+                    && let Some(p) = st.peers.get_mut(&id)
+                {
+                    p.last_seen = heard;
+                }
                 return;
             }
             if let Some(p) = st.peers.get_mut(&id)
-                && p.ann.files == a.files
-                && p.ann.holds == a.holds
+                && (p.ann.log, p.ann.holds, p.ann.index, p.ann.wanted) == (a.log, a.holds, a.index, a.wanted)
             {
                 let was_online = p.online();
                 p.ann = a.clone();
                 p.signed = s;
                 if live {
-                    p.last_seen = Some(Instant::now());
+                    p.last_seen = heard;
                     if !was_online {
                         self.dirty.notify_one();
                     }
@@ -353,11 +552,10 @@ impl Core {
             }
             st.pending.insert(id, a.seq);
         }
-        self.lookup.add_endpoint_info(a.addr.clone());
         let this = self.clone();
         tokio::spawn(async move {
             let seq = a.seq;
-            let res = this.load_listings(&a, via).await;
+            let res = this.load_peer(&a, via).await;
             let mut relay = None;
             {
                 let mut st = this.state.write().unwrap();
@@ -365,33 +563,27 @@ impl Core {
                     st.pending.remove(&id);
                 }
                 match res {
-                    Ok((files, mut holds)) => {
-                        if !this.is_global() {
-                            if let Err(e) = this.merge_deletions(&mut st, &holds.deleted) {
-                                tracing::warn!("saving tag deletions: {e:#}");
-                                return;
-                            }
-                            tags::filter(&mut holds.tags, &holds.owners, &st.deleted);
-                        }
-                        let old = st.peers.get(&id);
-                        if old.is_none_or(|p| p.ann.seq < seq) {
-                            let seen = old.and_then(|p| p.last_seen);
+                    Ok((holds, wanted)) if this.gate.allows(&id) => {
+                        let old = st.peers.remove(&id);
+                        if old.as_ref().is_some_and(|p| p.ann.seq >= seq) {
+                            st.peers.insert(id, old.unwrap());
+                        } else {
+                            let seen = old.as_ref().and_then(|p| p.last_seen);
                             if !live {
                                 relay = Some(s.clone());
                             }
                             let peer = Peer {
                                 ann: a,
                                 signed: s,
-                                files,
-                                complete: holds.complete.into_iter().collect(),
-                                tags: holds.tags,
-                                owners: holds.owners,
-                                partial: holds.partial.into_iter().collect(),
-                                last_seen: if live { Some(Instant::now()) } else { seen },
+                                complete: holds.0,
+                                partial: holds.1,
+                                wanted: wanted.or(old.map(|p| p.wanted)).unwrap_or_default(),
+                                last_seen: heard.or(seen),
                             };
                             st.peers.insert(id, peer);
                         }
                     }
+                    Ok(_) => {}
                     // The next heartbeat carries a newer seq and triggers a retry.
                     Err(e) => tracing::debug!(peer = %id.fmt_short(), "listing unavailable: {e:#}"),
                 }
@@ -403,144 +595,166 @@ impl Core {
         });
     }
 
-    async fn load_listings(&self, a: &Announcement, via: Vec<EndpointId>) -> Result<(Vec<FileEntry>, Holds)> {
-        let mut from = vec![a.addr.id];
-        from.extend(via.into_iter().filter(|v| *v != a.addr.id));
-        let mut out = Vec::new();
-        for (kind, hash) in [("files", a.files), ("holds", a.holds)] {
-            let _guard = self.store.tags().temp_tag(raw(hash)).await?;
-            out.push(self.swarm.fetch_small(hash, &from, MAX_LISTING).await?);
-            self.store.tags().set(format!("meta/{}/{kind}", a.addr.id), raw(hash)).await?;
+    /// Fetch what an announcement points at and merge it. Returns what the peer holds
+    /// and, on a storage member, what the pool needs.
+    #[allow(clippy::type_complexity)]
+    async fn load_peer(
+        self: &Arc<Self>,
+        a: &Announcement,
+        via: Vec<EndpointId>,
+    ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
+        let id = a.addr.id;
+        let mut from: Vec<EndpointId> = Vec::new();
+        // The author may be a member this device has not heard of yet. Whoever passed
+        // the message on can then supply the member list that says so.
+        if self.gate.allows(&id) {
+            self.lookup.add_endpoint_info(a.addr.clone());
+            from.push(id);
         }
-        let mut files: Vec<FileEntry> = postcard::from_bytes(&out[0])?;
-        files.retain(|f| f.size <= MAX_FILE && crate::index::path_ok(&f.path));
-        // Older members publish only the two hash vectors.
-        let ((complete, partial), tail) = postcard::take_from_bytes(&out[1])?;
-        let (tags, tail) = if tail.is_empty() { (BTreeMap::new(), tail) } else { postcard::take_from_bytes(tail)? };
-        let (owners, deleted) = if tail.is_empty() || self.is_global() {
-            (BTreeMap::new(), Vec::new())
-        } else {
-            postcard::from_bytes(tail)?
+        from.extend(via.into_iter().filter(|v| *v != id));
+        let mut keep = HashSet::new();
+
+        let have = self.state.read().unwrap().kept.get(&id).is_some_and(|k| k.contains(&a.log));
+        let bytes = self.fetch(a.log, &from, MAX_BUCKET, &id, &mut keep).await?;
+        if !have {
+            let theirs = Log::decode(self.pool, &bytes)?;
+            let ours = self.members.read().unwrap().log.clone();
+            // Only take the write lock and save when there is something new.
+            if { ours }.merge(theirs.ops()) {
+                self.change_members(|log, _| {
+                    log.merge(theirs.ops());
+                    Ok(())
+                })?;
+            }
+        }
+        let (author, role) = {
+            let m = self.members.read().unwrap();
+            (m.view.role(&id).context("not a member")?, m.role.context("this device is not a member")?)
         };
-        Ok((files, Holds { complete, partial, tags, owners, deleted }))
-    }
-
-    // ---- sharing the local folder ----
-
-    /// Restore what this node already stores.
-    async fn load_local(&self) -> Result<()> {
-        let saved: BTreeMap<String, Local> = std::fs::read(self.set.home.join("files-index.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        let mut own = BTreeMap::new();
-        for (path, l) in saved {
-            if self.store.blobs().has(l.hash).await? {
-                own.insert(path, l);
-            }
+        self.lookup.add_endpoint_info(a.addr.clone());
+        if !from.contains(&id) {
+            from.insert(0, id);
         }
-        let mut cache = HashMap::new();
-        let tags = self.store.tags().list_prefix("cache/").await?;
-        tokio::pin!(tags);
-        while let Some(t) = tags.next().await {
-            let hash = t?.hash;
-            let b = self.store.blobs().observe(hash).await?;
-            let item = CacheItem { bytes: b.total_bytes(), complete: b.is_complete(), used: Instant::now() };
-            cache.insert(hash, item);
-        }
-        let mut st = self.state.write().unwrap();
-        st.own = own;
-        st.cache = cache;
-        drop(st);
-        self.dirty.notify_one();
-        Ok(())
-    }
 
-    async fn scan_loop(&self) {
-        let mut previous = HashMap::new();
-        loop {
-            let root = self.set.share.clone();
-            match tokio::task::spawn_blocking(move || scan(&root)).await {
-                Ok(Ok(found)) => {
-                    self.import(&found, &previous).await;
-                    previous = found;
-                }
-                // Never treat an unreadable folder as "everything was deleted".
-                Ok(Err(e)) => tracing::warn!("cannot scan the shared folder: {e:#}"),
-                Err(e) => tracing::warn!("scan: {e}"),
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        let holds: Holds = wire::read(&self.fetch(a.holds, &from, MAX_ROOT, &id, &mut keep).await?)?;
+        let mut complete = HashSet::new();
+        for part in self.buckets(&holds.complete, &from, &id, &mut keep, |_| true).await? {
+            complete.extend(wire::read::<Vec<(Hash, ())>>(&part.1)?.into_iter().map(|(h, ())| h));
         }
-    }
 
-    async fn import(&self, found: &HashMap<String, (u64, u128)>, previous: &HashMap<String, (u64, u128)>) {
-        let own = self.state.read().unwrap().own.clone();
-        let mut changed = false;
-        for (path, meta) in found {
-            if own.get(path).is_some_and(|l| (l.size, l.mtime_ns) == *meta) {
-                continue;
-            }
-            // Wait until a file is unchanged for one full scan: it may still be
-            // in the middle of being copied into the folder.
-            if previous.get(path) != Some(meta) {
-                continue;
-            }
-            match self.import_one(path, *meta).await {
-                Ok(Some(l)) => {
-                    self.state.write().unwrap().own.insert(path.clone(), l);
-                    changed = true;
-                    self.publish.notify_one();
-                    self.dirty.notify_one();
-                }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(path, "cannot share file: {e:#}"),
-            }
-        }
+        if let Some((key, root)) = a.index
+            && author.edits()
         {
-            let mut st = self.state.write().unwrap();
-            let before = st.own.len();
-            st.own.retain(|p, _| found.contains_key(p));
-            changed |= st.own.len() != before;
+            let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, &mut keep).await?)?;
+            if role.trusted() {
+                let key = self.members.read().unwrap().ring.get(&key).copied();
+                let key = listing_key(&key.context("this device does not have the key of that listing yet")?);
+                let seen = self.state.read().unwrap().merged.clone();
+                for (hash, part) in self.buckets(&root, &from, &id, &mut keep, |h| !seen.contains(h)).await? {
+                    let records = Index::decode(&crypto::open_bytes(&key, b"index", &part)?)?;
+                    self.merge_index(hash, records);
+                }
+            } else {
+                // Unreadable here, but a new device may need it while its author is away.
+                self.buckets(&root, &from, &id, &mut keep, |_| true).await?;
+            }
         }
-        if !changed {
-            return;
+        let mut wanted = None;
+        if let Some(root) = a.wanted
+            && author.edits()
+            && role == Role::Storage
+        {
+            let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, &mut keep).await?)?;
+            let mut all = HashMap::new();
+            for part in self.buckets(&root, &from, &id, &mut keep, |_| true).await? {
+                all.extend(wire::read::<Vec<(Hash, u64)>>(&part.1)?);
+            }
+            wanted = Some(all);
         }
-        let (now, json) = {
-            let st = self.state.read().unwrap();
-            let now: HashSet<Hash> = st.own.values().map(|l| l.hash).collect();
-            (now, serde_json::to_vec(&st.own).expect("serializes"))
-        };
-        if let Err(e) = write_private(&self.set.home.join("files-index.json"), &json) {
-            tracing::warn!("saving the share list: {e:#}");
+        // Let go of listings this peer has replaced.
+        let old = self.state.write().unwrap().kept.insert(id, keep.clone()).unwrap_or_default();
+        for h in old.difference(&keep) {
+            self.store.tags().delete(format!("peer/{id}/{}", h.to_hex())).await.ok();
         }
-        for l in own.values().filter(|l| !now.contains(&l.hash)) {
-            self.store.tags().delete(own_tag(&l.hash)).await.ok();
-        }
-        self.publish.notify_one();
-        self.dirty.notify_one();
+        Ok(((complete, holds.partial.into_iter().collect()), wanted))
     }
 
-    async fn import_one(&self, path: &str, meta: (u64, u128)) -> Result<Option<Local>> {
-        let full = self.set.share.join(path);
-        // Copy mode uses an APFS clone: an instant snapshot sharing the same disk
-        // blocks, so later edits cannot corrupt what peers are downloading.
-        let opts = AddPathOptions { path: full.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
-        let tag = self.store.blobs().add_path_with_opts(opts).temp_tag().await?;
-        let hash = tag.hash();
-        let size = self.store.blobs().observe(hash).await?.size();
-        if stat(&std::fs::symlink_metadata(&full)?) != meta || size != meta.0 {
-            return Ok(None); // changed while importing; the next scan retries
+    fn merge_index(&self, bucket: Hash, mut records: Vec<(String, Record)>) {
+        // History this device already let go of must not come back from slower ones.
+        let (keep, now) = (self.keep_history(), now_ms());
+        records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
+        let mut st = self.state.write().unwrap();
+        let mut changed = false;
+        for (path, record) in &records {
+            changed |= st.index.merge(path, record);
         }
-        self.store.tags().set(own_tag(&hash), raw(hash)).await?;
-        Ok(Some(Local { size, mtime_ns: meta.1, hash }))
+        if st.merged.len() > 200_000 {
+            st.merged.clear();
+        }
+        st.merged.insert(bucket);
+        if changed {
+            st.generation += 1;
+            self.publish.notify_one();
+        }
+    }
+
+    /// Fetch a listing blob and keep it for as long as `owner` announces it.
+    async fn fetch(
+        &self,
+        hash: Hash,
+        from: &[EndpointId],
+        max: u64,
+        owner: &EndpointId,
+        keep: &mut HashSet<Hash>,
+    ) -> Result<Vec<u8>> {
+        let _guard = self.store.tags().temp_tag(raw(hash)).await?;
+        let bytes = self.swarm.fetch_small(hash, from, max).await?;
+        self.store.tags().set(format!("peer/{owner}/{}", hash.to_hex()), raw(hash)).await?;
+        keep.insert(hash);
+        Ok(bytes)
+    }
+
+    /// Fetch the buckets of a listing that `want` selects, several at a time.
+    async fn buckets(
+        self: &Arc<Self>,
+        root: &Root,
+        from: &[EndpointId],
+        owner: &EndpointId,
+        keep: &mut HashSet<Hash>,
+        want: impl Fn(&Hash) -> bool,
+    ) -> Result<Vec<(Hash, Vec<u8>)>> {
+        ensure!(root.valid(), "malformed listing");
+        let hashes: Vec<Hash> = root.buckets.iter().flatten().filter(|h| want(h)).copied().collect();
+        let (from, owner) = (from.to_vec(), *owner);
+        let parts: Vec<Result<(Hash, Vec<u8>)>> = n0_future::stream::iter(hashes)
+            .map(|h| {
+                let (this, from) = (self.clone(), from.clone());
+                async move {
+                    let mut keep = HashSet::new();
+                    this.fetch(h, &from, MAX_BUCKET, &owner, &mut keep).await.map(|b| (h, b))
+                }
+            })
+            .buffered_unordered(16)
+            .collect()
+            .await;
+        let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+        keep.extend(parts.iter().map(|p| p.0));
+        // Buckets left out are still part of what this peer announces.
+        let st = self.state.read().unwrap();
+        if let Some(had) = st.kept.get(&owner) {
+            keep.extend(root.buckets.iter().flatten().filter(|h| had.contains(*h)).copied());
+        }
+        Ok(parts)
     }
 
     // ---- announcing ----
 
     async fn publish_loop(&self) {
-        let mut last: Option<(Vec<FileEntry>, Holds, Hash, Hash)> = None;
+        let mut last = Published { own: self.tagged("own/").await, ..Default::default() };
         loop {
-            if let Err(e) = self.publish_once(&mut last).await {
+            if (self.role().is_some() || self.leaving.load(Ordering::Relaxed))
+                && let Err(e) = self.publish_once(&mut last).await
+            {
                 tracing::warn!("announcing: {e:#}");
             }
             tokio::select! {
@@ -550,63 +764,120 @@ impl Core {
         }
     }
 
-    async fn publish_once(&self, last: &mut Option<(Vec<FileEntry>, Holds, Hash, Hash)>) -> Result<()> {
-        self.refresh_cache().await?;
-        let (files, holds) = {
+    /// Store the parts of a listing, reusing those that did not change.
+    async fn store_root(&self, parts: Vec<Option<Vec<u8>>>, own: &mut HashSet<Hash>) -> Result<(Root, Hash)> {
+        let mut root = Root { buckets: Vec::with_capacity(parts.len()) };
+        for part in parts {
+            root.buckets.push(match part {
+                Some(bytes) => Some(self.store_own(bytes, own).await?),
+                None => None,
+            });
+        }
+        let hash = self.store_own(postcard::to_stdvec(&root)?, own).await?;
+        Ok((root, hash))
+    }
+
+    async fn store_own(&self, bytes: Vec<u8>, own: &mut HashSet<Hash>) -> Result<Hash> {
+        let hash = Hash::new(&bytes);
+        if own.insert(hash) {
+            self.store.blobs().add_bytes(bytes).with_named_tag(format!("own/{}", hash.to_hex())).await?;
+        }
+        Ok(hash)
+    }
+
+    async fn publish_once(&self, last: &mut Published) -> Result<()> {
+        self.refresh_blobs().await?;
+        let mut used = last.own.clone();
+        let log = self.members.read().unwrap().log.encode();
+        let log = self.store_own(log, &mut used).await?;
+
+        let leaving = self.leaving.load(Ordering::Relaxed);
+        let key = self.pool_key();
+        let (complete, partial, index) = {
             let st = self.state.read().unwrap();
-            let files: Vec<_> = st
-                .own
-                .iter()
-                .map(|(path, l)| FileEntry {
-                    path: path.clone(),
-                    size: l.size,
-                    mtime: (l.mtime_ns / 1_000_000) as u64,
-                    hash: l.hash,
-                })
-                .collect();
-            let mut complete: HashSet<Hash> = st.own.values().map(|l| l.hash).collect();
-            complete.extend(st.cache.iter().filter(|(_, c)| c.complete).map(|(h, _)| *h));
-            let versions = self.versions.read().unwrap();
-            complete.extend(&versions.pinned);
-            let mut holds = Holds {
-                owners: st.replicas.owners.iter().map(|(n,id)| (n.clone(),*id))
-                    .chain(versions.local.keys().map(|n| (n.clone(),self.ep.id()))).collect(),
-                deleted: st.deleted.clone(),
-                tags: st.replicas.names.iter().chain(&versions.local).map(|(n,h)| (n.clone(),*h)).collect(),
-                partial: st.cache.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect(),
-                complete: complete.into_iter().collect(),
-            };
-            holds.complete.sort_by_key(|h| *h.as_bytes());
-            holds.partial.sort_by_key(|h| *h.as_bytes());
-            (files, holds)
+            let complete: BTreeMap<Hash, ()> =
+                st.blobs.iter().filter(|(_, b)| b.complete && !leaving).map(|(h, _)| (*h, ())).collect();
+            let mut partial: Vec<Hash> =
+                st.blobs.iter().filter(|(_, b)| !b.complete && !leaving).map(|(h, _)| *h).take(10_000).collect();
+            partial.sort_by_key(|h| *h.as_bytes());
+            // The index and what it needs, unless neither it nor the key has changed.
+            let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
+                |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets())),
+            );
+            (complete, partial, index)
         };
-        let unchanged = last.as_ref().filter(|l| l.0 == files && l.1 == holds).map(|l| (l.2, l.3));
-        let (fh, hh) = match unchanged {
-            Some(x) => x,
-            None => {
-                let id = self.ep.id();
-                let mut hashes = Vec::new();
-                for (kind, bytes) in
-                    [("files", postcard::to_stdvec(&files)?), ("holds", postcard::to_stdvec(&holds)?)]
-                {
-                    let tag = format!("meta/{id}/{kind}");
-                    hashes.push(self.store.blobs().add_bytes(bytes).with_named_tag(tag).await?.hash);
-                }
-                *last = Some((files, holds, hashes[0], hashes[1]));
-                (hashes[0], hashes[1])
-            }
+        if last.holds.as_ref().is_none_or(|(c, p, _)| *c != complete || *p != partial) {
+            let (root, _) = self.store_root(wire::split(&complete), &mut used).await?;
+            let holds = Holds { complete: root, partial: partial.clone() };
+            last.holds_blobs = holds.complete.buckets.iter().flatten().copied().collect();
+            let hash = self.store_own(postcard::to_stdvec(&holds)?, &mut used).await?;
+            last.holds = Some((complete, partial, hash));
+        }
+        if let Some((generation, id, key, parts)) = index {
+            let parts = parts.into_iter().map(|p| p.map(|b| crypto::seal_bytes(&key, b"index", &b))).collect();
+            let (root, hash) = self.store_root(parts, &mut used).await?;
+            write_private(&self.set.home.join("index.json"), &serde_json::to_vec(&(id, hash))?)?;
+            last.index_blobs = root.buckets.iter().flatten().copied().collect();
+            last.index = Some((generation, id, hash));
+            let mut st = self.state.write().unwrap();
+            st.published = generation;
+            st.merged.extend(&last.index_blobs);
+        }
+        // Snapshots and listings that cannot be read leave gaps. Better to announce the
+        // previous complete list than one that makes storage members drop files.
+        let wanted = {
+            let st = self.state.read().unwrap();
+            (st.wanted_known && last.wanted.as_ref().is_none_or(|(w, _)| w.len() != st.wanted.len() || *w != st.wanted))
+                .then(|| st.wanted.clone())
         };
-        let ann = Announcement {
-            addr: self.addr(),
-            name: self.set.name.clone(),
-            seq: now_ms(),
-            files: fh,
-            holds: hh,
-            free: self.free(),
-        };
+        if let Some(wanted) = wanted
+            && self.edits()
+        {
+            let sorted = wanted.iter().map(|(h, s)| (*h, *s)).collect();
+            let (root, hash) = self.store_root(wire::split(&sorted), &mut used).await?;
+            last.wanted_blobs = root.buckets.iter().flatten().copied().collect();
+            last.wanted = Some((wanted, hash));
+        }
+
+        let holds = last.holds.as_ref().expect("just stored").2;
+        let mut ann = Announcement::new(self.addr(), self.tick(), log, holds);
+        if self.edits() {
+            // Only announce an index encrypted with the current key.
+            let current = self.pool_key().map(|k| k.0);
+            ann.index = last.index.filter(|i| Some(i.1) == current).map(|(_, id, hash)| (id, hash));
+            ann.wanted = last.wanted.as_ref().map(|w| w.1);
+        }
+        ann.free = self.free();
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
         self.gossip.broadcast(postcard::to_stdvec(&msg)?.into()).await?;
+
+        // Drop what this announcement no longer refers to, one announcement later, so
+        // that peers still fetching the previous one can finish.
+        let mut now: HashSet<Hash> = [Some(log), Some(holds), last.index.map(|i| i.2), last.wanted.as_ref().map(|w| w.1)]
+            .into_iter()
+            .flatten()
+            .collect();
+        now.extend(last.holds_blobs.iter().chain(&last.index_blobs).chain(&last.wanted_blobs));
+        for h in used.iter().filter(|h| !now.contains(*h) && !last.current.contains(*h)) {
+            self.store.tags().delete(format!("own/{}", h.to_hex())).await.ok();
+        }
+        used.retain(|h| now.contains(h) || last.current.contains(h));
+        last.own = used;
+        last.current = now;
         Ok(())
+    }
+
+    /// Leave the member list and tell online members, or they would count on the copies
+    /// here for weeks.
+    pub async fn farewell(&self) {
+        self.leaving.store(true, Ordering::Relaxed);
+        if let Err(e) = self.change_members(|log, ring| log.remove(&self.key, self.ep.id(), ring, now_ms())) {
+            tracing::warn!("leaving the member list: {e:#}");
+        }
+        if self.state.read().unwrap().peers.values().any(Peer::online) {
+            // They still have to fetch the new member list from here.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 
     fn addr(&self) -> EndpointAddr {
@@ -615,40 +886,69 @@ impl Core {
     }
 
     /// Gossip can lose every neighbor (sleep, network change): keep redialing.
-    async fn rejoin_loop(&self, ticket_peers: &[EndpointId]) {
+    async fn rejoin_loop(&self) {
         loop {
-            tokio::time::sleep(HEARTBEAT).await;
-            let peers: HashSet<_> = {
-                let st = self.state.read().unwrap();
-                if st.peers.values().any(Peer::online) {
-                    continue;
-                }
-                ticket_peers.iter().chain(st.peers.keys()).copied().collect()
+            tokio::time::sleep(HEARTBEAT / 2).await;
+            if self.state.read().unwrap().peers.values().any(Peer::online) {
+                continue;
+            }
+            let mut peers: Vec<EndpointId> = {
+                let m = self.members.read().unwrap();
+                m.view.members.keys().filter(|id| **id != self.ep.id() && **id != self.pool).copied().collect()
             };
-            if !peers.is_empty() {
-                self.gossip.join_peers(peers.into_iter().collect()).await.ok();
+            if !peers.is_empty() && self.role().is_some() {
+                self.gossip.join_peers(peers.clone()).await.ok();
+                peers.sort_by_key(|_| rand::random::<u32>());
+                self.check_standing(&peers).await;
             }
         }
     }
 
     // ---- merged view ----
 
+    /// Change the index because of something the user did here.
+    fn edit(&self, f: impl FnOnce(&mut Index, EndpointId, u64)) {
+        let now = self.tick();
+        let mut st = self.state.write().unwrap();
+        f(&mut st.index, self.ep.id(), now);
+        st.generation += 1;
+        drop(st);
+        self.dirty.notify_one();
+        self.publish.notify_one();
+    }
+
     async fn tree_loop(&self) {
-        let mut online = HashSet::new();
+        let mut online: HashSet<EndpointId> = HashSet::new();
+        let mut generation = u64::MAX;
         let mut saved = Instant::now();
+        let mut pruned: Option<(Keep, Instant)> = None;
         loop {
             let forced = tokio::select! {
                 _ = self.dirty.notified() => true,
                 _ = tokio::time::sleep(Duration::from_secs(3)) => false,
             };
-            let now_online: HashSet<EndpointId> = {
+            let (now_online, now_generation) = {
                 let st = self.state.read().unwrap();
-                st.peers.iter().filter(|(_, p)| p.online()).map(|(id, _)| *id).collect()
+                (st.peers.iter().filter(|(_, p)| p.online()).map(|(id, _)| *id).collect(), st.generation)
             };
-            if forced || now_online != online {
-                online = now_online;
-                self.rebuild();
+            let incomplete = !self.state.read().unwrap().wanted_known;
+            if forced || now_online != online || generation != now_generation || incomplete {
+                self.refresh_wanted().await;
+                if forced || now_online != online || generation != now_generation {
+                    self.rebuild();
+                }
+                (online, generation) = (now_online, now_generation);
                 tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            // At the start, every hour, and at once when the setting changes.
+            let keep = self.keep_history();
+            if pruned.is_none_or(|(k, at)| k != keep || at.elapsed() > Duration::from_secs(3600)) {
+                pruned = Some((keep, Instant::now()));
+                let mut st = self.state.write().unwrap();
+                if st.index.prune(keep, now_ms()) {
+                    st.generation += 1;
+                    self.publish.notify_one();
+                }
             }
             if saved.elapsed() > Duration::from_secs(5) {
                 saved = Instant::now();
@@ -666,220 +966,152 @@ impl Core {
         }
     }
 
-    /// Show a file while somebody online (or this Mac) has all of it.
-    fn entries(&self) -> Vec<FileEntry> {
-        let st = self.state.read().unwrap();
-        let mut avail: HashSet<Hash> = st.own.values().map(|l| l.hash).collect();
-        avail.extend(st.cache.iter().filter(|(_, c)| c.complete).map(|(h, _)| *h));
-        for p in st.peers.values().filter(|p| p.online()) {
-            avail.extend(p.complete.iter().copied());
+    /// Current files that no online member, nor this device, can supply in full.
+    fn missing(st: &State) -> HashSet<Hash> {
+        let mut out = HashSet::new();
+        for record in st.index.records.values() {
+            for head in &record.heads {
+                if let Body::File(f) = &head.body
+                    && !st.blobs.get(&f.hash).is_some_and(|b| b.complete)
+                    && !st.peers.values().any(|p| p.online() && p.complete.contains(&f.hash))
+                {
+                    out.insert(f.hash);
+                }
+            }
         }
-        let own = st.own.iter().map(|(path, l)| FileEntry {
-            path: path.clone(),
-            size: l.size,
-            mtime: (l.mtime_ns / 1_000_000) as u64,
-            hash: l.hash,
-        });
-        let theirs = st.peers.values().flat_map(|p| p.files.iter().cloned());
-        own.chain(theirs).filter(|e| avail.contains(&e.hash)).collect()
+        out
     }
 
     fn rebuild(&self) {
-        let entries = self.entries();
-        let prev = self.tree.read().unwrap().clone();
-        let next = Arc::new(Tree::build(&entries, &prev, now_ms()));
-        {
-            let mut seen = self.seen.lock().unwrap();
-            if seen.len() > 1_000_000 {
-                seen.clear();
-            }
-            for (id, n) in &prev.nodes {
-                if matches!(n.kind, Kind::File { .. }) && !next.nodes.contains_key(id) {
-                    seen.insert(*id, n.clone());
-                }
-            }
-        }
-        *self.tree.write().unwrap() = next;
-    }
-
-    // ---- storage ----
-
-    /// Refresh how much of each incomplete cached blob has arrived.
-    async fn refresh_cache(&self) -> Result<()> {
-        let open: Vec<Hash> = {
-            let st = self.state.read().unwrap();
-            st.cache.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect()
-        };
-        for h in open {
-            let b = self.store.blobs().observe(h).await?;
-            if let Some(c) = self.state.write().unwrap().cache.get_mut(&h) {
-                c.bytes = b.total_bytes();
-                c.complete = b.is_complete();
-                if c.complete {
-                    self.dirty.notify_one();
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn cache_used(&self) -> u64 {
-        self.state.read().unwrap().cache.values().map(|c| c.bytes).sum()
-    }
-
-    fn free(&self) -> u64 {
-        if self.set.replicas == 0 { 0 } else { self.set.cache.saturating_sub(self.cache_used()) }
-    }
-
-    async fn storage_loop(self: Arc<Self>) {
-        loop {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            if let Err(e) = self.evict().await {
-                tracing::warn!("evicting: {e:#}");
-            }
-            if let Some((hash, size)) = self.next_replica() {
-                let res = async {
-                    self.keep(hash).await?;
-                    self.swarm.fetch_all(hash, size).await
-                };
-                match res.await {
-                    Ok(()) => tracing::info!(hash = %hash.fmt_short(), size, "replicated"),
-                    Err(e) => {
-                        tracing::debug!(hash = %hash.fmt_short(), "replication: {e:#}");
-                        self.skip.lock().unwrap().insert(hash, Instant::now());
-                    }
-                }
-                self.publish.notify_one();
-            }
-        }
-    }
-
-    /// Drop blobs nobody lists any more, then the least recently used ones while
-    /// over budget, starting with those other peers also have.
-    async fn evict(&self) -> Result<()> {
-        self.refresh_cache().await?;
-        let _gate = self.cache_gate.lock().await;
-        let drop: Vec<Hash> = {
-            let st = self.state.read().unwrap();
-            let listed: HashSet<Hash> =
-                st.peers.values().flat_map(|p| p.files.iter().map(|f| f.hash)).collect();
-            let mut used: u64 = st.cache.values().map(|c| c.bytes).sum();
-            let mut idle: Vec<_> = st.cache.iter()
-                .filter(|(h, c)| !st.replicas.pins.contains(*h) && c.used.elapsed() > RECENT)
-                .collect();
-            idle.sort_by_key(|(h, c)| {
-                let elsewhere = st.peers.values().any(|p| p.online() && p.complete.contains(*h));
-                (listed.contains(*h), !elsewhere, c.used)
-            });
-            idle.into_iter()
-                .take_while(|(h, c)| {
-                    let go = !listed.contains(*h) || used > self.set.cache;
-                    used = used.saturating_sub(c.bytes);
-                    go
-                })
-                .map(|(h, _)| *h)
-                .collect()
-        };
-        for h in drop {
-            self.state.write().unwrap().cache.remove(&h);
-            self.store.tags().delete(cache_tag(&h)).await?;
-            self.publish.notify_one();
-            self.dirty.notify_one();
-        }
-        Ok(())
-    }
-
-    /// Pick a file with too few copies that this node should hold. Rendezvous
-    /// hashing makes peers agree on who takes which file without talking.
-    fn next_replica(&self) -> Option<(Hash, u64)> {
-        // Let the index settle first, or everything looks under-replicated.
-        if self.set.replicas == 0 || self.started.elapsed() < Duration::from_secs(12) {
-            return None;
-        }
-        let (me, free) = (self.ep.id(), self.free());
-        let skip = {
-            let mut skip = self.skip.lock().unwrap();
-            skip.retain(|_, t| t.elapsed() < Duration::from_secs(120));
-            skip.clone()
-        };
+        // Hold the tree for the whole rebuild: a change made through the mount patches
+        // both the index and the tree, and must not fall in between.
+        let mut tree = self.tree.write().unwrap();
         let st = self.state.read().unwrap();
-        let mine: HashSet<Hash> = st
-            .own
-            .values()
-            .map(|l| l.hash)
-            .chain(st.cache.iter().filter(|(_, c)| c.complete).map(|(h, _)| *h))
-            .collect();
-        let online: Vec<_> = st.peers.iter().filter(|(_, p)| p.online()).collect();
-        for f in st.peers.values().flat_map(|p| &p.files) {
-            if mine.contains(&f.hash) || f.size > free || skip.contains_key(&f.hash) {
-                continue;
-            }
-            let holders = online.iter().filter(|(_, p)| p.complete.contains(&f.hash)).count();
-            if holders == 0 || holders >= self.set.replicas {
-                continue;
-            }
-            let score = |id: &EndpointId| *blake3::hash(&[f.hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
-            let my = score(&me);
-            let ahead = online
-                .iter()
-                .filter(|(id, p)| !p.complete.contains(&f.hash) && p.ann.free >= f.size && score(id) > my)
-                .count();
-            if ahead < self.set.replicas - holders {
-                return Some((f.hash, f.size));
-            }
-        }
-        None
+        let missing = Self::missing(&st);
+        let records = st.index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
+        let next = Tree::build(records, &missing, &tree, now_ms());
+        *tree = next;
+    }
+
+    pub fn with_tree<T>(&self, f: impl FnOnce(&Tree) -> T) -> T {
+        f(&self.tree.read().unwrap())
+    }
+
+    /// Whether there is anything this device could show in a folder.
+    pub fn readable(&self) -> bool {
+        self.role().is_some_and(Role::trusted) && self.pool_key().is_some()
     }
 
     // ---- status ----
 
-    /// An invite listing several members, so it works while any of them is up.
-    pub fn invite(&self) -> String {
-        let mut t = self.ticket.clone();
-        let st = self.state.read().unwrap();
-        t.peers = std::iter::once(self.addr())
-            .chain(st.peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).take(4))
-            .collect();
-        t.encode()
+    pub fn waiting(&self) -> Option<String> {
+        self.waiting.read().unwrap().clone()
     }
 
     pub fn status(&self) -> Status {
         let down = self.swarm.downloaded();
+        let now = now_ms();
+        let waiting = self.waiting();
+        let m = self.members.read().unwrap();
+        let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
-        let mut peers: Vec<_> = st
-            .peers
+        let mut peers: Vec<_> = m
+            .view
+            .members
             .iter()
-            .map(|(id, p)| PeerStatus {
+            .filter(|(id, _)| **id != self.ep.id() && **id != self.pool)
+            .map(|(id, member)| PeerStatus {
                 id: id.fmt_short().to_string(),
-                name: p.ann.name.chars().filter(|c| !c.is_control()).collect(),
-                online: p.online(),
-                files: p.files.len(),
+                name: member.device.name.clone(),
+                role: member.role.to_string(),
+                online: st.peers.get(id).is_some_and(Peer::online),
+                removable: m.view.may_remove(&self.ep.id(), id),
+                files: st.peers.get(id).map_or(0, |p| p.complete.len()),
                 downloaded: down.get(id).copied().unwrap_or(0),
             })
             .collect();
         peers.sort_by(|a, b| (!a.online, &a.name, &a.id).cmp(&(!b.online, &b.name, &b.id)));
+
+        let others: Vec<_> = st.peers.values().filter(|p| p.remembered(now)).collect();
+        let elsewhere = |h: &Hash| others.iter().any(|p| p.complete.contains(h));
+        let alone = |h: &Hash| {
+            st.blobs.get(h).is_some_and(|b| b.complete) && st.wanted.contains_key(h) && !elsewhere(h)
+        };
+        let lonely: Vec<&Hash> = st.mine.iter().filter(|h| alone(h)).collect();
+        let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
         Status {
             pid: std::process::id(),
-            updated: now_ms(),
-            pool: self.ticket.name.clone(),
-            files: self.tree.read().unwrap().file_count(),
-            shared: st.own.len(),
-            cached: st.cache.values().map(|c| c.bytes).sum(),
-            cache_limit: self.set.cache,
+            updated: now,
+            uptime: self.started.elapsed().as_secs(),
+            pool: self.name.clone(),
+            id: self.ep.id().fmt_short().to_string(),
+            device: self.device.clone(),
+            role: m.role.map(|r| r.to_string()),
+            waiting,
+            mount: None,
+            files: if m.role == Some(Role::Storage) { st.wanted.len() } else { tree.file_count() },
+            shared: st.mine.len(),
+            only_here: lonely.len(),
+            only_here_bytes: lonely.iter().filter_map(|h| st.wanted.get(*h)).sum(),
+            last_copies,
+            unindexed: self.unindexed.load(Ordering::Relaxed),
+            unavailable: tree.unavailable,
+            cached: self.cache_used(&st),
+            cache_limit: self.set.cache_limit(),
+            replicas: self.set.replicas(),
+            history_days: m.view.keep().days(),
             peers,
         }
     }
+}
+
+/// What the last announcement was made of.
+#[derive(Default)]
+#[allow(clippy::type_complexity)]
+struct Published {
+    index: Option<(u64, KeyId, Hash)>,
+    index_blobs: HashSet<Hash>,
+    holds: Option<(BTreeMap<Hash, ()>, Vec<Hash>, Hash)>,
+    holds_blobs: HashSet<Hash>,
+    wanted: Option<(HashMap<Hash, u64>, Hash)>,
+    wanted_blobs: HashSet<Hash>,
+    /// Every listing blob stored for announcements, and those in the latest one.
+    own: HashSet<Hash>,
+    current: HashSet<Hash>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct Status {
     pub pid: u32,
     pub updated: u64,
+    /// Seconds since the pool started. The first few say little about other members.
+    pub uptime: u64,
     pub pool: String,
+    /// This device, as other members see it.
+    pub id: String,
+    pub device: String,
+    /// None until this device has been let into the pool.
+    pub role: Option<String>,
+    /// Why this device is not taking part (yet).
+    pub waiting: Option<String>,
+    /// Where the pool is mounted, if it is.
+    pub mount: Option<PathBuf>,
     pub files: usize,
     pub shared: usize,
+    /// Files added here that no other remembered member has a copy of.
+    pub only_here: usize,
+    pub only_here_bytes: u64,
+    /// Other members' files that no other remembered member has any more.
+    pub last_copies: usize,
+    /// Files on disk not yet published, or changed since they were published.
+    pub unindexed: usize,
+    /// Files in the folder that no online member can serve right now.
+    pub unavailable: usize,
     pub cached: u64,
     pub cache_limit: u64,
+    pub replicas: usize,
+    /// Days the pool keeps old versions. None means forever.
+    pub history_days: Option<u32>,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -887,42 +1119,10 @@ pub struct Status {
 pub struct PeerStatus {
     pub id: String,
     pub name: String,
+    pub role: String,
     pub online: bool,
+    /// Whether this device may remove it.
+    pub removable: bool,
     pub files: usize,
     pub downloaded: u64,
-}
-
-fn stat(m: &std::fs::Metadata) -> (u64, u128) {
-    let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    (m.len(), t.unwrap_or_default().as_nanos())
-}
-
-/// List regular files. Hidden files and symlinks are skipped, so a link inside
-/// the folder can never expose something outside it.
-fn scan(root: &Path) -> Result<HashMap<String, (u64, u128)>> {
-    let mut out = HashMap::new();
-    let mut todo = vec![root.to_path_buf()];
-    while let Some(dir) = todo.pop() {
-        let list = match std::fs::read_dir(&dir) {
-            Ok(l) => l,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
-            Err(e) => return Err(e).with_context(|| dir.display().to_string()),
-        };
-        for entry in list {
-            let entry = entry?;
-            if entry.file_name().as_encoded_bytes().starts_with(b".") {
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-            if meta.is_dir() {
-                todo.push(entry.path());
-            } else if meta.is_file()
-                && let Some(p) = entry.path().strip_prefix(root)?.to_str()
-                && crate::index::path_ok(p)
-            {
-                out.insert(p.to_string(), stat(&meta));
-            }
-        }
-    }
-    Ok(out)
 }

@@ -1,0 +1,96 @@
+# Tests first, then builds the Docker image and the Mac app on every push.
+# Nothing is published unless its tests pass: the image needs Linux, and the app
+# needs Linux and its own tests. The image does not wait for the Mac.
+#
+#   Image: ghcr.io/<owner>/<repo>, tagged sha-<commit>, plus latest on main
+#   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page
+#
+# GitHub is often short of Mac runners and gives up on a job after 15 minutes in
+# the queue. So there is one Mac job, and it only queues once Linux has passed.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+# A new push cancels the branch's older run, so an older commit cannot finish last
+# and take back the latest tag. This is on the whole workflow because runs start in
+# push order, while their Docker jobs may not.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y fuse3
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: python3 tests/e2e.py
+
+  macos:
+    needs: linux
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      # The same as in macos/build.sh, so that it reuses what the tests compiled.
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      # Linux tests the debug build. This tests the one that ships, compiled once.
+      - run: cargo test --release --locked
+      - run: macos/build.sh
+      - run: python3 tests/e2e.py
+        env:
+          KFS_BIN: dist/KFS.app/Contents/Helpers/kfs
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/KFS.dmg
+          # Download the .dmg itself, not a zip around it.
+          archive: false
+          if-no-files-found: error
+
+  docker:
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::watch;
 
-use crate::{StartArgs, layout, start_pool};
+use crate::{StartArgs, enroll, layout, leave, start_pool};
 
 const SCAN: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(30);
@@ -28,19 +28,36 @@ struct Pool {
 impl Pool {
     fn reap(&mut self, home: &Path) {
         let Some(task) = self.task.take() else { return };
-        if let Err(e) = task.join().unwrap_or_else(|_| Err(anyhow!("the pool crashed"))) {
-            let error = format!("{e:#}");
-            if error != self.error {
-                eprintln!("Pool in {} failed: {error}", home.display());
-                self.error = error;
+        match task.join().unwrap_or_else(|_| Err(anyhow!("the pool crashed"))) {
+            // A clean stop was asked for (`kfs leave`), so it can start again at once.
+            Ok(()) => {}
+            Err(e) => {
+                // Stopping a pool that is being left is not a failure.
+                if !leave::is_leaving(home) {
+                    let error = format!("{e:#}");
+                    if error != self.error {
+                        eprintln!("Pool in {} failed: {error}", home.display());
+                        std::fs::write(error_path(home), &error).ok();
+                        self.error = error;
+                    }
+                }
+                self.retry = Some(Instant::now() + RETRY);
             }
         }
-        self.retry = Some(Instant::now() + RETRY);
     }
 }
 
 fn lock_path(base: &Path) -> PathBuf {
     base.join("start.lock")
+}
+
+fn error_path(home: &Path) -> PathBuf {
+    home.join("last-error")
+}
+
+/// Why the pool last failed to run under the current supervisor.
+pub fn last_error(home: &Path) -> Option<String> {
+    std::fs::read_to_string(error_path(home)).ok()
 }
 
 /// Whether a `kfs start` covering all pools is running. The kernel drops the
@@ -57,29 +74,39 @@ pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch:
         Err(TryLockError::WouldBlock) => bail!("kfs is already running; new pools are picked up automatically"),
         Err(TryLockError::Error(e)) => return Err(e).context("locking the kfs home"),
     }
-    if args.no_discovery {
-        eprintln!("Leaving out the public pool, which requires discovery.");
+    // Only now that no other kfs can be running these pools.
+    if let Some(tickets) = &args.join {
+        enroll::join_all(&base, None, tickets);
     }
-    let global = layout::global_home(&base);
     let mut pools = BTreeMap::<PathBuf, Pool>::new();
+    let mut idle = false;
     loop {
-        let mut homes = layout::private_homes(&base).unwrap_or_else(|e| {
+        let homes = layout::private_homes(&base).unwrap_or_else(|e| {
             tracing::warn!("looking for pools: {e:#}");
             vec![]
         });
-        if !args.no_discovery {
-            homes.push(global.clone());
+        if homes.is_empty() && !idle {
+            tracing::info!("no pools on this device yet; add one with `kfs join <ticket>`, or start kfs with an invite in KFS_JOIN");
         }
+        idle = homes.is_empty();
         for (home, pool) in &mut pools {
             if pool.task.as_ref().is_some_and(|t| t.is_finished()) {
                 pool.reap(home);
             }
         }
-        for home in homes {
-            let is_global = home == global;
-            let pool = pools.entry(home.clone()).or_default();
+        // Forget pools whose home is gone (left), so joining them again starts at once.
+        pools.retain(|home, pool| pool.task.is_some() || homes.contains(home));
+        for home in &homes {
+            // A pool being left is never started again, and its marker is not ours to remove.
+            if leave::is_leaving(home) {
+                continue;
+            }
+            let pool = pools.entry(home.clone()).or_insert_with(|| {
+                std::fs::remove_file(error_path(home)).ok(); // from an earlier run
+                Pool::default()
+            });
             if pool.task.is_none() && pool.retry.is_none_or(|t| t <= Instant::now()) {
-                pool.task = Some(spawn(home, user.clone(), is_global, args.clone(), stop.clone())?);
+                pool.task = Some(spawn(home.clone(), user.clone(), args.clone(), stop.clone())?);
             }
         }
         tokio::select! {
@@ -93,22 +120,10 @@ pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch:
 
 /// Each pool gets its own runtime: dropping it ends all of the pool's background
 /// tasks, so a failed pool leaves nothing behind and can be started again.
-fn spawn(
-    home: PathBuf,
-    user: PathBuf,
-    global: bool,
-    mut args: StartArgs,
-    stop: watch::Receiver<bool>,
-) -> Result<JoinHandle<Result<()>>> {
-    if global {
-        // Options meant for private pools must not reveal a name to strangers or
-        // store their files. `kfs start --global` can still set both.
-        args.name = None;
-        args.replicas = None;
-    }
+fn spawn(home: PathBuf, user: PathBuf, args: StartArgs, stop: watch::Receiver<bool>) -> Result<JoinHandle<Result<()>>> {
     Ok(std::thread::Builder::new().name("pool".into()).spawn(move || {
         let runtime = tokio::runtime::Runtime::new()?;
-        let result = runtime.block_on(start_pool(&home, &user, global, args, stop));
+        let result = runtime.block_on(start_pool(&home, &user, args, stop));
         runtime.shutdown_timeout(Duration::from_secs(5));
         result
     })?)

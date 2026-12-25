@@ -1,100 +1,147 @@
-//! The shared index. Every peer publishes a signed announcement pointing at its
-//! own listings; the pool is the union of all of them. Because each listing has
-//! exactly one writer, merging needs no coordination.
-use std::collections::{BTreeMap, HashMap, HashSet};
+//! The shared index, format v2. Each path has a record: its concurrent versions
+//! ("heads") and a short history of replaced ones ("past"). Records merge as a
+//! join (union, then drop what is covered), so every device ends up with the
+//! same bytes whatever order it heard things in.
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::str::FromStr;
 
 use anyhow::{Result, ensure};
-use iroh::{EndpointAddr, SecretKey, Signature};
+use iroh::EndpointId;
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileEntry {
-    pub path: String,
-    pub size: u64,
-    /// Milliseconds since the epoch.
-    pub mtime: u64,
+use crate::crypto::{self, Key};
+
+/// Snapshot names live in the same index under this prefix. Paths never contain NUL.
+pub const TAG_PREFIX: &str = "\0tag/";
+
+/// Limits on what a peer may send. Encoders never exceed them.
+const PAST_MAX: usize = 30;
+const HEADS_MAX: usize = 1024;
+const VV_MAX: usize = 4096;
+const SIZE_MAX: u64 = 1 << 50;
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// How long a pool keeps replaced and deleted versions. Current versions always stay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Keep {
+    Days(u32),
+    Forever,
+}
+
+impl Default for Keep {
+    fn default() -> Self {
+        Keep::Days(90)
+    }
+}
+
+impl Keep {
+    pub fn valid(self) -> bool {
+        match self {
+            Keep::Days(n) => (1..=3650).contains(&n),
+            Keep::Forever => true,
+        }
+    }
+
+    /// None means forever.
+    pub fn days(self) -> Option<u32> {
+        match self {
+            Keep::Days(n) => Some(n),
+            Keep::Forever => None,
+        }
+    }
+}
+
+impl fmt::Display for Keep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Keep::Days(1) => f.write_str("for 1 day"),
+            Keep::Days(n) => write!(f, "for {n} days"),
+            Keep::Forever => f.write_str("forever"),
+        }
+    }
+}
+
+impl FromStr for Keep {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let keep = if s.eq_ignore_ascii_case("forever") { Some(Keep::Forever) } else { s.parse().ok().map(Keep::Days) };
+        keep.filter(|k| k.valid()).ok_or_else(|| "give a number of days from 1 to 3650, or \"forever\"".into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FileBody {
+    /// Hash of the encrypted bytes.
     pub hash: Hash,
+    /// Plaintext size.
+    pub size: u64,
+    pub key: Key,
+    /// Hash of the plaintext: identifies the content regardless of encryption.
+    pub plain: [u8; 32],
+    pub exec: bool,
 }
 
-/// Which blobs a peer can serve.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Body {
+    File(FileBody),
+    Dir,
+    Deleted,
+}
+
+/// Device counter by `short` id: which writes the author had seen.
+pub type Vv = BTreeMap<u64, u64>;
+
+/// Stable 64-bit id of a device, used as its key in version vectors.
+pub fn short(id: &EndpointId) -> u64 {
+    u64::from_le_bytes(
+        blake3::hash(id.as_bytes()).as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Head {
+    pub vv: Vv,
+    /// Milliseconds since the epoch, as the writer saw the file.
+    pub mtime: u64,
+    /// When this head was published.
+    pub time: u64,
+    pub author: EndpointId,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Past {
+    pub body: FileBody,
+    pub mtime: u64,
+    pub author: EndpointId,
+    /// When it was replaced.
+    pub replaced: u64,
+    pub by: EndpointId,
+}
+
+impl Past {
+    /// Whether it is recent enough to be kept and offered for restoring.
+    pub fn kept(&self, keep: Keep, now: u64) -> bool {
+        keep.days().is_none_or(|d| now.saturating_sub(self.replaced) <= u64::from(d) * DAY_MS)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Holds {
-    pub complete: Vec<Hash>,
-    pub partial: Vec<Hash>,
-    pub tags: BTreeMap<String, Hash>,
-    pub owners: BTreeMap<String, iroh::EndpointId>,
-    pub deleted: Vec<crate::node::tags::Deletion>,
+pub struct Record {
+    pub heads: Vec<Head>,
+    pub past: Vec<Past>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Announcement {
-    pub addr: EndpointAddr,
-    pub name: String,
-    /// Wall clock milliseconds; the newest one per peer wins.
-    pub seq: u64,
-    /// Blob containing a postcard `Vec<FileEntry>`.
-    pub files: Hash,
-    /// Blob containing a postcard `Holds`.
-    pub holds: Hash,
-    /// Bytes this peer still offers for replicas of other peers' files.
-    pub free: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Signed {
-    body: Vec<u8>,
-    sig: Vec<u8>,
-}
-
-impl Signed {
-    fn message(pool: &[u8; 32], body: &[u8]) -> Vec<u8> {
-        [b"poolfs-announce-v1".as_slice(), pool, body].concat()
-    }
-
-    pub fn new(a: &Announcement, key: &SecretKey, pool: &[u8; 32]) -> Self {
-        let body = postcard::to_stdvec(a).expect("announcement serializes");
-        let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
-        Self { body, sig }
-    }
-
-    /// Returns the announcement only if its claimed author signed it for this pool.
-    pub fn open(&self, pool: &[u8; 32]) -> Result<Announcement> {
-        let a: Announcement = postcard::from_bytes(&self.body)?;
-        let sig: [u8; 64] = self.sig.as_slice().try_into()?;
-        ensure!(a.addr.addrs.len() <= 32 && a.name.len() <= 64, "oversized announcement");
-        a.addr
-            .id
-            .verify(&Self::message(pool, &self.body), &Signature::from_bytes(&sig))
-            .map_err(|_| anyhow::anyhow!("bad signature"))?;
-        Ok(a)
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum GossipMsg {
-    /// Sent by the author: proves it is online right now.
-    Live(Signed),
-    /// Relayed on behalf of a peer that may be offline.
-    Stored(Signed),
-}
-
-#[derive(Debug, Clone)]
-pub struct Peer {
-    pub ann: Announcement,
-    pub signed: Signed,
-    pub files: Vec<FileEntry>,
-    pub complete: HashSet<Hash>,
-    pub partial: HashSet<Hash>,
-    pub tags: BTreeMap<String, Hash>,
-    pub owners: BTreeMap<String, iroh::EndpointId>,
-    pub last_seen: Option<std::time::Instant>,
-}
-
-impl Peer {
-    pub fn online(&self) -> bool {
-        self.last_seen.is_some_and(|t| t.elapsed() < super::node::OFFLINE_AFTER)
-    }
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Index {
+    pub records: BTreeMap<String, Record>,
 }
 
 /// Paths arrive from strangers: accept only plain relative paths.
@@ -110,11 +157,276 @@ pub fn path_ok(p: &str) -> bool {
         })
 }
 
+/// Keys a record may have: a path, or a snapshot name.
+fn valid_name(name: &str) -> bool {
+    match name.strip_prefix(TAG_PREFIX) {
+        Some(tag) => {
+            !tag.is_empty()
+                && tag.len() <= 255
+                && !tag.contains('/')
+                && !tag.chars().any(char::is_control)
+        }
+        None => path_ok(name),
+    }
+}
+
+/// `a` strictly covers `b`: it has seen everything `b` has, and more.
+fn covers(a: &Vv, b: &Vv) -> bool {
+    a != b && b.iter().all(|(k, v)| a.get(k).copied().unwrap_or(0) >= *v)
+}
+
+/// Brings a record to canonical form, so equal sets always give equal bytes.
+/// Zero counters are dropped (they mean nothing) so `covers` compares exactly.
+fn canon(rec: &mut Record) {
+    for h in &mut rec.heads {
+        h.vv.retain(|_, v| *v != 0);
+    }
+    rec.heads.sort();
+    rec.heads.dedup();
+    let all = std::mem::take(&mut rec.heads);
+    rec.heads = all
+        .iter()
+        .filter(|b| !all.iter().any(|a| covers(&a.vv, &b.vv)))
+        .cloned()
+        .collect();
+    // Newest replacement first; the derived order breaks ties, so the cut is total.
+    rec.past
+        .sort_by(|a, b| b.replaced.cmp(&a.replaced).then_with(|| a.cmp(b)));
+    rec.past.dedup();
+    rec.past.truncate(PAST_MAX);
+}
+
+fn absorb(into: &mut Record, from: Record) {
+    into.heads.extend(from.heads);
+    into.past.extend(from.past);
+    canon(into);
+}
+
+fn same_body(a: &Body, b: &Body) -> bool {
+    match (a, b) {
+        (Body::File(x), Body::File(y)) => x.plain == y.plain && x.exec == y.exec,
+        (Body::Dir, Body::Dir) | (Body::Deleted, Body::Deleted) => true,
+        _ => false,
+    }
+}
+
+fn check_body(body: &Body) -> Result<()> {
+    if let Body::File(f) = body {
+        ensure!(f.size <= SIZE_MAX, "file larger than the limit");
+    }
+    Ok(())
+}
+
+fn bucket(path: &str, count: usize) -> usize {
+    let h = u64::from_le_bytes(
+        blake3::hash(path.as_bytes()).as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    );
+    (h % count as u64) as usize
+}
+
+impl Index {
+    /// Joins `other` into the record at `path`. Returns true if anything changed.
+    pub fn merge(&mut self, path: &str, other: &Record) -> bool {
+        if !valid_name(path) {
+            return false;
+        }
+        let mut merged = self.records.get(path).cloned().unwrap_or_default();
+        absorb(&mut merged, other.clone());
+        if merged.heads.is_empty() || self.records.get(path) == Some(&merged) {
+            return false;
+        }
+        self.records.insert(path.to_string(), merged);
+        true
+    }
+
+    /// Publishes a new version of `path` from `me`. It covers every head seen so far, so
+    /// it replaces them all. Replaced files go to history unless the content is the same.
+    pub fn write(&mut self, path: &str, me: EndpointId, body: Body, mtime: u64, now: u64) {
+        if !valid_name(path) {
+            return;
+        }
+        let rec = self.records.entry(path.to_string()).or_default();
+        // Touching a file with identical content must not create a new version.
+        if matches!(rec.heads.as_slice(), [only] if same_body(&only.body, &body)) {
+            return;
+        }
+        let mut vv = Vv::new();
+        for h in &rec.heads {
+            for (k, v) in &h.vv {
+                let slot = vv.entry(*k).or_insert(0);
+                *slot = (*slot).max(*v);
+            }
+        }
+        let mine = short(&me);
+        let next = vv.get(&mine).copied().unwrap_or(0).saturating_add(1);
+        vv.insert(mine, next);
+        let new_plain = match &body {
+            Body::File(f) => Some(f.plain),
+            _ => None,
+        };
+        for h in std::mem::take(&mut rec.heads) {
+            if let Body::File(f) = h.body
+                && new_plain != Some(f.plain)
+            {
+                rec.past.push(Past {
+                    body: f,
+                    mtime: h.mtime,
+                    author: h.author,
+                    replaced: now,
+                    by: me,
+                });
+            }
+        }
+        rec.heads = vec![Head {
+            vv,
+            mtime,
+            time: now,
+            author: me,
+            body,
+        }];
+        canon(rec);
+    }
+
+    /// Publishes a new version that replaces only what the user saw: the version whose
+    /// plaintext is `over`, if any. Versions made elsewhere meanwhile stay, as conflicts.
+    pub fn write_over(&mut self, path: &str, over: Option<Key>, me: EndpointId, body: Body, mtime: u64, now: u64) {
+        if !valid_name(path) {
+            return;
+        }
+        let old = self.records.get(path).map_or(&[][..], |r| &r.heads);
+        let replaces = |h: &Head| match &h.body {
+            Body::File(f) => over == Some(f.plain) || matches!(&body, Body::File(new) if new.plain == f.plain),
+            Body::Dir | Body::Deleted => true,
+        };
+        let (gone, stay): (Vec<Head>, Vec<Head>) = old.iter().cloned().partition(replaces);
+        let same = !gone.is_empty() && gone.iter().all(|h| same_body(&h.body, &body));
+        if same || (gone.is_empty() && body == Body::Deleted) {
+            return;
+        }
+        let mut vv = Vv::new();
+        for (k, v) in gone.iter().flat_map(|h| &h.vv) {
+            let slot = vv.entry(*k).or_insert(0);
+            *slot = (*slot).max(*v);
+        }
+        let mine = short(&me);
+        let seen = old.iter().filter_map(|h| h.vv.get(&mine)).max().copied().unwrap_or(0);
+        let mut next = vv.clone();
+        next.insert(mine, seen.saturating_add(1));
+        if stay.iter().any(|h| covers(&next, &h.vv)) {
+            // One of the versions to keep was written here, and a higher counter would
+            // cover it as well. Count this change under a name of its own.
+            let mut h = blake3::Hasher::new();
+            h.update(me.as_bytes()).update(&now.to_le_bytes()).update(path.as_bytes());
+            vv.insert(u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes")), 1);
+            next = vv;
+        }
+        let kept = match &body {
+            Body::File(f) => Some(f.plain),
+            _ => None,
+        };
+        let rec = self.records.entry(path.to_string()).or_default();
+        rec.heads = stay;
+        for h in gone {
+            if let Body::File(f) = h.body
+                && kept != Some(f.plain)
+            {
+                rec.past.push(Past { body: f, mtime: h.mtime, author: h.author, replaced: now, by: me });
+            }
+        }
+        rec.heads.push(Head { vv: next, mtime, time: now, author: me, body });
+        canon(rec);
+    }
+
+    /// Number of buckets to split the index into when saving or sending it.
+    pub fn buckets(&self) -> usize {
+        let n = self.records.len();
+        if n < 2_000 {
+            16
+        } else if n < 200_000 {
+            256
+        } else {
+            4096
+        }
+    }
+
+    /// One postcard `Vec<(path, record)>` per bucket, `None` for empty ones.
+    pub fn encode(&self, count: usize) -> Vec<Option<Vec<u8>>> {
+        let count = count.max(1);
+        let mut groups: Vec<Vec<(&String, &Record)>> = vec![Vec::new(); count];
+        for (path, rec) in &self.records {
+            groups[bucket(path, count)].push((path, rec));
+        }
+        groups
+            .iter()
+            .map(|g| {
+                (!g.is_empty()).then(|| postcard::to_stdvec(g).expect("index bucket serializes"))
+            })
+            .collect()
+    }
+
+    /// Parses one bucket from a peer. Rejects anything outside the limits; the result
+    /// is canonical and sorted by path.
+    pub fn decode(bytes: &[u8]) -> Result<Vec<(String, Record)>> {
+        let (items, rest) = postcard::take_from_bytes::<Vec<(String, Record)>>(bytes)?;
+        ensure!(rest.is_empty(), "trailing bytes after index bucket");
+        let mut out: BTreeMap<String, Record> = BTreeMap::new();
+        for (path, rec) in items {
+            ensure!(valid_name(&path), "bad path in index bucket");
+            ensure!(
+                !rec.heads.is_empty() && rec.heads.len() <= HEADS_MAX,
+                "bad head count"
+            );
+            ensure!(rec.past.len() <= PAST_MAX, "history too long");
+            for h in &rec.heads {
+                ensure!(h.vv.len() <= VV_MAX, "version vector too long");
+                check_body(&h.body)?;
+            }
+            for p in &rec.past {
+                ensure!(p.body.size <= SIZE_MAX, "file larger than the limit");
+            }
+            absorb(out.entry(path).or_default(), rec);
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    /// Encrypted hash and size of every file this index refers to, current or history.
+    pub fn wanted(&self) -> BTreeMap<Hash, u64> {
+        let mut out = BTreeMap::new();
+        for rec in self.records.values() {
+            let heads = rec.heads.iter().filter_map(|h| match &h.body {
+                Body::File(f) => Some(f),
+                _ => None,
+            });
+            for f in heads.chain(rec.past.iter().map(|p| &p.body)) {
+                out.insert(f.hash, crypto::sealed_size(f.size));
+            }
+        }
+        out
+    }
+
+    /// Drops history older than the pool keeps. Returns true if anything went.
+    pub fn prune(&mut self, keep: Keep, now: u64) -> bool {
+        let mut changed = false;
+        for rec in self.records.values_mut() {
+            let before = rec.past.len();
+            rec.past.retain(|p| p.kept(keep, now));
+            changed |= rec.past.len() != before;
+        }
+        changed
+    }
+}
+
+pub const ROOT: u64 = 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub ino: u64,
     pub parent: u64,
     pub name: String,
+    /// The path shown to the user, which for a conflict copy is its conflict name.
+    pub path: String,
     pub mtime: u64,
     pub kind: Kind,
 }
@@ -122,26 +434,57 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Dir(BTreeMap<String, u64>),
-    File { hash: Hash, size: u64 },
+    File(FileBody),
 }
-
-pub const ROOT: u64 = 1;
 
 /// The merged directory tree everybody sees.
 #[derive(Debug, Clone)]
 pub struct Tree {
     pub nodes: HashMap<u64, Node>,
+    /// Shown files whose contents no online member can serve right now.
+    pub unavailable: usize,
+    /// Conflict copies by shown path: the record path and the plaintext hash.
+    pub conflicts: HashMap<String, (String, [u8; 32])>,
 }
 
-pub(crate) fn ino(kind: &str, path: &str, hash: Option<&Hash>) -> u64 {
+/// Inode number. Depends only on the shown path, so an open file keeps its id when
+/// its content changes.
+pub fn ino(kind: &str, path: &str) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(kind.as_bytes());
     h.update(path.as_bytes());
-    if let Some(x) = hash {
-        h.update(x.as_bytes());
-    }
     // Avoid the reserved low ids (0 is a special NFS cookie, 1 is the root).
-    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()).max(16)
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes")).max(16)
+}
+
+/// One candidate for a path: a file body and the mtime it was written with.
+#[derive(Clone, Copy)]
+struct Version<'a> {
+    body: &'a FileBody,
+    mtime: u64,
+}
+
+/// Preference order: available first, then newest, then by content so the choice is total.
+fn version_key<'a>(v: &Version<'a>, missing: &HashSet<Hash>) -> (bool, Reverse<u64>, &'a FileBody) {
+    (missing.contains(&v.body.hash), Reverse(v.mtime), v.body)
+}
+
+/// `name (conflict 1a2b3c4d).ext`, using the first 8 hex digits of the plaintext hash.
+fn conflict_name(path: &str, plain: &[u8; 32]) -> String {
+    let (dir, name) = match path.rsplit_once('/') {
+        Some((d, n)) => (Some(d), n),
+        None => (None, path),
+    };
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, x)) if !s.is_empty() => (s, format!(".{x}")),
+        _ => (name, String::new()),
+    };
+    let hex: String = plain[..4].iter().map(|b| format!("{b:02x}")).collect();
+    let file = format!("{stem} (conflict {hex}){ext}");
+    match dir {
+        Some(d) => format!("{d}/{file}"),
+        None => file,
+    }
 }
 
 impl Tree {
@@ -150,183 +493,1086 @@ impl Tree {
             ino: ROOT,
             parent: ROOT,
             name: String::new(),
+            path: String::new(),
             mtime: 1,
             kind: Kind::Dir(BTreeMap::new()),
         };
-        Self { nodes: HashMap::from([(ROOT, root)]) }
+        Self {
+            nodes: HashMap::from([(ROOT, root)]),
+            unavailable: 0,
+            conflicts: HashMap::new(),
+        }
     }
 
-    /// Merge entries into one tree. Identical files collapse into one. When
-    /// contents differ the newest keeps the name and the others stay visible as
-    /// `name (conflict 1a2b3c4d).ext`. The result only depends on the set of
-    /// entries, so all peers agree on it.
-    pub fn build<'a>(entries: impl IntoIterator<Item = &'a FileEntry>, prev: &Tree, now: u64) -> Self {
-        let mut by_path: BTreeMap<&str, Vec<&FileEntry>> = BTreeMap::new();
-        for e in entries {
-            if path_ok(&e.path) {
-                by_path.entry(&e.path).or_default().push(e);
+    /// Builds the tree from the records. The result depends only on the records and
+    /// `missing`, not on the order they come in.
+    pub fn build<'a>(
+        records: impl IntoIterator<Item = (&'a String, &'a Record)>,
+        missing: &HashSet<Hash>,
+        prev: &Tree,
+        now: u64,
+    ) -> Self {
+        let mut files: BTreeMap<&'a str, Vec<Version<'a>>> = BTreeMap::new();
+        let mut folders: BTreeSet<&'a str> = BTreeSet::new();
+        // Live paths have a file or folder head. Every ancestor of one is a folder.
+        let mut live: HashSet<&'a str> = HashSet::new();
+        for (path, rec) in records {
+            let path: &'a str = path.as_str();
+            if !path_ok(path) {
+                continue;
+            }
+            for h in &rec.heads {
+                match &h.body {
+                    Body::File(f) => {
+                        files.entry(path).or_default().push(Version {
+                            body: f,
+                            mtime: h.mtime,
+                        });
+                        live.insert(path);
+                    }
+                    Body::Dir => {
+                        folders.insert(path);
+                        live.insert(path);
+                    }
+                    Body::Deleted => {}
+                }
             }
         }
-        let mut dirs: HashSet<&str> = HashSet::new();
-        for path in by_path.keys() {
-            for (i, _) in path.match_indices('/') {
-                dirs.insert(&path[..i]);
+        let mut below: HashSet<&'a str> = HashSet::new();
+        for p in live.iter().copied() {
+            for (i, _) in p.match_indices('/') {
+                below.insert(&p[..i]);
             }
         }
+
         let mut tree = Self::empty();
-        // Plain names first so a conflict name can never displace a real file.
-        let mut conflicts = Vec::new();
-        for (path, mut versions) in by_path {
-            versions.sort_by(|a, b| {
-                b.mtime.cmp(&a.mtime).then_with(|| a.hash.as_bytes().cmp(b.hash.as_bytes()))
-            });
+        let mut conflicts: Vec<(&'a str, Version<'a>)> = Vec::new();
+        // Plain names first, so a conflict name can never displace a real file.
+        for (path, mut versions) in files {
+            versions.sort_by(|a, b| version_key(a, missing).cmp(&version_key(b, missing)));
+            // Versions with the same content count as one.
             let mut seen = HashSet::new();
-            versions.retain(|e| seen.insert(e.hash));
+            versions.retain(|v| seen.insert(v.body.plain));
             let mut versions = versions.into_iter();
-            if !dirs.contains(path) {
-                tree.insert(path, versions.next().unwrap());
+            // A file gives way to a folder with something live below it.
+            if !below.contains(path)
+                && let Some(v) = versions.next()
+            {
+                tree.place(path, Some((v.body, v.mtime)));
             }
-            conflicts.extend(versions.map(|e| (path, e)));
+            conflicts.extend(versions.map(|v| (path, v)));
         }
-        for (path, e) in conflicts {
-            let (dir, name) = path.rsplit_once('/').map_or(("", path), |(d, n)| (d, n));
-            let (stem, ext) = match name.rsplit_once('.') {
-                Some((s, x)) if !s.is_empty() => (s, format!(".{x}")),
-                _ => (name, String::new()),
-            };
-            let hex = e.hash.to_hex();
-            let name = format!("{stem} (conflict {}){ext}", &hex[..8]);
-            let full = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if path_ok(&full) && !dirs.contains(full.as_str()) {
-                tree.insert(&full, e);
+        let dirs: BTreeSet<&'a str> = below.into_iter().chain(folders).collect();
+        for dir in dirs {
+            // Refused where a file already holds the name.
+            tree.place(dir, None);
+        }
+        for (path, v) in conflicts {
+            let name = conflict_name(path, &v.body.plain);
+            if tree.place(&name, Some((v.body, v.mtime))) {
+                tree.conflicts
+                    .insert(name, (path.to_string(), v.body.plain));
             }
         }
+
         // A directory's mtime moves exactly when its children change: the NFS
         // client uses it to decide when to drop its cached listing.
         for (id, node) in tree.nodes.iter_mut() {
             if let Kind::Dir(children) = &node.kind {
                 node.mtime = match prev.nodes.get(id) {
-                    Some(Node { mtime, kind: Kind::Dir(old), .. }) if old == children => *mtime,
-                    Some(p) => now.max(p.mtime + 1),
+                    Some(Node {
+                        mtime,
+                        kind: Kind::Dir(old),
+                        ..
+                    }) if old == children => *mtime,
+                    Some(p) => now.max(p.mtime.saturating_add(1)),
                     None => now,
                 };
             }
         }
+        tree.unavailable = tree
+            .nodes
+            .values()
+            .filter(|n| matches!(&n.kind, Kind::File(f) if missing.contains(&f.hash)))
+            .count();
         tree
     }
 
-    fn insert(&mut self, path: &str, e: &FileEntry) {
+    /// Puts a file (`Some`) or a folder (`None`) at `path`, creating folders on the way.
+    /// Returns false if a name is taken by something of the other kind.
+    fn place(&mut self, path: &str, leaf: Option<(&FileBody, u64)>) -> bool {
+        if !path_ok(path) {
+            return false;
+        }
         let mut parent = ROOT;
-        let mut parts = path.split('/').peekable();
-        let mut walked = String::new();
-        while let Some(part) = parts.next() {
-            if !walked.is_empty() {
-                walked.push('/');
-            }
-            walked.push_str(part);
-            let last = parts.peek().is_none();
-            let id = if last { ino("f", path, Some(&e.hash)) } else { ino("d", &walked, None) };
-            let Some(Node { kind: Kind::Dir(children), .. }) = self.nodes.get_mut(&parent) else {
-                return;
+        let cuts: Vec<usize> = path
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .chain([path.len()])
+            .collect();
+        let mut start = 0;
+        for (k, &end) in cuts.iter().enumerate() {
+            let last = k + 1 == cuts.len();
+            let name = &path[start..end];
+            let existing = match self.nodes.get(&parent) {
+                Some(Node {
+                    kind: Kind::Dir(children),
+                    ..
+                }) => children.get(name).copied(),
+                _ => return false,
             };
-            if last && children.contains_key(part) {
-                return;
+            match existing {
+                Some(child) => {
+                    let is_dir = matches!(
+                        self.nodes.get(&child),
+                        Some(Node {
+                            kind: Kind::Dir(_),
+                            ..
+                        })
+                    );
+                    if !is_dir || (last && leaf.is_some()) {
+                        return false;
+                    }
+                    parent = child;
+                }
+                None => {
+                    let (id, kind, mtime) = match (last, leaf) {
+                        (true, Some((f, mtime))) => (ino("f", path), Kind::File(f.clone()), mtime),
+                        _ => (ino("d", &path[..end]), Kind::Dir(BTreeMap::new()), 0),
+                    };
+                    if let Some(Node {
+                        kind: Kind::Dir(children),
+                        ..
+                    }) = self.nodes.get_mut(&parent)
+                    {
+                        children.insert(name.to_string(), id);
+                    }
+                    self.nodes.entry(id).or_insert(Node {
+                        ino: id,
+                        parent,
+                        name: name.to_string(),
+                        path: path[..end].to_string(),
+                        mtime,
+                        kind,
+                    });
+                    parent = id;
+                }
             }
-            children.insert(part.to_string(), id);
-            self.nodes.entry(id).or_insert_with(|| Node {
-                ino: id,
-                parent,
-                name: part.to_string(),
-                mtime: e.mtime,
-                kind: if last {
-                    Kind::File { hash: e.hash, size: e.size }
-                } else {
-                    Kind::Dir(BTreeMap::new())
-                },
-            });
-            parent = id;
+            start = end + 1;
+        }
+        true
+    }
+
+    /// Finds a node by path. `""` is the root.
+    pub fn find(&self, path: &str) -> Option<&Node> {
+        let mut cur = self.nodes.get(&ROOT)?;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            let Kind::Dir(children) = &cur.kind else {
+                return None;
+            };
+            cur = self.nodes.get(children.get(part)?)?;
+        }
+        Some(cur)
+    }
+
+    // The next three patch the tree right after a change made here. The next rebuild
+    // comes to the same result from the index.
+
+    pub fn put_dir(&mut self, path: &str, now: u64) {
+        if self.find(path).is_none() {
+            self.place(path, None);
+            self.touch_above(path, now);
         }
     }
 
+    pub fn put_file(&mut self, path: &str, body: FileBody, mtime: u64, now: u64) {
+        let id = self.find(path).filter(|n| matches!(n.kind, Kind::File(_))).map(|n| n.ino);
+        if let Some(node) = id.and_then(|id| self.nodes.get_mut(&id)) {
+            (node.mtime, node.kind) = (mtime, Kind::File(body));
+        } else {
+            self.place(path, Some((&body, mtime)));
+            self.touch_above(path, now);
+        }
+    }
+
+    pub fn remove(&mut self, path: &str, now: u64) {
+        let Some((id, parent, name)) = self.find(path).filter(|n| n.ino != ROOT).map(|n| (n.ino, n.parent, n.name.clone()))
+        else {
+            return;
+        };
+        let mut todo = vec![id];
+        while let Some(node) = todo.pop().and_then(|id| self.nodes.remove(&id)) {
+            if let Kind::Dir(children) = node.kind {
+                todo.extend(children.into_values());
+            }
+            self.conflicts.remove(&node.path);
+        }
+        if let Some(Node { kind: Kind::Dir(children), .. }) = self.nodes.get_mut(&parent) {
+            children.remove(&name);
+        }
+        self.touch_above(path, now);
+    }
+
+    fn touch_above(&mut self, path: &str, now: u64) {
+        let mut path = path;
+        loop {
+            path = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let id = self.find(path).map(|n| n.ino);
+            if let Some(n) = id.and_then(|id| self.nodes.get_mut(&id)) {
+                n.mtime = now.max(n.mtime.saturating_add(1));
+            }
+            if path.is_empty() {
+                return;
+            }
+        }
+    }
+
+    fn under(&self, path: &str) -> Vec<&Node> {
+        let mut out = Vec::new();
+        let mut todo: Vec<&Node> = self.find(path).into_iter().collect();
+        while let Some(node) = todo.pop() {
+            if let Kind::Dir(children) = &node.kind {
+                todo.extend(children.values().filter_map(|id| self.nodes.get(id)));
+            }
+            out.push(node);
+        }
+        out
+    }
+
+    /// Files at or below `path`: shown path, contents and time.
+    pub fn files_under(&self, path: &str) -> Vec<(String, &FileBody, u64)> {
+        self.under(path)
+            .into_iter()
+            .filter_map(|n| match &n.kind {
+                Kind::File(f) => Some((n.path.clone(), f, n.mtime)),
+                Kind::Dir(_) => None,
+            })
+            .collect()
+    }
+
+    /// Folders at or below `path`, parents first, without the root.
+    pub fn dirs_under(&self, path: &str) -> Vec<String> {
+        let dirs = self.under(path).into_iter().filter(|n| n.ino != ROOT && matches!(n.kind, Kind::Dir(_)));
+        let mut out: Vec<String> = dirs.map(|n| n.path.clone()).collect();
+        out.sort();
+        out
+    }
+
     pub fn file_count(&self) -> usize {
-        self.nodes.values().filter(|n| matches!(n.kind, Kind::File { .. })).count()
+        self.nodes
+            .values()
+            .filter(|n| matches!(n.kind, Kind::File(_)))
+            .count()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::SecretKey;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+    use std::time::{Duration, Instant};
 
-    fn e(path: &str, mtime: u64, content: &str) -> FileEntry {
-        FileEntry { path: path.into(), size: content.len() as u64, mtime, hash: Hash::new(content) }
+    fn id(n: u8) -> EndpointId {
+        SecretKey::from_bytes(&[n; 32]).public()
+    }
+
+    fn plain(s: &str) -> [u8; 32] {
+        *blake3::hash(s.as_bytes()).as_bytes()
+    }
+
+    fn hex8(s: &str) -> String {
+        plain(s)[..4].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A file whose content is `s`.
+    fn fbody(s: &str) -> Body {
+        Body::File(FileBody {
+            hash: Hash::new(s),
+            size: s.len() as u64,
+            key: [9; 32],
+            plain: plain(s),
+            exec: false,
+        })
+    }
+
+    fn fbody_exec(s: &str, exec: bool) -> Body {
+        match fbody(s) {
+            Body::File(f) => Body::File(FileBody { exec, ..f }),
+            other => other,
+        }
+    }
+
+    fn build(index: &Index, missing: &HashSet<Hash>, prev: &Tree, now: u64) -> Tree {
+        Tree::build(index.records.iter(), missing, prev, now)
+    }
+
+    fn none() -> HashSet<Hash> {
+        HashSet::new()
+    }
+
+    fn offline(files: &[&str]) -> HashSet<Hash> {
+        files.iter().copied().map(Hash::new).collect()
     }
 
     fn paths(t: &Tree) -> Vec<String> {
-        fn walk(t: &Tree, id: u64, pre: &str, out: &mut Vec<String>) {
-            if let Kind::Dir(c) = &t.nodes[&id].kind {
-                for (n, i) in c {
-                    let p = format!("{pre}{n}");
-                    match t.nodes[i].kind {
-                        Kind::Dir(_) => walk(t, *i, &format!("{p}/"), out),
-                        _ => out.push(p),
-                    }
-                }
+        let mut v: Vec<String> = t
+            .nodes
+            .values()
+            .filter(|n| matches!(n.kind, Kind::File(_)))
+            .map(|n| n.path.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn merge_all(dst: &mut Index, src: &Index) {
+        for (p, r) in &src.records {
+            dst.merge(p, r);
+        }
+    }
+
+    fn join(a: &Record, b: &Record) -> Record {
+        let mut r = a.clone();
+        absorb(&mut r, b.clone());
+        r
+    }
+
+    fn assert_antichain(rec: &Record) {
+        for x in &rec.heads {
+            for y in &rec.heads {
+                assert!(!covers(&x.vv, &y.vv), "a head is covered by another");
             }
         }
-        let mut v = vec![];
-        walk(t, ROOT, "", &mut v);
-        v
+    }
+
+    /// Merges and checks that no head is dropped unless another head covers it.
+    fn checked_merge(dst: &mut Index, src: &Index) -> bool {
+        let mut changed = false;
+        for (path, rec) in &src.records {
+            let before = dst.records.get(path).cloned().unwrap_or_default();
+            changed |= dst.merge(path, rec);
+            let after = dst.records.get(path).cloned().unwrap_or_default();
+            assert!(after.past.len() <= PAST_MAX);
+            assert_antichain(&after);
+            for h in before.heads.iter().chain(&rec.heads) {
+                assert!(
+                    after.heads.iter().any(|a| a == h || covers(&a.vv, &h.vv)),
+                    "head lost without a covering head: {path}"
+                );
+            }
+        }
+        changed
+    }
+
+    /// Writes and checks that every file head the write replaced is kept in history.
+    fn checked_write(
+        idx: &mut Index,
+        me: EndpointId,
+        path: &str,
+        body: Body,
+        mtime: u64,
+        now: u64,
+    ) {
+        let before = idx
+            .records
+            .get(path)
+            .map(|r| r.heads.clone())
+            .unwrap_or_default();
+        idx.write(path, me, body.clone(), mtime, now);
+        let rec = &idx.records[path];
+        let new_plain = match &body {
+            Body::File(f) => Some(f.plain),
+            _ => None,
+        };
+        for h in &before {
+            if let Body::File(f) = &h.body
+                && new_plain != Some(f.plain)
+            {
+                assert!(
+                    rec.past
+                        .iter()
+                        .any(|p| p.body.plain == f.plain && p.replaced == now),
+                    "replaced file not in history"
+                );
+            }
+        }
+    }
+
+    fn random_record(rng: &mut StdRng) -> Record {
+        let mut rec = Record::default();
+        for _ in 0..rng.random_range(0..4) {
+            let mut vv = Vv::new();
+            for k in 0..3u64 {
+                if rng.random_bool(0.6) {
+                    vv.insert(k, rng.random_range(1..4));
+                }
+            }
+            let body = match rng.random_range(0..3) {
+                0 => fbody_exec(
+                    ["x", "y", "z"][rng.random_range(0..3)],
+                    rng.random_bool(0.5),
+                ),
+                1 => Body::Dir,
+                _ => Body::Deleted,
+            };
+            rec.heads.push(Head {
+                vv,
+                mtime: rng.random_range(0..5),
+                time: rng.random_range(0..5),
+                author: id(rng.random_range(1..4)),
+                body,
+            });
+        }
+        for _ in 0..rng.random_range(0..4) {
+            if let Body::File(body) = fbody(["x", "y", "z", "w"][rng.random_range(0..4)]) {
+                rec.past.push(Past {
+                    body,
+                    mtime: rng.random_range(0..5),
+                    author: id(rng.random_range(1..4)),
+                    replaced: rng.random_range(0..6),
+                    by: id(rng.random_range(1..4)),
+                });
+            }
+        }
+        canon(&mut rec);
+        rec
     }
 
     #[test]
     fn merges_dedups_and_keeps_conflicts() {
-        let files = [e("a/x.txt", 1, "old"), e("a/x.txt", 2, "new"), e("a/x.txt", 3, "new"), e("b", 1, "b")];
-        let t = Tree::build(&files, &Tree::empty(), 10);
-        let old = format!("a/x (conflict {}).txt", &Hash::new("old").to_hex()[..8]);
-        assert_eq!(paths(&t), vec![old, "a/x.txt".into(), "b".into()]);
+        let (mut x, mut y) = (Index::default(), Index::default());
+        x.write("a/x.txt", id(1), fbody("old"), 1, 1);
+        y.write("a/x.txt", id(2), fbody("new"), 2, 2);
+        x.write("b", id(1), fbody("b"), 1, 1);
+        let mut a = x.clone();
+        merge_all(&mut a, &y);
+        let t = build(&a, &none(), &Tree::empty(), 10);
+        let old = format!("a/x (conflict {}).txt", hex8("old"));
+        assert_eq!(paths(&t), vec![old.clone(), "a/x.txt".into(), "b".into()]);
+        assert_eq!(t.conflicts[&old], ("a/x.txt".to_string(), plain("old")));
         // Order of arrival is irrelevant.
-        let t2 = Tree::build(files.iter().rev(), &Tree::empty(), 10);
-        assert_eq!(t.nodes, t2.nodes);
+        let mut b = y.clone();
+        merge_all(&mut b, &x);
+        assert_eq!(a.encode(16), b.encode(16));
+        assert_eq!(t.nodes, build(&b, &none(), &Tree::empty(), 10).nodes);
     }
 
     #[test]
     fn file_vs_directory_loses_nothing() {
-        let t = Tree::build(&[e("a", 9, "file"), e("a/b", 1, "child")], &Tree::empty(), 1);
-        assert_eq!(paths(&t).len(), 2);
-        assert!(paths(&t).contains(&"a/b".to_string()));
+        let mut idx = Index::default();
+        idx.write("a", id(1), fbody("file"), 9, 1);
+        idx.write("a/b", id(1), fbody("child"), 1, 1);
+        let t = build(&idx, &none(), &Tree::empty(), 1);
+        let shown = format!("a (conflict {})", hex8("file"));
+        assert_eq!(paths(&t), vec![shown, "a/b".to_string()]);
+        assert!(matches!(t.find("a").unwrap().kind, Kind::Dir(_)));
+    }
+
+    #[test]
+    fn unavailable_file_stays_listed() {
+        let mut idx = Index::default();
+        idx.write("a/x.txt", id(1), fbody("kept"), 1, 1);
+        idx.write("b.txt", id(1), fbody("gone"), 1, 1);
+        let t = build(&idx, &offline(&["gone"]), &Tree::empty(), 10);
+        assert_eq!(paths(&t), vec!["a/x.txt".to_string(), "b.txt".to_string()]);
+        assert_eq!(t.unavailable, 1);
+        assert_eq!(build(&idx, &none(), &Tree::empty(), 10).unavailable, 0);
+    }
+
+    #[test]
+    fn available_older_beats_unavailable_newer() {
+        let (mut x, mut y) = (Index::default(), Index::default());
+        x.write("x.txt", id(1), fbody("readable"), 1, 1);
+        y.write("x.txt", id(2), fbody("offline"), 9, 1);
+        merge_all(&mut x, &y);
+        let t = build(&x, &offline(&["offline"]), &Tree::empty(), 10);
+        let conflict = format!("x (conflict {}).txt", hex8("offline"));
+        assert_eq!(paths(&t), vec![conflict, "x.txt".to_string()]);
+        let plain_node = t.find("x.txt").unwrap();
+        assert!(matches!(&plain_node.kind, Kind::File(f) if f.hash == Hash::new("readable")));
+        assert_eq!(t.unavailable, 1);
+    }
+
+    #[test]
+    fn availability_flip_keeps_inode_numbers() {
+        let mut idx = Index::default();
+        idx.write("a/x.txt", id(1), fbody("kept"), 1, 1);
+        idx.write("b.txt", id(1), fbody("flaky"), 1, 1);
+        let up = build(&idx, &none(), &Tree::empty(), 10);
+        let down = build(&idx, &offline(&["flaky"]), &Tree::empty(), 10);
+        let ids = |t: &Tree| t.nodes.keys().copied().collect::<HashSet<_>>();
+        assert_eq!(ids(&up), ids(&down));
+        assert_eq!((up.unavailable, down.unavailable), (0, 1));
+    }
+
+    #[test]
+    fn availability_does_not_move_dir_mtime() {
+        let mut idx = Index::default();
+        idx.write("d/a", id(1), fbody("a"), 1, 1);
+        let t1 = build(&idx, &none(), &Tree::empty(), 100);
+        let t2 = build(&idx, &offline(&["a"]), &t1, 200);
+        assert_eq!(
+            t1.nodes[&ino("d", "d")].mtime,
+            t2.nodes[&ino("d", "d")].mtime
+        );
+    }
+
+    #[test]
+    fn dir_mtime_changes_only_with_children() {
+        let mut idx = Index::default();
+        idx.write("d/a", id(1), fbody("a"), 1, 1);
+        let t1 = build(&idx, &none(), &Tree::empty(), 100);
+        let t2 = build(&idx, &none(), &t1, 200);
+        assert_eq!(
+            t1.nodes[&ino("d", "d")].mtime,
+            t2.nodes[&ino("d", "d")].mtime
+        );
+        idx.write("d/b", id(1), fbody("b"), 1, 1);
+        let t3 = build(&idx, &none(), &t2, 200);
+        assert_eq!(t3.nodes[&ino("d", "d")].mtime, 200);
+    }
+
+    #[test]
+    fn dir_mtime_saturates_instead_of_overflowing() {
+        let mut idx = Index::default();
+        idx.write("d/a", id(1), fbody("a"), 1, 1);
+        let mut prev = build(&idx, &none(), &Tree::empty(), 1);
+        prev.nodes.get_mut(&ino("d", "d")).unwrap().mtime = u64::MAX;
+        // Children changed, so the mtime must move, but must not wrap around.
+        idx.write("d/b", id(1), fbody("b"), 1, 2);
+        let t = build(&idx, &none(), &prev, 5);
+        assert_eq!(t.nodes[&ino("d", "d")].mtime, u64::MAX);
     }
 
     #[test]
     fn hostile_paths_are_dropped() {
         for p in ["", "/etc/x", "../x", "a/../b", "a//b", "a/", "x\0y", "."] {
             assert!(!path_ok(p), "{p:?}");
+            let mut idx = Index::default();
+            idx.write(p, id(1), fbody("x"), 1, 1);
+            assert!(idx.records.is_empty(), "{p:?}");
         }
         assert!(path_ok("ünï/côdé file.txt"));
     }
 
     #[test]
-    fn dir_mtime_changes_only_with_children() {
-        let one = [e("d/a", 1, "a")];
-        let t1 = Tree::build(&one, &Tree::empty(), 100);
-        let t2 = Tree::build(&one, &t1, 200);
-        assert_eq!(t1.nodes[&ino("d", "d", None)].mtime, t2.nodes[&ino("d", "d", None)].mtime);
-        let t3 = Tree::build(&[e("d/a", 1, "a"), e("d/b", 1, "b")], &t2, 200);
-        assert_eq!(t3.nodes[&ino("d", "d", None)].mtime, 200);
+    fn write_replaces_heads_and_keeps_history() {
+        let mut idx = Index::default();
+        idx.write("f", id(1), fbody("one"), 1, 5);
+        idx.write("f", id(1), fbody("two"), 2, 6);
+        let rec = &idx.records["f"];
+        assert_eq!(rec.heads.len(), 1);
+        assert_eq!(rec.heads[0].vv, Vv::from([(short(&id(1)), 2)]));
+        assert_eq!(rec.past.len(), 1);
+        assert_eq!(rec.past[0].body.plain, plain("one"));
+        assert_eq!((rec.past[0].replaced, rec.past[0].by), (6, id(1)));
     }
 
     #[test]
-    fn forged_announcements_are_rejected() {
-        let (alice, mallory) = (SecretKey::generate(), SecretKey::generate());
-        let ann = Announcement {
-            addr: EndpointAddr::new(alice.public()),
-            name: "alice".into(),
-            seq: 1,
-            files: Hash::new("f"),
-            holds: Hash::new("h"),
-            free: 0,
+    fn identical_writes_are_noops() {
+        let mut idx = Index::default();
+        idx.write("f", id(1), fbody("same"), 1, 1);
+        let before = idx.clone();
+        idx.write("f", id(2), fbody("same"), 99, 2);
+        assert_eq!(idx, before, "same content, other mtime and author");
+        idx.write("d", id(1), Body::Dir, 1, 1);
+        let dirs = idx.clone();
+        idx.write("d", id(2), Body::Dir, 2, 2);
+        assert_eq!(idx, dirs);
+        idx.write("gone", id(1), Body::Deleted, 1, 1);
+        let deleted = idx.clone();
+        idx.write("gone", id(2), Body::Deleted, 2, 2);
+        assert_eq!(idx, deleted);
+    }
+
+    #[test]
+    fn same_content_with_new_flags_is_not_history() {
+        let mut idx = Index::default();
+        idx.write("f", id(1), fbody_exec("same", false), 1, 1);
+        idx.write("f", id(1), fbody_exec("same", true), 1, 2);
+        let rec = &idx.records["f"];
+        assert_eq!(rec.heads.len(), 1);
+        assert!(rec.past.is_empty());
+    }
+
+    #[test]
+    fn delete_vs_edit_edit_wins_when_unseen() {
+        let mut base = Index::default();
+        base.write("f", id(1), fbody("v0"), 1, 1);
+        let (mut edit, mut delete) = (base.clone(), base.clone());
+        edit.write("f", id(1), fbody("v1"), 2, 2);
+        delete.write("f", id(2), Body::Deleted, 3, 3);
+        let mut both = edit.clone();
+        merge_all(&mut both, &delete);
+        assert_eq!(both.records["f"].heads.len(), 2);
+        let t = build(&both, &none(), &Tree::empty(), 9);
+        assert_eq!(paths(&t), vec!["f".to_string()]);
+        // Once the delete has seen the edit, it covers it.
+        let mut seen = delete.clone();
+        merge_all(&mut seen, &edit);
+        seen.write("f", id(2), Body::Deleted, 4, 4);
+        merge_all(&mut both, &seen);
+        assert!(paths(&build(&both, &none(), &Tree::empty(), 9)).is_empty());
+    }
+
+    #[test]
+    fn conflicting_deletes_converge() {
+        let mut base = Index::default();
+        base.write("f", id(1), fbody("v0"), 1, 1);
+        let (mut a, mut b) = (base.clone(), base.clone());
+        a.write("f", id(1), Body::Deleted, 2, 2);
+        b.write("f", id(2), Body::Deleted, 3, 3);
+        let mut ab = a.clone();
+        merge_all(&mut ab, &b);
+        let mut ba = b.clone();
+        merge_all(&mut ba, &a);
+        assert_eq!(ab.records["f"].heads.len(), 2);
+        assert_eq!(ab.encode(16), ba.encode(16));
+        assert!(paths(&build(&ab, &none(), &Tree::empty(), 9)).is_empty());
+        let again = ab.clone();
+        merge_all(&mut ab, &a);
+        assert_eq!(ab, again, "idempotent");
+    }
+
+
+
+    #[test]
+    fn history_is_capped_and_order_free() {
+        let (mut x, mut y) = (Index::default(), Index::default());
+        for i in 0..40u64 {
+            x.write("p", id(1), fbody(&format!("x{i}")), i, i + 1);
+        }
+        let past = &x.records["p"].past;
+        assert_eq!(past.len(), PAST_MAX);
+        assert_eq!((past[0].replaced, past[PAST_MAX - 1].replaced), (40, 11));
+        for i in 0..40u64 {
+            y.write("p", id(2), fbody(&format!("y{i}")), i, 100 + i);
+        }
+        let mut xy = x.clone();
+        merge_all(&mut xy, &y);
+        let mut yx = y.clone();
+        merge_all(&mut yx, &x);
+        assert_eq!(xy, yx);
+        let rec = &xy.records["p"];
+        assert_eq!(rec.past.len(), PAST_MAX);
+        // The cap keeps exactly the newest entries of the union.
+        let mut union: Vec<Past> = x.records["p"]
+            .past
+            .iter()
+            .chain(&y.records["p"].past)
+            .cloned()
+            .collect();
+        union.sort_by_key(|p| (Reverse(p.replaced), p.body.hash));
+        assert_eq!(rec.past, union[..PAST_MAX].to_vec());
+    }
+
+    #[test]
+    fn record_merge_is_commutative_associative_idempotent() {
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..500 {
+            let (a, b, c) = (
+                random_record(&mut rng),
+                random_record(&mut rng),
+                random_record(&mut rng),
+            );
+            assert_eq!(join(&a, &b), join(&b, &a));
+            assert_eq!(join(&join(&a, &b), &c), join(&a, &join(&b, &c)));
+            assert_eq!(join(&a, &a), a);
+            assert_eq!(join(&Record::default(), &a), a);
+            assert_antichain(&join(&join(&a, &b), &c));
+        }
+    }
+
+    #[test]
+    fn decode_rejects_hostile_buckets() {
+        let encode = |items: &[(String, Record)]| postcard::to_stdvec(items).unwrap();
+        let head = |n: u64| Head {
+            vv: Vv::from([(n, 1)]),
+            mtime: 1,
+            time: 1,
+            author: id(1),
+            body: fbody("x"),
         };
-        assert!(Signed::new(&ann, &alice, &[1; 32]).open(&[1; 32]).is_ok());
-        assert!(Signed::new(&ann, &mallory, &[1; 32]).open(&[1; 32]).is_err());
-        assert!(Signed::new(&ann, &alice, &[1; 32]).open(&[2; 32]).is_err(), "replay in another pool");
+        let one = |rec: Record| encode(&[("p".to_string(), rec)]);
+        let good = Record {
+            heads: vec![head(1)],
+            past: vec![],
+        };
+        assert!(Index::decode(&one(good.clone())).is_ok());
+
+        let too_many_heads = Record {
+            heads: (0..HEADS_MAX as u64 + 1).map(head).collect(),
+            past: vec![],
+        };
+        assert!(Index::decode(&one(too_many_heads)).is_err());
+        let no_heads = Record {
+            heads: vec![],
+            past: vec![],
+        };
+        assert!(Index::decode(&one(no_heads)).is_err());
+        let wide_vv = Record {
+            heads: vec![Head {
+                vv: (0..VV_MAX as u64 + 1).map(|k| (k, 1)).collect(),
+                ..head(1)
+            }],
+            past: vec![],
+        };
+        assert!(Index::decode(&one(wide_vv)).is_err());
+        let huge = Record {
+            heads: vec![Head {
+                body: match fbody("x") {
+                    Body::File(f) => Body::File(FileBody {
+                        size: SIZE_MAX + 1,
+                        ..f
+                    }),
+                    other => other,
+                },
+                ..head(1)
+            }],
+            past: vec![],
+        };
+        assert!(Index::decode(&one(huge)).is_err());
+        let past_of = |n: usize| {
+            let Body::File(body) = fbody("old") else {
+                unreachable!()
+            };
+            Record {
+                heads: vec![head(1)],
+                past: vec![
+                    Past {
+                        body,
+                        mtime: 1,
+                        author: id(1),
+                        replaced: 1,
+                        by: id(1)
+                    };
+                    n
+                ],
+            }
+        };
+        assert!(Index::decode(&one(past_of(PAST_MAX + 1))).is_err());
+        assert!(Index::decode(&one(past_of(PAST_MAX))).is_ok());
+        for bad in ["../x", "", "a//b"] {
+            assert!(
+                Index::decode(&encode(&[(bad.to_string(), good.clone())])).is_err(),
+                "{bad:?}"
+            );
+        }
+        let mut trailing = one(good.clone());
+        trailing.push(0);
+        assert!(Index::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn decode_survives_garbage_and_mutations() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for _ in 0..2_000 {
+            let junk: Vec<u8> = (0..rng.random_range(0..200))
+                .map(|_| rng.random())
+                .collect();
+            let _ = Index::decode(&junk);
+        }
+        let mut idx = Index::default();
+        for i in 0..20 {
+            idx.write(&format!("d/f{i}"), id(1), fbody(&format!("c{i}")), i, 1);
+        }
+        for bucket in idx.encode(4).into_iter().flatten() {
+            assert!(Index::decode(&bucket).is_ok());
+            for n in 0..bucket.len() {
+                let _ = Index::decode(&bucket[..n]);
+            }
+            for i in 0..bucket.len() {
+                let mut b = bucket.clone();
+                b[i] ^= 0xff;
+                let _ = Index::decode(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn buckets_roundtrip() {
+        let mut idx = Index::default();
+        for i in 0..300u64 {
+            let dev = id((i % 3) as u8 + 1);
+            idx.write(
+                &format!("d{}/f{i}", i % 7),
+                dev,
+                fbody(&format!("c{i}")),
+                i,
+                i + 1,
+            );
+        }
+        assert_eq!(idx.buckets(), 16);
+        let encoded = idx.encode(16);
+        assert_eq!(encoded, idx.encode(16), "deterministic");
+        let mut back = Index::default();
+        for bytes in encoded.iter().flatten() {
+            for (path, rec) in Index::decode(bytes).unwrap() {
+                back.merge(&path, &rec);
+            }
+        }
+        assert_eq!(back, idx);
+    }
+
+    #[test]
+    fn wanted_lists_sealed_sizes_of_heads_and_history() {
+        let mut idx = Index::default();
+        idx.write("f", id(1), fbody("hello"), 1, 1);
+        idx.write("f", id(1), fbody("hi"), 1, 2);
+        let w = idx.wanted();
+        assert_eq!(w[&Hash::new("hello")], crypto::sealed_size(5));
+        assert_eq!(w[&Hash::new("hi")], crypto::sealed_size(2));
+        assert_eq!(w.len(), 2);
+    }
+
+    #[test]
+    fn prune_drops_old_history() {
+        let mut idx = Index::default();
+        idx.write("f", id(1), fbody("a"), 1, 1);
+        idx.write("f", id(1), fbody("b"), 1, 1);
+        let (keep, days) = (Keep::default(), 90 * DAY_MS);
+        assert!(!idx.prune(Keep::Forever, u64::MAX));
+        assert!(!idx.prune(keep, 1 + days));
+        assert!(idx.prune(keep, 1 + days + 1));
+        assert!(idx.records["f"].past.is_empty());
+        assert_eq!(idx.records["f"].heads.len(), 1);
+        assert!(!idx.prune(keep, 1 + days + 2));
+    }
+
+    #[test]
+    fn keep_is_parsed_and_limited() {
+        assert_eq!("90".parse(), Ok(Keep::default()));
+        assert_eq!("Forever".parse(), Ok(Keep::Forever));
+        for bad in ["0", "3651", "-1", "", "90d"] {
+            assert!(bad.parse::<Keep>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn snapshots_are_stored_but_not_shown() {
+        let mut idx = Index::default();
+        idx.write("\0tag/v1", id(1), fbody("manifest"), 1, 1);
+        assert!(idx.records.contains_key("\0tag/v1"));
+        assert!(paths(&build(&idx, &none(), &Tree::empty(), 2)).is_empty());
+        let mut back = Index::default();
+        for bytes in idx.encode(16).iter().flatten() {
+            for (p, r) in Index::decode(bytes).unwrap() {
+                back.merge(&p, &r);
+            }
+        }
+        assert!(back.records.contains_key("\0tag/v1"));
+        assert!(!path_ok("\0tag/v1"));
+        let empty_tag = vec![("\0tag/".to_string(), Record::default())];
+        assert!(Index::decode(&postcard::to_stdvec(&empty_tag).unwrap()).is_err());
+    }
+
+    #[test]
+    fn folder_head_and_file_below_it_gives_way() {
+        let mut idx = Index::default();
+        idx.write("a", id(1), Body::Deleted, 1, 1);
+        idx.write("a/b", id(1), fbody("x"), 1, 1);
+        let t = build(&idx, &none(), &Tree::empty(), 2);
+        assert_eq!(paths(&t), vec!["a/b".to_string()]);
+        assert!(t.conflicts.is_empty());
+    }
+
+    #[test]
+    fn file_and_folder_head_at_one_path_prefer_the_file() {
+        let (mut x, mut y) = (Index::default(), Index::default());
+        x.write("a", id(1), fbody("file"), 1, 1);
+        y.write("a", id(2), Body::Dir, 1, 1);
+        merge_all(&mut x, &y);
+        let t = build(&x, &none(), &Tree::empty(), 2);
+        assert!(matches!(t.find("a").unwrap().kind, Kind::File(_)));
+        assert_eq!(paths(&t), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn find_and_file_count() {
+        let mut idx = Index::default();
+        idx.write("a/b/c.txt", id(1), fbody("c"), 1, 1);
+        idx.write("a/d.txt", id(1), fbody("d"), 1, 1);
+        let t = build(&idx, &none(), &Tree::empty(), 2);
+        assert_eq!(t.file_count(), 2);
+        assert_eq!(t.find("").unwrap().ino, ROOT);
+        assert_eq!(t.find("a/b/c.txt").unwrap().name, "c.txt");
+        assert!(t.find("a/x").is_none());
+        assert!(t.find("a/d.txt/z").is_none());
+    }
+
+    #[test]
+    fn random_devices_converge() {
+        let devs: Vec<SecretKey> = (1..=4u8).map(|i| SecretKey::from_bytes(&[i; 32])).collect();
+        let names = ["a", "a/b", "a/c", "b", "c/d/e", "f.txt"];
+        let contents = ["one", "two", "three", "four"];
+        for seed in 0..40u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut states: Vec<Index> = vec![Index::default(); devs.len()];
+            let mut now = 1u64;
+            for _ in 0..300 {
+                now += 1;
+                let d = rng.random_range(0..devs.len());
+                if rng.random_bool(0.6) {
+                    let path = names[rng.random_range(0..names.len())];
+                    let body = match rng.random_range(0..6) {
+                        0 => Body::Deleted,
+                        1 => Body::Dir,
+                        _ => fbody_exec(
+                            contents[rng.random_range(0..contents.len())],
+                            rng.random_bool(0.3),
+                        ),
+                    };
+                    let mtime = rng.random_range(0..1000);
+                    checked_write(&mut states[d], devs[d].public(), path, body, mtime, now);
+                } else {
+                    let s = rng.random_range(0..devs.len());
+                    if s != d {
+                        let src = states[s].clone();
+                        checked_merge(&mut states[d], &src);
+                    }
+                }
+            }
+            // Full exchange until nothing changes.
+            loop {
+                let mut changed = false;
+                for a in 0..devs.len() {
+                    for b in 0..devs.len() {
+                        if a != b {
+                            let src = states[b].clone();
+                            changed |= checked_merge(&mut states[a], &src);
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            let reference = states[0].encode(16);
+            let tree = build(&states[0], &none(), &Tree::empty(), now);
+            for s in &states {
+                assert_eq!(s.encode(16), reference, "seed {seed}");
+                let t = build(s, &none(), &Tree::empty(), now);
+                assert_eq!(t.nodes, tree.nodes, "seed {seed}");
+                assert_eq!(t.conflicts, tree.conflicts, "seed {seed}");
+            }
+            // Joining from scratch in reverse order gives the same bytes.
+            let mut fresh = Index::default();
+            for s in states.iter().rev() {
+                merge_all(&mut fresh, s);
+            }
+            assert_eq!(fresh.encode(16), reference, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn tree_is_the_same_whatever_order_records_arrive_in() {
+        let mut rng = StdRng::seed_from_u64(11);
+        let mut idx = Index::default();
+        for i in 0..200u64 {
+            let names = ["a", "a/b", "a/c/d", "b", "a/c", "e"];
+            let path = names[rng.random_range(0..names.len())];
+            let body = if rng.random_bool(0.2) {
+                Body::Deleted
+            } else {
+                fbody(&format!("v{}", i % 9))
+            };
+            idx.write(path, id(rng.random_range(1..4)), body, i, i + 1);
+        }
+        let all: Vec<(&String, &Record)> = idx.records.iter().collect();
+        let forward = Tree::build(all.iter().copied(), &none(), &Tree::empty(), 500);
+        let backward = Tree::build(all.iter().rev().copied(), &none(), &Tree::empty(), 500);
+        assert_eq!(forward.nodes, backward.nodes);
+        assert_eq!(forward.conflicts, backward.conflicts);
+    }
+
+    #[test]
+    fn hundred_thousand_records_merge_and_encode() {
+        let (mut a, mut b) = (Index::default(), Index::default());
+        for i in 0..100_000u64 {
+            let path = format!("d{}/f{i}", i % 100);
+            a.write(&path, id(1), fbody(&format!("a{i}")), i, 1);
+            if i % 2 == 0 {
+                b.write(&path, id(2), fbody(&format!("b{i}")), i, 1);
+            }
+        }
+        let start = Instant::now();
+        let mut merged = a.clone();
+        for (p, r) in &b.records {
+            merged.merge(p, r);
+        }
+        let encoded = merged.encode(merged.buckets());
+        let elapsed: Duration = start.elapsed();
+        eprintln!("100,000 records: merge + encode took {elapsed:?} (debug build)");
+        assert_eq!(merged.records.len(), 100_000);
+        let decoded: usize = encoded
+            .iter()
+            .flatten()
+            .map(|bytes| Index::decode(bytes).unwrap().len())
+            .sum();
+        assert_eq!(decoded, 100_000);
+    }
+
+    #[test]
+    fn write_over_replaces_only_what_was_seen() {
+        let (a, b) = (id(1), id(2));
+        // Two devices added different files under one name.
+        let (mut ia, mut ib) = (Index::default(), Index::default());
+        ia.write("f", a, fbody("mine"), 1, 1);
+        ib.write("f", b, fbody("theirs"), 2, 2);
+        merge_all(&mut ia, &ib);
+        let shown = |i: &Index| {
+            let mut v: Vec<_> = i.records["f"].heads.iter().map(|h| h.body.clone()).collect();
+            v.sort();
+            v
+        };
+        let sorted = |mut v: Vec<Body>| {
+            v.sort();
+            v
+        };
+        // Device a edits the other one's version. Its own must survive, here and there.
+        ia.write_over("f", Some(plain("theirs")), a, fbody("edited"), 3, 3);
+        assert_eq!(shown(&ia), sorted(vec![fbody("mine"), fbody("edited")]));
+        merge_all(&mut ib, &ia);
+        assert_eq!(shown(&ib), sorted(vec![fbody("mine"), fbody("edited")]));
+        // A new file on top of versions that were not seen adds a third.
+        ia.write_over("f", None, a, fbody("third"), 4, 4);
+        assert_eq!(ia.records["f"].heads.len(), 3);
+        // Deleting one leaves the others, and it can be restored.
+        ia.write_over("f", Some(plain("third")), a, Body::Deleted, 5, 5);
+        merge_all(&mut ib, &ia);
+        let files = |i: &Index| i.records["f"].heads.iter().filter(|h| matches!(h.body, Body::File(_))).count();
+        assert_eq!((files(&ia), files(&ib)), (2, 2));
+        assert!(ib.records["f"].past.iter().any(|p| p.body.plain == plain("third")));
+        // The same contents again change nothing, whatever they are said to replace.
+        ia.write_over("f", None, a, fbody("mine"), 9, 9);
+        assert_eq!(files(&ia), 2);
+    }
+
+    #[test]
+    fn patches_match_a_rebuild() {
+        let me = id(1);
+        let mut index = Index::default();
+        let mut tree = Tree::empty();
+        for d in ["a", "a/b"] {
+            index.write_over(d, None, me, Body::Dir, 1, 1);
+            tree.put_dir(d, 1);
+        }
+        for f in ["a/b/x", "a/y"] {
+            index.write_over(f, None, me, fbody(f), 5, 5);
+            let Body::File(body) = fbody(f) else { unreachable!() };
+            tree.put_file(f, body, 5, 5);
+        }
+        let same = |tree: &Tree, index: &Index| {
+            let built = build(index, &none(), tree, 9);
+            assert_eq!(built.nodes, tree.nodes);
+        };
+        same(&tree, &index);
+        assert_eq!(tree.dirs_under(""), ["a", "a/b"]);
+        assert_eq!(tree.files_under("a/b").len(), 1);
+        index.write_over("a/y", Some(plain("a/y")), me, Body::Deleted, 7, 7);
+        tree.remove("a/y", 7);
+        same(&tree, &index);
     }
 }

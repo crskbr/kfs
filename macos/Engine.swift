@@ -1,0 +1,323 @@
+import AppKit
+import Foundation
+
+struct Peer: Decodable, Identifiable {
+    let id: String
+    let name: String
+    /// "admin", "editor", "reader" or "storage".
+    let role: String
+    let online: Bool
+    /// Whether this device may remove it.
+    let removable: Bool
+    let files: Int
+}
+
+struct PoolStatus: Decodable {
+    /// This device, as other members see it.
+    let id: String
+    let device: String
+    /// Nil until an admin has let this device into the pool.
+    let role: String?
+    /// Why this device is not taking part (yet).
+    let waiting: String?
+    let files: Int
+    let shared: Int
+    let mount: String?
+    let peers: [Peer]
+    // Missing from older versions of kfs, so optional.
+    let onlyHere: Int?
+    let lastCopies: Int?
+    let unindexed: Int?
+    let unavailable: Int?
+    let replicas: Int?
+    let cacheLimit: Int?
+    /// Days old versions are kept in this pool. Nil means forever.
+    let historyDays: Int?
+}
+
+/// One entry of `kfs pools --json`.
+struct Pool: Decodable, Identifiable {
+    let name: String
+    /// Missing while the pool is starting or has failed.
+    let status: PoolStatus?
+    let error: String?
+    var id: String { name }
+    var folder: URL? { status?.mount.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+}
+
+/// What `kfs create --json` prints. The code is shown once and never kept.
+struct NewPool: Decodable, Identifiable {
+    let name: String
+    let recovery: String
+    var id: String { name }
+}
+
+/// One file in `kfs history --json`: a version replaced, or a file deleted.
+struct FileChange: Decodable, Identifiable {
+    let path: String
+    let deleted: Bool
+    let version: String
+    let size: Int
+    /// Milliseconds since 1970.
+    let replaced: Int
+    let replacedBy: String
+    var id: String { path }
+}
+
+struct HistoryReply: Decodable {
+    let files: [FileChange]
+}
+
+struct CommandError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Roles a device can be given, in the order the app offers them.
+enum DeviceRole: String, CaseIterable, Identifiable {
+    case editor, reader, storage, admin
+    var id: String { rawValue }
+
+    var title: String { rawValue.capitalized }
+
+    var detail: String {
+        switch self {
+        case .editor: return "Can read files and change them."
+        case .reader: return "Can read files, but not change them."
+        case .storage: return "Holds encrypted copies it cannot read."
+        case .admin: return "Can also invite and remove devices."
+        }
+    }
+}
+
+/// "Editor" for "editor", and "waiting" while a device has no role yet.
+func roleTitle(_ role: String?) -> String {
+    guard let role else { return "waiting" }
+    return DeviceRole(rawValue: role)?.title ?? role
+}
+
+/// "3 hours ago" for a time in milliseconds since 1970.
+func timeAgo(_ ms: Int, now: Date = Date()) -> String {
+    let formatter = RelativeDateTimeFormatter()
+    formatter.unitsStyle = .full
+    formatter.dateTimeStyle = .named
+    return formatter.localizedString(for: Date(timeIntervalSince1970: Double(ms) / 1000), relativeTo: now)
+}
+
+/// The recovery code in lines of four groups, so it fits in a window. The text of the code is unchanged.
+func codeLines(_ code: String) -> String {
+    let groups = code.split(separator: "-")
+    return stride(from: 0, to: groups.count, by: 4)
+        .map { groups[$0..<min($0 + 4, groups.count)].joined(separator: "-") }
+        .joined(separator: "\n")
+}
+
+func copyToClipboard(_ text: String) {
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+}
+
+/// Runs the bundled `kfs` and talks to it through its command line, so the app
+/// and the terminal always agree about which pools exist.
+@MainActor
+final class Engine: ObservableObject {
+    static let shared = Engine()
+
+    @Published private(set) var pools: [Pool] = []
+    @Published private(set) var loaded = false
+    @Published private(set) var problem: String?
+
+    private static let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kfs")
+    static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KFS.log")
+
+    private var daemon: Process?
+    /// kfs stops when this pipe closes, so it cannot outlive a crashed app.
+    private var lifeline: Pipe?
+    private var onExit: (() -> Void)?
+    private var quitting = false
+
+    func start() {
+        launch()
+        Task {
+            while !quitting {
+                await refresh()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    private func launch() {
+        guard !quitting, daemon == nil else { return }
+        let process = Process()
+        let input = Pipe()
+        process.executableURL = Self.binary
+        process.arguments = ["start", "--exit-with-stdin"]
+        process.standardInput = input
+        FileManager.default.createFile(atPath: Self.log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let output = FileHandle(forWritingAtPath: Self.log.path) ?? .nullDevice
+        process.standardOutput = output
+        process.standardError = output
+        process.terminationHandler = { _ in
+            Task { @MainActor in self.exited() }
+        }
+        do {
+            try process.run()
+            daemon = process
+            lifeline = input
+        } catch {
+            problem = "KFS could not start: \(error.localizedDescription)"
+            relaunchLater()
+        }
+    }
+
+    private func exited() {
+        daemon = nil
+        lifeline = nil
+        if let onExit { return onExit() }
+        let text = (try? String(contentsOf: Self.log, encoding: .utf8)) ?? ""
+        let last = text.split(separator: "\n").last.map(String.init) ?? "no details"
+        problem = last.contains("already running")
+            ? "KFS is also running in Terminal. This app shows its pools and takes over when it stops."
+            : "KFS stopped and will restart. \(last)"
+        relaunchLater()
+    }
+
+    private func relaunchLater() {
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            launch()
+            try? await Task.sleep(for: .seconds(2))
+            if daemon != nil { problem = nil }
+        }
+    }
+
+    /// Unmount everything, then call `done`.
+    func stop(done: @escaping () -> Void) {
+        quitting = true
+        guard let daemon else { return done() }
+        onExit = done
+        daemon.terminate()
+        Task {
+            try? await Task.sleep(for: .seconds(20))
+            if daemon.isRunning { kill(daemon.processIdentifier, SIGKILL) }
+        }
+    }
+
+    func refresh() async {
+        guard let text = try? await run("pools", "--json"),
+              let list = try? decode([Pool].self, text)
+        else { return }
+        pools = list
+        loaded = true
+    }
+
+    /// kfs writes its JSON with snake_case keys.
+    private func decode<T: Decodable>(_ type: T.Type, _ text: String) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: Data(text.utf8))
+    }
+
+    /// Creates the pool. The caller shows its recovery code once.
+    func create(_ name: String) async throws -> NewPool {
+        let text = try await run("create", "--json", "--", name)
+        let pool = try decode(NewPool.self, text)
+        await refresh()
+        return pool
+    }
+
+    func join(_ invite: String) async throws {
+        _ = try await run("join", "--", invite)
+        await refresh()
+    }
+
+    /// Adds this Mac to a pool as an admin. The code goes to kfs on standard input, never as an argument.
+    func recover(from address: String, code: String) async throws -> String {
+        let text = try await run(["recover", "--from", address], input: code)
+        await refresh()
+        return text
+    }
+
+    /// An invite for one device, to be sent privately.
+    func invite(_ pool: Pool, role: DeviceRole, uses: Int, days: Int) async throws -> String {
+        try await run(["--pool=\(pool.name)", "invite", "--role", role.rawValue, "--uses", String(uses), "--days", String(days)])
+    }
+
+    /// Where to find the pool, for recovering it on another device.
+    func address(_ pool: Pool) async throws -> String {
+        try await run("--pool=\(pool.name)", "address")
+    }
+
+    /// Versions replaced and files deleted that the pool still keeps.
+    func history(_ pool: Pool) async throws -> [FileChange] {
+        let text = try await run("--pool=\(pool.name)", "history", "--json")
+        return try decode(HistoryReply.self, text).files
+    }
+
+    /// Brings back the version listed by `history`. Returns kfs's line saying what was restored.
+    func restore(_ pool: Pool, _ change: FileChange) async throws -> String {
+        let text = try await run(["--pool=\(pool.name)", "restore", "--", change.path, change.version])
+        await refresh()
+        return text
+    }
+
+    /// The device gets no further changes, but may keep what it already has.
+    func remove(_ pool: Pool, _ peer: Peer) async throws {
+        _ = try await run(["--pool=\(pool.name)", "remove", "--", peer.id])
+        await refresh()
+    }
+
+    /// Saves pool settings. A nil value leaves that setting as it is.
+    /// `history` is a day count or "forever".
+    func configure(_ pool: Pool, cache: Int?, replicas: Int?, history: String?) async throws {
+        var arguments = ["--pool=\(pool.name)", "set"]
+        if let cache { arguments += ["--cache", String(cache)] }
+        if let replicas { arguments += ["--replicas", String(replicas)] }
+        if let history { arguments += ["--history", history] }
+        guard arguments.count > 2 else { return }
+        _ = try await run(arguments)
+        await refresh()
+    }
+
+    /// Leaves the pool and returns kfs's line saying where the files went.
+    func leave(_ pool: Pool, force: Bool) async throws -> String {
+        let text = try await run(["--pool=\(pool.name)", "leave"] + (force ? ["--force"] : []))
+        await refresh()
+        return text
+    }
+
+    private func run(_ arguments: String...) async throws -> String {
+        try await run(arguments)
+    }
+
+    /// `input`, if given, is written to kfs's standard input and then closed.
+    private func run(_ arguments: [String], input: String? = nil) async throws -> String {
+        let binary = Self.binary
+        return try await Task.detached {
+            let process = Process()
+            let (out, err, feed) = (Pipe(), Pipe(), Pipe())
+            process.executableURL = binary
+            process.arguments = arguments
+            process.standardInput = input == nil ? FileHandle.nullDevice : feed
+            process.standardOutput = out
+            process.standardError = err
+            try process.run()
+            if let input {
+                // kfs reads this line first. If it has already exited, the write simply fails.
+                try? feed.fileHandleForWriting.write(contentsOf: Data((input + "\n").utf8))
+                try? feed.fileHandleForWriting.close()
+            }
+            // Errors are a line or two, so reading one pipe after the other cannot block.
+            let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            let failure = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                // The first line is the message; technical causes follow it.
+                var message = failure.split(separator: "\n").first.map(String.init) ?? ""
+                if message.hasPrefix("Error: ") { message.removeFirst(7) }
+                throw CommandError(message: message.isEmpty ? "kfs failed" : message)
+            }
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.value
+    }
+}

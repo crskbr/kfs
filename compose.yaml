@@ -1,0 +1,42 @@
+# An always-on storage member: keeps an encrypted copy of every file in its pools, so
+# they stay available while other devices are off. It cannot read any of them.
+#
+# Make an invite on an admin device with `kfs invite --role storage`. Put it in a file
+# named .env next to this one, as KFS_JOIN=<invite>, and run
+#
+#   docker compose up -d
+#
+# To join another pool later, add its invite after a space and run that again, or use
+#   docker compose exec kfs kfs join <invite>
+services:
+  kfs:
+    build: .
+    image: kfs
+    restart: unless-stopped
+    # Lets kfs find members on the local network and connect to them directly.
+    network_mode: host
+    # Copy everything, up to 100 GB per pool.
+    command: start --no-mount --cache 100G
+    environment:
+      PUID: 1000
+      PGID: 1000
+      # Invites to the pools to join, separated by spaces. Pools already joined are skipped.
+      KFS_JOIN: ${KFS_JOIN:-}
+      # What other members see this device as. Without it, the machine's name.
+      KFS_NAME: ${KFS_NAME:-}
+      # How much to log. For connection problems try error,kfs=debug, or debug for everything.
+      KFS_LOG: ${KFS_LOG:-error,kfs=info}
+    volumes:
+      - data:/data
+
+    # To use the pools as folders under /srv/kfs on this machine instead, join with
+    # an editor or reader invite, which gives this machine the key. Create that
+    # folder, replace --no-mount above with --replicas 1000 and uncomment the lines
+    # below. PUID must be the user who opens the files.
+    #  - /srv/kfs:/data/kfs:rshared
+    # devices: [/dev/fuse]
+    # cap_add: [SYS_ADMIN]
+    # security_opt: ["apparmor:unconfined"]
+
+volumes:
+  data:

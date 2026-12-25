@@ -1,0 +1,789 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// SwiftUI's `@State` is a macro in current SDKs, and its plugin ships only with
+/// full Xcode. The property wrapper behind it needs just the command line tools.
+typealias LocalState = SwiftUI.State
+
+enum AddMode: String, Identifiable {
+    case create, join
+    var id: String { rawValue }
+}
+
+struct MainView: View {
+    @EnvironmentObject private var engine: Engine
+    @LocalState private var adding: AddMode?
+    /// Owned here, not by PoolRow, because the row disappears once the pool is left.
+    @LocalState private var leaving: Pool?
+    @LocalState private var recovering = false
+    /// Filled by the Create sheet; its code is shown once that sheet has closed.
+    @LocalState private var created: NewPool?
+    @LocalState private var shownCode: NewPool?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let problem = engine.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(.yellow.opacity(0.2))
+            }
+            if !engine.loaded {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if engine.pools.isEmpty {
+                welcome
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(engine.pools) { pool in
+                            PoolRow(pool: pool, onLeave: { leaving = $0 }).padding(.vertical, 12)
+                            Divider()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+            }
+        }
+        .frame(minWidth: 440, minHeight: 400)
+        .toolbar {
+            Menu {
+                Button("New Pool…") { adding = .create }
+                Button("Join with Invite…") { adding = .join }
+                Button("Use Recovery Code…") { recovering = true }
+            } label: {
+                Label("Add Pool", systemImage: "plus")
+            }
+        }
+        .sheet(item: $adding, onDismiss: { shownCode = created; created = nil }) { AddSheet(mode: $0) { created = $0 } }
+        .sheet(item: $shownCode) { RecoveryCodeSheet(pool: $0) }
+        .sheet(isPresented: $recovering) { RecoverSheet() }
+        .sheet(item: $leaving) { LeaveSheet(pool: $0) }
+    }
+
+    private var welcome: some View {
+        VStack(spacing: 16) {
+            if let mascot = NSImage(named: "Mascot") {
+                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 150).accessibilityHidden(true)
+            }
+            Text("Share a folder without the cloud").font(.title2.bold())
+            Text("A pool is a folder shared directly between your devices and people you invite. Files open without downloading everything first.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: 360)
+            HStack {
+                Button("Join with Invite…") { adding = .join }
+                Button("Create a Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+            }
+            .controlSize(.large)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct PoolRow: View {
+    @EnvironmentObject private var engine: Engine
+    let pool: Pool
+    let onLeave: (Pool) -> Void
+    @LocalState private var note: String?
+    @LocalState private var showPeers = false
+    @LocalState private var showSettings = false
+    @LocalState private var showInvite = false
+    @LocalState private var showHistory = false
+    /// The device waiting for confirmation of its removal.
+    @LocalState private var removing: Peer?
+
+    private var role: String? { pool.status?.role }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "folder.fill").font(.title).foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(pool.name).font(.headline)
+                    Text(summary).font(.callout).foregroundStyle(pool.error == nil ? Color.secondary : Color.red)
+                }
+                Spacer()
+                if role == "admin" {
+                    Button("Invite…") { showInvite = true }
+                }
+                Button("Open") {
+                    if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(pool.folder == nil)
+                Menu {
+                    Button("Settings…") { showSettings = true }
+                    if role != nil && role != "storage" {
+                        Button("History…") { showHistory = true }
+                    }
+                    if role != nil {
+                        Button("Copy Address", action: copyAddress)
+                    }
+                    Divider()
+                    Button("Leave Pool…", role: .destructive) { onLeave(pool) }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("More actions for \(pool.name)")
+            }
+            if let waiting = pool.status?.waiting {
+                Label(waiting, systemImage: "hourglass")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let safety {
+                Label(safety.text, systemImage: safety.symbol)
+                    .font(.callout)
+                    .foregroundStyle(safety.color)
+            }
+            if let last = pool.status?.lastCopies, last > 0 {
+                Label("Last copy of \(count(last, "file")) from other members", systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
+            if let unavailable {
+                Label(unavailable, systemImage: "wifi.slash")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let note {
+                Text(note).font(.callout).foregroundStyle(.secondary)
+            }
+            if let status = pool.status {
+                DisclosureGroup("Devices", isExpanded: $showPeers) {
+                    deviceLine("\(status.device) (this device)", role: status.role, online: true, files: nil, remove: nil)
+                    ForEach(status.peers) { peer in
+                        deviceLine(peer.name, role: peer.role, online: peer.online, files: peer.files,
+                                   remove: peer.removable ? { removing = peer } : nil)
+                    }
+                }
+                .font(.callout)
+            }
+        }
+        .sheet(isPresented: $showSettings) { SettingsSheet(pool: pool) }
+        .sheet(isPresented: $showInvite) { InviteSheet(pool: pool) }
+        .sheet(isPresented: $showHistory) { HistorySheet(pool: pool, canRestore: role == "admin" || role == "editor") }
+        .alert("Remove device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { peer in
+            Button("Remove", role: .destructive) { remove(peer) }
+            Button("Cancel", role: .cancel) {}
+        } message: { peer in
+            Text("\(peer.name) gets no further changes and may keep the files it already has. Invites that have not been used stop working.")
+        }
+    }
+
+    private func deviceLine(_ name: String, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
+        HStack {
+            Circle().fill(online ? .green : .gray).frame(width: 8, height: 8)
+            Text(name)
+            Text(roleTitle(role)).foregroundStyle(.secondary)
+            if role != nil {
+                Text(online ? "online" : "offline").foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let files {
+                Text(count(files, "file")).foregroundStyle(.secondary)
+            }
+            if let remove {
+                Button("Remove…", role: .destructive, action: remove).controlSize(.small)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var summary: String {
+        if let error = pool.error { return error }
+        guard let status = pool.status else { return "Starting…" }
+        if status.role == nil { return "Joining" }
+        if status.peers.isEmpty { return "\(count(status.files, "file")) · only on this device" }
+        let online = status.peers.filter(\.online).count
+        return "\(count(status.files, "file")) · \(online) of \(count(status.peers.count, "other device")) online"
+    }
+
+    /// Nil when there is nothing to say, or when kfs is too old to report it.
+    private var safety: (text: String, symbol: String, color: Color)? {
+        guard let status = pool.status, let onlyHere = status.onlyHere, let unindexed = status.unindexed,
+              status.shared > 0 || unindexed > 0
+        else { return nil }
+        if status.shared > 0 && onlyHere == 0 && unindexed == 0 {
+            return ("All your files have a copy on another device", "checkmark.circle", .secondary)
+        }
+        if onlyHere == 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
+        let text = "\(count(onlyHere, "file")) \(onlyHere == 1 ? "exists" : "exist") only on this device"
+        return (unindexed > 0 ? text + " · still indexing" : text, "exclamationmark.circle", .orange)
+    }
+
+    private var unavailable: String? {
+        guard let n = pool.status?.unavailable, n > 0 else { return nil }
+        return n == 1
+            ? "1 file is unavailable until the device holding it comes online"
+            : "\(n) files are unavailable until the devices holding them come online"
+    }
+
+    private func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
+
+    private func copyAddress() {
+        Task {
+            do {
+                copyToClipboard(try await engine.address(pool))
+                note = "Address copied. It lets nobody in by itself."
+            } catch {
+                note = error.localizedDescription
+            }
+        }
+    }
+
+    private func remove(_ peer: Peer) {
+        Task {
+            do {
+                try await engine.remove(pool, peer)
+                note = "Removed \(peer.name)."
+            } catch {
+                note = error.localizedDescription
+            }
+        }
+    }
+}
+
+struct SettingsSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    private let originalGB: Double
+    private let originalCopies: Int
+    private let originalHistory: Int
+    @LocalState private var gb: Double
+    @LocalState private var copies: Int
+    @LocalState private var history: Int
+    @LocalState private var error: String?
+    @LocalState private var busy = false
+
+    private static let gigabyte = 1_073_741_824.0
+    /// Replicas value that means a copy of every file.
+    private static let everyFile = 1000
+    /// Day counts offered for old versions. Forever is 0, added last.
+    private static let historyChoices = [7, 30, 90, 180, 365]
+
+    init(pool: Pool) {
+        let gb = Double(pool.status?.cacheLimit ?? 0) / Self.gigabyte
+        let copies = pool.status?.replicas ?? 0
+        let history = pool.status?.historyDays ?? 0
+        self.pool = pool
+        originalGB = gb
+        originalCopies = copies
+        originalHistory = history
+        _gb = LocalState(initialValue: gb)
+        _copies = LocalState(initialValue: copies)
+        _history = LocalState(initialValue: history)
+    }
+
+    private var everyFileOn: Bool { copies == Self.everyFile }
+
+    private var isAdmin: Bool { pool.status?.role == "admin" }
+
+    /// The choices, plus the current value if it is not one of them. Forever comes last.
+    private var historyOptions: [Int] {
+        var days = Self.historyChoices
+        if originalHistory != 0 && !days.contains(originalHistory) {
+            days.append(originalHistory)
+            days.sort()
+        }
+        return days + [0]
+    }
+
+    private var copiesText: String {
+        if everyFileOn { return "All" }
+        return copies == 0 ? "Off" : "\(copies)"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Settings for \(pool.name)").font(.title3.bold())
+            Form {
+                LabeledContent {
+                    HStack {
+                        TextField("GB", value: $gb, format: .number)
+                            .labelsHidden()
+                            .frame(width: 70)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityLabel("Space for other members' files, in GB")
+                        Text("GB")
+                    }
+                } label: {
+                    Text("Space for other members' files")
+                }
+                LabeledContent {
+                    HStack {
+                        Text(copiesText).monospacedDigit()
+                        Stepper("Copies to keep of each file", value: $copies, in: 0...10)
+                            .labelsHidden()
+                            .disabled(everyFileOn)
+                    }
+                } label: {
+                    Text("Copies to keep of each file")
+                    Text("Counted across all devices in the pool. This Mac adds a copy when a file has fewer.")
+                }
+                Toggle(isOn: Binding(
+                    get: { everyFileOn },
+                    set: { copies = $0 ? Self.everyFile : (originalCopies == Self.everyFile ? 2 : originalCopies) }
+                )) {
+                    Text("Keep every file on this Mac")
+                    Text("As far as the space above allows.")
+                }
+                Picker(selection: $history) {
+                    ForEach(historyOptions, id: \.self) { days in
+                        Text(days == 0 ? "Forever" : days == 1 ? "1 day" : "\(days) days").tag(days)
+                    }
+                } label: {
+                    Text("Keep old versions for")
+                    Text("Applies to every device in the pool. Older versions and deleted files are removed for good. The current version of a file is always kept.\(isAdmin ? "" : " Only admins can change this.")")
+                }
+                .disabled(!isAdmin)
+            }
+            .formStyle(.grouped)
+            .disabled(pool.status == nil)
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(pool.status == nil || busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func save() {
+        guard !busy else { return }
+        guard gb == originalGB || (1...1_000_000).contains(gb) else {
+            error = "Space must be between 1 and 1,000,000 GB."
+            return
+        }
+        // Send only what the user changed, so an untouched limit is never rounded.
+        let cache = gb == originalGB ? nil : Int(gb * Self.gigabyte)
+        let replicas = copies == originalCopies ? nil : copies
+        let keep: String? = history == originalHistory ? nil : (history == 0 ? "forever" : "\(history)")
+        busy = true
+        Task {
+            do {
+                try await engine.configure(pool, cache: cache, replicas: replicas, history: keep)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                busy = false
+            }
+        }
+    }
+}
+
+struct LeaveSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var error: String?
+    /// kfs's line saying where the files went. Set only on success.
+    @LocalState private var result: String?
+    @LocalState private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(result == nil ? "Leave \(pool.name)?" : "Left \(pool.name)").font(.title3.bold())
+            if let result {
+                Text(result).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(pool.status?.role == "storage"
+                    ? "This Mac only holds encrypted copies, which it cannot read, so nothing is saved. Other members keep their copies, and this Mac stops syncing \(pool.name)."
+                    : "Files stored on this Mac are saved first to a folder called “\(pool.name) (left kfs)” in your home folder. Then this Mac stops syncing \(pool.name). Copies other members already have stay with them.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if result == nil && error != nil {
+                    Button("Leave Anyway", role: .destructive) { leave(force: true) }.disabled(busy)
+                }
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                if result == nil {
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Leave Pool") { leave(force: false) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(busy)
+                } else {
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func leave(force: Bool) {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            do {
+                result = try await engine.leave(pool, force: force)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+}
+
+struct AddSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let mode: AddMode
+    /// Receives the recovery code of a new pool. The sheet closes right after.
+    let onCreated: (NewPool) -> Void
+    @LocalState private var text = ""
+    @LocalState private var error: String?
+    @LocalState private var busy = false
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(mode == .create ? "New Pool" : "Join a Pool").font(.title3.bold())
+            Text(mode == .create
+                ? "Choose a name. The pool appears as a folder in Finder, and you can invite others to it."
+                : "Paste the invite you were sent. It starts with “kfs2”.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField(mode == .create ? "Family photos" : "Invite", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(submit)
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(mode == .create ? "Create" : "Join", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmed.isEmpty || busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func submit() {
+        guard !trimmed.isEmpty, !busy else { return }
+        busy = true
+        Task {
+            do {
+                if mode == .create {
+                    onCreated(try await engine.create(trimmed))
+                } else {
+                    try await engine.join(trimmed)
+                }
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                busy = false
+            }
+        }
+    }
+}
+
+/// Shows a new pool's recovery code once. Nothing keeps it after this sheet closes.
+struct RecoveryCodeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let pool: NewPool
+    @LocalState private var saved = false
+    @LocalState private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Recovery code for \(pool.name)").font(.title3.bold())
+            Text("Write this code down and keep it offline. It is the only way back into the pool if you lose every admin device. Anyone who has it controls the pool. It is shown only once.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(codeLines(pool.recovery))
+                .font(.system(size: 22, weight: .medium, design: .monospaced))
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity)
+                .padding(16)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            HStack {
+                Button("Copy") { copyToClipboard(pool.recovery) }
+                Button("Save…", action: save)
+            }
+            Toggle("I have saved it", isOn: $saved)
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(!saved)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .interactiveDismissDisabled(!saved)
+    }
+
+    private func save() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "KFS recovery code for \(pool.name).txt"
+        panel.allowedContentTypes = [.plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let text = """
+            Recovery code for \(pool.name)
+
+            \(pool.recovery)
+
+            Keep this offline. It is the only way back into the pool if you lose every admin device. Anyone who has it controls the pool.
+
+            """
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            error = nil
+        } catch {
+            self.error = "Could not save the code: \(error.localizedDescription)"
+        }
+    }
+}
+
+/// Adds this Mac to a pool as an admin, with a recovery code.
+struct RecoverSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var address = ""
+    @LocalState private var code = ""
+    @LocalState private var result: String?
+    @LocalState private var error: String?
+    @LocalState private var busy = false
+
+    private var ready: Bool {
+        !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !code.isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Use a Recovery Code").font(.title3.bold())
+            Text("Use this only if you have lost every admin device. On a device that is still in the pool, choose Copy Address from the pool's menu, and keep that device online until this finishes.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let result {
+                Text(result).fixedSize(horizontal: false, vertical: true)
+            } else {
+                TextField("Address", text: $address)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Recovery code", text: $code)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(use)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                if result == nil {
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Use Code", action: use)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!ready || busy)
+                } else {
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func use() {
+        guard ready, !busy else { return }
+        busy = true
+        error = nil
+        let from = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secret = code
+        Task {
+            do {
+                result = try await engine.recover(from: from, code: secret)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            code = ""
+            busy = false
+        }
+    }
+}
+
+struct InviteSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var role = DeviceRole.editor
+    @LocalState private var devices = 1
+    @LocalState private var days = 7
+    @LocalState private var ticket: String?
+    @LocalState private var error: String?
+    @LocalState private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Invite a Device to \(pool.name)").font(.title3.bold())
+            Form {
+                Picker("Role", selection: $role) {
+                    ForEach(DeviceRole.allCases) { Text($0.title).tag($0) }
+                }
+                Text(role.detail).font(.callout).foregroundStyle(.secondary)
+                Stepper("Devices that can join: \(devices)", value: $devices, in: 1...20)
+                Stepper("Invite expires in \(days) day\(days == 1 ? "" : "s")", value: $days, in: 1...365)
+            }
+            .formStyle(.grouped)
+            .disabled(ticket != nil)
+            if let ticket {
+                Text(ticket)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                Text("Send it privately. Anyone who has it can join as \(role.title) until it is used up or expires.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                if busy { ProgressView().controlSize(.small) }
+                if let ticket {
+                    Button("Copy") { copyToClipboard(ticket) }
+                    Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Create Invite", action: create).keyboardShortcut(.defaultAction).disabled(busy)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+    }
+
+    private func create() {
+        guard !busy else { return }
+        busy = true
+        error = nil
+        Task {
+            do {
+                ticket = try await engine.invite(pool, role: role, uses: devices, days: days)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+}
+
+struct HistorySheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    /// Restoring changes files, so only devices that can edit may do it.
+    let canRestore: Bool
+    @LocalState private var changes: [FileChange]?
+    @LocalState private var error: String?
+    @LocalState private var note: String?
+    @LocalState private var busy = false
+
+    /// "Old versions and deleted files are kept for 90 days." or "... kept forever."
+    private var keptText: String {
+        guard let days = pool.status?.historyDays else { return "Old versions and deleted files are kept forever." }
+        return "Old versions and deleted files are kept for \(days == 1 ? "1 day" : "\(days) days")."
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Recently Changed or Deleted").font(.title3.bold())
+            Text(keptText).foregroundStyle(.secondary)
+            ScrollView {
+                if let changes {
+                    if changes.isEmpty {
+                        Text("No old versions or deleted files.").foregroundStyle(.secondary)
+                    }
+                    ForEach(changes) { change in
+                        row(change)
+                        Divider()
+                    }
+                } else if error == nil {
+                    ProgressView().frame(maxWidth: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            if let note {
+                Text(note).font(.callout).foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 420)
+        .task { await load() }
+    }
+
+    private func row(_ change: FileChange) -> some View {
+        let size = ByteCountFormatter.string(fromByteCount: Int64(change.size), countStyle: .file)
+        return HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(change.path).lineLimit(1).truncationMode(.middle)
+                Text("\(change.deleted ? "Deleted" : "Changed") \(timeAgo(change.replaced)) by \(change.replacedBy) · \(size)")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if canRestore {
+                Button("Restore") { restore(change) }.disabled(busy)
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func load() async {
+        do {
+            changes = try await engine.history(pool)
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func restore(_ change: FileChange) {
+        busy = true
+        error = nil
+        Task {
+            do {
+                note = try await engine.restore(pool, change)
+                changes = try await engine.history(pool)
+            } catch {
+                self.error = error.localizedDescription
+            }
+            busy = false
+        }
+    }
+}

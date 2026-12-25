@@ -1,60 +1,66 @@
 //! Linux: a FUSE filesystem, which an ordinary user can mount with `fusermount3`.
 //! Every request is passed on to the same `Kfs` that macOS reaches through NFS.
-//! Unlike NFS, FUSE tells us which files are open, so local files keep working
-//! after they are renamed, replaced or deleted.
+//! Unlike NFS, FUSE tells us which files are open, so they keep working after they are
+//! renamed, replaced or deleted, and readers keep seeing the version they opened.
 use std::{
     collections::HashMap,
     ffi::OsStr,
     fs::File,
     io,
-    os::unix::{ffi::OsStrExt, fs::FileExt},
+    os::unix::{ffi::OsStrExt, fs::{FileExt, MetadataExt, PermissionsExt}},
     path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use fuser::{
     BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    InitFlags, KernelConfig, LockOwner, Mode, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags, ReplyAttr,
+    InitFlags, KernelConfig, LockOwner, Mode, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr,
     ReplyCreate, ReplyData, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
-    RequestId, SecurityContext, SetAttr, WriteFlags,
+    RequestId, SecurityContext, SetAttr, TimeOrNow, WriteFlags,
 };
 use nfs3_server::{
-    nfs3_types::nfs3::{fattr3, filename3, ftype3, nfsstat3, sattr3, set_size3},
+    nfs3_types::nfs3::{
+        fattr3, filename3, ftype3, nfsstat3, nfstime3, sattr3, set_mode3, set_mtime, set_size3,
+    },
     vfs::{FileHandleU64, NfsFileSystem, NfsReadFileSystem},
 };
 use nfsstat3::*;
+use crate::index::FileBody;
 use tokio::{process::Command, runtime::Handle, sync::oneshot};
 
-use super::{
-    Kfs,
-    local::{error, local_id, mtime_ms},
-};
-use crate::index::Kind;
+use super::{Item, Kfs, error, read_at};
 
 /// How long the kernel may reuse names and attributes before asking again.
 const TTL: Duration = Duration::from_secs(1);
 const FS_TYPE: &str = "kfs";
-/// Handles of remote files need no state. Directory handles count up from here.
-const REMOTE: FileHandle = FileHandle(0);
-const LOCAL: FileHandle = FileHandle(1);
+/// Handle of every open file. Directory handles count up from here.
+const FILE: FileHandle = FileHandle(0);
 
 type Res<T> = Result<T, nfsstat3>;
 type Listing = Arc<Vec<(String, u64)>>;
 
 struct Open {
-    file: Arc<File>,
+    what: Opened,
     count: usize,
+}
+
+#[derive(Clone)]
+enum Opened {
+    /// In the work folder, which keeps it for as long as it is open.
+    Local(Arc<File>),
+    /// The version that was there when it was opened, until it is written to.
+    Remote(FileBody, u64),
 }
 
 struct State {
     fs: Kfs,
-    /// Open local files by inode.
+    /// Open files by inode.
     open: Mutex<HashMap<u64, Open>>,
     dirs: Mutex<HashMap<u64, Listing>>,
     /// Reads in progress, which a signal to the reader cancels.
@@ -81,6 +87,7 @@ fn errno(e: nfsstat3) -> Errno {
         NFS3ERR_NAMETOOLONG => Errno::ENAMETOOLONG,
         NFS3ERR_NOTEMPTY => Errno::ENOTEMPTY,
         NFS3ERR_STALE => Errno::ESTALE,
+        NFS3ERR_XDEV => Errno::EXDEV,
         NFS3ERR_NOTSUPP => Errno::EOPNOTSUPP,
         _ => Errno::EIO,
     }
@@ -116,34 +123,18 @@ fn attr(a: &fattr3) -> FileAttr {
 }
 
 impl State {
-    fn opened(&self, ino: INodeNo) -> Option<Arc<File>> {
-        self.open.lock().unwrap().get(&ino.0).map(|o| o.file.clone())
+    fn opened(&self, ino: INodeNo) -> Option<Opened> {
+        self.open.lock().unwrap().get(&ino.0).map(|o| o.what.clone())
     }
 
     async fn getattr(&self, ino: INodeNo) -> Res<FileAttr> {
-        let Some(file) = self.opened(ino) else {
-            return Ok(attr(&self.fs.getattr(&id(ino)).await?));
+        // The path of an open file may be gone or name another file by now.
+        let item = match self.opened(ino) {
+            None => return Ok(attr(&self.fs.getattr(&id(ino)).await?)),
+            Some(Opened::Local(file)) => Item::Local { path: Default::default(), meta: file.metadata().map_err(error)? },
+            Some(Opened::Remote(body, mtime)) => Item::Remote { body, mtime },
         };
-        // Its path may be gone or name another file by now.
-        let meta = file.metadata().map_err(error)?;
-        let time = UNIX_EPOCH + Duration::from_millis(mtime_ms(&meta));
-        Ok(FileAttr {
-            ino,
-            size: meta.len(),
-            blocks: meta.len().div_ceil(512),
-            atime: time,
-            mtime: time,
-            ctime: time,
-            crtime: time,
-            kind: FileType::RegularFile,
-            perm: 0o644,
-            nlink: 1,
-            uid: self.fs.uid,
-            gid: self.fs.gid,
-            rdev: 0,
-            blksize: 4096,
-            flags: 0,
-        })
+        Ok(attr(&self.fs.attr(ino.0, &item)))
     }
 
     async fn lookup(&self, parent: INodeNo, name: &filename3<'_>) -> Res<FileAttr> {
@@ -151,76 +142,135 @@ impl State {
         self.getattr(INodeNo(found.as_u64())).await
     }
 
-    fn open(&self, ino: INodeNo, write: bool) -> Res<FileHandle> {
-        let Some(path) = self.fs.file(ino.0)? else {
-            return if write { Err(NFS3ERR_ACCES) } else { Ok(REMOTE) };
-        };
-        let file = match File::options().read(true).write(true).open(&path) {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && !write => File::open(&path),
-            r => r,
+    fn pin(&self, file: &File, more: bool) {
+        let Ok(meta) = file.metadata() else { return };
+        let mut pins = self.fs.core.pins.lock().unwrap();
+        let count = pins.entry(meta.ino()).or_default();
+        *count = if more { *count + 1 } else { count.saturating_sub(1) };
+        if *count == 0 {
+            pins.remove(&meta.ino());
         }
-        .map_err(error)?;
-        // The path may lead to a newer file. The kernel then looks it up again.
-        if local_id(&file.metadata().map_err(error)?) != ino.0 {
-            return Err(NFS3ERR_STALE);
-        }
+    }
+
+    fn open_local(&self, path: &Path) -> Res<Opened> {
+        let file = File::options().read(true).write(true).open(path).map_err(error)?;
+        self.pin(&file, true);
+        Ok(Opened::Local(Arc::new(file)))
+    }
+
+    async fn open(&self, ino: INodeNo) -> Res<FileHandle> {
+        // Keeps the file from being cleared away between looking and opening.
+        let _gate = self.fs.core.mount_gate.read().await;
         let mut open = self.open.lock().unwrap();
-        let file = Arc::new(file);
-        let o = open.entry(ino.0).or_insert_with(|| Open { file: file.clone(), count: 0 });
-        if write {
-            o.file = file; // an earlier reader may have had to open it read-only
+        if let Some(o) = open.get_mut(&ino.0) {
+            o.count += 1;
+            return Ok(FILE);
         }
-        o.count += 1;
-        Ok(LOCAL)
+        let what = match self.fs.node(ino.0)?.1 {
+            Item::Dir { .. } => return Err(NFS3ERR_ISDIR),
+            Item::Local { path, .. } => self.open_local(&path)?,
+            Item::Remote { body, mtime } => Opened::Remote(body, mtime),
+        };
+        open.insert(ino.0, Open { what, count: 1 });
+        Ok(FILE)
     }
 
     fn release(&self, ino: INodeNo) {
         let mut open = self.open.lock().unwrap();
         if let Some(o) = open.get_mut(&ino.0) {
             o.count -= 1;
-            if o.count == 0 {
-                open.remove(&ino.0);
+            if o.count == 0
+                && let Some(Open { what: Opened::Local(file), .. }) = open.remove(&ino.0)
+            {
+                self.pin(&file, false);
             }
         }
     }
 
     async fn read(&self, ino: INodeNo, offset: u64, size: u32) -> Res<Bytes> {
-        if let Some(file) = self.opened(ino) {
-            let mut buf = vec![0; size as usize];
-            let mut n = 0;
-            while n < buf.len() {
-                match file.read_at(&mut buf[n..], offset + n as u64) {
-                    Ok(0) => break,
-                    Ok(more) => n += more,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(error(e)),
-                }
-            }
-            buf.truncate(n);
-            return Ok(buf.into());
-        }
         loop {
-            match self.fs.read(&id(ino), offset, size).await {
+            let result = match self.opened(ino) {
+                Some(Opened::Local(file)) => return read_at(&file, offset, size),
+                Some(Opened::Remote(body, _)) => {
+                    let start = offset.min(body.size);
+                    let end = offset.saturating_add(size.into()).min(body.size);
+                    if start == end {
+                        return Ok(Bytes::new());
+                    }
+                    self.fs.fetch(&body, start..end).await
+                }
+                None => self.fs.read(&id(ino), offset, size).await.map(|(data, _)| data),
+            };
+            match result {
                 // Still downloading. An NFS client would ask again; here we do.
                 Err(NFS3ERR_JUKEBOX) => {}
-                r => return r.map(|(data, _)| data),
+                r => return r,
+            }
+        }
+    }
+
+    /// The file to change, fetched into the work folder on the first change.
+    async fn editable(&self, ino: INodeNo, empty: bool) -> Res<Arc<File>> {
+        loop {
+            if let Some(Opened::Local(file)) = self.opened(ino) {
+                return Ok(file);
+            }
+            let (path, _guard) = match self.fs.edit(ino.0, empty).await {
+                Err(NFS3ERR_JUKEBOX) => continue,
+                r => r?,
+            };
+            let mut open = self.open.lock().unwrap();
+            match open.get_mut(&ino.0) {
+                Some(Open { what: Opened::Local(file), .. }) => return Ok(file.clone()),
+                Some(o) => o.what = self.open_local(&path)?,
+                None => return File::options().write(true).open(path).map(Arc::new).map_err(error),
             }
         }
     }
 
     async fn write(&self, ino: INodeNo, offset: u64, data: &[u8]) -> Res<()> {
+        let file = self.editable(ino, false).await?;
         let _guard = self.fs.mutation().await?;
-        let file = self.opened(ino).ok_or(NFS3ERR_STALE)?;
         file.write_all_at(data, offset).map_err(error)
     }
 
-    async fn resize(&self, ino: INodeNo, size: u64) -> Res<()> {
-        if let Some(file) = self.opened(ino) {
+    async fn setattr(&self, ino: INodeNo, set: SetAttr) -> Res<FileAttr> {
+        if let Some(size) = set.size {
+            let file = self.editable(ino, size == 0).await?;
             let _guard = self.fs.mutation().await?;
-            return file.set_len(size).map_err(error);
+            file.set_len(size).map_err(error)?;
         }
-        let change = sattr3 { size: set_size3::Some(size), ..Default::default() };
-        self.fs.setattr(&id(ino), change).await.map(drop)
+        let mtime = set.mtime.map(|t| match t {
+            TimeOrNow::SpecificTime(t) => t,
+            TimeOrNow::Now => SystemTime::now(),
+        });
+        if let Some(Opened::Local(file)) = self.opened(ino) {
+            // It may have been deleted, so use the open file rather than its path.
+            if let Some(mode) = set.mode {
+                let mode = if mode.bits() & 0o100 != 0 { 0o755 } else { 0o644 };
+                file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(error)?;
+            }
+            if let Some(t) = mtime {
+                file.set_modified(t).map_err(error)?;
+            }
+        } else if set.mode.is_some() || mtime.is_some() {
+            let since = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap_or_default();
+            let change = sattr3 {
+                mode: set.mode.map_or(set_mode3::None, |m| set_mode3::Some(u32::from(m.bits()))),
+                mtime: mtime.map_or(set_mtime::DONT_CHANGE, |t| {
+                    let (seconds, nseconds) = (since(t).as_secs() as u32, since(t).subsec_nanos());
+                    set_mtime::SET_TO_CLIENT_TIME(nfstime3 { seconds, nseconds })
+                }),
+                size: set_size3::None,
+                ..Default::default()
+            };
+            while let Err(e) = self.fs.setattr(&id(ino), change.clone()).await {
+                if !matches!(e, NFS3ERR_JUKEBOX) {
+                    return Err(e);
+                }
+            }
+        }
+        self.getattr(ino).await
     }
 
     async fn rename(&self, from: INodeNo, name: &OsStr, to: INodeNo, new: &OsStr, keep: bool) -> Res<()> {
@@ -228,7 +278,12 @@ impl State {
         if keep && self.fs.lookup(&id(to), &new).await.is_ok() {
             return Err(NFS3ERR_EXIST);
         }
-        self.fs.rename(&id(from), &name, &id(to), &new).await
+        loop {
+            match self.fs.rename(&id(from), &name, &id(to), &new).await {
+                Err(NFS3ERR_JUKEBOX) => {}
+                r => return r,
+            }
+        }
     }
 
     /// Names are listed once per pass, so entries cannot move between pages.
@@ -238,12 +293,15 @@ impl State {
         {
             return Ok(list.clone());
         }
-        let node = self.fs.node(&id(ino))?;
-        let Kind::Dir(children) = node.kind else {
-            return Err(NFS3ERR_NOTDIR);
-        };
-        let dots = [(".".to_string(), ino.0), ("..".to_string(), node.parent)];
-        let list = Arc::new(dots.into_iter().chain(children).collect::<Vec<_>>());
+        let folder = self.fs.folder(ino.0)?;
+        let dots = [(".".to_string(), ino.0), ("..".to_string(), self.fs.parent_id(&folder))];
+        let children = self.fs.children(&folder)?;
+        let mut ids = self.fs.ids.lock().unwrap();
+        let entries = children.into_iter().map(|(name, is_dir)| {
+            let id = ids.id(is_dir, &super::join(&folder, &name));
+            (name, id)
+        });
+        let list = Arc::new(dots.into_iter().chain(entries).collect::<Vec<_>>());
         self.dirs.lock().unwrap().insert(fh.0, list.clone());
         Ok(list)
     }
@@ -327,18 +385,12 @@ impl Filesystem for Fuse {
         });
     }
 
-    /// Modes, owners and times are not part of the index. Like the NFS volume,
-    /// accept and ignore them so that `cp -p` and similar tools work.
+    /// Owners are not part of the pool. Accept and ignore them so that `cp -p` and
+    /// similar tools work.
     fn setattr(&self, _: &Request, ino: INodeNo, set: SetAttr, _: Option<FileHandle>, _: bool, reply: ReplyAttr) {
         let s = self.state.clone();
         self.rt.spawn(async move {
-            let result = async {
-                if let Some(size) = set.size {
-                    s.resize(ino, size).await?;
-                }
-                s.getattr(ino).await
-            };
-            match result.await {
+            match s.setattr(ino, set).await {
                 Ok(a) => reply.attr(&TTL, &a),
                 Err(e) => reply.error(errno(e)),
             }
@@ -388,12 +440,10 @@ impl Filesystem for Fuse {
         self.empty(reply, async move { s.rename(parent, &name, newparent, &newname, !flags.is_empty()).await });
     }
 
-    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+    fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
         let s = self.state.clone();
         self.rt.spawn(async move {
-            match s.open(ino, flags.acc_mode() != OpenAccMode::O_RDONLY) {
-                // The inode of a remote file is derived from its content.
-                Ok(REMOTE) => reply.opened(REMOTE, FopenFlags::FOPEN_KEEP_CACHE),
+            match s.open(ino).await {
                 Ok(fh) => reply.opened(fh, FopenFlags::empty()),
                 Err(e) => reply.error(errno(e)),
             }
@@ -405,7 +455,7 @@ impl Filesystem for Fuse {
         _: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _: Mode,
+        mode: Mode,
         _: Mode,
         _: OpenFlags,
         _: bool,
@@ -416,8 +466,9 @@ impl Filesystem for Fuse {
         let (s, name) = (self.state.clone(), name3(name));
         self.rt.spawn(async move {
             let result = async {
-                let (_, a) = s.fs.create(&id(parent), &name, sattr3::default()).await?;
-                Ok((s.open(INodeNo(a.fileid), true)?, attr(&a)))
+                let set = sattr3 { mode: set_mode3::Some(mode.bits().into()), ..Default::default() };
+                let (_, a) = s.fs.create(&id(parent), &name, set).await?;
+                Ok((s.open(INodeNo(a.fileid)).await?, attr(&a)))
             };
             match result.await {
                 Ok((fh, a)) => reply.created(&TTL, &a, Generation(0), fh, FopenFlags::empty()),
@@ -484,7 +535,7 @@ impl Filesystem for Fuse {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        if fh == LOCAL {
+        if fh == FILE {
             self.state.release(ino);
         }
         reply.ok();
@@ -492,7 +543,10 @@ impl Filesystem for Fuse {
 
     fn fsync(&self, _: &Request, ino: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
         let s = self.state.clone();
-        self.empty(reply, async move { s.opened(ino).map_or(Ok(()), |f| f.sync_all().map_err(error)) });
+        self.empty(reply, async move { match s.opened(ino) {
+            Some(Opened::Local(f)) => f.sync_all().map_err(error),
+            _ => Ok(()),
+        } });
     }
 
     fn opendir(&self, _: &Request, _: INodeNo, _: OpenFlags, reply: ReplyOpen) {
@@ -516,7 +570,7 @@ impl Filesystem for Fuse {
 
     /// File managers refuse to copy to a volume that reports no free space.
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        match rustix::fs::statvfs(&self.state.fs.core.set.share) {
+        match rustix::fs::statvfs(&self.state.fs.core.set.work) {
             Ok(v) => reply.statfs(
                 v.f_blocks,
                 v.f_bfree,
@@ -551,7 +605,7 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
         open: Default::default(),
         dirs: Default::default(),
         reads: Default::default(),
-        next_dir: AtomicU64::new(LOCAL.0 + 1),
+        next_dir: AtomicU64::new(FILE.0 + 1),
     };
     let fuse = Fuse { state: Arc::new(state), rt: Handle::current() };
     let mut config = Config::default();

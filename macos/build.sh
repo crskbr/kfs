@@ -1,0 +1,50 @@
+#!/bin/sh
+# Builds dist/KFS.app and dist/KFS.dmg. Needs Rust and the Xcode command line tools.
+#
+# By default the app is signed for local use only. To give it to others without
+# a security warning, use a Developer ID certificate and a notarytool profile:
+#   SIGN_ID="Developer ID Application: …" NOTARY_PROFILE=name macos/build.sh
+set -eu
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=14.0
+SIGN_ID=${SIGN_ID:--}
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+ARCH=$(uname -m)
+APP=dist/KFS.app
+
+cargo build --release
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+rm -rf "$APP" dist/KFS.dmg
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
+
+swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos14.0" \
+    macos/App.swift macos/Engine.swift macos/MainView.swift -o "$APP/Contents/MacOS/KFSApp"
+cp target/release/kfs "$APP/Contents/Helpers/kfs"
+cp assets/kfs-mascot.png "$APP/Contents/Resources/Mascot.png"
+swiftc macos/icon.swift -o "$WORK/icon"
+"$WORK/icon" assets/kfs-mascot.png "$WORK/KFS.iconset"
+iconutil -c icns "$WORK/KFS.iconset" -o "$APP/Contents/Resources/KFS.icns"
+sed "s/@VERSION@/$VERSION/" macos/Info.plist > "$APP/Contents/Info.plist"
+
+sign() {
+    if [ "$SIGN_ID" = - ]; then
+        codesign --force --sign - "$1"
+    else
+        codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$1"
+    fi
+}
+sign "$APP/Contents/Helpers/kfs"
+sign "$APP"
+codesign --verify --deep --strict "$APP"
+
+mkdir "$WORK/dmg"
+cp -R "$APP" "$WORK/dmg/"
+ln -s /Applications "$WORK/dmg/Applications"
+hdiutil create -quiet -volname KFS -srcfolder "$WORK/dmg" -format UDZO dist/KFS.dmg
+if [ -n "${NOTARY_PROFILE:-}" ]; then
+    sign dist/KFS.dmg
+    xcrun notarytool submit dist/KFS.dmg --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple dist/KFS.dmg
+fi
+echo "Built dist/KFS.dmg ($VERSION, $ARCH)"

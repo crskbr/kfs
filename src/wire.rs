@@ -1,0 +1,169 @@
+//! What devices send each other. Listings are split into buckets, each a blob of its
+//! own, so a change only resends the buckets it touches. Messages carry a version and
+//! readers ignore trailing bytes, so fields can be added at the end.
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, ensure};
+use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
+use iroh_blobs::Hash;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::members::KeyId;
+
+const VERSION: u8 = 2;
+pub const OFFLINE_AFTER: Duration = Duration::from_secs(35);
+/// Members silent for longer than this no longer count as holding copies.
+const KNOWN_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
+pub const MAX_ROOT: u64 = 1 << 20;
+pub const MAX_BUCKET: u64 = 64 << 20;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Announcement {
+    pub version: u8,
+    pub addr: EndpointAddr,
+    /// Wall clock milliseconds; the newest one per device wins.
+    pub seq: u64,
+    /// The member list.
+    pub log: Hash,
+    /// Blobs held here (`Holds`).
+    pub holds: Hash,
+    /// The encrypted file index (`Root`), and the pool key it is encrypted with.
+    pub index: Option<(KeyId, Hash)>,
+    /// Hashes and sizes of every blob the index needs (`Root`), for storage members.
+    pub wanted: Option<Hash>,
+    /// Bytes this device still offers for copies.
+    pub free: u64,
+}
+
+impl Announcement {
+    pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
+        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Signed {
+    body: Vec<u8>,
+    sig: Vec<u8>,
+}
+
+impl Signed {
+    fn message(pool: &EndpointId, body: &[u8]) -> Vec<u8> {
+        [b"kfs-announce-v2".as_slice(), pool.as_bytes(), body].concat()
+    }
+
+    pub fn new(a: &Announcement, key: &SecretKey, pool: &EndpointId) -> Self {
+        let body = postcard::to_stdvec(a).expect("announcement serializes");
+        let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
+        Self { body, sig }
+    }
+
+    /// Returns the announcement only if its claimed author signed it for this pool.
+    pub fn open(&self, pool: &EndpointId) -> Result<Announcement> {
+        let (a, _): (Announcement, _) = postcard::take_from_bytes(&self.body)?;
+        let sig: [u8; 64] = self.sig.as_slice().try_into()?;
+        ensure!(a.version >= VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
+        a.addr
+            .id
+            .verify(&Self::message(pool, &self.body), &Signature::from_bytes(&sig))
+            .map_err(|_| anyhow::anyhow!("bad signature"))?;
+        Ok(a)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum GossipMsg {
+    /// Sent by the author: proves it is online right now.
+    Live(Signed),
+    /// Relayed on behalf of a device that may be offline.
+    Stored(Signed),
+}
+
+/// Names the blobs that make up one listing. Empty buckets have no blob.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Root {
+    pub buckets: Vec<Option<Hash>>,
+}
+
+impl Root {
+    pub fn valid(&self) -> bool {
+        [16, 256, 4096].contains(&self.buckets.len())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holds {
+    pub complete: Root,
+    /// Few at a time, so they are listed here.
+    pub partial: Vec<Hash>,
+}
+
+/// Split sorted hashes into buckets by their first bytes.
+pub fn split<T: Serialize>(items: &BTreeMap<Hash, T>) -> Vec<Option<Vec<u8>>> {
+    let count = if items.len() < 2_000 { 16 } else if items.len() < 200_000 { 256 } else { 4096 };
+    let mut buckets: Vec<Vec<(&Hash, &T)>> = (0..count).map(|_| vec![]).collect();
+    for (h, v) in items {
+        let b = h.as_bytes();
+        buckets[usize::from(u16::from_le_bytes([b[0], b[1]])) % count].push((h, v));
+    }
+    buckets
+        .into_iter()
+        .map(|b| (!b.is_empty()).then(|| postcard::to_stdvec(&b).expect("bucket serializes")))
+        .collect()
+}
+
+pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    Ok(postcard::take_from_bytes(bytes)?.0)
+}
+
+/// Another member, as last heard.
+pub struct Peer {
+    pub ann: Announcement,
+    pub signed: Signed,
+    pub complete: HashSet<Hash>,
+    pub partial: HashSet<Hash>,
+    /// Filled in only on storage members, which cannot read the index.
+    pub wanted: HashMap<Hash, u64>,
+    pub last_seen: Option<Instant>,
+}
+
+impl Peer {
+    pub fn online(&self) -> bool {
+        self.last_seen.is_some_and(|t| t.elapsed() < OFFLINE_AFTER)
+    }
+
+    /// Online now, or heard from within `KNOWN_FOR`: its copies count.
+    pub fn remembered(&self, now: u64) -> bool {
+        self.online() || now.saturating_sub(self.ann.seq) < KNOWN_FOR.as_millis() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forged_announcements_are_rejected() {
+        let (alice, mallory) = (SecretKey::generate(), SecretKey::generate());
+        let (pool, other) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let ann = Announcement::new(EndpointAddr::new(alice.public()), 1, Hash::new("l"), Hash::new("h"));
+        assert!(Signed::new(&ann, &alice, &pool).open(&pool).is_ok());
+        assert!(Signed::new(&ann, &mallory, &pool).open(&pool).is_err());
+        assert!(Signed::new(&ann, &alice, &pool).open(&other).is_err(), "replay in another pool");
+    }
+
+    #[test]
+    fn splits_every_hash_once() {
+        let items: BTreeMap<Hash, u64> = (0..5000u64).map(|i| (Hash::new(i.to_le_bytes()), i)).collect();
+        let buckets = split(&items);
+        assert_eq!(buckets.len(), 256);
+        let mut back = BTreeMap::new();
+        for b in buckets.into_iter().flatten() {
+            back.extend(read::<Vec<(Hash, u64)>>(&b).unwrap());
+        }
+        assert_eq!(back, items);
+    }
+}

@@ -1,1 +1,4 @@
 /target
+/dist
+# Holds invites; see compose.yaml.
+.env

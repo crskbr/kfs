@@ -1,0 +1,1443 @@
+//! Pool membership: a grow-only set of signed operations. Every device evaluates
+//! the same set to the same view, whatever order the operations arrived in.
+//! Operations come from other devices, so nothing here trusts their size or shape.
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::str::FromStr;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use iroh::{EndpointId, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
+
+use crate::crypto::{Key, SealKey, open_bytes, seal_bytes, seal_to};
+use crate::index::Keep;
+
+/// Identifies a pool key without revealing it.
+pub type KeyId = [u8; 16];
+pub type Ring = BTreeMap<KeyId, Key>;
+
+const MAX_OPS: usize = 20_000;
+const MAX_OP_BYTES: usize = 64 * 1024;
+const MAX_NAME: usize = 64;
+/// Times are milliseconds since the epoch.
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+const SIG_PREFIX: &[u8] = b"kfs-member-v2";
+const JOIN_PREFIX: &[u8] = b"kfs-member-join-v2";
+
+pub fn key_id(key: &Key) -> KeyId {
+    let h = blake3::hash(&derive_id(key));
+    h.as_bytes()[..16].try_into().expect("16 of 32 bytes")
+}
+
+fn derive_id(key: &Key) -> Key {
+    crate::crypto::derive(key, "id")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Admin,
+    Editor,
+    Reader,
+    /// Holds and serves encrypted files, never sees a key.
+    Storage,
+}
+
+impl Role {
+    pub fn trusted(self) -> bool {
+        self != Role::Storage
+    }
+
+    pub fn edits(self) -> bool {
+        matches!(self, Role::Admin | Role::Editor)
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Role::Admin => "admin",
+            Role::Editor => "editor",
+            Role::Reader => "reader",
+            Role::Storage => "storage",
+        })
+    }
+}
+
+impl FromStr for Role {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s {
+            "admin" => Role::Admin,
+            "editor" => Role::Editor,
+            "reader" => Role::Reader,
+            "storage" => Role::Storage,
+            _ => bail!("unknown role {s:?}"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: EndpointId,
+    /// X25519 public key that keys are sealed to.
+    pub seal: [u8; 32],
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Body {
+    Add { device: Device, role: Role },
+    Invite { id: EndpointId, role: Role, expires: u64, uses: u32, epoch: u32 },
+    /// Signed by the joining device; `proof` is the invite key's signature.
+    Join { invite: EndpointId, device: Device, proof: Vec<u8> },
+    /// Only the operations up to and including `last` stay valid. Naming that operation,
+    /// and through it all before it, keeps the device from rewriting its past.
+    Remove { device: EndpointId, upto: u64, last: OpHash },
+    Epoch { number: u32, key: KeyId, sealed: Vec<(EndpointId, Vec<u8>)>, ring: Vec<u8> },
+    Grant { key: KeyId, to: EndpointId, sealed: Vec<u8> },
+    /// How long the whole pool keeps old versions. The highest number wins.
+    KeepHistory { number: u32, keep: Keep },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Op {
+    pub author: EndpointId,
+    /// Per-author counter, starting at 1.
+    pub n: u64,
+    /// The author's previous operation; zeros for the first.
+    pub prev: OpHash,
+    pub time: u64,
+    pub body: Body,
+}
+
+/// An operation as it travels: the encoded `Op` and a signature over it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedOp {
+    body: Vec<u8>,
+    sig: Vec<u8>,
+}
+
+type OpHash = [u8; 32];
+
+#[derive(Clone)]
+struct Stored {
+    hash: OpHash,
+    signed: SignedOp,
+    op: Op,
+}
+
+#[derive(Clone)]
+pub struct Log {
+    pool: EndpointId,
+    ops: BTreeMap<OpHash, Stored>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub device: Device,
+    pub role: Role,
+    /// Who admitted this device: the admin, or the inviter for a join.
+    #[cfg(test)]
+    by: EndpointId,
+}
+
+#[derive(Debug, Clone)]
+pub struct View {
+    pub pool: EndpointId,
+    /// Active devices, including the root.
+    pub members: BTreeMap<EndpointId, Member>,
+    /// Devices with a valid removal. Never active again.
+    pub removed: BTreeSet<EndpointId>,
+    nodes: BTreeMap<EndpointId, Node>,
+    invites: BTreeMap<EndpointId, InviteRec>,
+    invite_uses: BTreeMap<EndpointId, u32>,
+    epochs: Vec<EpochRec>,
+    grants: Vec<GrantRec>,
+    /// The number, operation and value of the history setting, if an admin made one.
+    keep: Option<(u32, OpHash, Keep)>,
+}
+
+#[derive(Debug, Clone)]
+struct Node {
+    device: Device,
+    role: Role,
+    /// Who admitted it. None for the root.
+    parent: Option<EndpointId>,
+    /// Counter of the join that admitted this device. Its earlier operations never counted.
+    floor: u64,
+}
+
+#[derive(Debug, Clone)]
+struct InviteRec {
+    expires: u64,
+    uses: u32,
+    epoch: u32,
+}
+
+#[derive(Debug, Clone)]
+struct EpochRec {
+    hash: OpHash,
+    number: u32,
+    key: KeyId,
+    sealed: Vec<(EndpointId, Vec<u8>)>,
+    ring: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct GrantRec {
+    key: KeyId,
+    to: EndpointId,
+    sealed: Vec<u8>,
+}
+
+fn sig_message(pool: &EndpointId, body: &[u8]) -> Vec<u8> {
+    [SIG_PREFIX, pool.as_bytes(), body].concat()
+}
+
+fn join_message(pool: &EndpointId, device: &Device) -> Result<Vec<u8>> {
+    Ok([JOIN_PREFIX, pool.as_bytes(), &postcard::to_stdvec(device)?].concat())
+}
+
+// Each sealed item is bound to the pool and the key it belongs to, so it cannot be moved.
+fn envelope_ctx(pool: &EndpointId, key: &KeyId, to: &EndpointId) -> Vec<u8> {
+    [b"kfs-member-envelope".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
+}
+
+fn ring_ctx(pool: &EndpointId, key: &KeyId) -> Vec<u8> {
+    [b"kfs-member-ring".as_slice(), pool.as_bytes(), key].concat()
+}
+
+fn grant_ctx(pool: &EndpointId, key: &KeyId, to: &EndpointId) -> Vec<u8> {
+    [b"kfs-member-grant".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
+}
+
+fn check_device(device: &Device) -> Result<()> {
+    ensure!(
+        !device.name.is_empty()
+            && device.name.len() <= MAX_NAME
+            && !device.name.chars().any(char::is_control),
+        "bad device name"
+    );
+    Ok(())
+}
+
+fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
+    match &op.body {
+        Body::Add { device, .. } => check_device(device)?,
+        Body::Invite { uses, .. } => ensure!(*uses >= 1, "an invite needs at least one use"),
+        Body::Join { invite, device, proof } => {
+            check_device(device)?;
+            ensure!(device.id == op.author, "a join must be signed by the joining device");
+            let sig: [u8; 64] = proof.as_slice().try_into().map_err(|_| anyhow!("bad proof length"))?;
+            invite
+                .verify(&join_message(pool, device)?, &Signature::from_bytes(&sig))
+                .map_err(|_| anyhow!("bad invite proof"))?;
+        }
+        Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
+        Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
+        Body::Remove { .. } | Body::Grant { .. } => {}
+    }
+    Ok(())
+}
+
+/// Checks everything that does not depend on other operations. Returns the body.
+fn verify(pool: &EndpointId, s: &SignedOp) -> Result<Op> {
+    ensure!(s.body.len() <= MAX_OP_BYTES, "operation too large");
+    let op: Op = postcard::from_bytes(&s.body).context("damaged operation")?;
+    // One byte form per operation, so its hash identifies it.
+    ensure!(postcard::to_stdvec(&op)? == s.body, "operation is not in canonical form");
+    let sig: [u8; 64] = s.sig.as_slice().try_into().map_err(|_| anyhow!("bad signature length"))?;
+    op.author
+        .verify(&sig_message(pool, &s.body), &Signature::from_bytes(&sig))
+        .map_err(|_| anyhow!("bad signature"))?;
+    check_body(pool, &op)?;
+    Ok(op)
+}
+
+/// The key that receives pool keys on behalf of the recovery code.
+pub fn root_seal(root: &SecretKey) -> SealKey {
+    SealKey::from_seed(&crate::crypto::derive(&root.to_bytes(), "seal"))
+}
+
+fn hash_of(s: &SignedOp) -> OpHash {
+    *blake3::hash(&s.body).as_bytes()
+}
+
+impl Log {
+    pub fn new(pool: EndpointId) -> Self {
+        Self { pool, ops: BTreeMap::new() }
+    }
+
+    /// The root's seed is the recovery code. The root admits itself and `creator`,
+    /// then seals the first key to both.
+    pub fn create(root: &SecretKey, creator: Device, now: u64) -> Result<(Log, Key)> {
+        let pool = root.public();
+        ensure!(creator.id != pool, "the creator cannot be the root");
+        let root_device = Device { id: pool, seal: root_seal(root).public(), name: "Recovery code".into() };
+        let mut log = Log::new(pool);
+        log.push(root, Body::Add { device: root_device.clone(), role: Role::Admin }, now)?;
+        log.push(root, Body::Add { device: creator.clone(), role: Role::Admin }, now)?;
+        let key: Key = rand::random();
+        let kid = key_id(&key);
+        let sealed = vec![
+            (pool, seal_to(&root_device.seal, &envelope_ctx(&pool, &kid, &pool), &key)?),
+            (creator.id, seal_to(&creator.seal, &envelope_ctx(&pool, &kid, &creator.id), &key)?),
+        ];
+        let ring = seal_bytes(&key, &ring_ctx(&pool, &kid), &postcard::to_stdvec(&Ring::new())?);
+        log.push(root, Body::Epoch { number: 1, key: kid, sealed, ring }, now)?;
+        Ok((log, key))
+    }
+
+    /// Adds the operations we do not have yet. Returns true if any were kept.
+    /// Bad operations are ignored. Over the cap, the smallest hashes are kept,
+    /// so every device keeps the same set whatever order it heard them in.
+    pub fn merge(&mut self, ops: Vec<SignedOp>) -> bool {
+        let mut fresh = Vec::new();
+        for s in ops {
+            let hash = hash_of(&s);
+            if self.ops.contains_key(&hash) {
+                continue;
+            }
+            let Ok(op) = verify(&self.pool, &s) else { continue };
+            self.ops.insert(hash, Stored { hash, signed: s, op });
+            fresh.push(hash);
+        }
+        while self.ops.len() > MAX_OPS {
+            self.ops.pop_last();
+        }
+        fresh.iter().any(|h| self.ops.contains_key(h))
+    }
+
+    pub fn ops(&self) -> Vec<SignedOp> {
+        self.ops.values().map(|s| s.signed.clone()).collect()
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(&self.ops()).expect("member log serializes")
+    }
+
+    /// Decodes and verifies every operation. Any bad one is an error.
+    pub fn decode(pool: EndpointId, bytes: &[u8]) -> Result<Log> {
+        let list: Vec<SignedOp> = postcard::from_bytes(bytes).context("damaged member log")?;
+        ensure!(list.len() <= MAX_OPS, "member log has too many operations");
+        let mut log = Log::new(pool);
+        for s in list {
+            let hash = hash_of(&s);
+            let op = verify(&pool, &s)?;
+            log.ops.insert(hash, Stored { hash, signed: s, op });
+        }
+        Ok(log)
+    }
+
+    pub fn view(&self) -> View {
+        evaluate(self.pool, &self.ops)
+    }
+
+    fn next_n(&self, me: &EndpointId) -> Result<u64> {
+        self.last(me).0.checked_add(1).ok_or_else(|| anyhow!("operation counter is full"))
+    }
+
+    /// Counter and hash of a device's latest operation.
+    fn last(&self, device: &EndpointId) -> (u64, OpHash) {
+        let own = self.ops.values().filter(|s| s.op.author == *device);
+        own.max_by(|a, b| a.op.n.cmp(&b.op.n).then(b.hash.cmp(&a.hash))).map_or((0, [0; 32]), |s| (s.op.n, s.hash))
+    }
+
+    /// The operations by one author.
+    pub fn by(&self, author: &EndpointId) -> Vec<SignedOp> {
+        self.ops.values().filter(|s| s.op.author == *author).map(|s| s.signed.clone()).collect()
+    }
+
+    fn push(&mut self, me: &SecretKey, body: Body, now: u64) -> Result<SignedOp> {
+        let author = me.public();
+        let op = Op { author, n: self.next_n(&author)?, prev: self.last(&author).1, time: now, body };
+        let bytes = postcard::to_stdvec(&op)?;
+        ensure!(bytes.len() <= MAX_OP_BYTES, "operation too large");
+        let sig = me.sign(&sig_message(&self.pool, &bytes)).to_bytes().to_vec();
+        let signed = SignedOp { body: bytes, sig };
+        ensure!(self.merge(vec![signed.clone()]), "member log is full");
+        Ok(signed)
+    }
+
+    /// Admin only. Adds a device directly, as the recovery code does.
+    pub fn add(&mut self, me: &SecretKey, device: Device, role: Role, now: u64) -> Result<()> {
+        let view = self.view();
+        ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can add a device");
+        ensure!(!view.nodes.contains_key(&device.id), "this device is already known");
+        check_device(&device)?;
+        self.push(me, Body::Add { device, role }, now).map(drop)
+    }
+
+    /// Admin only. Returns the invite's secret seed, which is shown to the invitee.
+    pub fn invite(&mut self, me: &SecretKey, role: Role, uses: u32, expires: u64, now: u64) -> Result<[u8; 32]> {
+        let view = self.view();
+        ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can invite");
+        ensure!(uses >= 1, "an invite needs at least one use");
+        ensure!(expires > now, "invite expires before it is made");
+        let seed: [u8; 32] = rand::random();
+        let id = SecretKey::from_bytes(&seed).public();
+        let epoch = view.epoch().map_or(0, |(n, _)| n);
+        self.push(me, Body::Invite { id, role, expires, uses, epoch }, now)?;
+        Ok(seed)
+    }
+
+    /// Run by the joining device. Send the result to a member who calls `check_join`.
+    pub fn join(&mut self, me: &SecretKey, invite_seed: &[u8; 32], device: Device, now: u64) -> Result<SignedOp> {
+        ensure!(device.id == me.public(), "a device can only join as itself");
+        check_device(&device)?;
+        let invite = SecretKey::from_bytes(invite_seed);
+        let proof = invite.sign(&join_message(&self.pool, &device)?).to_bytes().to_vec();
+        self.push(me, Body::Join { invite: invite.public(), device, proof }, now)
+    }
+
+    /// Removing a trusted member rotates the key when an admin does it.
+    /// A device that leaves itself does not rotate: no admin is involved.
+    pub fn remove(&mut self, me: &SecretKey, device: EndpointId, ring: &Ring, now: u64) -> Result<()> {
+        let by = me.public();
+        let view = self.view();
+        ensure!(view.may_remove(&by, &device), "not allowed to remove this device");
+        let was_trusted = view.role(&device).is_some_and(Role::trusted);
+        // A leaving device keeps all its own operations; others are cut at what we have seen.
+        let (seen, last) = self.last(&device);
+        let upto = if device == by { self.next_n(&by)? } else { seen };
+        self.push(me, Body::Remove { device, upto, last }, now)?;
+        if was_trusted && device != by && self.view().role(&by) == Some(Role::Admin) {
+            self.rotate(me, ring, now)?;
+        }
+        Ok(())
+    }
+
+    /// Admin only. Starts a new key for all active trusted members. Returns the new key.
+    pub fn rotate(&mut self, me: &SecretKey, ring: &Ring, now: u64) -> Result<Key> {
+        let by = me.public();
+        let view = self.view();
+        ensure!(view.role(&by) == Some(Role::Admin), "only an admin can rotate the key");
+        let number = view
+            .epoch()
+            .map_or(0, |(n, _)| n)
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("too many key rotations"))?;
+        let key: Key = rand::random();
+        let kid = key_id(&key);
+        let mut sealed = Vec::new();
+        for m in view.members.values().filter(|m| m.role.trusted()) {
+            let env = seal_to(&m.device.seal, &envelope_ctx(&self.pool, &kid, &m.device.id), &key)?;
+            sealed.push((m.device.id, env));
+        }
+        // Older keys travel with the new one, so a new member can read old files.
+        let ring_sealed = seal_bytes(&key, &ring_ctx(&self.pool, &kid), &postcard::to_stdvec(ring)?);
+        self.push(me, Body::Epoch { number, key: kid, sealed, ring: ring_sealed }, now)?;
+        Ok(key)
+    }
+
+    /// Admin only. Sets how long every device keeps old versions.
+    pub fn keep_history(&mut self, me: &SecretKey, keep: Keep, now: u64) -> Result<()> {
+        let view = self.view();
+        ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can change how long history is kept");
+        if view.keep_set() == Some(keep) {
+            return Ok(());
+        }
+        let number = view.keep.map_or(0, |k| k.0).checked_add(1).ok_or_else(|| anyhow!("too many changes to this setting"))?;
+        self.push(me, Body::KeepHistory { number, keep }, now).map(drop)
+    }
+
+    /// Lets `to` read the current key, for devices that joined after it was made.
+    pub fn grant(&mut self, me: &SecretKey, to: EndpointId, ring: &Ring, now: u64) -> Result<()> {
+        let by = me.public();
+        let view = self.view();
+        ensure!(view.role(&by).is_some_and(Role::trusted), "only a trusted member can grant keys");
+        let target = view.members.get(&to).ok_or_else(|| anyhow!("not an active member"))?;
+        ensure!(target.role.trusted(), "storage members get no keys");
+        let (_, kid) = view.epoch().ok_or_else(|| anyhow!("the pool has no key yet"))?;
+        let key = ring.get(&kid).ok_or_else(|| anyhow!("this device does not hold the current key"))?;
+        let sealed = seal_to(&target.device.seal, &grant_ctx(&self.pool, &kid, &to), key)?;
+        self.push(me, Body::Grant { key: kid, to, sealed }, now)?;
+        Ok(())
+    }
+}
+
+fn is_proper_ancestor(nodes: &BTreeMap<EndpointId, Node>, ancestor: &EndpointId, id: &EndpointId) -> bool {
+    // Parents are always admitted before their children, so this terminates.
+    let mut cur = nodes.get(id).and_then(|n| n.parent);
+    while let Some(p) = cur {
+        if p == *ancestor {
+            return true;
+        }
+        cur = nodes.get(&p).and_then(|n| n.parent);
+    }
+    false
+}
+
+/// Where a removal ends a device's history: a counter and the operation that has it.
+type Cut = (u64, OpHash);
+
+/// The earliest cut made by ancestors of `id`.
+fn cut_from(nodes: &BTreeMap<EndpointId, Node>, cands: Option<&Vec<(EndpointId, Cut)>>, id: &EndpointId) -> Option<Cut> {
+    cands?.iter().filter(|(author, _)| is_proper_ancestor(nodes, author, id)).map(|(_, cut)| *cut).min()
+}
+
+/// The operations that lead up to the one a removal names, oldest first.
+fn history<'a>(ops: &'a BTreeMap<OpHash, Stored>, author: &EndpointId, cut: Cut) -> Vec<&'a Stored> {
+    let mut out = Vec::new();
+    let (mut n, mut at) = (cut.0, cut.1);
+    while let Some(s) = ops.get(&at).filter(|s| s.op.author == *author && s.op.n == n && n > 0) {
+        out.push(s);
+        (n, at) = (n - 1, s.op.prev);
+    }
+    out.reverse();
+    out
+}
+
+fn admit(
+    nodes: &mut BTreeMap<EndpointId, Node>,
+    queue: &mut VecDeque<EndpointId>,
+    device: &Device,
+    role: Role,
+    parent: EndpointId,
+    floor: u64,
+) -> bool {
+    if nodes.contains_key(&device.id) {
+        return false;
+    }
+    nodes.insert(device.id, Node { device: device.clone(), role, parent: Some(parent), floor });
+    if role == Role::Admin {
+        queue.push_back(device.id);
+    }
+    true
+}
+
+/// Evaluates the set. The result depends only on the set, never on arrival order.
+///
+/// 1. Each author's operations are used in counter order. A counter used twice is
+///    dropped entirely, so a removed device cannot rewrite its history with a new
+///    operation under an old counter.
+/// 2. Admins are walked breadth-first from the root. Their operations and the
+///    devices they admit are read in that order, so a removal is known before the
+///    device it cuts is read.
+/// 3. Devices that are not admins only grant keys and leave.
+fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
+    let mut by_author: BTreeMap<EndpointId, Vec<&Stored>> = BTreeMap::new();
+    for s in ops.values() {
+        by_author.entry(s.op.author).or_default().push(s);
+    }
+    let mut valid: BTreeMap<EndpointId, Vec<&Stored>> = BTreeMap::new();
+    for (author, mut list) in by_author {
+        list.sort_by_key(|s| (s.op.n, s.hash));
+        let mut kept = Vec::with_capacity(list.len());
+        let mut i = 0;
+        while i < list.len() {
+            let mut j = i + 1;
+            while j < list.len() && list[j].op.n == list[i].op.n {
+                j += 1;
+            }
+            if j == i + 1 {
+                kept.push(list[i]);
+            }
+            i = j;
+        }
+        valid.insert(author, kept);
+    }
+    let none: Vec<&Stored> = Vec::new();
+
+    // All of them, even under a counter used twice: otherwise a removed admin could take
+    // back its own join, and with it everybody it ever let in.
+    let mut joins: BTreeMap<EndpointId, Vec<&Stored>> = BTreeMap::new();
+    for s in ops.values() {
+        if let Body::Join { invite, .. } = &s.op.body {
+            joins.entry(*invite).or_default().push(s);
+        }
+    }
+
+    // The root is only in the pool once it has admitted itself. Without that, the view is empty.
+    let root_device = valid.get(&pool).unwrap_or(&none).iter().find_map(|s| match &s.op.body {
+        Body::Add { device, role: Role::Admin } if device.id == pool => Some(device.clone()),
+        _ => None,
+    });
+    let mut nodes = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    if let Some(device) = root_device {
+        nodes.insert(pool, Node { device, role: Role::Admin, parent: None, floor: 0 });
+        queue.push_back(pool);
+    }
+    // target -> (author, cut), from admins already read
+    let mut candidates: BTreeMap<EndpointId, Vec<(EndpointId, Cut)>> = BTreeMap::new();
+    let mut removed = BTreeSet::new();
+    let mut invites: BTreeMap<EndpointId, InviteRec> = BTreeMap::new();
+    let mut invite_uses: BTreeMap<EndpointId, u32> = BTreeMap::new();
+    let mut epochs = Vec::new();
+    let mut grants = Vec::new();
+    let mut keep: Option<(u32, OpHash, Keep)> = None;
+
+    while let Some(x) = queue.pop_front() {
+        let floor = nodes[&x].floor;
+        let limit = cut_from(&nodes, candidates.get(&x), &x);
+        let mut list = limit.map_or_else(|| valid.get(&x).unwrap_or(&none).clone(), |c| history(ops, &x, c));
+        list.retain(|s| s.op.n > floor);
+        let mut cut = limit.map_or(u64::MAX, |c| c.0);
+        // Self-leave sets this device's own cutoff. Applied in counter order, and a
+        // leave beyond the cutoff it sets is itself ignored.
+        if x != pool {
+            for s in &list {
+                if let Body::Remove { device, upto, .. } = &s.op.body {
+                    if *device == x && s.op.n <= cut && s.op.n <= *upto {
+                        cut = cut.min(*upto);
+                        removed.insert(x);
+                    }
+                }
+            }
+        }
+        for s in &list {
+            if s.op.n > cut {
+                break;
+            }
+            match &s.op.body {
+                Body::Add { device, role } => {
+                    admit(&mut nodes, &mut queue, device, *role, x, 0);
+                }
+                Body::Invite { id, role, expires, uses, epoch } => {
+                    // A reused invite id is ambiguous, so only the first one counts.
+                    if invites.contains_key(id) {
+                        continue;
+                    }
+                    invites.insert(*id, InviteRec { expires: *expires, uses: *uses, epoch: *epoch });
+                    for j in joins.get(id).map_or(&[][..], Vec::as_slice) {
+                        let Body::Join { device, .. } = &j.op.body else { continue };
+                        if admit(&mut nodes, &mut queue, device, *role, x, j.op.n) {
+                            *invite_uses.entry(*id).or_insert(0) += 1;
+                        }
+                    }
+                }
+                Body::Remove { device, upto, last } => {
+                    if *device != x && *device != pool {
+                        candidates.entry(*device).or_default().push((x, (*upto, *last)));
+                    }
+                }
+                Body::Epoch { number, key, sealed, ring } => epochs.push(EpochRec {
+                    hash: s.hash,
+                    number: *number,
+                    key: *key,
+                    sealed: sealed.clone(),
+                    ring: ring.clone(),
+                }),
+                Body::Grant { key, to, sealed } => {
+                    grants.push(GrantRec { key: *key, to: *to, sealed: sealed.clone() })
+                }
+                Body::KeepHistory { number, keep: value } => {
+                    // Among equal numbers, the smallest hash wins.
+                    if keep.is_none_or(|(n, h, _)| (*number, Reverse(s.hash)) > (n, Reverse(h))) {
+                        keep = Some((*number, s.hash, *value));
+                    }
+                }
+                Body::Join { .. } => {}
+            }
+        }
+    }
+
+    // Non-admins act only by granting keys and by leaving.
+    let plain: Vec<EndpointId> =
+        nodes.iter().filter(|(id, n)| **id != pool && n.role != Role::Admin).map(|(id, _)| *id).collect();
+    for d in plain {
+        let (floor, role) = (nodes[&d].floor, nodes[&d].role);
+        // Any admin may remove a non-admin, so every removal of it counts.
+        let limit = candidates.get(&d).and_then(|c| c.iter().map(|(_, cut)| *cut).min());
+        let mut list = limit.map_or_else(|| valid.get(&d).unwrap_or(&none).clone(), |c| history(ops, &d, c));
+        list.retain(|s| s.op.n > floor);
+        let mut cut = limit.map_or(u64::MAX, |c| c.0);
+        for s in &list {
+            if let Body::Remove { device, upto, .. } = &s.op.body {
+                if *device == d && s.op.n <= cut && s.op.n <= *upto {
+                    cut = cut.min(*upto);
+                    removed.insert(d);
+                }
+            }
+        }
+        for s in &list {
+            if s.op.n > cut {
+                break;
+            }
+            if let Body::Grant { key, to, sealed } = &s.op.body {
+                if role.trusted() {
+                    grants.push(GrantRec { key: *key, to: *to, sealed: sealed.clone() });
+                }
+            }
+        }
+    }
+
+    // Checked against the final tree: a removal of an admin counts only from its ancestor,
+    // and a removal of anyone else counts whether or not the device was admitted yet.
+    for (target, cands) in &candidates {
+        if *target == pool {
+            continue;
+        }
+        let admin_target = nodes.get(target).is_some_and(|n| n.role == Role::Admin);
+        if cands.iter().any(|(author, _)| !admin_target || is_proper_ancestor(&nodes, author, target)) {
+            removed.insert(*target);
+        }
+    }
+
+    let members = nodes
+        .iter()
+        .filter(|(id, _)| !removed.contains(*id))
+        .map(|(id, n)| {
+            (*id, Member { device: n.device.clone(), role: n.role, #[cfg(test)] by: n.parent.unwrap_or(pool) })
+        })
+        .collect();
+
+    View { pool, members, removed, nodes, invites, invite_uses, epochs, grants, keep }
+}
+
+impl View {
+    pub fn role(&self, id: &EndpointId) -> Option<Role> {
+        self.members.get(id).map(|m| m.role)
+    }
+
+    /// How long old versions are kept, if an admin has set it.
+    pub fn keep_set(&self) -> Option<Keep> {
+        self.keep.map(|k| k.2)
+    }
+
+    pub fn keep(&self) -> Keep {
+        self.keep_set().unwrap_or_default()
+    }
+
+    fn current(&self) -> Option<&EpochRec> {
+        // Highest number wins. Among equal numbers, the smallest hash wins.
+        self.epochs.iter().max_by(|a, b| a.number.cmp(&b.number).then_with(|| b.hash.cmp(&a.hash)))
+    }
+
+    pub fn epoch(&self) -> Option<(u32, KeyId)> {
+        self.current().map(|e| (e.number, e.key))
+    }
+
+    /// The current key was sealed or granted to a device that has since been removed.
+    pub fn needs_rotation(&self) -> bool {
+        let Some(e) = self.current() else { return false };
+        let sealed_to = e.sealed.iter().map(|(id, _)| id);
+        let granted_to = self.grants.iter().filter(|g| g.key == e.key).map(|g| &g.to);
+        sealed_to.chain(granted_to).any(|id| self.removed.contains(id))
+    }
+
+    /// Active trusted devices with no way to read the current key.
+    pub fn without_key(&self) -> Vec<EndpointId> {
+        let current = self.current();
+        self.members
+            .values()
+            .filter(|m| m.role.trusted())
+            .map(|m| m.device.id)
+            .filter(|id| {
+                let Some(e) = current else { return true };
+                !e.sealed.iter().any(|(s, _)| s == id)
+                    && !self.grants.iter().any(|g| g.key == e.key && g.to == *id)
+            })
+            .collect()
+    }
+
+    /// Whether `by` may remove `device` in this view. Mirrors the rules in `evaluate`.
+    pub fn may_remove(&self, by: &EndpointId, device: &EndpointId) -> bool {
+        if *device == self.pool || !self.members.contains_key(device) {
+            return false;
+        }
+        if by == device {
+            return self.members.contains_key(by);
+        }
+        if self.role(by) != Some(Role::Admin) {
+            return false;
+        }
+        match self.role(device) {
+            Some(Role::Admin) => is_proper_ancestor(&self.nodes, by, device),
+            _ => true,
+        }
+    }
+
+    /// What a device is called, also after it was removed.
+    pub fn name(&self, id: &EndpointId) -> Option<String> {
+        self.nodes.get(id).map(|n| n.device.name.clone())
+    }
+
+    /// Returns the keys this device can open, following rings back to older keys. A
+    /// removed device still opens what it was given before, so it can save its files.
+    pub fn unlock(&self, me: &EndpointId, seal: &SealKey) -> Ring {
+        let mut ring = Ring::new();
+        let Some(m) = self.nodes.get(me) else { return ring };
+        if !m.role.trusted() || m.device.seal != seal.public() {
+            return ring;
+        }
+        let mut todo = Vec::new();
+        for e in &self.epochs {
+            for (id, env) in &e.sealed {
+                if id != me {
+                    continue;
+                }
+                if let Some(key) = open_key(seal, &envelope_ctx(&self.pool, &e.key, me), env) {
+                    if learn(&mut ring, e.key, key) {
+                        todo.push(e.key);
+                    }
+                }
+            }
+        }
+        for g in self.grants.iter().filter(|g| g.to == *me) {
+            if let Some(key) = open_key(seal, &grant_ctx(&self.pool, &g.key, me), &g.sealed) {
+                if learn(&mut ring, g.key, key) {
+                    todo.push(g.key);
+                }
+            }
+        }
+        let mut by_key: BTreeMap<KeyId, Vec<&EpochRec>> = BTreeMap::new();
+        for e in &self.epochs {
+            by_key.entry(e.key).or_default().push(e);
+        }
+        while let Some(kid) = todo.pop() {
+            let Some(key) = ring.get(&kid).copied() else { continue };
+            for e in by_key.get(&kid).map_or(&[][..], Vec::as_slice) {
+                let Ok(plain) = open_bytes(&key, &ring_ctx(&self.pool, &kid), &e.ring) else { continue };
+                let Ok(older) = postcard::from_bytes::<Ring>(&plain) else { continue };
+                for (oid, okey) in older {
+                    if learn(&mut ring, oid, okey) {
+                        todo.push(oid);
+                    }
+                }
+            }
+        }
+        ring
+    }
+
+    /// Checks a join that a member is accepting in person. Expiry and use count can
+    /// only be judged now, so the evaluation does not check them.
+    pub fn check_join(&self, op: &SignedOp, from: &EndpointId, now: u64) -> Result<()> {
+        let decoded = verify(&self.pool, op)?;
+        ensure!(decoded.author == *from, "the join is not from the device that sent it");
+        let Body::Join { invite, device, .. } = &decoded.body else { bail!("not a join") };
+        ensure!(device.id == *from, "the join is for another device");
+        ensure!(decoded.time <= now.saturating_add(DAY_MS), "the join is dated in the future");
+        ensure!(
+            !self.members.contains_key(from) && !self.removed.contains(from),
+            "this device is already a member or was removed"
+        );
+        let inv = self.invites.get(invite).ok_or_else(|| anyhow!("no device online knows this invite yet; keep the device that made it online"))?;
+        ensure!(now < inv.expires, "this invite has expired");
+        let used = self.invite_uses.get(invite).copied().unwrap_or(0);
+        ensure!(used < inv.uses, "this invite has already been used");
+        let current = self.epoch().map_or(0, |(n, _)| n);
+        ensure!(inv.epoch == current, "this invite was cancelled because a member was removed since");
+        Ok(())
+    }
+}
+
+fn open_key(seal: &SealKey, context: &[u8], sealed: &[u8]) -> Option<Key> {
+    seal.open(context, sealed).ok()?.try_into().ok()
+}
+
+/// Adds a key only if it really has the id it is filed under.
+fn learn(ring: &mut Ring, id: KeyId, key: Key) -> bool {
+    if key_id(&key) != id || ring.contains_key(&id) {
+        return false;
+    }
+    ring.insert(id, key);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000_000_000;
+
+    struct Who {
+        key: SecretKey,
+        seal: SealKey,
+        device: Device,
+    }
+
+    fn who(name: &str) -> Who {
+        let key = SecretKey::generate();
+        let seal = SealKey::generate();
+        let device = Device { id: key.public(), seal: seal.public(), name: name.into() };
+        Who { key, seal, device }
+    }
+
+    fn root_seal(root: &SecretKey) -> SealKey {
+        SealKey::from_seed(&crate::crypto::derive(&root.to_bytes(), "seal"))
+    }
+
+    /// Root, creator (admin) and the first key.
+    fn pool() -> (SecretKey, Who, Log, Key) {
+        let root = SecretKey::generate();
+        let creator = who("creator");
+        let (log, key) = Log::create(&root, creator.device.clone(), NOW).unwrap();
+        (root, creator, log, key)
+    }
+
+    /// Invites `role` with one use, joins from a fresh copy of the log, and admits it.
+    fn join(log: &mut Log, admin: &SecretKey, role: Role, name: &str) -> Who {
+        let seed = log.invite(admin, role, 1, NOW + DAY_MS, NOW).unwrap();
+        let joiner = who(name);
+        let mut jl = Log::new(log.pool);
+        jl.merge(log.ops());
+        let op = jl.join(&joiner.key, &seed, joiner.device.clone(), NOW).unwrap();
+        log.view().check_join(&op, &joiner.device.id, NOW).unwrap();
+        assert!(log.merge(vec![op]));
+        joiner
+    }
+
+    fn ring_of(log: &Log, w: &Who) -> Ring {
+        log.view().unlock(&w.device.id, &w.seal)
+    }
+
+    /// Pushes an operation as if the device had written it, bypassing local checks.
+    fn raw(log: &mut Log, key: &SecretKey, body: Body) -> SignedOp {
+        log.push(key, body, NOW).unwrap()
+    }
+
+    struct Prng(u64);
+
+    impl Prng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn shuffle<T>(&mut self, v: &mut [T]) {
+            for i in (1..v.len()).rev() {
+                let j = (self.next() % (i as u64 + 1)) as usize;
+                v.swap(i, j);
+            }
+        }
+    }
+
+    fn summary(v: &View) -> (Vec<(EndpointId, Role)>, Vec<EndpointId>, Option<(u32, KeyId)>) {
+        (
+            v.members.iter().map(|(id, m)| (*id, m.role)).collect(),
+            v.removed.iter().copied().collect(),
+            v.epoch(),
+        )
+    }
+
+    #[test]
+    fn key_id_is_stable_and_distinct() {
+        assert_eq!(key_id(&[1; 32]), key_id(&[1; 32]));
+        assert_ne!(key_id(&[1; 32]), key_id(&[2; 32]));
+    }
+
+    #[test]
+    fn role_text_roundtrip() {
+        for r in [Role::Admin, Role::Editor, Role::Reader, Role::Storage] {
+            assert_eq!(r.to_string().parse::<Role>().unwrap(), r);
+        }
+        assert!("root".parse::<Role>().is_err());
+        assert!(!Role::Storage.trusted());
+        assert!(Role::Reader.trusted() && !Role::Reader.edits());
+    }
+
+    #[test]
+    fn lifecycle_invite_grant_remove_rotate() {
+        let (root, creator, mut log, k1) = pool();
+        let v = log.view();
+        assert_eq!(v.role(&root.public()), Some(Role::Admin));
+        assert_eq!(v.role(&creator.device.id), Some(Role::Admin));
+        assert_eq!(v.epoch(), Some((1, key_id(&k1))));
+        assert!(!v.needs_rotation());
+
+        let ed = join(&mut log, &creator.key, Role::Editor, "laptop");
+        assert_eq!(log.view().role(&ed.device.id), Some(Role::Editor));
+        // The creator (already holding the key) grants it to the new editor.
+        let creator_ring = ring_of(&log, &creator);
+        assert!(creator_ring.contains_key(&key_id(&k1)));
+        log.grant(&creator.key, ed.device.id, &creator_ring, NOW).unwrap();
+        assert!(ring_of(&log, &ed).contains_key(&key_id(&k1)));
+
+        // Removing rotates the key: the editor loses the new one.
+        log.remove(&creator.key, ed.device.id, &creator_ring, NOW).unwrap();
+        let v = log.view();
+        assert_eq!(v.role(&ed.device.id), None);
+        assert!(v.removed.contains(&ed.device.id));
+        assert!(!v.needs_rotation());
+        assert_eq!(v.epoch().unwrap().0, 2);
+        assert!(v.without_key().is_empty());
+        // It keeps what it could read before, and gets nothing new.
+        assert_eq!(ring_of(&log, &ed).into_keys().collect::<Vec<_>>(), [key_id(&k1)]);
+        // The admin's ring has both keys: the new one sealed for it, and the old one in the ring.
+        let r = ring_of(&log, &creator);
+        assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn leaving_removes_without_rotating() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "tablet");
+        let ring = ring_of(&log, &creator);
+        log.grant(&creator.key, ed.device.id, &ring, NOW).unwrap();
+        let ed_ring = ring_of(&log, &ed);
+        log.remove(&ed.key, ed.device.id, &ed_ring, NOW).unwrap();
+        let v = log.view();
+        assert!(v.role(&ed.device.id).is_none());
+        assert_eq!(v.epoch().unwrap().0, 1, "a leaving device does not rotate");
+        assert!(v.needs_rotation(), "its grant is now to a removed device");
+    }
+
+    #[test]
+    fn new_joiner_reads_old_keys_through_the_ring() {
+        let (_root, creator, mut log, k1) = pool();
+        let ring = ring_of(&log, &creator);
+        let k2 = log.rotate(&creator.key, &ring, NOW).unwrap();
+        assert_ne!(k1, k2);
+        let ring = ring_of(&log, &creator);
+        assert_eq!(ring.len(), 2);
+        let newbie = join(&mut log, &creator.key, Role::Reader, "newbie");
+        log.grant(&creator.key, newbie.device.id, &ring, NOW).unwrap();
+        let got = ring_of(&log, &newbie);
+        assert!(got.contains_key(&key_id(&k1)) && got.contains_key(&key_id(&k2)));
+    }
+
+    #[test]
+    fn storage_member_never_gets_a_key() {
+        let (_root, creator, mut log, _k1) = pool();
+        let st = join(&mut log, &creator.key, Role::Storage, "server");
+        let ring = ring_of(&log, &creator);
+        assert!(log.grant(&creator.key, st.device.id, &ring, NOW).is_err());
+        // Even a forged grant to storage is not unlocked.
+        let kid = log.view().epoch().unwrap().1;
+        let sealed = seal_to(&st.device.seal, &grant_ctx(&log.pool, &kid, &st.device.id), &ring[&kid]).unwrap();
+        raw(&mut log, &creator.key, Body::Grant { key: kid, to: st.device.id, sealed });
+        assert!(ring_of(&log, &st).is_empty());
+        // And the rotation seals to trusted members only.
+        log.rotate(&creator.key, &ring, NOW).unwrap();
+        let v = log.view();
+        assert!(v.without_key().is_empty());
+        assert!(v.current().unwrap().sealed.iter().all(|(id, _)| *id != st.device.id));
+    }
+
+    #[test]
+    fn removed_member_cannot_unlock_new_key() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "old phone");
+        let ring = ring_of(&log, &creator);
+        log.grant(&creator.key, ed.device.id, &ring, NOW).unwrap();
+        log.remove(&creator.key, ed.device.id, &ring, NOW).unwrap();
+        let k2 = log.view().epoch().unwrap().1;
+        assert!(!log.view().current().unwrap().sealed.iter().any(|(id, _)| *id == ed.device.id));
+        assert!(!ring_of(&log, &ed).contains_key(&k2));
+    }
+
+    #[test]
+    fn recovery_seed_unlocks_the_pool() {
+        let (root, creator, mut log, k1) = pool();
+        let ring = ring_of(&log, &creator);
+        log.rotate(&creator.key, &ring, NOW).unwrap();
+        let recovery = Who {
+            device: Device { id: root.public(), seal: root_seal(&root).public(), name: "Recovery code".into() },
+            key: root.clone(),
+            seal: root_seal(&root),
+        };
+        let r = ring_of(&log, &recovery);
+        assert!(r.contains_key(&key_id(&k1)));
+        assert_eq!(r.len(), 2);
+    }
+
+    #[test]
+    fn merging_in_random_orders_gives_identical_views() {
+        let (root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "ed");
+        let rd = join(&mut log, &creator.key, Role::Reader, "rd");
+        let ring = ring_of(&log, &creator);
+        log.grant(&creator.key, ed.device.id, &ring, NOW).unwrap();
+        log.remove(&creator.key, rd.device.id, &ring, NOW).unwrap();
+        let ring = ring_of(&log, &creator);
+        log.rotate(&root, &ring, NOW).unwrap();
+        let ops = log.ops();
+        let want = Log::decode(log.pool, &log.encode()).unwrap().encode();
+        let mut prng = Prng(7);
+        for _ in 0..5 {
+            let mut shuffled = ops.clone();
+            prng.shuffle(&mut shuffled);
+            let mut other = Log::new(log.pool);
+            for chunk in shuffled.chunks(3) {
+                other.merge(chunk.to_vec());
+            }
+            assert_eq!(other.encode(), want);
+            assert_eq!(summary(&other.view()), summary(&log.view()));
+        }
+    }
+
+    fn join_op(log: &Log, seed: &[u8; 32], name: &str) -> (SignedOp, EndpointId) {
+        let joiner = who(name);
+        let mut jl = Log::new(log.pool);
+        jl.merge(log.ops());
+        let op = jl.join(&joiner.key, seed, joiner.device.clone(), NOW).unwrap();
+        (op, joiner.device.id)
+    }
+
+    #[test]
+    fn leave_that_cuts_its_own_counter_is_ignored() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "ed");
+        raw(&mut log, &ed.key, Body::Remove { device: ed.device.id, upto: 0, last: [0; 32] });
+        assert!(log.view().role(&ed.device.id).is_some(), "upto is below the leave's own counter");
+    }
+
+    #[test]
+    fn operations_before_a_join_do_not_count() {
+        let (_root, creator, mut log, _k1) = pool();
+        let seed = log.invite(&creator.key, Role::Reader, 1, NOW + DAY_MS, NOW).unwrap();
+        let joiner = who("pre");
+        // The joiner signs a grant (n=1) before its join (n=2), offline.
+        let mut jl = Log::new(log.pool);
+        jl.merge(log.ops());
+        let junk = vec![0u8; 80];
+        raw(&mut jl, &joiner.key, Body::Grant { key: [0; 16], to: creator.device.id, sealed: junk });
+        let join_op = jl.join(&joiner.key, &seed, joiner.device.clone(), NOW).unwrap();
+        log.merge(jl.ops());
+        log.merge(vec![join_op]);
+        let v = log.view();
+        assert_eq!(v.role(&joiner.device.id), Some(Role::Reader));
+        assert!(v.grants.is_empty(), "the grant predates the join");
+    }
+
+    #[test]
+    fn mutual_removal_keeps_the_ancestor() {
+        let (root, creator, mut log, _k1) = pool();
+        // creator is the root's child; c is creator's child.
+        let c = join(&mut log, &creator.key, Role::Admin, "c");
+        assert_eq!(log.view().members[&c.device.id].by, creator.device.id);
+        // c tries to remove its parent: not allowed.
+        assert!(!log.view().may_remove(&c.device.id, &creator.device.id));
+        raw(&mut log, &c.key, Body::Remove { device: creator.device.id, upto: 100, last: [0; 32] });
+        assert!(log.view().role(&creator.device.id).is_some());
+        // The parent removes the child: allowed.
+        let ring = ring_of(&log, &creator);
+        log.remove(&creator.key, c.device.id, &ring, NOW).unwrap();
+        assert!(log.view().role(&c.device.id).is_none());
+        assert!(log.view().role(&root.public()).is_some());
+    }
+
+    #[test]
+    fn sibling_admins_cannot_remove_each_other() {
+        // Both were added by the root, so neither is the other's ancestor.
+        let (root, _creator, mut log, _k1) = pool();
+        let a = who("a");
+        let b = who("b");
+        raw(&mut log, &root, Body::Add { device: a.device.clone(), role: Role::Admin });
+        raw(&mut log, &root, Body::Add { device: b.device.clone(), role: Role::Admin });
+        raw(&mut log, &a.key, Body::Remove { device: b.device.id, upto: 10, last: [0; 32] });
+        assert!(log.view().role(&b.device.id).is_some());
+    }
+
+    #[test]
+    fn junior_cannot_remove_senior() {
+        let (root, creator, mut log, _k1) = pool();
+        let senior = join(&mut log, &creator.key, Role::Admin, "senior");
+        let junior = join(&mut log, &senior.key, Role::Admin, "junior");
+        assert!(!log.view().may_remove(&junior.device.id, &senior.device.id));
+        raw(&mut log, &junior.key, Body::Remove { device: senior.device.id, upto: 100, last: [0; 32] });
+        assert!(log.view().role(&senior.device.id).is_some());
+        // The root can remove anyone, including its own grandchildren.
+        let ring = ring_of(&log, &creator);
+        log.remove(&root, junior.device.id, &ring, NOW).unwrap();
+        assert!(log.view().role(&junior.device.id).is_none());
+    }
+
+    #[test]
+    fn root_cannot_be_removed() {
+        let (root, creator, mut log, _k1) = pool();
+        assert!(!log.view().may_remove(&creator.device.id, &root.public()));
+        assert!(!log.view().may_remove(&root.public(), &root.public()));
+        raw(&mut log, &creator.key, Body::Remove { device: root.public(), upto: 100, last: [0; 32] });
+        raw(&mut log, &root, Body::Remove { device: root.public(), upto: 100, last: [0; 32] });
+        assert!(log.view().role(&root.public()).is_some());
+    }
+
+    #[test]
+    fn removed_admin_later_invites_are_ignored() {
+        let (root, creator, mut log, _k1) = pool();
+        let c = join(&mut log, &creator.key, Role::Admin, "c");
+        let early_seed = log.invite(&c.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        // Written after the removal point: the root's cutoff is the last counter it saw.
+        let late_seed = log.invite(&c.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        let (n, tip) = log.last(&c.device.id);
+        let last = log.ops[&tip].op.prev;
+        raw(&mut log, &root, Body::Remove { device: c.device.id, upto: n - 1, last });
+        let (early, early_dev) = join_op(&log, &early_seed, "early joiner");
+        let (late, late_dev) = join_op(&log, &late_seed, "late joiner");
+        log.merge(vec![early, late]);
+        let v = log.view();
+        assert!(v.members.contains_key(&early_dev));
+        assert!(!v.members.contains_key(&late_dev));
+    }
+
+    #[test]
+    fn two_admins_removing_different_devices_needs_rotation_until_rotated() {
+        let (root, creator, mut log, _k1) = pool();
+        let a = join(&mut log, &creator.key, Role::Admin, "a");
+        let b = join(&mut log, &creator.key, Role::Admin, "b");
+        let d1 = join(&mut log, &creator.key, Role::Editor, "d1");
+        let d2 = join(&mut log, &creator.key, Role::Editor, "d2");
+        let ring = ring_of(&log, &creator);
+        for w in [&a, &b, &d1, &d2] {
+            log.grant(&creator.key, w.device.id, &ring, NOW).unwrap();
+        }
+        let base = log.ops();
+
+        let mut la = Log::new(log.pool);
+        la.merge(base.clone());
+        let ring_a = ring_of(&la, &a);
+        la.remove(&a.key, d1.device.id, &ring_a, NOW).unwrap();
+
+        let mut lb = Log::new(log.pool);
+        lb.merge(base.clone());
+        let ring_b = ring_of(&lb, &b);
+        lb.remove(&b.key, d2.device.id, &ring_b, NOW).unwrap();
+
+        la.merge(lb.ops());
+        let v = la.view();
+        assert!(v.removed.contains(&d1.device.id) && v.removed.contains(&d2.device.id));
+        assert!(v.needs_rotation(), "one of the two competing keys is sealed to a removed device");
+
+        let ring_r = ring_of(&la, &a);
+        la.rotate(&a.key, &ring_r, NOW).unwrap();
+        assert!(!la.view().needs_rotation());
+        let _ = root;
+    }
+
+    #[test]
+    fn epoch_from_non_admin_is_ignored() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "ed");
+        let before = log.view().epoch();
+        let kid = [9u8; 16];
+        raw(&mut log, &ed.key, Body::Epoch { number: 50, key: kid, sealed: vec![], ring: vec![] });
+        assert_eq!(log.view().epoch(), before);
+    }
+
+    #[test]
+    fn editor_cannot_remove_another_device() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "ed");
+        let rd = join(&mut log, &creator.key, Role::Reader, "rd");
+        assert!(!log.view().may_remove(&ed.device.id, &rd.device.id));
+        raw(&mut log, &ed.key, Body::Remove { device: rd.device.id, upto: 100, last: [0; 32] });
+        assert!(log.view().role(&rd.device.id).is_some());
+    }
+
+    #[test]
+    fn check_join_rules() {
+        let (_root, creator, mut log, _k1) = pool();
+        let view_now = |log: &Log| log.view();
+        let seed = log.invite(&creator.key, Role::Editor, 1, NOW + 10, NOW).unwrap();
+        let (op, dev) = join_op(&log, &seed, "x");
+        // Expired.
+        assert!(view_now(&log).check_join(&op, &dev, NOW + 10).is_err());
+        // Dated more than a day in the future.
+        assert!(view_now(&log).check_join(&op, &dev, NOW - 2 * DAY_MS).is_err());
+        // Wrong sender.
+        assert!(view_now(&log).check_join(&op, &creator.device.id, NOW).is_err());
+        // Valid.
+        view_now(&log).check_join(&op, &dev, NOW).unwrap();
+        log.merge(vec![op.clone()]);
+        // Already a member.
+        assert!(view_now(&log).check_join(&op, &dev, NOW).is_err());
+
+        // Single-use invite is used up by another device.
+        let (op2, dev2) = join_op(&log, &seed, "y");
+        assert!(view_now(&log).check_join(&op2, &dev2, NOW).is_err());
+    }
+
+    #[test]
+    fn check_join_fails_after_a_removal_changes_the_epoch() {
+        let (_root, creator, mut log, _k1) = pool();
+        let other = join(&mut log, &creator.key, Role::Editor, "other");
+        let seed = log.invite(&creator.key, Role::Reader, 3, NOW + DAY_MS, NOW).unwrap();
+        let ring = ring_of(&log, &creator);
+        log.remove(&creator.key, other.device.id, &ring, NOW).unwrap();
+        let (op, dev) = join_op(&log, &seed, "late");
+        let err = log.view().check_join(&op, &dev, NOW).unwrap_err().to_string();
+        assert!(err.contains("cancelled"), "{err}");
+    }
+
+    #[test]
+    fn join_rejects_a_device_that_is_not_the_signer() {
+        let (_root, creator, mut log, _k1) = pool();
+        let seed = log.invite(&creator.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        let joiner = who("x");
+        let other = who("other");
+        assert!(log.join(&other.key, &seed, joiner.device.clone(), NOW).is_err());
+    }
+
+    #[test]
+    fn bad_names_are_refused() {
+        let (_root, creator, mut log, _k1) = pool();
+        let seed = log.invite(&creator.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        let mut bad = who("ok");
+        bad.device.name = "line\nbreak".into();
+        assert!(log.join(&bad.key, &seed, bad.device.clone(), NOW).is_err());
+        bad.device.name = "x".repeat(65);
+        assert!(log.join(&bad.key, &seed, bad.device.clone(), NOW).is_err());
+    }
+
+    #[test]
+    fn forged_signature_proof_and_pool_are_rejected() {
+        let (_root, creator, mut log, _k1) = pool();
+        // Signature from another key.
+        let op = log.push(&creator.key, Body::Remove { device: creator.device.id, upto: 0, last: [0; 32] }, NOW).unwrap();
+        let mut log2 = Log::new(log.pool);
+        let mut bad = op.clone();
+        let last = bad.sig.last_mut().unwrap();
+        *last ^= 1;
+        assert!(!log2.merge(vec![bad]));
+        // Body changed after signing.
+        let mut tampered = op.clone();
+        let idx = tampered.body.len() / 2;
+        tampered.body[idx] ^= 0x40;
+        assert!(!log2.merge(vec![tampered]));
+        // A join whose proof is not the invite key's signature.
+        let seed = log.invite(&creator.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        let invite_id = SecretKey::from_bytes(&seed).public();
+        let joiner = who("forger");
+        let fake = SecretKey::generate().sign(&join_message(&log.pool, &joiner.device).unwrap()).to_bytes().to_vec();
+        let body = Body::Join { invite: invite_id, device: joiner.device.clone(), proof: fake };
+        let op = Op { author: joiner.device.id, n: 1, prev: [0; 32], time: NOW, body };
+        let bytes = postcard::to_stdvec(&op).unwrap();
+        let sig = joiner.key.sign(&sig_message(&log.pool, &bytes)).to_bytes().to_vec();
+        assert!(!log.merge(vec![SignedOp { body: bytes, sig }]));
+        // Operations of another pool.
+        let other_root = SecretKey::generate();
+        let (other_log, _) = Log::create(&other_root, who("x").device, NOW).unwrap();
+        assert!(!log.merge(other_log.ops()));
+        assert!(!log2.merge(other_log.ops()));
+        assert!(log2.ops().is_empty(), "nothing forged was accepted");
+    }
+
+    #[test]
+    fn garbage_and_non_canonical_bytes_are_rejected() {
+        let (_root, creator, log, _k1) = pool();
+        let pool_id = log.pool;
+        let mut l = Log::new(pool_id);
+        let garbage = SignedOp { body: vec![0xff; 40], sig: vec![0; 64] };
+        assert!(!l.merge(vec![garbage]));
+        let too_big = SignedOp { body: vec![0; MAX_OP_BYTES + 1], sig: vec![0; 64] };
+        assert!(!l.merge(vec![too_big]));
+        // Valid signature over a body with trailing junk: accepted by postcard, refused as non-canonical.
+        let op = Op { author: creator.device.id, n: 99, prev: [0; 32], time: NOW, body: Body::Remove { device: creator.device.id, upto: 0, last: [0; 32] } };
+        let mut bytes = postcard::to_stdvec(&op).unwrap();
+        bytes.push(0);
+        let sig = creator.key.sign(&sig_message(&pool_id, &bytes)).to_bytes().to_vec();
+        assert!(!l.merge(vec![SignedOp { body: bytes, sig }]));
+        assert!(l.ops().is_empty());
+        assert!(Log::decode(pool_id, &[0xff; 10]).is_err());
+        assert!(Log::decode(pool_id, &[]).is_err());
+        assert!(Log::decode(pool_id, &log.encode()).is_ok());
+    }
+
+    #[test]
+    fn decode_refuses_a_log_with_a_bad_operation() {
+        let (_root, _creator, log, _k1) = pool();
+        let mut ops = log.ops();
+        ops[0].sig[0] ^= 1;
+        let bytes = postcard::to_stdvec(&ops).unwrap();
+        assert!(Log::decode(log.pool, &bytes).is_err());
+    }
+
+    #[test]
+    fn equivocating_counter_drops_both_operations() {
+        let (_root, creator, mut log, _k1) = pool();
+        let seed = log.invite(&creator.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        assert_eq!(log.view().invites_len(), 1);
+        // A second operation with the same counter as the first invite.
+        let fork = Op {
+            author: creator.device.id,
+            n: log.last(&creator.device.id).0,
+            prev: [0; 32],
+            time: NOW,
+            body: Body::Invite { id: SecretKey::from_bytes(&seed).public(), role: Role::Admin, expires: NOW + DAY_MS, uses: 9, epoch: 0 },
+        };
+        let bytes = postcard::to_stdvec(&fork).unwrap();
+        let sig = creator.key.sign(&sig_message(&log.pool, &bytes)).to_bytes().to_vec();
+        log.merge(vec![SignedOp { body: bytes, sig }]);
+        assert_eq!(log.view().invites_len(), 0, "both counter-n invites are dropped");
+    }
+
+    #[test]
+    fn a_removed_admin_cannot_rewrite_its_past() {
+        let (root, creator, mut log, _k1) = pool();
+        let c = join(&mut log, &creator.key, Role::Admin, "c");
+        let thief = join(&mut log, &creator.key, Role::Editor, "thief");
+        let friend = join(&mut log, &c.key, Role::Editor, "friend");
+        let ring = ring_of(&log, &c);
+        log.remove(&c.key, thief.device.id, &ring, NOW).unwrap();
+        let ring = ring_of(&log, &creator);
+        log.remove(&root, c.device.id, &ring, NOW).unwrap();
+        let before = log.view();
+        assert!(before.role(&thief.device.id).is_none() && before.role(&friend.device.id).is_some());
+        // It signs something else under every counter it ever used.
+        for n in 1..=log.last(&c.device.id).0 {
+            let body = Body::Invite { id: who("x").device.id, role: Role::Admin, expires: NOW + DAY_MS, uses: 9, epoch: 0 };
+            let bytes = postcard::to_stdvec(&Op { author: c.device.id, n, prev: [0; 32], time: NOW, body }).unwrap();
+            let sig = c.key.sign(&sig_message(&log.pool, &bytes)).to_bytes().to_vec();
+            assert!(log.merge(vec![SignedOp { body: bytes, sig }]));
+        }
+        let after = log.view();
+        assert_eq!(after.members.keys().collect::<Vec<_>>(), before.members.keys().collect::<Vec<_>>());
+        assert_eq!(after.removed, before.removed);
+        assert_eq!(after.invites_len(), before.invites_len());
+    }
+
+    #[test]
+    fn admin_only_actions() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "ed");
+        assert!(log.invite(&ed.key, Role::Reader, 1, NOW + DAY_MS, NOW).is_err());
+        let ring = ring_of(&log, &ed);
+        assert!(log.rotate(&ed.key, &ring, NOW).is_err());
+        assert!(log.invite(&creator.key, Role::Reader, 0, NOW + DAY_MS, NOW).is_err());
+        assert!(log.invite(&creator.key, Role::Reader, 1, NOW, NOW).is_err());
+    }
+
+    #[test]
+    fn only_admins_set_how_long_history_is_kept() {
+        let (_root, creator, mut log, _k1) = pool();
+        let ed = join(&mut log, &creator.key, Role::Editor, "ed");
+        let other = join(&mut log, &creator.key, Role::Admin, "other");
+        assert_eq!((log.view().keep_set(), log.view().keep()), (None, Keep::Days(90)));
+        assert!(log.keep_history(&ed.key, Keep::Days(1), NOW).is_err());
+        raw(&mut log, &ed.key, Body::KeepHistory { number: 9, keep: Keep::Days(1) });
+        assert_eq!(log.view().keep_set(), None);
+        assert!(log.keep_history(&creator.key, Keep::Days(0), NOW).is_err());
+
+        // The later change wins, even from a device whose clock is behind.
+        log.keep_history(&creator.key, Keep::Days(30), NOW).unwrap();
+        log.keep_history(&other.key, Keep::Forever, NOW - 500).unwrap();
+        assert_eq!(log.view().keep(), Keep::Forever);
+        let count = log.ops().len();
+        log.keep_history(&creator.key, Keep::Forever, NOW).unwrap();
+        assert_eq!(log.ops().len(), count, "the same value again adds nothing");
+
+        // Changes made apart: every device settles on the same one.
+        let (mut a, mut b) = (log.clone(), log.clone());
+        a.keep_history(&creator.key, Keep::Days(10), NOW).unwrap();
+        b.keep_history(&other.key, Keep::Days(20), NOW).unwrap();
+        let (from_a, from_b) = (a.ops(), b.ops());
+        a.merge(from_b);
+        b.merge(from_a);
+        assert_eq!(a.view().keep(), b.view().keep());
+        assert_eq!(Log::decode(a.pool, &a.encode()).unwrap().view().keep(), a.view().keep());
+    }
+
+    #[test]
+    fn decode_of_an_empty_log_is_valid_and_empty() {
+        let pool = SecretKey::generate().public();
+        let log = Log::decode(pool, &Log::new(pool).encode()).unwrap();
+        assert!(log.ops().is_empty());
+        assert!(log.view().members.is_empty());
+    }
+
+    impl View {
+        fn invites_len(&self) -> usize {
+            self.invites.len()
+        }
+    }
+
+}

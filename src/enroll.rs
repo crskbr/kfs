@@ -1,0 +1,86 @@
+//! Joining pools with invites, by `kfs join` or from the settings of `kfs start`.
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::{
+    config::{Config, Invite, Ticket, write_private},
+    device_name, layout, leave,
+    members::{Log, Role},
+    node::now_ms,
+};
+
+/// Prepares a home for the pool that `ticket` invites to. A running kfs then asks to be let in.
+pub fn join(home: &Path, selected: Option<&str>, ticket: &str, device: Option<String>) -> Result<(String, Role)> {
+    let (ticket, invite) = open(ticket)?;
+    create(home, selected, ticket, invite, device)
+}
+
+/// Joins the pools in `tickets`, separated by spaces. The same invites are given at every
+/// start, so pools this device is already in are left alone. A bad invite is reported and
+/// does not keep the other pools from running.
+pub fn join_all(home: &Path, selected: Option<&str>, tickets: &str) {
+    for ticket in tickets.split_whitespace() {
+        match ensure_joined(home, selected, ticket) {
+            Ok(Some((name, role))) => println!("Joining {name:?} as {role}."),
+            Ok(None) => {}
+            Err(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
+        }
+    }
+}
+
+fn open(ticket: &str) -> Result<(Ticket, Invite)> {
+    let mut t = Ticket::decode(ticket)?;
+    layout::validate(&t.name)?;
+    let invite = t.invite.take().context("this is a pool's address, not an invite; ask an admin for `kfs invite`")?;
+    Ok((t, invite))
+}
+
+fn unexpired(invite: &Invite) -> Result<()> {
+    ensure!(invite.expires > now_ms(), "this invite has expired; ask for a new one");
+    Ok(())
+}
+
+fn create(home: &Path, selected: Option<&str>, t: Ticket, invite: Invite, device: Option<String>) -> Result<(String, Role)> {
+    unexpired(&invite)?;
+    let home = layout::new_home(home, &t.name, selected)?;
+    let role = invite.role;
+    let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
+    (cfg.peers, cfg.joining) = (t.peers, Some(invite));
+    cfg.init(&home, &Log::new(t.pool))?;
+    Ok((t.name, role))
+}
+
+/// None if there is nothing to do.
+fn ensure_joined(home: &Path, selected: Option<&str>, ticket: &str) -> Result<Option<(String, Role)>> {
+    let (t, invite) = open(ticket)?;
+    let known = layout::private_homes(home)?
+        .into_iter()
+        .find_map(|h| Config::load(&h).ok().filter(|c| c.pool == t.pool).map(|c| (h, c)));
+    match known {
+        Some((home, cfg)) => replace_invite(&home, cfg, t, invite),
+        None => create(home, selected, t, invite, None).map(Some),
+    }
+}
+
+/// An invite that was used up or expired before this device was let in would be tried
+/// forever. A different one for the same pool takes its place.
+fn replace_invite(home: &Path, old: Config, t: Ticket, invite: Invite) -> Result<Option<(String, Role)>> {
+    if old.joining.as_ref().is_none_or(|i| i.seed == invite.seed) || leave::is_leaving(home) {
+        return Ok(None);
+    }
+    let Some(_lock) = leave::try_lock(home)? else { bail!("{:?} is already running", old.name) };
+    let members = home.join("members.bin");
+    let log = Log::decode(old.pool, &std::fs::read(&members).context("reading the member list")?)?;
+    if log.view().role(&old.key().public()).is_some() {
+        return Ok(None); // let in, but stopped before saving that
+    }
+    unexpired(&invite)?;
+    // A new identity, because the old one has already signed a request with the old invite.
+    let role = invite.role;
+    let mut cfg = Config::new(old.pool, old.name.clone(), device_name(None)?);
+    (cfg.peers, cfg.joining) = (t.peers, Some(invite));
+    write_private(&members, &Log::new(old.pool).encode())?;
+    cfg.save(home)?;
+    Ok(Some((old.name, role)))
+}

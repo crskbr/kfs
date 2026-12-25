@@ -1,0 +1,325 @@
+//! `kfs leave`: stop a pool, save the files stored here in a normal folder, and delete
+//! the pool's data from this device.
+//! Other members keep their copies, and learn that this device holds none any more.
+use std::{
+    ffi::OsStr,
+    fs::{File, TryLockError},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+
+use crate::{config::Config, layout, node::Status};
+
+/// Present while a pool is being left. A running pool stops when it sees this file,
+/// and no kfs starts a pool that has it.
+pub const MARKER: &str = "leaving";
+const WAIT: Duration = Duration::from_secs(30);
+/// What other members hold is only known once their listings are loaded.
+const SETTLED: u64 = 12;
+
+/// Names kfs creates inside a pool home: the only things `leave` deletes, besides the
+/// mount folder. `config.json` comes first on purpose.
+pub const OWN_FILES: &[&str] = &[
+    "config.json",
+    "settings.json",
+    "members.bin",
+    "index.json",
+    "work.json",
+    "peers.bin",
+    "checkout.json",
+    "status.json",
+    "last-error",
+    "control.sock",
+    "pool.lock",
+    // Leftovers of write_private, which writes `<file>.tmp` before renaming it into place.
+    "config.tmp",
+    "settings.tmp",
+    "members.tmp",
+    "index.tmp",
+    "work.tmp",
+    "peers.tmp",
+    "checkout.tmp",
+    "status.tmp",
+];
+/// By now `work` has been moved out, or was empty.
+pub const OWN_DIRS: &[&str] = &["blobs", "tmp"];
+
+pub fn marker(home: &Path) -> PathBuf {
+    home.join(MARKER)
+}
+
+pub fn is_leaving(home: &Path) -> bool {
+    marker(home).exists()
+}
+
+fn lock_path(home: &Path) -> PathBuf {
+    home.join("pool.lock")
+}
+
+/// The lock a running pool holds for its whole life. None if another kfs holds it.
+pub fn try_lock(home: &Path) -> Result<Option<File>> {
+    let file = File::options().create(true).write(true).open(lock_path(home))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+/// Leave the pool in `home`. `base` is the kfs home, which may itself be this pool;
+/// `user` is the user's home folder, where the files go unless `files_to` says otherwise.
+/// Returns the one line to print.
+pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>) -> Result<String> {
+    let name = Config::load(home)?.name;
+    // Nothing changes until the checks pass.
+    let mut running = crate::read_status(home).ok();
+    while !force && running.as_ref().is_some_and(|s| s.uptime < SETTLED) {
+        std::thread::sleep(Duration::from_secs(1));
+        running = crate::read_status(home).ok();
+    }
+    // A device that was never let in, or was removed, has nothing the pool relies on.
+    let outside = running.as_ref().is_some_and(|s| s.role.is_none());
+    if !force && !outside {
+        match &running {
+            None => bail!("start kfs first so it can check that your files are safe, or use --force"),
+            Some(s) => {
+                let risks = risks(s, s.role.as_deref() == Some("storage"));
+                if !risks.is_empty() {
+                    bail!(
+                        "Not leaving {name:?}: {}. Wait for the other members to copy them and for indexing to finish, or add --force to leave anyway",
+                        risks.join("; ")
+                    );
+                }
+            }
+        }
+    }
+    let mount = running.and_then(|s| s.mount);
+    // A marker from an interrupted leave may already name where the files went.
+    let previous = std::fs::read(marker(home))
+        .ok()
+        .filter(|b| !b.is_empty())
+        .map(|b| PathBuf::from(OsStr::from_bytes(&b)));
+    let resumed = previous.is_some();
+    // Before the pool is stopped, so that a folder that cannot be used changes nothing.
+    let dest = match previous {
+        Some(dest) => dest,
+        None => {
+            let dest = create_destination(files_to.unwrap_or(user), &name)?;
+            let ready = same_disk(home, &dest).and_then(|()| {
+                std::fs::write(marker(home), dest.as_os_str().as_bytes()).context("marking the pool as leaving")
+            });
+            if let Err(e) = ready {
+                unmark(home);
+                let _ = std::fs::remove_dir(&dest);
+                return Err(e);
+            }
+            dest
+        }
+    };
+    // A running pool sees the marker within a second and stops, releasing the lock.
+    let lock = match acquire(home) {
+        Ok(lock) => lock,
+        Err(e) => {
+            if !resumed {
+                unmark(home);
+                let _ = std::fs::remove_dir(&dest);
+            }
+            return Err(e);
+        }
+    };
+    // From here on the marker stays until everything is gone, so the pool cannot start
+    // again: other members already count this device as gone. Trying again continues
+    // with the folder it names.
+    save_files(home, &dest).with_context(|| {
+        format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
+    })?;
+    // Fails unless it is empty.
+    let dest = std::fs::remove_dir(&dest).is_err().then_some(dest);
+    delete_own(home)?;
+    let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
+    // Empty once unmounted. Anything else in it makes this fail, which is fine.
+    let _ = std::fs::remove_dir(&mount);
+    std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
+    if home != base {
+        let _ = std::fs::remove_dir(home);
+    }
+    drop(lock);
+    Ok(match dest {
+        Some(dest) => format!("Left {name:?}. The files stored on this device are in {}", dest.display()),
+        None => format!("Left {name:?}. No files were stored on this device"),
+    })
+}
+
+/// Why leaving now would lose files or strand them, one phrase each.
+fn risks(s: &Status, storage: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if s.last_copies > 0 {
+        let fate = if storage { "LOST" } else { "gone from the pool" };
+        out.push(format!("{} from other members would be {fate}: this is their last copy", plural(s.last_copies, "file")));
+    }
+    if s.only_here > 0 {
+        let verb = if s.only_here == 1 { "exists" } else { "exist" };
+        out.push(format!(
+            "{} {verb} only on this device and would no longer be available to the pool",
+            plural(s.only_here, "file")
+        ));
+    }
+    if s.unindexed > 0 {
+        out.push(format!("{} still being indexed", plural(s.unindexed, "file")));
+    }
+    out
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
+}
+
+/// Wait for the pool's lock, which a running pool holds until it has fully stopped.
+fn acquire(home: &Path) -> Result<File> {
+    let file = File::options().create(true).write(true).open(lock_path(home)).context("opening pool.lock")?;
+    let end = Instant::now() + WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) if Instant::now() < end => std::thread::sleep(Duration::from_millis(100)),
+            Err(TryLockError::WouldBlock) => bail!("the pool is still running; try again in a moment"),
+            Err(TryLockError::Error(e)) => return Err(e).context("locking the pool"),
+        }
+    }
+}
+
+fn unmark(home: &Path) {
+    let _ = std::fs::remove_file(marker(home));
+}
+
+/// Move the files being edited to `dest`, then decrypt everything stored here next to
+/// them. Can be repeated: files already there are left alone.
+fn save_files(home: &Path, dest: &Path) -> Result<()> {
+    let work = home.join("work");
+    move_files(&work, dest)?;
+    let export = crate::node::export(home, dest);
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(export))?;
+    Ok(())
+}
+
+/// Files being edited are moved, not copied, so that none can be lost halfway.
+fn same_disk(home: &Path, dest: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let empty = std::fs::read_dir(home.join("work")).map_or(true, |mut d| d.next().is_none());
+    if !empty && std::fs::metadata(home)?.dev() != std::fs::metadata(dest)?.dev() {
+        bail!("{} is on another disk; choose a folder on the disk that holds {}", dest.display(), home.display());
+    }
+    Ok(())
+}
+
+/// Move everything in `files` into `dest`, which is ours and has nothing in the way.
+fn move_files(files: &Path, dest: &Path) -> Result<()> {
+    let list = match std::fs::read_dir(files) {
+        Ok(list) => list,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("reading your files"),
+    };
+    for entry in list {
+        let entry = entry?;
+        let to = dest.join(entry.file_name());
+        if to.symlink_metadata().is_ok() {
+            bail!("{} already exists", to.display());
+        }
+        std::fs::rename(entry.path(), &to).with_context(|| format!("moving your files to {}", dest.display()))?;
+    }
+    std::fs::remove_dir(files).context("removing the empty work folder")
+}
+
+/// Create a new empty folder `<name> (left kfs)`, or the same with " 2", " 3"... after it.
+/// An existing entry is never reused.
+fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
+    let base = format!("{name} (left kfs)");
+    for n in 1..10_000 {
+        let dir = parent.join(if n == 1 { base.clone() } else { format!("{base} {n}") });
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!("no free folder name starting with {base:?} in {}", parent.display())
+}
+
+/// Delete what kfs created in the pool home, `config.json` first. Never the home itself.
+fn delete_own(home: &Path) -> Result<()> {
+    for name in OWN_FILES {
+        let path = home.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    for name in OWN_DIRS {
+        let path = home.join(name);
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kfs-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn deletes_only_kfs_names() {
+        assert_eq!(OWN_FILES[0], "config.json");
+        for name in OWN_FILES.iter().chain(OWN_DIRS) {
+            assert!(!name.contains('/'), "{name}");
+            assert!(!matches!(*name, "pools" | "start.lock" | "work" | "kfs"), "{name}");
+        }
+        let mut sorted = OWN_FILES.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), OWN_FILES.len(), "duplicate names");
+    }
+
+    #[test]
+    fn destinations_never_reuse_an_entry() {
+        let parent = scratch("leave-dest");
+        let first = create_destination(&parent, "family").unwrap();
+        assert_eq!(first, parent.join("family (left kfs)"));
+        let second = create_destination(&parent, "family").unwrap();
+        assert_eq!(second, parent.join("family (left kfs) 2"));
+        std::fs::write(parent.join("family (left kfs) 3"), b"someone's file").unwrap();
+        let fourth = create_destination(&parent, "family").unwrap();
+        assert_eq!(fourth, parent.join("family (left kfs) 4"));
+        assert_eq!(std::fs::read(parent.join("family (left kfs) 3")).unwrap(), b"someone's file");
+        std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[test]
+    fn moves_everything_including_dotfiles_and_nested_folders() {
+        let parent = scratch("leave-move");
+        let (files, dest) = (parent.join("work"), parent.join("dest"));
+        std::fs::create_dir_all(files.join("docs/deep")).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(files.join(".hidden"), b"dot").unwrap();
+        std::fs::write(files.join("docs/deep/note.txt"), b"nested").unwrap();
+        move_files(&files, &dest).unwrap();
+        assert!(!files.exists());
+        assert_eq!(std::fs::read(dest.join(".hidden")).unwrap(), b"dot");
+        assert_eq!(std::fs::read(dest.join("docs/deep/note.txt")).unwrap(), b"nested");
+        move_files(&files, &dest).unwrap();
+        std::fs::remove_dir_all(&parent).ok();
+    }
+}

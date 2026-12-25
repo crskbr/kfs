@@ -11,23 +11,18 @@ pub fn validate(name: &str) -> Result<()> {
         || name.starts_with('.')
         || name.contains(['/', ':', '\\'])
         || name.chars().any(char::is_control)
-        || name.eq_ignore_ascii_case("public")
     {
-        bail!("choose a single visible folder name of 1–64 bytes; public is reserved");
+        bail!("choose a single visible folder name of 1–64 bytes");
     }
     Ok(())
 }
 
 // Keep the original private pool in place. Additional pools have independent identities.
 pub fn private_home(base: &Path, name: &str) -> Result<PathBuf> {
-    if base.join("config.json").try_exists()? && Config::load(base)?.ticket.name == name {
+    if base.join("config.json").try_exists()? && Config::load(base)?.name == name {
         return Ok(base.to_owned());
     }
     Ok(base.join("pools").join(name))
-}
-
-pub fn global_home(base: &Path) -> PathBuf {
-    base.join("global")
 }
 
 /// Homes of every private pool created or joined under this base.
@@ -61,15 +56,22 @@ pub fn new_home(base: &Path, name: &str, selected: Option<&str>) -> Result<PathB
     }
 }
 
-pub fn files(home: &Path) -> Result<PathBuf> {
-    let dir = home.join("files");
+/// Files being written or edited. The only readable copies kfs keeps.
+pub fn work(home: &Path) -> Result<PathBuf> {
+    let dir = home.join("work");
     if dir.is_symlink() {
-        bail!("managed files directory cannot be a symbolic link");
+        bail!("the work folder cannot be a symbolic link");
     }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    // Unfinished copies from a run that was cut short.
+    let tmp = home.join("tmp");
+    if tmp.is_dir() && !tmp.is_symlink() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&tmp)?;
     Ok(dir.canonicalize()?)
 }
 
@@ -83,7 +85,6 @@ mod tests {
     #[test]
     fn mounts_under_home() {
         let root = mount_root(Path::new("/Users/example"));
-        assert_eq!(root.join("public"), Path::new("/Users/example/kfs/public"));
         assert_eq!(root.join("family"), Path::new("/Users/example/kfs/family"));
     }
 
@@ -95,8 +96,6 @@ mod tests {
             "..",
             "../escape",
             "a/b",
-            "public",
-            "PUBLIC",
             ".hidden",
             "x\n",
         ] {

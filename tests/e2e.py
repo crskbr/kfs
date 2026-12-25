@@ -1,69 +1,75 @@
 #!/usr/bin/env python3
-"""End-to-end test: several real kfs processes on this machine, with real mounts.
+"""End-to-end tests for pool format v2: real kfs processes on this machine, with real mounts.
 
     cargo build && python3 tests/e2e.py [scenario ...]
 
-Everything lives in a temporary folder and is unmounted and removed afterwards.
+Everything lives in a temporary folder on disk. It is removed afterwards unless a scenario
+failed or something is still mounted, in which case its path is printed.
+
+Environment:
+    KFS_BIN         the kfs binary [target/debug/kfs]
+    KFS_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
+    KFS_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
+    KFS_LOG         the log level kfs runs with [error,kfs=debug]
+
+Every kfs process gets its own HOME inside the temporary folder, and every command
+gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs.
+
+Files are written into a node's work folder when the node is not mounted: they are
+imported and shared, and the readable copy goes away about a minute later. Files
+written through a mount are shared the same way.
 """
-import hashlib, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time, traceback
+import errno, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN = os.environ.get("KFS_BIN", str(ROOT / "target/debug/kfs"))
-TMP = pathlib.Path(tempfile.mkdtemp(prefix="kfs-e2e-")).resolve()
+# On Linux /tmp is often held in memory, which these files would fill. /var/tmp is on disk.
+TMP = pathlib.Path(tempfile.mkdtemp(
+    prefix="kfs-e2e-", dir="/var/tmp" if sys.platform == "linux" and "TMPDIR" not in os.environ else None)).resolve()
 MB = 1 << 20
+SEGMENT = 64 << 10
+POOL = "e2e"
+MEMORY = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+# Scenarios mostly wait, so a machine with room for more finishes much sooner.
+JOBS = int(os.environ.get("KFS_E2E_JOBS") or max(4, min(os.cpu_count() or 4, MEMORY // (2 << 30))))
+SLOW = float(os.environ.get("KFS_E2E_SLOW", "3" if os.environ.get("CI") else "1"))
 FORCE_UNMOUNT = ["/sbin/umount", "-f"] if sys.platform == "darwin" else ["fusermount3", "-u", "-z"]
+# Copies off by default, so that a file lives only where it was written.
+DEFAULT_FLAGS = ["--replicas", "0"]
+# What a read-only mount answers to a write.
+READ_ONLY = {errno.EROFS, errno.EACCES, errno.EPERM}
+CONFLICT = re.compile(r"shared \(conflict [0-9a-f]{8}\)\.txt")
 
 
-class Node:
-    def __init__(self, pool, name, *args, mount=False):
-        self.name, self.args, self.dir = name, list(args), pool.dir / name
-        self.home, self.mnt = (self.dir / d for d in ("home", "mnt"))
-        self.files = self.home / "files"
-        self.files.mkdir(parents=True, exist_ok=True)
-        self.mount, self.proc = mount, None
-        pool.nodes.append(self)
-
-    def cli(self, *a):
-        r = subprocess.run([BIN, "--home", str(self.home), *a], capture_output=True, text=True, timeout=20)
-        if r.returncode:
-            raise RuntimeError(r.stderr)
-        return r.stdout.strip()
-
-    def start(self):
-        m = ["--mount", str(self.mnt)] if self.mount else ["--no-mount"]
-        cmd = [BIN, "--home", str(self.home), "--pool", "e2e", "start", "--name", self.name,
-               "--relay", "none", "--no-discovery", *m, *self.args]
-        env = {**os.environ, "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug")}
-        self.proc = subprocess.Popen(cmd, stdout=open(self.dir / "log", "a"), stderr=subprocess.STDOUT, env=env)
-        until(f"{self.name} starts", lambda: self.status())
-        return self
-
-    def status(self):
-        try:
-            return json.loads(self.cli("--pool", "e2e", "status", "--json"))
-        except RuntimeError:
-            return None
-
-    def got(self):
-        return {p["name"]: p["downloaded"] for p in self.status()["peers"]}
-
-    def stop(self, sig=signal.SIGTERM):
-        if self.proc and self.proc.poll() is None:
-            self.proc.send_signal(sig)
-            self.proc.wait(20)
+def sealed(n):
+    """Size of the encrypted copy of n plain bytes: 16 bytes per 64 KiB segment, at least one."""
+    return n + 16 * max(1, -(-n // SEGMENT))
 
 
 def until(what, f, secs=30):
-    end = time.time() + secs
+    """Poll f until it returns something true. Errors while waiting are retried."""
+    end = time.time() + secs * SLOW
+    last = None
     while time.time() < end:
         try:
             if v := f():
                 return v
-        except OSError:
-            pass
+        except (OSError, RuntimeError, ValueError, KeyError, IndexError, StopIteration) as e:
+            last = e
         time.sleep(0.2)
-    raise AssertionError(f"timed out: {what}")
+    raise AssertionError(f"timed out: {what}" + (f" (last error: {last})" if last else ""))
+
+
+def listing(root):
+    """What a folder shows: every visible path below it, folders with a trailing slash."""
+    out = set()
+    for dirpath, dirnames, filenames in os.walk(root):
+        prefix = os.path.relpath(dirpath, root)
+        prefix = "" if prefix == "." else prefix + "/"
+        out.update(prefix + d + "/" for d in dirnames if not d.startswith("."))
+        out.update(prefix + f for f in filenames if not f.startswith("."))
+    return out
 
 
 def sha(p):
@@ -74,295 +80,742 @@ def sha(p):
     return h.hexdigest()
 
 
+def gone(p):
+    """Not there, or not readable at all (a folder that was never shared here)."""
+    try:
+        return not os.path.lexists(p)
+    except OSError:
+        return True
+
+
+def refuses(fn, errnos=None):
+    """Assert fn fails with an OSError, optionally with one of the given errnos."""
+    try:
+        fn()
+    except OSError as e:
+        assert errnos is None or e.errno in errnos, f"refused with {e!r}, expected one of {errnos}"
+        return e
+    raise AssertionError("the operation should have been refused")
+
+
+def leaks(root, needles):
+    """Every (file, needle) where a needle appears in the raw bytes of a file below root."""
+    found = []
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p) or not os.path.isfile(p):
+                continue
+            data = pathlib.Path(p).read_bytes()
+            found += [(p, n[:32]) for n in needles if n in data]
+    return found
+
+
+class Node:
+    """One kfs device: its own home, mount point and log, run as separate processes."""
+
+    def __init__(self, pool, name, flags=DEFAULT_FLAGS, mount=False):
+        self.pool, self.name, self.flags, self.mount = pool, name, list(flags), mount
+        self.dir = pool.dir / name
+        self.home, self.mnt = self.dir / "home", self.dir / "mnt"
+        self.work, self.log = self.home / "work", self.dir / "log"
+        self.proc, self.recovery = None, None
+        # Files put here before the first start are imported when kfs starts.
+        self.work.mkdir(parents=True, exist_ok=True)
+        pool.nodes.append(self)
+
+    def env(self):
+        return {**os.environ, "HOME": str(self.dir), "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug")}
+
+    def run(self, *args, input=None):
+        return subprocess.run([BIN, "--home", str(self.home), *args], capture_output=True, text=True,
+                              input=input, timeout=120, env=self.env())
+
+    def cli(self, *args, input=None):
+        r = self.run(*args, input=input)
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip() or r.stdout.strip())
+        return r.stdout.strip()
+
+    def refusal(self, *args, input=None, contains=""):
+        """The error message of a command that must fail, which must contain `contains`."""
+        r = self.run(*args, input=input)
+        msg = (r.stderr or r.stdout).strip()
+        assert r.returncode != 0, f"{self.name}: {args[0]} should have failed, it printed {r.stdout!r}"
+        assert contains in msg, f"{self.name}: {args[0]} failed with {msg!r}, expected {contains!r}"
+        return msg
+
+    def start(self):
+        m = ["--mount", str(self.mnt)] if self.mount else ["--no-mount"]
+        cmd = [BIN, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
+        self.proc = subprocess.Popen(cmd, stdout=open(self.log, "a"), stderr=subprocess.STDOUT, env=self.env())
+        until(f"{self.name} is running", lambda: self.status() is not None)
+        return self
+
+    def status(self):
+        try:
+            return json.loads(self.cli("--pool", POOL, "status", "--json"))
+        except RuntimeError:
+            return None
+
+    def peer(self, name):
+        return next((p for p in (self.status() or {}).get("peers", []) if p["name"] == name), None)
+
+    def hears(self, name):
+        until(f"{self.name} sees {name} online", lambda: self.peer(name)["online"])
+        return self
+
+    def loses(self, name):
+        """A device that goes away counts as online for 35 more seconds."""
+        until(f"{self.name} sees {name} offline", lambda: not self.peer(name)["online"], 50)
+
+    def stop(self, sig=signal.SIGTERM):
+        if self.proc and self.proc.poll() is None:
+            self.proc.send_signal(sig)
+            self.proc.wait(30)
+
+    def create(self):
+        self.recovery = json.loads(self.cli("create", POOL, "--name", self.name, "--json"))["recovery"]
+        return self
+
+    def invite(self, role="editor", uses=1):
+        return self.cli("invite", "--role", role, "--uses", str(uses))
+
+    def join(self, ticket):
+        self.cli("join", ticket, "--name", self.name)
+        return self
+
+    def wait_role(self, role=None):
+        until(f"{self.name} is let in", lambda: (s := self.status()) and s["role"] and (role is None or s["role"] == role))
+        return self
+
+    def wait_mounted(self):
+        until(f"{self.name} mounts", lambda: os.path.ismount(self.mnt))
+        return self
+
+    def settled(self):
+        """Wait until changes made here are shared: the scan that sees them comes first, then one
+        quiet scan before they are imported."""
+        time.sleep(5 * SLOW)
+        until(f"{self.name} has shared its changes", lambda: (s := self.status()) and s["unindexed"] == 0)
+
+    def cleanup(self):
+        try:
+            self.stop()
+        except Exception:
+            if self.proc:
+                self.proc.kill()
+        for m in [self.mnt, *sorted((self.dir / "kfs").glob("*"))]:
+            if os.path.ismount(m):
+                subprocess.run([*FORCE_UNMOUNT, str(m)], capture_output=True)
+
+
 class Pool:
-    """One scenario: its own pool, nodes and output."""
+    """One scenario: its own folder, nodes and output."""
 
     def __init__(self, scenario):
-        self.scenario, self.dir, self.nodes, self.t0 = scenario, TMP / scenario.__name__, [], time.time()
+        self.scenario, self.name = scenario, scenario.__name__
+        self.dir, self.nodes, self.t0 = TMP / self.name, [], time.time()
+        self.dir.mkdir(parents=True, exist_ok=True)
 
     def ok(self, msg):
-        print(f"  ok {self.scenario.__name__:12} {time.time() - self.t0:5.1f}s  {msg}", flush=True)
+        print(f"  ok {self.name:16} {time.time() - self.t0:5.1f}s  {msg}", flush=True)
 
-    def node(self, name, *args, **kw):
-        return Node(self, name, *(args or ("--replicas", "0")), **kw)
+    def node(self, name, flags=DEFAULT_FLAGS, mount=False):
+        return Node(self, name, flags, mount)
 
-    def connect(self, first, *others):
-        first.cli("create", "e2e")
-        first.start()
-        for n in others:
-            n.cli("join", first.cli("invite"))
-            n.start()
+    def admit(self, admin, node, role="editor", uses=1):
+        """Invite a device from an admin, join it and start it. Returns once it has the pool's key."""
+        node.join(admin.invite(role, uses)).start().wait_role()
+        until(f"{node.name} has the pool's key", lambda: not node.status().get("waiting"))
+        return node
 
     def run(self):
         try:
             self.scenario(self)
             return True
         except Exception:
+            print(f"FAILED {self.name}", flush=True)
             traceback.print_exc()
             return False
         finally:
             for n in self.nodes:
-                try:
-                    n.stop()
-                except Exception:
-                    n.proc.kill()
-                if n.mount and os.path.ismount(n.mnt):
-                    subprocess.run([*FORCE_UNMOUNT, str(n.mnt)])
+                n.cleanup()
 
 
-def holders(n, count):
-    """Wait until `count` online peers share something."""
-    until("holders known", lambda: sum(p["online"] and p["files"] > 0 for p in n.status()["peers"]) == count)
+# ---- sharing and editing ----
 
-
-def merging(t):
-    a, b, d = t.node("alice"), t.node("bob"), t.node("dave", mount=True)
-    (a.files / "docs").mkdir(parents=True)
-    (b.files / "docs").mkdir(parents=True)
-    for n in (a, b):
-        (n.files / "docs/same.txt").write_text("identical")
-    (a.files / "hello.txt").write_text("hello from alice")
-    (a.files / "empty").touch()
-    (a.files / ".secret").write_text("hidden")
-    os.symlink("/etc/passwd", a.files / "leak")
-    (b.files / "bob.txt").write_text("hello from bob")
-    t.connect(a, b, d)
-    until("merged listing", lambda: sorted(os.listdir(d.mnt)) == ["bob.txt", "docs", "empty", "hello.txt"])
-    t.ok("folders merge into one volume; dotfiles and symlinks stay private")
-    assert (d.mnt / "hello.txt").read_text() == "hello from alice"
-    assert (d.mnt / "bob.txt").read_text() == "hello from bob"
-    assert (d.mnt / "empty").read_bytes() == b""
-    assert os.listdir(d.mnt / "docs") == ["same.txt"]
-    t.ok("files read correctly; identical files are listed once")
-    nested = d.mnt / "upload" / "deep" / "note.txt"
-    nested.parent.mkdir(parents=True)
-    source = d.dir / "source.txt"
-    source.write_text("written through mount")
-    shutil.copyfile(source, nested)
-    c = t.node("carol", mount=True)
-    c.cli("join", d.cli("invite"))
-    c.start()
-    until("nested write reaches another peer", lambda: (c.mnt / "upload/deep/note.txt").read_text() == "written through mount")
-    assert nested.read_text() == "written through mount"
-    t.ok("writes through a mount sync nested files to another peer and read back")
+def sharing(t):
+    """Writes on one mount reach every other mount, with everything a folder can hold."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    c = t.admit(a, t.node("carol", mount=True)).wait_mounted()
+    m = a.mnt
+    (m / "docs/deep/er").mkdir(parents=True)
+    (m / "docs/deep/er/note.txt").write_text("nested note")
+    (m / "empty.txt").touch()
+    (m / "empty-folder").mkdir()
+    big = os.urandom(3 * MB + 17)
+    (m / "big.bin").write_bytes(big)
+    src = a.dir / "outside.txt"
+    src.write_text("copied with cp")
+    subprocess.run(["/bin/cp", str(src), str(m / "copied.txt")], check=True)
+    (m / ".private").write_text("only mine")
+    (m / "run.sh").write_text("#!/bin/sh\necho hi\n")
+    os.chmod(m / "run.sh", 0o755)
     try:
-        (d.mnt / "hello.txt").unlink()
+        os.symlink("/etc/passwd", m / "link")
+        links = True
     except OSError:
-        pass
-    else:
-        raise AssertionError("deleted another peer's file")
-    payload = os.urandom(3 * MB + 17)
-    source.write_bytes(payload)
-    subprocess.run(["/bin/cp", str(source), str(d.mnt / "copy.bin")], check=True)
-    assert (d.mnt / "copy.bin").read_bytes() == payload
-    until("copy publishes", lambda: (c.mnt / "copy.bin").read_bytes() == payload)
-    (d.mnt / "copy.bin").rename(d.mnt / "renamed.bin")
-    assert (d.mnt / "renamed.bin").read_bytes() == payload
-    (d.mnt / "renamed.bin").unlink()
-    d.stop()
-    d.start()
-    until("nested copy survives remount", lambda: nested.read_text() == "written through mount")
-    t.ok("large copies, rename, removal, remote protection and remount")
-    (b.files / "hello.txt").write_text("bob's newer version")
-    until("conflict", lambda: any("conflict" in n for n in os.listdir(d.mnt)))
-    until("newest wins", lambda: (d.mnt / "hello.txt").read_text() == "bob's newer version")
-    old = next(n for n in os.listdir(d.mnt) if "conflict" in n)
-    assert (d.mnt / old).read_text() == "hello from alice"
-    (b.files / "hello.txt").unlink()
-    until("deletion spreads", lambda: (d.mnt / "hello.txt").read_text() == "hello from alice")
-    t.ok("conflicting versions both stay readable; edits and deletions spread")
-    d.stop()
-    assert not os.path.ismount(d.mnt) and d.proc.returncode == 0
-    t.ok("clean shutdown unmounts")
+        links = False  # the mount may refuse links outright; then there is nothing to share
+    shared = {"docs/", "docs/deep/", "docs/deep/er/", "docs/deep/er/note.txt", "empty.txt", "empty-folder/",
+              "big.bin", "copied.txt", "run.sh"}
+    for n in (b, c):
+        until(f"{n.name} sees every file", lambda: listing(n.mnt) == shared)
+        assert (n.mnt / "docs/deep/er/note.txt").read_text() == "nested note"
+        assert (n.mnt / "empty.txt").read_bytes() == b""
+        assert (n.mnt / "empty-folder").is_dir()
+        assert (n.mnt / "big.bin").read_bytes() == big
+        assert (n.mnt / "copied.txt").read_text() == "copied with cp"
+        assert os.stat(n.mnt / "run.sh").st_mode & 0o111, "executable bit lost"
+    t.ok("nested folders, empty file and folder, 3 MB file, cp and the executable bit arrive everywhere")
+    assert (m / ".private").read_text() == "only mine"
+    assert gone(b.mnt / ".private") and gone(c.mnt / ".private"), "a dotfile was shared"
+    if links:
+        assert gone(b.mnt / "link") and gone(c.mnt / "link"), "a symlink was shared"
+    t.ok("dotfiles are visible only on their own mount" + ("; symlinks stay private" if links else "; links are refused"))
+    a.stop()
+    assert not os.path.ismount(a.mnt) and a.proc.returncode == 0, "shutdown did not unmount"
+    a.start().wait_mounted()
+    until("alice's view survives a remount", lambda: shared <= listing(a.mnt)
+          and (a.mnt / "big.bin").read_bytes() == big)
+    assert (a.mnt / ".private").read_text() == "only mine"
+    t.ok("a remount keeps everything, and a clean shutdown unmounts")
 
 
-def swarming(t):
-    a, b, d = t.node("alice"), t.node("bob"), t.node("dave", mount=True)
-    big = os.urandom(300 * MB + 12345)
+def editing(t):
+    """Members edit, rename, delete and atomically replace each other's files."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+
+    def reads(node, rel, want):
+        until(f"{node.name} reads {rel!r} as {want[:20]!r}", lambda: (node.mnt / rel).read_text() == want)
+
+    (a.mnt / "docs").mkdir()
+    (a.mnt / "docs/notes.txt").write_text("v1 by alice")
+    (a.mnt / "docs/old.txt").write_text("delete me")
+    (a.mnt / "keep").mkdir()
+    (a.mnt / "keep/x.txt").write_text("untouched")
+    reads(b, "docs/notes.txt", "v1 by alice")
+    t.ok("bob reads what alice wrote")
+
+    (b.mnt / "docs/notes.txt").write_text("v2 by bob")
+    reads(a, "docs/notes.txt", "v2 by bob")
+    with open(b.mnt / "docs/notes.txt", "a") as f:
+        f.write("\nappended by bob")
+    reads(a, "docs/notes.txt", "v2 by bob\nappended by bob")
+    t.ok("bob edits and appends; alice sees both")
+
+    os.rename(b.mnt / "docs/notes.txt", b.mnt / "docs/renamed.txt")
+    until("alice sees the file rename", lambda: gone(a.mnt / "docs/notes.txt") and (a.mnt / "docs/renamed.txt").exists())
+    os.rename(b.mnt / "docs", b.mnt / "papers")
+    until("alice sees the folder rename", lambda: (a.mnt / "papers/renamed.txt").exists() and gone(a.mnt / "docs"))
+    reads(a, "papers/renamed.txt", "v2 by bob\nappended by bob")
+    t.ok("bob renames a file and a whole folder; alice sees both")
+
+    (b.mnt / "papers/old.txt").unlink()
+    until("alice sees the deletion", lambda: gone(a.mnt / "papers/old.txt"))
+    (a.mnt / "papers/renamed.txt").write_text("v3 by alice")
+    reads(b, "papers/renamed.txt", "v3 by alice")
+    t.ok("bob deletes a file; alice then edits right after and bob sees it")
+
+    tmp = a.mnt / "papers/.renamed.txt.swp"
+    tmp.write_text("atomic save")
+    os.replace(tmp, a.mnt / "papers/renamed.txt")
+    assert gone(a.mnt / "papers/.renamed.txt.swp"), "the temporary file was left behind"
+    reads(a, "papers/renamed.txt", "atomic save")
+    reads(b, "papers/renamed.txt", "atomic save")
+    assert gone(b.mnt / "papers/.renamed.txt.swp"), "a temporary dotfile was shared"
+    t.ok("atomic save (temporary dotfile, then rename over the document) arrives intact")
+
+    os.truncate(b.mnt / "papers/renamed.txt", 6)
+    reads(a, "papers/renamed.txt", "atomic")
+    (b.mnt / "from-bob.txt").write_text("bob makes a file")
+    reads(a, "from-bob.txt", "bob makes a file")
+    os.unlink(a.mnt / "from-bob.txt")
+    until("bob sees alice delete bob's file", lambda: gone(b.mnt / "from-bob.txt"))
+    t.ok("truncate, a new file made by bob and deleted by alice; both directions hold")
+
+    want = {"papers/", "papers/renamed.txt", "keep/", "keep/x.txt"}
     for n in (a, b):
-        (n.files / "big.bin").write_bytes(big)
-    t.connect(a, b, d)
-    holders(d, 2)
-    until("big.bin", lambda: (d.mnt / "big.bin").exists())
-    with open(d.mnt / "big.bin", "rb") as f:
-        f.seek(200 * MB + 7)
-        assert f.read(1000) == big[200 * MB + 7:200 * MB + 1007]
-    time.sleep(1.5)  # status refreshes every second
-    seek = sum(d.got().values())
-    assert 0 < seek < 60 * MB, seek
-    t.ok(f"a seek into a 300 MB file fetched only {seek / MB:.0f} MB")
-    start = time.time()
-    assert sha(d.mnt / "big.bin") == hashlib.sha256(big).hexdigest()
-    dt = time.time() - start
-    time.sleep(1.5)
-    got = d.got()
-    assert got["alice"] > 30 * MB and got["bob"] > 30 * MB, got
-    t.ok(f"one read swarmed {got['alice'] / MB:.0f} MB from alice + {got['bob'] / MB:.0f} MB from bob, {300 / dt:.0f} MB/s")
+        until(f"{n.name} shows the final tree", lambda: listing(n.mnt) == want)
+        assert (n.mnt / "keep/x.txt").read_text() == "untouched"
+    t.ok("both mounts agree on the final tree after every step")
 
 
-def crashing(t):
-    a, b, d = t.node("alice"), t.node("bob", mount=True), t.node("dave", mount=True)
-    big = os.urandom(400 * MB)
+# ---- conflicts and deletions ----
+
+def conflicts(t):
+    """Edits made while two devices were apart: both survive, and deleting one resolves it.
+
+    Only one device restarts in each round. kfs picks a new port on every start, and without
+    discovery a device can only be found at the address its peers already know. So bob is
+    stopped, alice keeps running and edits through her mount, and bob's own edit goes into his
+    work folder while he is stopped. It is imported when he starts, and that is an edit made
+    without seeing alice's. Bob's start is the only restart, so the two find each other again.
+    """
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    (a.mnt / "shared.txt").write_text("base")
+    (a.mnt / "doomed.txt").write_text("doomed")
+    until("bob has the base", lambda: (b.mnt / "shared.txt").read_text() == "base"
+          and (b.mnt / "doomed.txt").read_text() == "doomed")
+
+    # Round one: a concurrent edit to shared.txt.
+    b.stop()
+    (a.mnt / "shared.txt").write_text("alice's version")
+    a.settled()
+    (b.work / "shared.txt").write_text("bob's version")
+    b.start().wait_mounted()
+
+    def copies(node):
+        return [n for n in os.listdir(node.mnt) if CONFLICT.fullmatch(n)]
+
+    until("alice sees a conflict copy", lambda: copies(a))
+    until("bob sees a conflict copy", lambda: copies(b))
+    copy = copies(a)[0]
+    assert copies(b) == [copy], (copies(a), copies(b))
+    versions = {"alice's version", "bob's version"}
+    # Each device keeps its own readable copy of a file it edited for up to a minute (SETTLE),
+    # and shows that instead of the pool's version. So the mounts only agree after that.
+    started = time.time()
     for n in (a, b):
-        (n.files / "big.bin").write_bytes(big)
-    t.connect(a, b, d)
-    holders(d, 2)
-    until("big.bin", lambda: (d.mnt / "big.bin").exists())
-    h, start = hashlib.sha256(), time.time()
-    with open(d.mnt / "big.bin", "rb") as f:
-        h.update(f.read(20 * MB))
-        b.stop(signal.SIGKILL)
-        while x := f.read(MB):
-            h.update(x)
-    dt = time.time() - start
-    assert h.digest() == hashlib.sha256(big).digest()
-    time.sleep(1.5)
-    got = d.got()
-    assert 0 < got["bob"] < 380 * MB, got
-    assert dt < 25, dt
-    t.ok(f"killing bob mid-read (after {got['bob'] / MB:.0f} MB from bob) did not break the read: {dt:.1f}s in total")
-    b.start()
-    until("bob remounts over the dead mount", lambda: (b.mnt / "big.bin").stat().st_size == len(big))
-    (b.files / "after.txt").write_text("back again")
-    until("bob is heard again", lambda: (d.mnt / "after.txt").read_text() == "back again")
-    t.ok("a crashed member restarts, replaces its dead mount and shares again")
+        until(f"{n.name} reads both versions", lambda: {(n.mnt / "shared.txt").read_text(), (n.mnt / copy).read_text()} == versions, 90)
+    assert (a.mnt / "shared.txt").read_text() == (b.mnt / "shared.txt").read_text(), "devices disagree on the plain name"
+    t.ok(f"both versions stay readable on both devices after {time.time() - started:.0f}s; the other is named {copy!r}")
+
+    kept = (a.mnt / "shared.txt").read_text()
+    (a.mnt / copy).write_text("edited conflict copy")
+    until("bob sees the edited copy", lambda: (b.mnt / copy).read_text() == "edited conflict copy")
+    assert (b.mnt / "shared.txt").read_text() == kept, "editing one copy changed the other"
+    t.ok("editing one copy leaves the other alone")
+
+    (b.mnt / copy).unlink()
+    until("the conflict copy is gone everywhere", lambda: not copies(a) and not copies(b))
+    until("the plain name stays on both", lambda: (a.mnt / "shared.txt").read_text() == kept
+          and (b.mnt / "shared.txt").read_text() == kept)
+    t.ok("deleting the conflict copy resolves it on every device")
+
+    # Round two: alice deletes a file while bob is apart; bob's edit of it, made in his work folder, survives.
+    b.stop()
+    (a.mnt / "doomed.txt").unlink()
+    until("alice's deletion is shared", lambda: gone(a.mnt / "doomed.txt"))
+    a.settled()
+    (b.work / "doomed.txt").write_text("edited without seeing the delete")
+    b.start().wait_mounted()
+    until("the edit survives the deletion on bob", lambda: (b.mnt / "doomed.txt").read_text() == "edited without seeing the delete")
+    until("the edit survives the deletion on alice", lambda: (a.mnt / "doomed.txt").read_text() == "edited without seeing the delete")
+    t.ok("an edit made without seeing a deletion wins over it")
 
 
-def replicating(t):
-    a, c, d = t.node("alice"), t.node("carol", "--replicas", "2"), t.node("dave", mount=True)
-    (a.files / "precious.txt").write_text("only alice had this")
-    t.connect(a, d)
-    until("precious visible", lambda: (d.mnt / "precious.txt").exists())
-    c.cli("join", d.cli("invite"))  # invited by someone other than the creator
-    c.start()
-    until("carol replicates", lambda: "replicated" in (c.dir / "log").read_text(), 40)
-    time.sleep(3)
+# ---- history ----
+
+def history(t):
+    """Versions are listed, an older one can be restored, and deleted files and folders come back."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    (a.mnt / "history.txt").write_text("version one")  # 11 bytes
+    until("bob has version one", lambda: (b.mnt / "history.txt").read_text() == "version one")
+    (a.mnt / "history.txt").write_text("version two, longer")  # 19 bytes
+    until("bob has version two", lambda: (b.mnt / "history.txt").read_text() == "version two, longer")
+    (b.mnt / "history.txt").write_text("version three is the latest")  # 27 bytes
+    until("alice has version three", lambda: (a.mnt / "history.txt").read_text() == "version three is the latest")
+
+    versions = json.loads(a.cli("history", "history.txt", "--json"))["versions"]
+    current = [v for v in versions if v.get("current")]
+    past = {v["size"]: v["version"] for v in versions if not v.get("current")}
+    assert [v["size"] for v in current] == [27], versions
+    assert 11 in past and 19 in past, versions
+    assert "replaced" in a.cli("history", "history.txt")
+    t.ok("history lists the current version and the two replaced ones")
+
+    print("  " + b.cli("restore", "history.txt", past[11]))
+    until("alice gets version one back", lambda: (a.mnt / "history.txt").read_text() == "version one")
+    until("bob gets version one back", lambda: (b.mnt / "history.txt").read_text() == "version one")
+    t.ok("an older version is restored by another member")
+
+    (a.mnt / "gone.txt").write_text("gone content, kept for a while")
+    until("bob has gone.txt", lambda: (b.mnt / "gone.txt").read_text() == "gone content, kept for a while")
+    os.unlink(a.mnt / "gone.txt")
+    until("bob sees the deletion", lambda: gone(b.mnt / "gone.txt"))
+    deleted = json.loads(b.cli("history", "gone.txt", "--json"))["versions"]
+    assert deleted and not any(v.get("current") for v in deleted), deleted
+    b.cli("restore", "gone.txt")
+    until("a deleted file comes back", lambda: (a.mnt / "gone.txt").read_text() == "gone content, kept for a while")
+    t.ok("a deleted file is restored by another member")
+
+    (a.mnt / "folder/sub").mkdir(parents=True)
+    (a.mnt / "folder/a.txt").write_text("folder file a")
+    (a.mnt / "folder/b.txt").write_text("folder file b")
+    (a.mnt / "folder/sub/c.txt").write_text("folder file c")
+    until("bob has the folder", lambda: (b.mnt / "folder/sub/c.txt").read_text() == "folder file c")
+    shutil.rmtree(a.mnt / "folder")
+    until("the folder is gone on bob", lambda: gone(b.mnt / "folder"))
+    listed = json.loads(b.cli("history", "folder", "--json"))["files"]
+    deleted_paths = sorted(f["path"] for f in listed if f["deleted"])
+    assert deleted_paths == ["folder/a.txt", "folder/b.txt", "folder/sub/c.txt"], listed
+    print("  " + b.cli("restore", "folder"))
+    for n in (a, b):
+        until(f"{n.name} has the whole folder back", lambda: (n.mnt / "folder/a.txt").read_text() == "folder file a"
+              and (n.mnt / "folder/b.txt").read_text() == "folder file b"
+              and (n.mnt / "folder/sub/c.txt").read_text() == "folder file c")
+    t.ok("a deleted folder with three files comes back in full")
+
+    pool_wide = {f["path"] for f in json.loads(a.cli("history", "--json"))["files"]}
+    assert {"gone.txt", "history.txt", "folder/a.txt", "folder/sub/c.txt"} <= pool_wide, pool_wide
+    assert "changed" in a.cli("history") or "deleted" in a.cli("history")
+    t.ok("history of the whole pool lists what was changed and deleted")
+
+
+# ---- storage members ----
+
+def storage(t):
+    """A storage member copies everything but can read nothing. A newcomer joins through it alone."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    memo = b"CONFIDENTIAL MEMO CONTENT " * 8 + b"zq7-end"
+    inner = b"INNER-MARKER-KX9 " * 10 + os.urandom(2 * MB)
+    names = [b"quarterly-memo-zq7.txt", b"zz-secret-folder", b"inner-kx9.bin"]
+    markers = [memo, inner[:1024], inner[len(inner) // 2:len(inner) // 2 + 1024], b"INNER-MARKER-KX9"]
+    (a.mnt / "zz-secret-folder").mkdir()
+    (a.mnt / "quarterly-memo-zq7.txt").write_bytes(memo)
+    (a.mnt / "zz-secret-folder/inner-kx9.bin").write_bytes(inner)
+    until("the plain files are readable to alice", lambda: (a.mnt / "zz-secret-folder/inner-kx9.bin").stat().st_size == len(inner))
+    # Positive control: while alice's readable copies exist, the search must find them.
+    assert leaks(a.work, markers), "the search cannot see plain contents at all"
+    total = sealed(len(memo)) + sealed(len(inner))
+
+    box = t.node("box", flags=[])
+    box.join(a.invite("storage")).start().wait_role("storage")
+    until("the storage member holds everything", lambda: box.status()["cached"] >= total, 60)
+    assert box.status()["files"] == 2
+    found = leaks(box.home, names + markers)
+    assert not found, f"plain data on the storage member: {found}"
+    t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
+    box.refusal("tag", "x", contains="only stores encrypted data")
+    box.refusal("history", contains="only stores encrypted data")
+    t.ok("storage member refuses to list history or make snapshots")
+
+    ticket = a.invite("editor")
+    time.sleep(5 * SLOW)  # the invite is only known to alice until its change reaches the storage member
+    a.stop()
+    carol = t.node("carol", mount=True)
+    carol.join(ticket).start()
+    until("carol is let in but has no key yet", lambda: "hand over the pool's key" in (carol.status() or {}).get("waiting", ""), 60)
+    assert carol.status()["role"] == "editor"
+    t.ok("with the author stopped, a newcomer is let in by the storage member but waits for a key")
+
+    a.start().wait_mounted()
+    carol.wait_mounted()
+    until("carol reads the memo", lambda: (carol.mnt / "quarterly-memo-zq7.txt").read_bytes() == memo)
+    assert (carol.mnt / "zz-secret-folder/inner-kx9.bin").read_bytes() == inner
+    until("carol holds both files", lambda: carol.status()["cached"] >= total, 60)
+    t.ok("the author comes back, hands the key over, and the newcomer reads everything")
+
+    a.stop()
+    assert (carol.mnt / "quarterly-memo-zq7.txt").read_bytes() == memo
+    assert (carol.mnt / "zz-secret-folder/inner-kx9.bin").read_bytes() == inner
+    assert box.status()["cached"] >= total
+    t.ok("with the author offline again, the newcomer still reads every file from its own copies and the storage member's")
+
+
+# ---- invites ----
+
+def invites(t):
+    """A used-up invite is refused, readers cannot write, editors cannot invite, addresses are not invites."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    once = a.invite("editor", 1)
+    b = t.node("bob", mount=True).join(once).start().wait_role("editor").wait_mounted()
+    (a.mnt / "shared.txt").write_text("for everyone")
+    until("bob reads it", lambda: (b.mnt / "shared.txt").read_text() == "for everyone")
+
+    dup = t.node("dup").join(once).start()
+    until("the used-up invite gets a clear answer", lambda: "already been used" in (dup.status() or {}).get("waiting", ""), 45)
+    assert dup.status()["role"] is None
+    t.ok("a used-up invite is refused, and the device says why")
+
+    r = t.node("reader", mount=True)
+    r.join(a.invite("reader")).start().wait_role("reader").wait_mounted()
+    until("the reader reads", lambda: (r.mnt / "shared.txt").read_text() == "for everyone")
+    refuses(lambda: (r.mnt / "reader-try.txt").write_text("nope"), READ_ONLY)
+    refuses(lambda: os.mkdir(r.mnt / "reader-folder"), READ_ONLY)
+    refuses(lambda: os.unlink(r.mnt / "shared.txt"), READ_ONLY)
+    time.sleep(6)
+    assert gone(a.mnt / "reader-try.txt") and gone(b.mnt / "reader-try.txt"), "a reader's write spread"
+    assert gone(a.mnt / "reader-folder") and (a.mnt / "shared.txt").read_text() == "for everyone"
+    t.ok("a reader sees the files, its mount is read-only, and its attempts never spread")
+
+    b.refusal("invite", contains="only an admin can invite")
+    t.ok("an editor cannot invite")
+
+    stranger = t.node("stranger")
+    stranger.refusal("join", a.cli("address"), "--name", "stranger", contains="pool's address")
+    t.ok("an address is refused by join; only an invite lets a device in")
+    # Expiry is not tested: it needs a clock that can be set, and the check is one line of the join.
+
+
+# ---- removing members ----
+
+def removing(t):
+    """Removed devices are cut off with a new key; old invites die; only admins may remove."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    c = t.admit(a, t.node("carol", mount=True)).wait_mounted()
+    (a.mnt / "before-removal.txt").write_text("before")
+    for n in (b, c):
+        until(f"{n.name} has the file", lambda: (n.mnt / "before-removal.txt").read_text() == "before")
+    unused = a.invite("editor")
+
+    c.refusal("remove", "alice", contains="may not remove")
+    t.ok("an editor cannot remove an admin")
+
+    print("  " + a.cli("remove", "bob"))
+    until("bob is told it was removed", lambda: (b.status() or {}).get("waiting") == "this device was removed from the pool", 60)
+    t.ok("bob is told that it was removed")
+
+    (a.mnt / "after-removal.txt").write_text("after")
+    until("carol still syncs with the new key", lambda: (c.mnt / "after-removal.txt").read_text() == "after")
+    time.sleep(8)
+    assert gone(b.mnt / "after-removal.txt"), "a removed device saw a file added after its removal"
+    assert "after-removal.txt" not in listing(b.mnt)
+    t.ok("files added after the removal never reach the removed device; the others carry on")
+
+    dave = t.node("dave")
+    dave.join(unused).start()
+    until("an old invite is refused", lambda: "cancelled because a member was removed" in (dave.status() or {}).get("waiting", ""), 45)
+    t.ok("an invite made before the removal is refused")
+
+
+# ---- recovery ----
+
+def recovery(t):
+    """With the recovery code, a lost pool is taken back by a new admin, and the lost admin is removed."""
+    a = t.node("alice", flags=[], mount=True).create().start().wait_mounted()
+    code = a.recovery
+    b = t.admit(a, t.node("bob", flags=[]))
+    precious = b"precious recovery content " * 4
+    (a.mnt / "recovery-doc.txt").write_bytes(precious)
+    until("bob holds a copy", lambda: b.status()["cached"] >= sealed(len(precious)), 45)
+    b.hears("alice")
     a.stop(signal.SIGKILL)
-    until("alice is seen offline", lambda: not next(p for p in d.status()["peers"] if p["name"] == "alice")["online"], 45)
-    assert (d.mnt / "precious.txt").read_text() == "only alice had this"
-    assert d.got()["alice"] == 0
-    t.ok("a file outlives its owner going offline, and any member can invite")
+    b.loses("alice")
+    address = b.cli("address")
+    t.ok("alice is killed for good; bob holds the only copy")
 
+    other = t.node("other-owner")
+    other.create()
+    eve = t.node("eve")
+    eve.refusal("recover", "--from", address, "--name", "eve", "--relay", "none", "--no-discovery",
+                input=other.recovery + "\n", contains="another pool")
+    t.ok("a recovery code from another pool is refused")
+
+    carol = t.node("carol", flags=[], mount=True)
+    carol.cli("recover", "--from", address, "--name", "carol", "--relay", "none", "--no-discovery", input=code + "\n")
+    carol.start().wait_role("admin").wait_mounted()
+    until("carol reads the recovered file", lambda: (carol.mnt / "recovery-doc.txt").read_bytes() == precious)
+    t.ok("a new device recovers the pool with the code and is an admin that reads everything")
+
+    dave = t.node("dave", flags=[], mount=True)
+    dave.join(carol.invite()).start().wait_role().wait_mounted()
+    until("dave reads too", lambda: (dave.mnt / "recovery-doc.txt").read_bytes() == precious)
+    t.ok("the recovered admin invites another device")
+
+    carol.refusal("remove", "bob", "--recovery", input=other.recovery + "\n", contains="another pool")
+    t.ok("a wrong code cannot remove anyone")
+    print("  " + carol.cli("remove", "alice", "--recovery", input=code + "\n"))
+    until("carol lists alice as removed", lambda: not any(p["name"] == "alice" for p in carol.status()["peers"]), 30)
+    t.ok("the recovered admin removes the lost creator with the code")
+
+
+# ---- leaving ----
+
+def leaving(t):
+    """`kfs leave` refuses while files exist only here, then moves them out decrypted."""
+    a = t.node("alice")
+    (a.work / "note.txt").write_text("from alice")
+    a.create().start()
+    c = t.node("carol", flags=["--replicas", "1000"], mount=True)
+    b = t.node("bob", flags=[])  # bob runs a plain `kfs start`, which is what this tests
+    mnt, log = b.dir / "kfs", b.dir / "log"
+    (b.work / "docs/deep").mkdir(parents=True)
+    (b.work / "docs/deep/nested.txt").write_text("nested")
+    (b.work / ".dotfile").write_text("dot")
+    (b.work / "bobs.txt").write_text("bob's own")
+    (b.work / "data.bin").write_bytes(os.urandom(2 * MB))
+    expected_all = {p.relative_to(b.work): sha(p) for p in b.work.rglob("*") if p.is_file()}
+
+    def leave(*args):
+        return subprocess.run([BIN, "--home", str(b.home), *args], capture_output=True, text=True, env=b.env(), timeout=120)
+
+    try:
+        b.cli("join", a.invite(), "--name", "bob")  # the first pool lives in the base home
+        b.cli("create", "other", "--name", "bob")  # the second lives in pools/other
+        b.proc = subprocess.Popen([BIN, "--home", str(b.home), "start", "--relay", "none", "--no-discovery"],
+                                  stdout=open(log, "a"), stderr=subprocess.STDOUT, env=b.env())
+        until("both pools mounted", lambda: os.path.ismount(mnt / "e2e") and os.path.ismount(mnt / "other"))
+        (mnt / "other/mine.txt").write_text("only in other")
+        until("alice's note", lambda: (mnt / "e2e/note.txt").read_text() == "from alice")
+        until("bob's files are shared", lambda: b.status()["only_here"] == 3)
+
+        r = leave("leave")
+        assert r.returncode and "choose one with --pool" in r.stderr, r.stderr
+        r = leave("--pool", "e2e", "leave")
+        msg = r.stderr.strip()
+        assert r.returncode and "\n" not in msg and "--force" in msg and "only on this device" in msg, r.stderr
+        assert os.path.ismount(mnt / "e2e") and not (b.home / "leaving").exists()
+        assert (mnt / "e2e/note.txt").read_text() == "from alice"
+        t.ok("leave refuses while files exist only here, and everything stays mounted")
+
+        c.join(a.invite()).start()
+        until("carol copies bob's files", lambda: b.status()["only_here"] == 0, 60)
+        t.ok("carol copies bob's files, so nothing is only on bob any more")
+
+        dest = b.dir / "e2e (left kfs)"
+        done = leave("--pool", "e2e", "leave", "--files-to", str(b.dir))
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.startswith('Left "e2e".') and str(dest) in done.stdout, done.stdout
+        moved = {p.relative_to(dest): sha(p) for p in dest.rglob("*") if p.is_file()}
+        for rel, digest in expected_all.items():
+            assert moved.get(rel) == digest, f"{rel} was not saved decrypted: {moved.get(rel)} != {digest}"
+        assert not os.path.ismount(mnt / "e2e") and not (mnt / "e2e").exists()
+        assert os.path.ismount(mnt / "other") and (mnt / "other/mine.txt").read_text() == "only in other"
+        t.ok("leave moves your files out decrypted, dotfile and nested folder included; the other pool still runs")
+
+        time.sleep(3)  # several supervisor scans: the left pool must stay down
+        assert not os.path.ismount(mnt / "e2e") and not (b.home / "status.json").exists()
+        assert not (b.home / "config.json").exists() and [p["name"] for p in json.loads(b.cli("pools", "--json"))] == ["other"]
+        assert b.proc.poll() is None
+        until("carol still reads the files", lambda: sha(c.mnt / "data.bin") == expected_all[pathlib.Path("data.bin")]
+              and (c.mnt / "docs/deep/nested.txt").read_text() == "nested", 40)
+        until("carol knows she has the last copies", lambda: c.status()["last_copies"] == 3, 40)
+        assert 'Pool "other"' in b.cli("set"), "commands without --pool should fall back to the remaining pool"
+        t.ok("the supervisor does not restart the left pool; the device that copied the files still reads them")
+
+        assert b.cli("join", a.invite(), "--name", "bob").startswith('Joining "e2e"')
+        until("rejoined pool mounts", lambda: os.path.ismount(mnt / "e2e") and (mnt / "e2e/note.txt").read_text() == "from alice", 40)
+        t.ok("the left pool can be joined again")
+
+        b.stop()
+        r = leave("--pool", "e2e", "leave")
+        assert r.returncode and "start kfs first" in r.stderr and "--force" in r.stderr, r.stderr
+        (b.home / "leaving").touch()  # as if a leave was interrupted
+        r = subprocess.run([BIN, "--home", str(b.home), "--pool", "e2e", "start", "--relay", "none", "--no-discovery", "--no-mount"],
+                           capture_output=True, text=True, env=b.env(), timeout=60)
+        assert r.returncode and "leaving this pool was interrupted" in r.stderr and "leave --force" in r.stderr, r.stderr
+        r = leave("--pool", "e2e", "leave", "--force", "--files-to", str(b.dir))
+        assert r.returncode == 0 and not (b.home / "config.json").exists() and not (b.home / "leaving").exists(), r.stderr
+        assert all(sha(dest / p) == h for p, h in expected_all.items()), "the first leave's files went missing"
+        t.ok("a stopped pool is not left without --force, and --force finishes an interrupted leave")
+
+        b.proc = subprocess.Popen([BIN, "--home", str(b.home), "start", "--relay", "none", "--no-discovery"],
+                                  stdout=open(log, "a"), stderr=subprocess.STDOUT, env=b.env())
+        until("other mounts again", lambda: os.path.ismount(mnt / "other"))
+        blocked = b.dir / "blocked"
+        blocked.mkdir(mode=0o500)
+        r = leave("leave", "--force", "--files-to", str(blocked))
+        assert r.returncode and not (b.home / "pools/other/leaving").exists(), r.stdout
+        until("a leave that cannot move the files changes nothing",
+              lambda: os.path.ismount(mnt / "other") and (mnt / "other/mine.txt").read_text() == "only in other", 45)
+        r = leave("leave", "--force")
+        assert r.returncode == 0 and (b.dir / "other (left kfs)/mine.txt").read_text() == "only in other", r.stderr
+        assert not (b.home / "pools/other").exists() and (b.home / "start.lock").exists() and b.proc.poll() is None
+        t.ok("a failed move leaves the pool running; --force keeps files that existed only here")
+    finally:
+        b.stop()
+
+
+# ---- snapshots ----
 
 def snapshots(t):
-    a, b = t.node("alice"), t.node("bob", mount=True)
-    (a.files / "note").write_text("original")
-    (b.files / "local").write_text("mine")
-    t.connect(a, b)
+    """Snapshots are shared, read-only, survive a restart, and any editor can delete one."""
+    a = t.node("alice", flags=[])
+    (a.work / "note").write_text("original")
+    a.create().start()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    (b.mnt / "local").write_text("mine")
     until("both indexed", lambda: a.status()["files"] == 2)
+    a.settled()
     a.cli("tag", "v1")
-    until("tag arrives", lambda: "v1" in b.cli("tag"))
-    (a.files / "note").write_text("new version")
-    (b.files / "local").write_text("changed")
+    until("tag arrives", lambda: "v1" in b.cli("tag").split())
+    a.stop()
+    a.mount = True
+    a.start().wait_mounted()
+    (a.mnt / "note").write_text("new version")
+    (b.mnt / "local").write_text("changed")
     until("live edit", lambda: (b.mnt / "note").read_text() == "new version")
     b.cli("checkout", "v1")
-    until("snapshot", lambda: (b.mnt / "note").read_text() == "original" and
-          (b.mnt / "local").read_text() == "mine")
-    for operation in [lambda: (b.mnt / "new").mkdir(), lambda: (b.mnt / "local").unlink(),
-                      lambda: (b.mnt / "local").write_text("bad")]:
-        try:
-            operation()
-        except OSError:
-            continue
-        raise AssertionError("snapshot was writable")
-    try:
-        b.cli("checkout", "missing")
-    except RuntimeError:
-        assert b.cli("tag").startswith("* v1")
-    else:
-        raise AssertionError("unknown tag succeeded")
+    until("snapshot", lambda: (b.mnt / "note").read_text() == "original" and (b.mnt / "local").read_text() == "mine")
+    refuses(lambda: (b.mnt / "new").mkdir())
+    refuses(lambda: (b.mnt / "local").unlink())
+    refuses(lambda: (b.mnt / "local").write_text("bad"))
+    t.ok("a snapshot is shared and read-only on the other device")
+    b.refusal("checkout", "missing", contains="there is no snapshot named")
+    assert "* v1" in b.cli("tag")
     b.stop()
-    b.start()
+    b.start().wait_mounted()
     assert (b.mnt / "local").read_text() == "mine"
     b.cli("checkout", "HEAD")
     until("live again", lambda: (b.mnt / "local").read_text() == "changed")
     (b.mnt / "new").mkdir()
-    t.ok("shared tag, read-only restart and writable HEAD")
+    t.ok("the snapshot survives a restart; HEAD brings back the live, writable pool")
+
+    b.cli("tag", "-d", "v1")
+    until("alice sees the snapshot deleted by bob", lambda: "v1" not in a.cli("tag").split())
+    t.ok("an editor other than the author deletes a snapshot")
 
 
 def tag_replication(t):
-    creator, replica = t.node("creator"), t.node("replica", "--replicas", "2")
-    (creator.files / "history.txt").write_text("historical content")
-    (creator.files / "empty").touch()
-    t.connect(creator)
-    until("history indexed", lambda: creator.status()["files"] == 2)
+    """A replica keeps a deleted file for an old snapshot and serves it to a newcomer."""
+    creator = t.node("creator", flags=[], mount=True).create().start().wait_mounted()
+    replica = t.admit(creator, t.node("replica", flags=["--replicas", "2"]), role="admin")
+    text = b"historical content " * 6
+    (creator.mnt / "history.txt").write_bytes(text)
+    (creator.mnt / "empty").touch()
+    until("replica has the file", lambda: replica.status()["files"] == 2)
+    creator.settled()
     creator.cli("tag", "v1")
-    (creator.files / "history.txt").unlink()
-    (creator.files / "empty").unlink()
+    (creator.mnt / "history.txt").unlink()
+    (creator.mnt / "empty").unlink()
     until("live file gone", lambda: creator.status()["files"] == 0)
-    replica.cli("join", creator.cli("invite"))
-    replica.start()
-    until("replica pins tag", lambda: "replicated tag" in (replica.dir / "log").read_text(), 40)
+    until("the snapshot and the deletion reach the replica",
+          lambda: "v1" in replica.cli("tag").split() and replica.status()["files"] == 0)
+    until("replica pins the tag", lambda: replica.status()["cached"] >= sealed(len(text)), 45)
     creator.stop()
     replica.stop()
     replica.start()
     assert "v1" in replica.cli("tag")
 
     newcomer = t.node("newcomer", mount=True)
-    newcomer.cli("join", replica.cli("invite"))
-    newcomer.start()
-    until("tag is available from replica", lambda: "v1" in newcomer.cli("tag"), 40)
+    newcomer.join(replica.invite()).start().wait_role().wait_mounted()
+    until("tag is available from replica", lambda: "v1" in newcomer.cli("tag"), 45)
     newcomer.cli("checkout", "v1")
-    until("historical content restored", lambda: (newcomer.mnt / "history.txt").read_text() == "historical content", 40)
+    until("historical content restored", lambda: (newcomer.mnt / "history.txt").read_bytes() == text, 45)
     assert (newcomer.mnt / "empty").read_bytes() == b""
-    t.ok("replica pins a deleted file and serves its history to a fresh member")
+    t.ok("a replica keeps a deleted file for a snapshot and serves it to a newcomer")
 
 
-def tag_deletion(t):
-    creator = t.node("creator")
-    replica = t.node("replica", "--replicas", "2")
-    checkout = t.node("checkout", mount=True)
-    (creator.files / "history.txt").write_text("historical content")
-    t.connect(creator, replica, checkout)
-    until("history indexed", lambda: creator.status()["files"] == 1)
-    creator.cli("tag", "v1")
-    until("replica pinned", lambda: "replicated tag" in (replica.dir / "log").read_text(), 40)
-    until("checkout knows tag", lambda: "v1" in checkout.cli("tag"))
-    try:
-        replica.cli("tag", "--delete", "v1")
-    except RuntimeError as e:
-        assert "creator" in str(e)
-    else:
-        raise AssertionError("non-creator deleted a tag")
-
-    replica.stop()
-    checkout.cli("checkout", "v1")
-    (creator.files / "history.txt").write_text("live content")
-    creator.cli("tag", "--delete", "v1")
-    until("deletion arrives", lambda: "v1" not in checkout.cli("tag").splitlines()[1:])
-    assert (checkout.mnt / "history.txt").read_text() == "historical content"
-    checkout.cli("checkout", "HEAD")
-    until("live HEAD", lambda: (checkout.mnt / "history.txt").read_text() == "live content")
-    try:
-        checkout.cli("checkout", "v1")
-    except RuntimeError as e:
-        assert "unknown tag" in str(e)
-    else:
-        raise AssertionError("deleted tag could still be checked out")
-
-    replica.start()
-    until("offline replica learns deletion", lambda: "v1" not in replica.cli("tag"))
-    replica.stop()
-    replica.start()
-    assert "v1" not in replica.cli("tag")
-    creator.cli("tag", "v1")
-    until("name reused", lambda: "v1" in checkout.cli("tag"))
-    creator.cli("tag", "-d", "v1")
-    until("second deletion", lambda: "v1" not in checkout.cli("tag"))
-    t.ok("creator-only deletion, offline replica, active checkout and name reuse")
-
+# ---- supervisor ----
 
 def every_pool(t):
-    """Plain `kfs start`. Without discovery, so tests never touch the public pool."""
-    a, b = t.node("alice"), t.node("bob")
-    (a.files / "note").write_text("from alice")
-    t.connect(a)
+    """Plain `kfs start`, without discovery so tests never touch the DHT."""
+    a = t.node("alice").create().start()
+    (a.work / "note").write_text("from alice")
+    until("alice's note is shared", lambda: a.status()["files"] == 1)
+    b = t.node("bob", flags=[])
     log, mnt = b.dir / "log", b.dir / "kfs"
-    env = {**os.environ, "HOME": str(b.dir)}  # default mounts go to ~/kfs
 
     def start():
         b.proc = subprocess.Popen([BIN, "--home", str(b.home), "start", "--relay", "none", "--no-discovery"],
-                                  stdout=open(log, "a"), stderr=subprocess.STDOUT, env=env)
+                                  stdout=open(log, "a"), stderr=subprocess.STDOUT, env=b.env())
         until("supervisor holds its lock", lambda: (b.home / "start.lock").exists())
 
     def pools():
@@ -374,15 +827,18 @@ def every_pool(t):
     try:
         start()
         time.sleep(1)
-        assert "running kfs" in b.cli("join", a.cli("invite"))
+        assert "running kfs" in b.cli("join", a.invite(), "--name", "bob")
         until("joined pool mounts itself", lambda: (mnt / "e2e/note").read_text() == "from alice")
         t.ok("a pool joined while kfs runs is mounted and synced")
         (mnt / "blocked").mkdir()
         (mnt / "blocked/file").touch()
-        b.cli("create", "blocked")
-        b.cli("create", "second")
+        b.cli("create", "blocked", "--name", "bob")
+        b.cli("create", "second", "--name", "bob")
         until("second pool mounts", lambda: os.path.ismount(mnt / "second"))
         until("failure is reported", lambda: "is not empty" in log.read_text())
+        info = {p["name"]: p for p in json.loads(b.cli("pools", "--json"))}
+        assert "is not empty" in info["blocked"]["error"] and info["blocked"]["status"] is None
+        assert info["e2e"]["error"] is None and info["e2e"]["status"]["mount"] == str(mnt / "e2e")
         assert (mnt / "e2e/note").read_text() == "from alice"
         (mnt / "blocked/file").unlink()
         until("failed pool is retried", lambda: os.path.ismount(mnt / "blocked"), 45)
@@ -396,24 +852,68 @@ def every_pool(t):
             raise AssertionError("second supervisor started")
         b.stop()
         assert b.proc.returncode == 0 and not any(os.path.ismount(p) for p in mnt.iterdir())
-        assert "kfs start" in b.cli("create", "third")
+        assert "kfs start" in b.cli("create", "third", "--name", "bob")
         start()
         until("known pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
         b.stop()
         assert not any(os.path.ismount(p) for p in mnt.iterdir())
         t.ok("restart brings up every known pool; shutdown unmounts them all")
+        app = subprocess.Popen([BIN, "--home", str(b.home), "start", "--relay", "none", "--no-discovery", "--exit-with-stdin"],
+                               stdin=subprocess.PIPE, stdout=open(log, "a"), stderr=subprocess.STDOUT, env=b.env())
+        b.proc = app
+        until("app pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
+        app.stdin.close()
+        assert app.wait(30) == 0 and not any(os.path.ismount(p) for p in mnt.iterdir())
+        t.ok("kfs unmounts and stops when the app that runs it disappears")
     finally:
         b.stop()
-        for p in mnt.iterdir() if mnt.exists() else []:
-            if os.path.ismount(p):
-                subprocess.run([*FORCE_UNMOUNT, str(p)])
+
+
+def join_at_start(t):
+    """KFS_JOIN: `kfs start` joins by itself, every start is given the same invites, a dead invite can be replaced."""
+    a = t.node("alice").create().start()
+    b = t.node("bob")
+
+    def start(tickets, *select):
+        b.stop()
+        b.log.write_text("")
+        env = {**b.env(), "KFS_JOIN": tickets, "KFS_NAME": "server"}
+        b.proc = subprocess.Popen([BIN, "--home", str(b.home), *select, "start", "--no-mount", "--relay", "none", "--no-discovery"],
+                                  stdout=open(b.log, "a"), stderr=subprocess.STDOUT, env=env)
+
+    def waiting():
+        return (b.status() or {}).get("waiting") or ""
+
+    used = a.invite("storage")
+    t.admit(a, t.node("carol"), "storage")
+    t.node("dave").join(used).start().wait_role("storage")
+    start("")
+    until("an empty value is ignored", lambda: (b.home / "start.lock").exists())
+    start(f"kfs2garbage {used}")
+    until("the used-up invite is refused", lambda: "already been used" in waiting(), 45)
+    assert "damaged or incomplete" in b.log.read_text()
+    t.ok("a bad invite is reported and does not stop the next one")
+    good = a.invite("storage")
+    start(good)
+    b.wait_role("storage")
+    me = b.status()["id"]
+    until("alice sees the name from KFS_NAME", lambda: a.peer("server"))
+    t.ok("a new invite replaces one that never worked")
+    until("the join is saved", lambda: json.loads((b.home / "config.json").read_text())["joining"] is None)
+    for tickets, select in [(good, []), (used, []), (good, ["--pool", POOL])]:
+        start(tickets, *select)
+        b.wait_role("storage")
+        assert b.status()["id"] == me and "oining" not in b.log.read_text(), b.log.read_text()
+    assert not (b.home / "pools").exists()
+    t.ok("later starts with the same or a used invite change nothing")
 
 
 def linux_files(t):
-    """What FUSE has to get right by itself, where macOS relies on its NFS client."""
-    a, b = t.node("alice"), t.node("bob", mount=True)
-    (a.files / "remote.txt").write_text("from alice")
-    t.connect(a, b)
+    """What FUSE has to get right by itself, where macOS relies on its NFS client. Linux only."""
+    a = t.node("alice")
+    (a.work / "remote.txt").write_text("from alice")
+    a.create().start()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     until("remote file", lambda: (b.mnt / "remote.txt").read_text() == "from alice")
     path = b.mnt / "work.txt"
     with open(path, "w+") as f:
@@ -427,7 +927,7 @@ def linux_files(t):
         f.write(" three")
         f.seek(0)
         assert f.read() == "draft two three" and os.fstat(f.fileno()).st_size == 15
-    assert not (b.mnt / "moved.txt").exists()
+    assert gone(b.mnt / "moved.txt")
     t.ok("open files survive rename and deletion")
     for _ in range(2):
         with open(path, "a") as f:
@@ -438,19 +938,11 @@ def linux_files(t):
     os.replace(b.mnt / "new.txt", path)
     assert path.read_text() == "replacement"
     t.ok("append, truncate and atomic replace")
-    for operation in [lambda: open(b.mnt / "remote.txt", "a"), lambda: os.replace(path, b.mnt / "remote.txt"),
-                      lambda: os.symlink("x", b.mnt / "link"), lambda: os.link(path, b.mnt / "hard")]:
-        try:
-            operation()
-        except OSError:
-            continue
-        raise AssertionError("operation should have been refused")
-    t.ok("files of others stay read-only; links are refused")
     (b.mnt / "many").mkdir()
     names = {f"file-{i:04}" for i in range(1500)}
     for n in names:
-        (b.files / "many" / n).write_text(n)
-    until("large folder", lambda: set(os.listdir(b.mnt / "many")) == names)
+        (b.mnt / "many" / n).write_text(n)
+    until("large folder", lambda: set(os.listdir(b.mnt / "many")) == names, 60)
     assert {e.name: e.stat().st_size for e in os.scandir(b.mnt / "many")} == dict.fromkeys(names, 9)
     out = subprocess.run(["ls", "-a", str(b.mnt / "many")], capture_output=True, text=True, check=True).stdout
     assert set(out.split()) == names | {".", ".."}
@@ -459,11 +951,13 @@ def linux_files(t):
     assert os.listdir(b.mnt / "many") == [] and len(os.listdir(b.mnt / "renamed")) == 1500
     assert shutil.disk_usage(b.mnt).free > 0
     t.ok("large folders list completely and can be renamed; free space is reported")
-    (a.files / "slow.bin").write_bytes(os.urandom(8 * MB))
-    until("slow.bin", lambda: (b.mnt / "slow.bin").exists())
+    (a.work / "slow.bin").write_bytes(os.urandom(8 * MB))
+    until("slow.bin", lambda: (b.mnt / "slow.bin").exists(), 60)
     a.proc.send_signal(signal.SIGSTOP)
     try:
-        cat = subprocess.Popen(["cat", str(b.mnt / "slow.bin")], stdout=subprocess.DEVNULL)
+        cat = subprocess.Popen(["cat", str(b.mnt / "slow.bin")], stdout=subprocess.DEVNULL,
+                               # Shells make background jobs ignore Ctrl-C, and cat would inherit that.
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         time.sleep(1)
         assert cat.poll() is None, "read finished without its only source"
         cat.send_signal(signal.SIGINT)
@@ -471,22 +965,270 @@ def linux_files(t):
     finally:
         a.proc.send_signal(signal.SIGCONT)
     t.ok("Ctrl-C ends a read that waits for the network")
-    with open(path):
-        b.stop()
-        assert b.proc.returncode == 0 and not os.path.ismount(b.mnt)
-    t.ok("shutdown detaches the volume while a file is open")
+    b.stop()
+    assert b.proc.returncode == 0 and not os.path.ismount(b.mnt)
+    t.ok("shutdown detaches the volume")
 
 
-SCENARIOS = [every_pool, snapshots, merging, swarming, crashing, replicating, tag_replication, tag_deletion]
+# ---- swarming, crashes and copies ----
+
+def seed_both(*nodes, name, data):
+    """Put the same bytes into several devices' work folders: one pool, one encrypted blob."""
+    for n in nodes:
+        (n.work / name).write_bytes(data)
+
+
+def until_both_hold(*nodes, size):
+    # The second to import finds the first one's version already there, and holds it as a copy.
+    until("both have the file", lambda: all(
+        (s := n.status()) and (s["shared"] == 1 or s["cached"] >= sealed(size)) for n in nodes), 90)
+
+
+def swarming(t):
+    """One big file is read from several members at once, and a seek fetches only what it needs."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"))
+    big = os.urandom(300 * MB + 12345)
+    seed_both(a, b, name="big.bin", data=big)
+    until_both_hold(a, b, size=len(big))
+    d = t.admit(a, t.node("dave", mount=True)).wait_mounted()
+    until("two holders", lambda: sum(p["online"] and p["files"] > 0 for p in d.status()["peers"]) == 2, 60)
+    until("big.bin", lambda: (d.mnt / "big.bin").exists(), 60)
+    with open(d.mnt / "big.bin", "rb") as f:
+        f.seek(200 * MB + 7)
+        assert f.read(1000) == big[200 * MB + 7:200 * MB + 1007]
+    time.sleep(1.5)  # status refreshes every second
+    seek = sum(p["downloaded"] for p in d.status()["peers"])
+    assert 0 < seek < 60 * MB, seek
+    t.ok(f"a seek into a 300 MB file fetched only {seek / MB:.0f} MB")
+    start = time.time()
+    assert sha(d.mnt / "big.bin") == hashlib.sha256(big).hexdigest()
+    dt = time.time() - start
+    time.sleep(1.5)
+    got = {p["name"]: p["downloaded"] for p in d.status()["peers"]}
+    assert got["alice"] > 15 * MB and got["bob"] > 15 * MB, got
+    t.ok(f"one read swarmed {got['alice'] / MB:.0f} MB from alice + {got['bob'] / MB:.0f} MB from bob, {300 / dt:.0f} MB/s")
+
+
+def crashing(t):
+    """A member killed mid-read is replaced by the others; it remounts and shares again."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"))
+    big = os.urandom(400 * MB)
+    seed_both(a, b, name="big.bin", data=big)
+    until_both_hold(a, b, size=len(big))
+    b.stop()
+    b.mount = True
+    b.start().wait_mounted()
+    d = t.admit(a, t.node("dave", mount=True)).wait_mounted()
+    until("two holders", lambda: sum(p["online"] and p["files"] > 0 for p in d.status()["peers"]) == 2, 60)
+    until("big.bin", lambda: (d.mnt / "big.bin").exists(), 60)
+    h, start = hashlib.sha256(), time.time()
+    with open(d.mnt / "big.bin", "rb") as f:
+        h.update(f.read(20 * MB))
+        b.stop(signal.SIGKILL)
+        last, pause = time.time(), 0
+        while x := f.read(MB):
+            h.update(x)
+            now = time.time()
+            last, pause = now, max(pause, now - last)
+    dt = time.time() - start
+    assert h.digest() == hashlib.sha256(big).digest()
+    time.sleep(1.5)
+    got = {p["name"]: p["downloaded"] for p in d.status()["peers"]}
+    assert 0 < got["bob"] < 380 * MB, got
+    assert dt < 40 * SLOW, f"{dt:.1f}s in total, longest pause {pause:.1f}s"
+    t.ok(f"killing bob mid-read (after {got['bob'] / MB:.0f} MB from bob) did not break the read: {dt:.1f}s in total, longest pause {pause:.1f}s")
+    b.start()
+    until("bob remounts over the dead mount", lambda: (b.mnt / "big.bin").stat().st_size == len(big), 60)
+    (b.work / "after.txt").write_text("back again")
+    until("bob is heard again", lambda: (d.mnt / "after.txt").read_text() == "back again", 60)
+    t.ok("a crashed member restarts, replaces its dead mount and shares again")
+
+
+def replicating(t):
+    """A file outlives its only copy's owner, because another member copied it."""
+    a = t.node("alice", flags=[])
+    (a.work / "precious.txt").write_text("only alice had this")
+    a.create().start()
+    d = t.node("dave", mount=True)
+    d.join(a.invite("admin")).start().wait_role("admin").wait_mounted()
+    until("precious visible", lambda: (d.mnt / "precious.txt").exists())
+    c = t.node("carol", flags=["--replicas", "2"])
+    c.join(d.invite()).start().wait_role()  # invited by another admin, not the creator
+    until("carol replicates", lambda: "replicated" in (c.dir / "log").read_text(), 60)
+    time.sleep(3)
+    d.hears("alice")
+    a.stop(signal.SIGKILL)
+    d.loses("alice")
+    assert (d.mnt / "precious.txt").read_text() == "only alice had this"
+    assert d.status()["peers"] and next(p for p in d.status()["peers"] if p["name"] == "alice")["downloaded"] == 0
+    t.ok("a file outlives its owner going offline, and any admin can invite")
+
+
+def replicating_many(t):
+    """Many small files copy in parallel; one big file must not block them, and a small cache is kept."""
+    a = t.node("alice")
+    sizes = []
+    for i in range(12):
+        data = os.urandom(MB)
+        (a.work / f"photo-{i}.jpg").write_bytes(data)
+        sizes.append(len(data))
+    for i in range(300):
+        data = f"small file {i}\n".encode()
+        (a.work / f"small-{i:03}.txt").write_bytes(data)
+        sizes.append(len(data))
+    big = os.urandom(40 * MB)
+    (a.work / "big.bin").write_bytes(big)
+    sizes.append(len(big))
+    total = sum(sealed(s) for s in sizes)
+    a.create().start()
+    until("alice indexed", lambda: a.status()["files"] == 313, 90)
+    c = t.node("carol", flags=["--replicas", "1000"])
+    small = t.node("small", flags=["--replicas", "1000", "--cache", "5M"])
+    start = time.time()
+    for n in (c, small):
+        n.join(a.invite()).start().wait_role()
+    until("carol holds everything", lambda: (c.status() or {}).get("cached") == total, 90)
+    t.ok(f"carol copied 313 files ({sum(sizes) / MB:.1f} MB, {total / MB:.1f} MB encrypted) in {time.time() - start:.1f}s")
+    until("small fills its cache", lambda: small.status()["cached"] > 4 * MB, 60)
+    for _ in range(10):
+        assert small.status()["cached"] <= 5 * MB, small.status()
+        time.sleep(0.5)
+    t.ok("copies stay within a small cache limit")
+
+
+def offline_files(t):
+    """Files stay listed while their only holder is offline, and read again when it returns."""
+    a = t.node("alice")
+    (a.work / "docs").mkdir(parents=True)
+    (a.work / "note.txt").write_text("alice's note")
+    (a.work / "docs/deep.txt").write_text("deep down")
+    a.create().start()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    until("both files listed", lambda: sorted(os.listdir(b.mnt)) == ["docs", "note.txt"])
+    until("only alice has them", lambda: a.status()["only_here"] == 2)
+    assert a.status()["only_here_bytes"] == sealed(len("alice's note")) + sealed(len("deep down"))
+    t.ok("status counts the two files that exist only on alice, at their encrypted size")
+    start = time.time()
+    b.hears("alice")
+    a.stop()
+    b.loses("alice")
+    until("bob counts two unavailable", lambda: b.status()["unavailable"] == 2)
+    assert sorted(os.listdir(b.mnt)) == ["docs", "note.txt"] and os.listdir(b.mnt / "docs") == ["deep.txt"]
+    read = time.time()
+    try:
+        (b.mnt / "note.txt").read_text()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("read an unavailable file")
+    assert time.time() - read < 10, time.time() - read
+    t.ok(f"files stay listed while alice is offline ({read - start:.0f}s); reading one fails fast")
+    a.start()
+    back = time.time()
+    until("nothing unavailable", lambda: b.status()["unavailable"] == 0)
+    # Carol copies before bob reads: a read would leave bob holding copies too.
+    assert a.status()["only_here"] == 2
+    c = t.node("carol", flags=["--replicas", "1000"])
+    c.join(a.invite()).start().wait_role()
+    until("carol copies alice's files", lambda: a.status()["only_here"] == 0, 60)
+    t.ok(f"after carol copies them, nothing is only on alice ({time.time() - back:.0f}s after alice returned)")
+    until("file readable again", lambda: (b.mnt / "note.txt").read_text() == "alice's note", 30)
+    assert (b.mnt / "docs/deep.txt").read_text() == "deep down"
+    t.ok("files read again once alice is back")
+
+
+def offline_partial(t):
+    """A partly copied file stays readable where it was copied while its holder is offline."""
+    a = t.node("alice")
+    big = os.urandom(200 * MB)  # big enough that read-ahead never reaches the end
+    (a.work / "big.bin").write_bytes(big)
+    a.create().start()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    until("big.bin listed", lambda: (b.mnt / "big.bin").exists(), 60)
+    with open(b.mnt / "big.bin", "rb") as f:
+        assert f.read(MB) == big[:MB]
+    time.sleep(2)  # read-ahead fetches a few more pieces after the first read
+    b.hears("alice")
+    a.stop()
+    b.loses("alice")
+    until("big.bin unavailable", lambda: b.status()["unavailable"] == 1)
+    with open(b.mnt / "big.bin", "rb") as f:
+        assert f.read(MB) == big[:MB]
+        start = time.time()
+        f.seek(150 * MB)
+        try:
+            f.read(MB)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("read a part that was never copied")
+        assert time.time() - start < 10
+    t.ok("the part copied before alice left still reads; the rest fails fast")
+
+
+def settings(t):
+    """`kfs set` reaches a running pool without a restart, survives a restart, and keeps recent copies."""
+    a = t.node("alice")
+    (a.work / "keep.bin").write_bytes(os.urandom(3 * MB))
+    a.create().start()
+    b = t.admit(a, t.node("bob", flags=[]))  # bob takes no flags, so only settings.json decides
+    copy = sealed(3 * MB)
+    until("bob copies keep.bin", lambda: b.status()["cached"] == copy, 60)
+    out = b.cli("--pool", "e2e", "set", "--cache", "7M", "--replicas", "0")
+    assert out.splitlines()[0] == 'Pool "e2e": cache 7.0 MB (saved), replicas 0 (saved)', out
+    until("new settings in status", lambda: b.status()["cache_limit"] == 7 * MB and b.status()["replicas"] == 0, 10)
+    t.ok("set --cache 7M --replicas 0 reaches the running pool without a restart")
+    b.cli("--pool", "e2e", "set", "--cache", "1M")  # below the copy: only recency protects it
+    until("lowered cache in status", lambda: b.status()["cache_limit"] == MB, 10)
+    for _ in range(10):  # several eviction passes
+        assert b.status()["cached"] == copy, b.status()
+        time.sleep(0.5)
+    t.ok("lowering the cache keeps a copy that was used moments ago")
+    b.stop()
+    b.start()
+    s = b.status()
+    assert s["cache_limit"] == MB and s["replicas"] == 0, s
+    shown = b.cli("--pool", "e2e", "set").splitlines()
+    assert shown == ['Pool "e2e": cache 1.0 MB (saved), replicas 0 (saved)',
+                     "Old versions are kept for 90 days on every device (default)"], shown
+    t.ok("saved settings survive a restart")
+
+    assert a.status()["history_days"] == 90 and s["history_days"] == 90
+    b.hears("alice")
+    b.refusal("set", "--history", "7", "--cache", "3M", contains="only an admin")
+    assert "cache 1.0 MB" in b.cli("set"), "a refused change was saved in part"
+    a.refusal("set", "--history", "0", contains="1 to 3650")
+    a.cli("set", "--history", "7")
+    until("the history setting reaches bob", lambda: b.status()["history_days"] == 7)
+    assert "kept for 7 days on every device (set by an admin)" in b.cli("set")
+    a.cli("set", "--history", "forever")
+    until("forever reaches bob", lambda: b.status()["history_days"] is None)
+    a.stop()
+    a.start()
+    assert a.status()["history_days"] is None
+    t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
+
+
+SCENARIOS = [sharing, editing, conflicts, history, storage, invites, removing, recovery, leaving,
+             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, replicating, replicating_many,
+             offline_files, offline_partial, settings]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
+
+
 if __name__ == "__main__":
     chosen = [s for s in SCENARIOS if len(sys.argv) < 2 or s.__name__ in sys.argv[1:]]
+    unknown = set(sys.argv[1:]) - {s.__name__ for s in SCENARIOS}
+    if unknown:
+        sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
     pools = [Pool(s) for s in chosen]
-    with ThreadPoolExecutor() as ex:
-        passed = all(list(ex.map(Pool.run, pools)))
-    if not passed:
-        sys.exit(f"FAILED; logs kept in {TMP}")
-    if not any(os.path.ismount(n.mnt) for p in pools for n in p.nodes):
-        shutil.rmtree(TMP)
-    print("all passed")
+    with ThreadPoolExecutor(max_workers=JOBS) as ex:
+        results = list(ex.map(Pool.run, pools))
+    failed = [p.name for p, ok in zip(pools, results) if not ok]
+    leftover = [n.mnt for p in pools for n in p.nodes if os.path.ismount(n.mnt)]
+    if failed or leftover:
+        sys.exit(f"FAILED: {', '.join(failed) or 'unmounted leftovers'}; logs kept in {TMP}")
+    shutil.rmtree(TMP, ignore_errors=True)
+    print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")

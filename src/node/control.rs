@@ -1,0 +1,376 @@
+//! Commands from the command line to a running pool, over a local socket. Only the
+//! daemon touches the member list, the index and the blob store.
+use std::path::Path;
+
+use anyhow::bail;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+};
+
+use super::*;
+use crate::{
+    config::{Invite, Ticket},
+    index::{FileBody, Head, Keep, Past},
+};
+
+const DAY: u64 = 24 * 3600 * 1000;
+/// Lines of history printed for a folder.
+const MAX_LISTED: usize = 1000;
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Tags,
+    Tag { name: String },
+    DeleteTag { name: String },
+    Checkout { name: String },
+    History { path: String },
+    Restore { path: String, version: Option<String> },
+    Invite { role: Role, uses: u32, days: u32 },
+    Address,
+    Members,
+    Remove { device: String, recovery: Option<String> },
+    KeepHistory { keep: Keep },
+}
+
+/// A snapshot shown instead of the live pool.
+pub struct Checkout {
+    name: String,
+    pub(super) body: FileBody,
+    tree: Arc<Tree>,
+}
+
+// Unix socket paths are limited to 103 bytes on macOS and 107 on Linux. macOS has
+// a per-user temporary directory, so use that with a digest of the canonical pool
+// path. On Linux /tmp is shared with other users, so it is only the fallback for
+// a pool path that is too long.
+fn socket_path(home: &Path) -> Result<PathBuf> {
+    let home = home.canonicalize()?;
+    let private = home.join("control.sock");
+    if cfg!(target_os = "linux") && private.as_os_str().len() <= 107 {
+        return Ok(private);
+    }
+    let id = blake3::hash(home.as_os_str().as_encoded_bytes());
+    Ok(std::env::temp_dir().join(format!("kfs2-{}", &id.to_hex()[..24])))
+}
+
+pub async fn request(home: &Path, request: &Request) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket_path(home)?).await.context("kfs is not running; start it first")?;
+    stream.write_all(&serde_json::to_vec(request)?).await?;
+    stream.shutdown().await?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await?;
+    let reply: Result<Value, String> = serde_json::from_slice(&reply).context("kfs stopped before it answered")?;
+    reply.map_err(anyhow::Error::msg)
+}
+
+fn version_id(plain: &Key) -> String {
+    data_encoding::HEXLOWER.encode(&plain[..4])
+}
+
+impl Core {
+    pub(super) async fn start_control(self: &Arc<Self>) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let socket = socket_path(&self.set.home)?;
+        if socket.try_exists()? {
+            std::fs::remove_file(&socket)?;
+        }
+        let listener = UnixListener::bind(&socket)?;
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        spawn_loop(self, |core| async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let core = core.clone();
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let result = async {
+                        let mut limited = (&mut stream).take(16 * 1024);
+                        tokio::time::timeout(Duration::from_secs(5), limited.read_to_end(&mut data)).await??;
+                        core.command(serde_json::from_slice(&data)?).await
+                    }
+                    .await
+                    .map_err(|e: anyhow::Error| format!("{e:#}"));
+                    stream.write_all(&serde_json::to_vec(&result).expect("serializes")).await.ok();
+                });
+            }
+        });
+        Ok(())
+    }
+
+    async fn command(&self, request: Request) -> Result<Value> {
+        ensure!(self.role().is_some(), "{}", self.waiting().unwrap_or_else(|| "this device is not in the pool yet".into()));
+        let trusted = self.role().is_some_and(Role::trusted);
+        match request {
+            Request::Address => return Ok(json!(self.ticket(None).encode())),
+            Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
+            Request::Invite { role, uses, days } => return self.invite(role, uses, days),
+            Request::Remove { device, recovery } => return self.remove_member(&device, recovery),
+            Request::KeepHistory { keep } => {
+                self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
+                return Ok(json!(format!("Every device in the pool now keeps old versions {keep}")));
+            }
+            _ => ensure!(trusted, "this device only stores encrypted data; use a device that can read the pool"),
+        }
+        match request {
+            Request::Tags => {
+                let active = self.checkout.read().unwrap().as_ref().map(|c| c.name.clone());
+                Ok(json!({ "active": active, "tags": self.tags().into_keys().collect::<Vec<_>>() }))
+            }
+            Request::Tag { name } => self.tag(name).await,
+            Request::DeleteTag { name } => {
+                self.must_edit()?;
+                ensure!(self.tags().contains_key(&name), "there is no snapshot named {name:?}");
+                self.edit(|index, me, now| index.write(&format!("{TAG_PREFIX}{name}"), me, Body::Deleted, now, now));
+                Ok(json!(format!("Deleted snapshot {name:?}")))
+            }
+            Request::Checkout { name } if name.eq_ignore_ascii_case("HEAD") => {
+                let _gate = self.mount_gate.write().await;
+                *self.checkout.write().unwrap() = None;
+                std::fs::remove_file(self.set.home.join("checkout.json")).ok();
+                Ok(json!("Showing the live pool"))
+            }
+            Request::Checkout { name } => {
+                let body = match self.tags().remove(&name) {
+                    None => bail!("there is no snapshot named {name:?}"),
+                    Some(v) if v.len() > 1 => bail!("two members made different snapshots named {name:?}; delete it first"),
+                    Some(mut v) => v.remove(0),
+                };
+                self.show(name.clone(), body).await?;
+                Ok(json!(format!("Showing snapshot {name:?}, read-only. `kfs checkout HEAD` returns to the live pool")))
+            }
+            Request::History { path } => self.history(path.trim_matches('/')),
+            Request::Restore { path, version } => self.restore(path.trim_matches('/'), version).await,
+            _ => unreachable!("handled above"),
+        }
+    }
+
+    fn must_edit(&self) -> Result<()> {
+        ensure!(self.edits(), "this device can only read the pool");
+        ensure!(self.checkout.read().unwrap().is_none(), "a snapshot is being shown; run `kfs checkout HEAD` first");
+        Ok(())
+    }
+
+    // ---- snapshots ----
+
+    pub fn checkout(&self) -> Option<Arc<Tree>> {
+        self.checkout.read().unwrap().as_ref().map(|c| c.tree.clone())
+    }
+
+    fn tags(&self) -> BTreeMap<String, Vec<FileBody>> {
+        let st = self.state.read().unwrap();
+        let mut out: BTreeMap<String, Vec<FileBody>> = BTreeMap::new();
+        for (path, record) in st.index.records.range(TAG_PREFIX.to_string()..) {
+            let Some(name) = path.strip_prefix(TAG_PREFIX) else { break };
+            for h in &record.heads {
+                if let Body::File(f) = &h.body {
+                    out.entry(name.to_string()).or_default().push(f.clone());
+                }
+            }
+        }
+        out
+    }
+
+    async fn tag(&self, name: String) -> Result<Value> {
+        self.must_edit()?;
+        crate::layout::validate(&name)?;
+        ensure!(!name.eq_ignore_ascii_case("HEAD"), "HEAD is the name of the live pool");
+        ensure!(!self.tags().contains_key(&name), "there already is a snapshot named {name:?}");
+        ensure!(self.unshared().await? == 0, "recent changes are still being shared; try again in a moment");
+        let files: Vec<(String, FileBody, u64)> = {
+            let tree = self.tree.read().unwrap();
+            let mut all: Vec<_> = tree.files_under("").into_iter().map(|(p, f, m)| (p, f.clone(), m)).collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let bytes = postcard::to_stdvec(&files)?;
+        ensure!(bytes.len() as u64 <= MAX_BUCKET, "too many files for a snapshot");
+        let tmp = self.set.home.join("tmp").join(format!("manifest-{:016x}", rand::random::<u64>()));
+        write_private(&tmp, &bytes)?;
+        let sealed = self.seal(&tmp).await;
+        std::fs::remove_file(&tmp).ok();
+        let (body, _guard) = sealed?;
+        self.edit(|index, me, now| index.write(&format!("{TAG_PREFIX}{name}"), me, Body::File(body), now, now));
+        Ok(json!(format!("Made snapshot {name:?} of {} files", files.len())))
+    }
+
+    async fn show(&self, name: String, body: FileBody) -> Result<()> {
+        let files = self.manifest(&body).await.context("reading the snapshot")?;
+        let head = |f: FileBody, mtime| Head {
+            vv: Default::default(),
+            mtime,
+            time: 0,
+            author: self.ep.id(),
+            body: Body::File(f),
+        };
+        let records: BTreeMap<String, Record> = files
+            .into_iter()
+            .map(|(p, f, mtime)| (p, Record { heads: vec![head(f, mtime)], past: vec![] }))
+            .collect();
+        let tree = Arc::new(Tree::build(&records, &HashSet::new(), &Tree::empty(), now_ms()));
+        // Wait for changes being made through the mount before switching.
+        let _gate = self.mount_gate.write().await;
+        write_private(&self.set.home.join("checkout.json"), &serde_json::to_vec(&(&name, &body))?)?;
+        *self.checkout.write().unwrap() = Some(Checkout { name, body, tree });
+        self.dirty.notify_one();
+        Ok(())
+    }
+
+    /// Show the same snapshot as before a restart.
+    pub(super) async fn restore_checkout(&self) {
+        let Ok(raw) = std::fs::read(self.set.home.join("checkout.json")) else { return };
+        let result = async {
+            let (name, body) = serde_json::from_slice(&raw)?;
+            tokio::time::timeout(Duration::from_secs(20), self.show(name, body)).await?
+        };
+        if let Err(e) = result.await {
+            tracing::warn!("showing the live pool, because the chosen snapshot cannot be read: {e:#}");
+        }
+    }
+
+    // ---- history ----
+
+    /// The versions of one file, or what was deleted or replaced below a folder.
+    fn history(&self, path: &str) -> Result<Value> {
+        let now = now_ms();
+        let m = self.members.read().unwrap();
+        let keep = m.view.keep();
+        let st = self.state.read().unwrap();
+        let name = |id: &EndpointId| m.view.name(id).unwrap_or_else(|| id.fmt_short().to_string());
+        let past = |p: &Past| {
+            json!({ "version": version_id(&p.body.plain), "size": p.body.size, "modified": p.mtime,
+                    "by": name(&p.author), "replaced": p.replaced, "replaced_by": name(&p.by) })
+        };
+        if let Some(r) = st.index.records.get(path)
+            && r.heads.iter().any(|h| matches!(h.body, Body::File(_))) | !r.past.is_empty()
+        {
+            let current = r.heads.iter().filter_map(|h| match &h.body {
+                Body::File(f) => Some(json!({ "version": version_id(&f.plain), "size": f.size, "modified": h.mtime,
+                                              "by": name(&h.author), "current": true })),
+                _ => None,
+            });
+            let versions: Vec<Value> = current.chain(r.past.iter().filter(|p| p.kept(keep, now)).map(past)).collect();
+            return Ok(json!({ "path": path, "versions": versions }));
+        }
+        let mut files: Vec<(u64, Value)> = below(&st.index, path)
+            .filter_map(|(p, r)| {
+                let newest = r.past.iter().find(|x| x.kept(keep, now))?;
+                let deleted = !r.heads.iter().any(|h| matches!(h.body, Body::File(_)));
+                let mut v = past(newest);
+                v["path"] = json!(p);
+                v["deleted"] = json!(deleted);
+                Some((newest.replaced, v))
+            })
+            .collect();
+        ensure!(path.is_empty() || !files.is_empty() || below(&st.index, path).next().is_some(), "nothing is known about {path:?}");
+        files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+        files.truncate(MAX_LISTED);
+        Ok(json!({ "path": path, "kept": keep.to_string(), "files": files.into_iter().map(|f| f.1).collect::<Vec<_>>() }))
+    }
+
+    /// Bring back a version of a file, or every deleted file below a folder.
+    async fn restore(&self, path: &str, version: Option<String>) -> Result<Value> {
+        self.must_edit()?;
+        let (keep, now) = (self.keep_history(), now_ms());
+        // No change may be made through the mount meanwhile.
+        let _gate = self.mount_gate.write().await;
+        let chosen: Vec<(String, FileBody, u64)> = {
+            let st = self.state.read().unwrap();
+            let own = st.index.records.get(path).filter(|r| r.past.iter().any(|p| p.kept(keep, now)));
+            if let Some(r) = own {
+                let mut matching = r.past.iter().filter(|p| p.kept(keep, now)).filter(|p| {
+                    version.as_ref().is_none_or(|v| version_id(&p.body.plain).starts_with(&v.to_lowercase()))
+                });
+                let p = matching.next().with_context(|| format!("{path:?} has no such version; see `kfs history`"))?;
+                vec![(path.to_string(), p.body.clone(), p.mtime)]
+            } else {
+                ensure!(version.is_none(), "{path:?} has no older versions");
+                below(&st.index, path)
+                    .filter(|(_, r)| r.heads.iter().all(|h| matches!(h.body, Body::Deleted)))
+                    .filter_map(|(p, r)| {
+                        let last = r.past.iter().find(|x| x.kept(keep, now))?;
+                        Some((p.clone(), last.body.clone(), last.mtime))
+                    })
+                    .collect()
+            }
+        };
+        ensure!(!chosen.is_empty(), "nothing to restore: no deleted files or older versions at {path:?} (this pool keeps them {keep})");
+        for (p, ..) in &chosen {
+            self.drop_staged(p)?;
+        }
+        self.edit(|index, me, now| {
+            for (p, f, mtime) in &chosen {
+                Self::put_dirs(index, p, me, now);
+                index.write(p, me, Body::File(f.clone()), *mtime, now);
+            }
+        });
+        self.rebuild();
+        Ok(json!(match chosen.as_slice() {
+            [(p, ..)] => format!("Restored {p:?}"),
+            many => format!("Restored {} files", many.len()),
+        }))
+    }
+
+    // ---- members ----
+
+    /// Where to find the pool, and with an invite the right to join it.
+    fn ticket(&self, invite: Option<Invite>) -> Ticket {
+        let st = self.state.read().unwrap();
+        let online = st.peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).take(2);
+        Ticket {
+            pool: self.pool,
+            name: self.name.clone(),
+            invite,
+            peers: std::iter::once(self.addr()).chain(online).collect(),
+        }
+    }
+
+    fn invite(&self, role: Role, uses: u32, days: u32) -> Result<Value> {
+        ensure!(self.role() == Some(Role::Admin), "only an admin can invite devices");
+        ensure!((1..=1000).contains(&uses) && (1..=365).contains(&days), "an invite is for 1–1000 devices and 1–365 days");
+        let now = now_ms();
+        let expires = now + u64::from(days) * DAY;
+        let seed = self.change_members(|log, _| log.invite(&self.key, role, uses, expires, now))?;
+        Ok(json!(self.ticket(Some(Invite { seed, role, expires })).encode()))
+    }
+
+    fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<Value> {
+        let (id, name) = {
+            let m = self.members.read().unwrap();
+            let others = || m.view.members.iter().filter(|(id, _)| **id != self.pool);
+            let wanted = device.to_lowercase();
+            let mut found: Vec<_> = others().filter(|(id, _)| wanted.len() >= 6 && id.to_string().starts_with(&wanted)).collect();
+            if found.is_empty() {
+                found = others().filter(|(_, d)| d.device.name == device).collect();
+            }
+            match found.as_slice() {
+                [(id, d)] => (**id, d.device.name.clone()),
+                [] => bail!("no device named {device:?}; see `kfs members`"),
+                _ => bail!("several devices are named {device:?}; use the id shown by `kfs members`"),
+            }
+        };
+        ensure!(id != self.ep.id(), "to remove this device itself, use `kfs leave`");
+        let may = self.members.read().unwrap().view.may_remove(&self.ep.id(), &id);
+        if let Some(code) = recovery {
+            let root = SecretKey::from_bytes(&crypto::recovery_decode(&code)?);
+            ensure!(root.public() == self.pool, "that recovery code belongs to another pool");
+            self.change_members(|log, _| {
+                let ring = join::root_ring(&log.view(), &root);
+                log.remove(&root, id, &ring, now_ms())
+            })?;
+        } else {
+            ensure!(may, "this device may not remove {name:?}; an admin who was there before it can, or use --recovery");
+            self.change_members(|log, ring| log.remove(&self.key, id, ring, now_ms()))?;
+        }
+        Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")))
+    }
+}
+
+/// Records at or below a folder, without snapshots.
+fn below<'a>(index: &'a Index, path: &'a str) -> impl Iterator<Item = (&'a String, &'a Record)> {
+    let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+    index
+        .records
+        .range(prefix.clone()..)
+        .take_while(move |(p, _)| p.starts_with(&prefix))
+        .filter(|(p, _)| !p.starts_with(TAG_PREFIX))
+}

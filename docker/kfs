@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs kfs as PUID:PGID instead of root, both for the container itself and for
+# `docker exec <container> kfs ...`, so that all files get the same owner.
+set -eu
+PUID=${PUID:-1000} PGID=${PGID:-1000}
+if [ "$(id -u)" = 0 ] && [ "$PUID" != 0 ]; then
+    # fusermount3 refuses to work for a user without a name.
+    getent passwd "$PUID" > /dev/null || echo "kfs:x:$PUID:$PGID::/data:/bin/sh" >> /etc/passwd
+    [ "$(stat -c %u /data)" = "$PUID" ] || chown "$PUID:$PGID" /data
+    exec setpriv --reuid "$PUID" --regid "$PGID" --clear-groups /usr/local/libexec/kfs "$@"
+fi
+exec /usr/local/libexec/kfs "$@"
