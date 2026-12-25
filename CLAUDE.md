@@ -35,6 +35,16 @@ It has 2 GB of memory and runs a live kfs container. Do not compile or build Doc
 there: push, and let it pull `ghcr.io/crskbr/kfs`. Its `/tmp` is held in memory, so put large
 files in `/var/tmp`. Tests that have to run there run alone, with `KFS_E2E_JOBS` at 4 or less.
 
+## Making changes
+
+`main` only takes changes through a pull request; direct and force pushes are refused.
+
+- Start a branch from an up-to-date `main`, push it, and open a pull request.
+- The `linux`, `macos` and `docker` jobs must pass before it can merge. No review is required.
+- Pull requests are squashed into one commit, which takes the pull request's title and
+  description, so write those as the commit message. The branch is deleted after the merge.
+- Merge only when the user asks. `gh pr merge --squash --auto` merges once the jobs pass.
+
 ## CI
 
 Every push to any branch runs Linux tests, then the Docker image and the Mac tests and app
