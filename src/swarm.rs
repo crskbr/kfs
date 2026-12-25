@@ -1,0 +1,466 @@
+//! Torrent-style transfer: blobs are cut into pieces, and every piece is fetched
+//! from whichever peer currently looks fastest. BLAKE3 tree hashing lets each
+//! piece be verified on its own, so partially downloaded blobs are served too.
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::{Endpoint, EndpointId, endpoint::Connection};
+use iroh_blobs::{
+    Hash,
+    api::{Store, remote::GetProgressItem},
+    protocol::{ChunkRanges, ChunkRangesExt, GetRequest, ObserveRequest},
+};
+use n0_future::StreamExt;
+use rand::seq::SliceRandom;
+use tokio::{sync::watch, task::JoinSet, time::timeout};
+
+pub const PIECE: u64 = 1 << 20;
+/// Pieces fetched at once when copying a whole file.
+const PARALLEL: usize = 32;
+/// Pieces requested from one peer at a time; more would only queue at its uplink.
+const PER_PEER: u32 = 16;
+/// Ask a second peer for the same piece when the first takes this long, or three
+/// times its usual time if that is longer.
+const HEDGE_AFTER: Duration = Duration::from_secs(2);
+/// Give up on a request when no data arrives for this long. Slow is fine.
+const STALL: Duration = Duration::from_secs(10);
+const MAX_READAHEAD: u64 = 32;
+
+type Outcome = Option<Result<(), String>>;
+
+/// Who might have a blob: (complete holders, partial holders).
+pub type Providers = (Vec<EndpointId>, Vec<EndpointId>);
+type FindProviders = dyn Fn(&Hash) -> Providers + Send + Sync;
+
+#[derive(Default, Clone)]
+struct PeerStats {
+    inflight: u32,
+    /// Smoothed seconds per piece.
+    secs: f64,
+    bytes: u64,
+    /// Consecutive failures, and when to try again.
+    failures: u32,
+    retry_at: Option<Instant>,
+}
+
+enum Pick {
+    Peer(EndpointId),
+    /// Somebody has the piece, but all of them are at their request limit.
+    Busy,
+    Nobody,
+}
+
+struct RemoteHave {
+    at: Instant,
+    ranges: ChunkRanges,
+}
+
+#[derive(Default)]
+struct ReadState {
+    next: u64,
+    window: u64,
+}
+
+pub struct Swarm {
+    store: Store,
+    ep: Endpoint,
+    alpn: Vec<u8>,
+    find: RwLock<Arc<FindProviders>>,
+    conns: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
+    stats: Mutex<HashMap<EndpointId, PeerStats>>,
+    inflight: Mutex<HashMap<(Hash, u64), watch::Receiver<Outcome>>>,
+    remote_have: Mutex<HashMap<(Hash, EndpointId), RemoteHave>>,
+    reads: Mutex<HashMap<Hash, ReadState>>,
+}
+
+pub fn piece_range(piece: u64, size: u64) -> Range<u64> {
+    piece * PIECE..((piece + 1) * PIECE).min(size)
+}
+
+/// Pieces of `range` that `have` does not fully cover.
+fn missing(have: &ChunkRanges, range: Range<u64>, size: u64) -> Vec<u64> {
+    if range.is_empty() {
+        return vec![];
+    }
+    (range.start / PIECE..range.end.div_ceil(PIECE))
+        .filter(|p| !ChunkRanges::bytes(piece_range(*p, size)).is_subset(have))
+        .collect()
+}
+
+impl Swarm {
+    pub fn new(store: Store, ep: Endpoint, alpn: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            ep,
+            alpn,
+            find: RwLock::new(Arc::new(|_| Default::default())),
+            conns: Default::default(),
+            stats: Default::default(),
+            inflight: Default::default(),
+            remote_have: Default::default(),
+            reads: Default::default(),
+        })
+    }
+
+    pub fn set_providers(&self, f: Arc<FindProviders>) {
+        *self.find.write().unwrap() = f;
+    }
+
+    /// Bytes received from each peer so far.
+    pub fn downloaded(&self) -> HashMap<EndpointId, u64> {
+        self.stats.lock().unwrap().iter().map(|(k, v)| (*k, v.bytes)).collect()
+    }
+
+    /// Reuse one connection per peer; concurrent callers share a single dial.
+    async fn connect(&self, peer: EndpointId) -> Result<Connection> {
+        let slot = self.conns.lock().unwrap().entry(peer).or_default().clone();
+        let mut slot = slot.lock().await;
+        if let Some(c) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
+            return Ok(c.clone());
+        }
+        let c = timeout(Duration::from_secs(10), self.ep.connect(peer, &self.alpn))
+            .await
+            .context("connect timed out")?
+            .map_err(|e| anyhow!("connect: {e}"))?;
+        *slot = Some(c.clone());
+        Ok(c)
+    }
+
+    /// Stop reusing a connection. A peer that restarted leaves one behind that
+    /// looks alive until it times out.
+    pub fn disconnect(&self, peer: EndpointId) {
+        self.conns.lock().unwrap().remove(&peer);
+    }
+
+    /// Fetch a small blob (an index listing) in full, refusing oversized ones
+    /// before downloading them.
+    pub async fn fetch_small(&self, hash: Hash, from: &[EndpointId], max: u64) -> Result<Vec<u8>> {
+        if !self.store.blobs().has(hash).await? {
+            let mut last = anyhow!("no peer to fetch from");
+            for peer in from {
+                let attempt = async {
+                    let conn = self.connect(*peer).await?;
+                    let tail = GetRequest::blob_ranges(hash, ChunkRanges::last_chunk());
+                    self.store.remote().execute_get(conn.clone(), tail).await?;
+                    let size = self.store.blobs().observe(hash).await?.validated_size();
+                    match size {
+                        Some(s) if s <= max => {}
+                        _ => bail!("listing size {size:?} not acceptable"),
+                    }
+                    self.store.remote().fetch(conn, hash).await?;
+                    Ok(())
+                };
+                match timeout(Duration::from_secs(60), attempt).await {
+                    Ok(Ok(())) => return Ok(self.store.blobs().get_bytes(hash).await?.to_vec()),
+                    Ok(Err(e)) => last = e,
+                    Err(_) => last = anyhow!("timed out"),
+                }
+                self.disconnect(*peer);
+            }
+            return Err(last);
+        }
+        Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
+    }
+
+    /// Read bytes for the mounted volume, fetching what is missing and reading
+    /// ahead while access looks sequential.
+    pub async fn read(self: &Arc<Self>, hash: Hash, size: u64, range: Range<u64>) -> Result<Vec<u8>> {
+        self.read_ahead(hash, size, &range);
+        self.ensure(hash, size, range.clone()).await?;
+        let data = self.store.blobs().export_ranges(hash, range.clone()).concatenate().await?;
+        if data.len() as u64 != range.end - range.start {
+            bail!("short read: the listing advertised the wrong size");
+        }
+        Ok(data)
+    }
+
+    fn read_ahead(self: &Arc<Self>, hash: Hash, size: u64, range: &Range<u64>) {
+        let window = {
+            let mut reads = self.reads.lock().unwrap();
+            if reads.len() > 4096 {
+                reads.clear();
+            }
+            let r = reads.entry(hash).or_default();
+            // The kernel issues reads concurrently, so allow some reordering.
+            let near = range.start <= r.next + 4 * PIECE && range.end + 4 * PIECE >= r.next;
+            r.window = if near { (r.window * 2).clamp(2, MAX_READAHEAD) } else { 0 };
+            r.next = if near { r.next.max(range.end) } else { range.end };
+            r.window
+        };
+        let ahead = range.end..(range.end + window * PIECE).min(size);
+        if !ahead.is_empty() {
+            let this = self.clone();
+            tokio::spawn(async move { this.ensure(hash, size, ahead).await.ok() });
+        }
+    }
+
+    /// Make sure `range` is stored locally.
+    pub async fn ensure(self: &Arc<Self>, hash: Hash, size: u64, range: Range<u64>) -> Result<()> {
+        let have = self.store.blobs().observe(hash).await?;
+        if have.is_complete() {
+            return Ok(());
+        }
+        let waits: Vec<_> = missing(&have.ranges, range, size)
+            .into_iter()
+            .map(|p| self.start_piece(hash, p, size))
+            .collect();
+        for w in waits {
+            wait_piece(w).await?;
+        }
+        Ok(())
+    }
+
+    /// Copy a whole blob. Pieces go in random order so that peers downloading at
+    /// the same time end up with different parts to trade.
+    pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64) -> Result<()> {
+        let have = self.store.blobs().observe(hash).await?;
+        if size == 0 && !have.is_complete() {
+            // Empty files have no pieces to request. Verify their content ID.
+            let empty = self.store.blobs().add_bytes(Vec::<u8>::new()).temp_tag().await?;
+            if empty.hash() != hash {
+                bail!("invalid empty file hash");
+            }
+            return Ok(());
+        }
+        let mut pieces = missing(&have.ranges, 0..size, size);
+        pieces.shuffle(&mut rand::rng());
+        let mut running = JoinSet::new();
+        for p in pieces {
+            if running.len() >= PARALLEL {
+                running.join_next().await.unwrap()??;
+            }
+            running.spawn(wait_piece(self.start_piece(hash, p, size)));
+        }
+        while let Some(r) = running.join_next().await {
+            r??;
+        }
+        if !self.store.blobs().has(hash).await? {
+            bail!("blob incomplete after download");
+        }
+        Ok(())
+    }
+
+    /// Start fetching a piece, or attach to a fetch that is already running.
+    fn start_piece(self: &Arc<Self>, hash: Hash, piece: u64, size: u64) -> watch::Receiver<Outcome> {
+        let mut inflight = self.inflight.lock().unwrap();
+        if let Some(rx) = inflight.get(&(hash, piece)) {
+            return rx.clone();
+        }
+        let (tx, rx) = watch::channel(None);
+        inflight.insert((hash, piece), rx.clone());
+        let this = self.clone();
+        tokio::spawn(async move {
+            let res = this.fetch_piece(hash, piece, size).await;
+            this.inflight.lock().unwrap().remove(&(hash, piece));
+            tx.send(Some(res.map_err(|e| format!("{e:#}")))).ok();
+        });
+        rx
+    }
+
+    async fn fetch_piece(self: &Arc<Self>, hash: Hash, piece: u64, size: u64) -> Result<()> {
+        let mut tried = HashSet::new();
+        let mut running: JoinSet<(EndpointId, Result<()>)> = JoinSet::new();
+        let mut started: HashMap<EndpointId, (Instant, Duration)> = HashMap::new();
+        let mut last = anyhow!("no online peer has this data");
+        loop {
+            let overdue = started.values().all(|(t, patience)| t.elapsed() >= *patience);
+            if running.len() < 2 && overdue {
+                match self.pick(hash, piece, size, &tried).await {
+                    Pick::Peer(peer) => {
+                        tried.insert(peer);
+                        started.insert(peer, (Instant::now(), self.patience(peer)));
+                        let this = self.clone();
+                        // Count the slot now, before anyone else picks this peer.
+                        let slot = Slot::new(self, peer);
+                        running.spawn(async move {
+                            let _slot = slot;
+                            (peer, this.fetch_from(peer, hash, piece, size).await)
+                        });
+                    }
+                    Pick::Busy if running.is_empty() => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
+                    Pick::Nobody if running.is_empty() => return Err(last),
+                    Pick::Busy | Pick::Nobody => {}
+                }
+            }
+            tokio::select! {
+                Some(res) = running.join_next() => {
+                    let (peer, res) = res?;
+                    started.remove(&peer);
+                    match res {
+                        Ok(()) => {
+                            // Whoever was overtaken is slow or gone: use it less.
+                            // Dropping the set cancels its request.
+                            for (p, (t, patience)) in started {
+                                if t.elapsed() >= patience {
+                                    self.punish(p);
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => last = e,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+    }
+
+    fn patience(&self, peer: EndpointId) -> Duration {
+        let usual = self.stats.lock().unwrap().get(&peer).map_or(0.0, |s| s.secs);
+        HEDGE_AFTER.max(Duration::from_secs_f64(usual * 3.0))
+    }
+
+    /// Avoid a peer for a while, longer each time in a row.
+    fn punish(&self, peer: EndpointId) {
+        let mut stats = self.stats.lock().unwrap();
+        let s = stats.entry(peer).or_default();
+        // Many pieces fail together when a peer vanishes; count that once.
+        if s.retry_at.is_none_or(|t| t <= Instant::now()) {
+            s.failures += 1;
+            s.retry_at = Some(Instant::now() + Duration::from_secs(1 << s.failures.min(5)));
+            drop(stats);
+            self.disconnect(peer);
+        }
+    }
+
+    /// Choose the peer expected to deliver soonest, given its speed and queue.
+    async fn pick(&self, hash: Hash, piece: u64, size: u64, tried: &HashSet<EndpointId>) -> Pick {
+        let find = self.find.read().unwrap().clone();
+        let (mut peers, partial) = find(&hash);
+        let want = ChunkRanges::bytes(piece_range(piece, size));
+        for p in partial {
+            if !tried.contains(&p) && want.is_subset(&self.remote_ranges(p, hash).await) {
+                peers.push(p);
+            }
+        }
+        peers.retain(|p| !tried.contains(p));
+        if peers.is_empty() {
+            return Pick::Nobody;
+        }
+        peers.shuffle(&mut rand::rng());
+        let stats = self.stats.lock().unwrap();
+        let cost = |p: &EndpointId| {
+            let s = stats.get(p).cloned().unwrap_or_default();
+            // A failing peer goes last but stays usable if it is the only one.
+            let penalty = if s.retry_at.is_some_and(|t| t > Instant::now()) { 1e6 } else { 0.0 };
+            penalty + f64::from(s.inflight + 1) * s.secs.max(0.005)
+        };
+        peers
+            .into_iter()
+            .filter(|p| stats.get(p).is_none_or(|s| s.inflight < PER_PEER))
+            .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+            .map_or(Pick::Busy, Pick::Peer)
+    }
+
+    /// Ask a peer which parts of a blob it has, cached briefly.
+    async fn remote_ranges(&self, peer: EndpointId, hash: Hash) -> ChunkRanges {
+        if let Some(h) = self.remote_have.lock().unwrap().get(&(hash, peer))
+            && h.at.elapsed() < Duration::from_secs(1)
+        {
+            return h.ranges.clone();
+        }
+        let ask = async {
+            let conn = self.connect(peer).await.ok()?;
+            let stream = self.store.remote().observe(conn, ObserveRequest::new(hash));
+            tokio::pin!(stream);
+            stream.next().await?.ok()
+        };
+        let ranges = match timeout(Duration::from_secs(2), ask).await {
+            Ok(Some(b)) => b.ranges,
+            _ => ChunkRanges::empty(),
+        };
+        let mut cache = self.remote_have.lock().unwrap();
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+        cache.insert((hash, peer), RemoteHave { at: Instant::now(), ranges: ranges.clone() });
+        ranges
+    }
+
+    async fn fetch_from(&self, peer: EndpointId, hash: Hash, piece: u64, size: u64) -> Result<()> {
+        let range = piece_range(piece, size);
+        let want = ChunkRanges::bytes(range.clone());
+        let start = Instant::now();
+        let attempt = async {
+            let conn = self.connect(peer).await?;
+            let req = GetRequest::blob_ranges(hash, want.clone());
+            let mut progress = self.store.remote().execute_get(conn, req).stream();
+            loop {
+                match timeout(STALL, progress.next()).await.context("transfer stalled")? {
+                    Some(GetProgressItem::Progress(_)) => {}
+                    Some(GetProgressItem::Done(_)) => break,
+                    Some(GetProgressItem::Error(e)) => return Err(e.into()),
+                    None => bail!("transfer ended early"),
+                }
+            }
+            if !want.is_subset(&self.store.blobs().observe(hash).await?.ranges) {
+                bail!("peer did not have the piece");
+            }
+            anyhow::Ok(())
+        };
+        let res = attempt.await;
+        match &res {
+            Ok(()) => {
+                let mut stats = self.stats.lock().unwrap();
+                let s = stats.entry(peer).or_default();
+                let t = start.elapsed().as_secs_f64();
+                s.secs = if s.secs == 0.0 { t } else { s.secs * 0.8 + t * 0.2 };
+                s.bytes += range.end - range.start;
+                s.failures = 0;
+                s.retry_at = None;
+            }
+            Err(e) => {
+                tracing::debug!(peer = %peer.fmt_short(), piece, "piece failed: {e:#}");
+                self.punish(peer);
+            }
+        }
+        res
+    }
+}
+
+/// Counts a request against a peer, even if the request gets cancelled.
+struct Slot(Arc<Swarm>, EndpointId);
+
+impl Slot {
+    fn new(swarm: &Arc<Swarm>, peer: EndpointId) -> Self {
+        swarm.stats.lock().unwrap().entry(peer).or_default().inflight += 1;
+        Self(swarm.clone(), peer)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.stats.lock().unwrap().get_mut(&self.1) {
+            s.inflight -= 1;
+        }
+    }
+}
+
+async fn wait_piece(mut rx: watch::Receiver<Outcome>) -> Result<()> {
+    let out = rx.wait_for(Option::is_some).await.map_err(|_| anyhow!("fetch aborted"))?.clone();
+    out.expect("waited for Some").map_err(|e| anyhow!(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_pieces() {
+        let size = 3 * PIECE + 5;
+        let have = ChunkRanges::bytes(PIECE..2 * PIECE);
+        assert_eq!(missing(&have, 0..size, size), vec![0, 2, 3]);
+        assert_eq!(missing(&have, PIECE + 1..PIECE + 9, size), Vec::<u64>::new());
+        assert_eq!(missing(&have, 2 * PIECE - 1..2 * PIECE + 1, size), vec![2]);
+        assert_eq!(missing(&have, 5..5, size), Vec::<u64>::new());
+        assert_eq!(piece_range(3, size), 3 * PIECE..size);
+    }
+}

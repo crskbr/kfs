@@ -1,0 +1,107 @@
+//! Pool names from tickets are untrusted filesystem components.
+use crate::config::Config;
+use anyhow::{Result, bail};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+pub fn validate(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.trim() != name
+        || name.starts_with('.')
+        || name.contains(['/', ':', '\\'])
+        || name.chars().any(char::is_control)
+        || name.eq_ignore_ascii_case("public")
+    {
+        bail!("choose a single visible folder name of 1–64 bytes; public is reserved");
+    }
+    Ok(())
+}
+
+// Keep the original private pool in place. Additional pools have independent identities.
+pub fn private_home(base: &Path, name: &str) -> Result<PathBuf> {
+    if base.join("config.json").try_exists()? && Config::load(base)?.ticket.name == name {
+        return Ok(base.to_owned());
+    }
+    Ok(base.join("pools").join(name))
+}
+
+pub fn global_home(base: &Path) -> PathBuf {
+    base.join("global")
+}
+
+/// Homes of every private pool created or joined under this base.
+pub fn private_homes(base: &Path) -> Result<Vec<PathBuf>> {
+    let mut homes = vec![base.to_owned()];
+    match std::fs::read_dir(base.join("pools")) {
+        Ok(list) => {
+            for entry in list {
+                homes.push(entry?.path());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    homes.retain(|h| h.join("config.json").is_file());
+    homes.sort();
+    Ok(homes)
+}
+
+pub fn new_home(base: &Path, name: &str, selected: Option<&str>) -> Result<PathBuf> {
+    if let Some(selected) = selected {
+        if name != selected {
+            bail!("--pool must match the new pool name");
+        }
+        return Ok(base.to_owned());
+    }
+    if base.join("config.json").try_exists()? || base.join("pools").join(name).try_exists()? {
+        private_home(base, name)
+    } else {
+        Ok(base.to_owned())
+    }
+}
+
+pub fn files(home: &Path) -> Result<PathBuf> {
+    let dir = home.join("files");
+    if dir.is_symlink() {
+        bail!("managed files directory cannot be a symbolic link");
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    Ok(dir.canonicalize()?)
+}
+
+pub fn mount_root(user: &Path) -> PathBuf {
+    user.join("kfs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mounts_under_home() {
+        let root = mount_root(Path::new("/Users/example"));
+        assert_eq!(root.join("public"), Path::new("/Users/example/kfs/public"));
+        assert_eq!(root.join("family"), Path::new("/Users/example/kfs/family"));
+    }
+
+    #[test]
+    fn safe_mount_names() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "public",
+            "PUBLIC",
+            ".hidden",
+            "x\n",
+        ] {
+            assert!(validate(name).is_err());
+        }
+        assert!(validate("family photos").is_ok());
+    }
+}
