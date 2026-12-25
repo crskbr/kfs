@@ -61,9 +61,12 @@ A change often works in one place and is missing in another. Check each of these
 
     cargo test                                        # unit tests, seconds
     cargo build && python3 tests/e2e.py sharing       # only the scenarios you name
+    python3 tests/random_pool.py --seed 1 --steps 10  # one random pool after cargo build
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
     macos/build.sh                                    # dist/KFS.app and dist/KFS.dmg
 
+- For a longer local run use `python3 tests/random_pool.py --minutes 20`. Run it separately
+  from the full suite. The seed repeats the operations, but crash timing can change.
 - While editing, run the unit tests and the scenarios your change affects. Run the full
   suite once before pushing.
 - Run one full suite at a time on a machine. First check that no other session is
