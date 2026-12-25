@@ -96,7 +96,7 @@ pub enum Body {
 /// Device counter by `short` id: which writes the author had seen.
 pub type Vv = BTreeMap<u64, u64>;
 
-/// Stable 64-bit id of a device, used as its key in version vectors.
+/// Stable 64-bit id of a device: its key in version vectors when it has no other.
 pub fn short(id: &EndpointId) -> u64 {
     u64::from_le_bytes(
         blake3::hash(id.as_bytes()).as_bytes()[..8]
@@ -142,6 +142,10 @@ pub struct Record {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Index {
     pub records: BTreeMap<String, Record>,
+    /// The version vector entry that counts writes made here. A device restored from a
+    /// backup needs a new one: it would count again from an old number, and others
+    /// would take its new writes for ones they have already replaced.
+    pub slot: Option<u64>,
 }
 
 /// Paths arrive from strangers: accept only plain relative paths.
@@ -194,6 +198,15 @@ fn canon(rec: &mut Record) {
         .sort_by(|a, b| b.replaced.cmp(&a.replaced).then_with(|| a.cmp(b)));
     rec.past.dedup();
     rec.past.truncate(PAST_MAX);
+}
+
+/// When a change to `rec` was made, by a clock that may be wrong. Never before what it
+/// replaces: a clock that is behind would date replaced versions so far back that every
+/// device drops them at once, and after a clock that was ahead, newer ones would be the
+/// first to go over the limit.
+fn stamp(rec: &Record, now: u64) -> u64 {
+    let replaced = rec.past.iter().map(|p| p.replaced.saturating_add(1));
+    rec.heads.iter().map(|h| h.time).chain(replaced).fold(now, u64::max)
 }
 
 fn absorb(into: &mut Record, from: Record) {
@@ -252,6 +265,7 @@ impl Index {
         if matches!(rec.heads.as_slice(), [only] if same_body(&only.body, &body)) {
             return;
         }
+        let now = stamp(rec, now);
         let mut vv = Vv::new();
         for h in &rec.heads {
             for (k, v) in &h.vv {
@@ -259,7 +273,7 @@ impl Index {
                 *slot = (*slot).max(*v);
             }
         }
-        let mine = short(&me);
+        let mine = self.slot.unwrap_or_else(|| short(&me));
         let next = vv.get(&mine).copied().unwrap_or(0).saturating_add(1);
         vv.insert(mine, next);
         let new_plain = match &body {
@@ -310,7 +324,8 @@ impl Index {
             let slot = vv.entry(*k).or_insert(0);
             *slot = (*slot).max(*v);
         }
-        let mine = short(&me);
+        let now = self.records.get(path).map_or(now, |r| stamp(r, now));
+        let mine = self.slot.unwrap_or_else(|| short(&me));
         let seen = old.iter().filter_map(|h| h.vv.get(&mine)).max().copied().unwrap_or(0);
         let mut next = vv.clone();
         next.insert(mine, seen.saturating_add(1));
@@ -470,21 +485,29 @@ fn version_key<'a>(v: &Version<'a>, missing: &HashSet<Hash>) -> (bool, Reverse<u
 }
 
 /// `name (conflict 1a2b3c4d).ext`, using the first 8 hex digits of the plaintext hash.
-fn conflict_name(path: &str, plain: &[u8; 32]) -> String {
-    let (dir, name) = match path.rsplit_once('/') {
-        Some((d, n)) => (Some(d), n),
-        None => (None, path),
-    };
+/// Where that would be longer than names may be, the name is cut short and the digits
+/// also depend on the full path, as they do on `attempt` when a name is taken.
+pub fn conflict_name(path: &str, plain: &[u8; 32], attempt: u32) -> String {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let (stem, ext) = match name.rsplit_once('.') {
-        Some((s, x)) if !s.is_empty() => (s, format!(".{x}")),
+        // What follows the last dot of a very long name need not be an extension.
+        Some((s, x)) if !s.is_empty() && x.len() <= 32 => (s, format!(".{x}")),
+        Some((s, x)) if !s.is_empty() && name.len() + 20 <= 255 => (s, format!(".{x}")),
         _ => (name, String::new()),
     };
-    let hex: String = plain[..4].iter().map(|b| format!("{b:02x}")).collect();
-    let file = format!("{stem} (conflict {hex}){ext}");
-    match dir {
-        Some(d) => format!("{d}/{file}"),
-        None => file,
+    let mark = |id: &[u8]| format!(" (conflict {}){ext}", data_encoding::HEXLOWER.encode(&id[..4]));
+    let under = |dir: &str, file: String| if dir.is_empty() { file } else { format!("{dir}/{file}") };
+    let full = under(dir, format!("{stem}{}", mark(plain)));
+    if attempt == 0 && path_ok(&full) {
+        return full;
     }
+    let mut h = blake3::Hasher::new();
+    h.update(plain).update(&attempt.to_le_bytes()).update(path.as_bytes());
+    let mark = mark(h.finalize().as_bytes());
+    // Leave out folders only where not even a few letters of the name would fit.
+    let dir = if dir.len() + 1 + 16 + mark.len() > 1024 { "" } else { dir };
+    let room = (255 - mark.len()).min(1024 - dir.len() - 1 - mark.len());
+    under(dir, format!("{}{mark}", &stem[..stem.floor_char_boundary(room)]))
 }
 
 impl Tree {
@@ -568,10 +591,14 @@ impl Tree {
             tree.place(dir, None);
         }
         for (path, v) in conflicts {
-            let name = conflict_name(path, &v.body.plain);
-            if tree.place(&name, Some((v.body, v.mtime))) {
-                tree.conflicts
-                    .insert(name, (path.to_string(), v.body.plain));
+            // A file of that name may exist. This version must still be shown somewhere.
+            for attempt in 0..100 {
+                let name = conflict_name(path, &v.body.plain, attempt);
+                if tree.place(&name, Some((v.body, v.mtime))) {
+                    tree.conflicts
+                        .insert(name, (path.to_string(), v.body.plain));
+                    break;
+                }
             }
         }
 
@@ -1574,5 +1601,70 @@ mod tests {
         index.write_over("a/y", Some(plain("a/y")), me, Body::Deleted, 7, 7);
         tree.remove("a/y", 7);
         same(&tree, &index);
+    }
+
+    #[test]
+    fn a_wrong_clock_does_not_cost_history() {
+        let now = 1_790_000_000_000;
+        let mut a = Index::default();
+        a.write("f", id(1), fbody("photo"), now, now);
+        // Its clock says 1970, as on a board without a battery.
+        a.write_over("f", Some(plain("photo")), id(2), Body::Deleted, 5_000, 5_000);
+        a.prune(Keep::default(), now + 1000);
+        assert_eq!(a.records["f"].past.len(), 1, "deleted a second ago and already gone for good");
+
+        // Versions replaced by a clock that is years ahead do not push out newer ones.
+        let ahead = now * 2;
+        for i in 0..40 {
+            a.write("g", id(2), fbody(&format!("early {i}")), now, ahead + i);
+        }
+        a.write("g", id(1), fbody("late"), now, now);
+        a.write("g", id(1), fbody("latest"), now, now + 1);
+        assert_eq!(a.records["g"].past[0].body.plain, plain("late"));
+    }
+
+    #[test]
+    fn conflict_copies_are_always_shown() {
+        let show = |names: &[&str], taken: Option<&str>| {
+            let (mut a, mut b) = (Index::default(), Index::default());
+            for name in names {
+                a.write(name, id(1), fbody("one"), 1, 1);
+                b.write(name, id(2), fbody("two"), 2, 2);
+            }
+            merge_all(&mut a, &b);
+            if let Some(taken) = taken {
+                a.write(taken, id(1), fbody("in the way"), 1, 1);
+            }
+            let tree = build(&a, &none(), &Tree::empty(), 1);
+            assert_eq!(tree.file_count(), names.len() * 2 + usize::from(taken.is_some()), "{names:?}");
+            assert_eq!(tree.conflicts.len(), names.len());
+            assert!(tree.conflicts.keys().all(|n| path_ok(n)));
+            tree
+        };
+        // They differ only at the end, which is what gets cut off.
+        let long = |c: char| format!("{}{c}.txt", "x".repeat(240));
+        show(&[&long('1'), &long('2')], None);
+        show(&[&"é".repeat(127), &format!("a.{}", "b".repeat(250))], None);
+        show(&[&format!("{}/f.txt", vec!["d".repeat(200); 5].join("/"))], None);
+        show(&[&format!("{}/{}", vec!["d".repeat(203); 5].join("/"), "abc")], None);
+        let tree = show(&["f.txt"], None);
+        let name = tree.conflicts.keys().next().unwrap().clone();
+        show(&["f.txt"], Some(&name));
+    }
+
+    #[test]
+    fn an_edit_after_restoring_a_backup_survives() {
+        let (me, mut a) = (id(1), Index { slot: Some(1), ..Default::default() });
+        a.write("f", me, fbody("v1"), 1, 1);
+        let backup = a.records.clone();
+        a.write_over("f", Some(plain("v1")), me, fbody("v2"), 2, 2);
+        a.write_over("f", Some(plain("v2")), me, fbody("v3"), 3, 3);
+        let others = a.clone();
+        // Restored from the backup, edited before hearing from anybody.
+        let mut a = Index { records: backup, slot: Some(2) };
+        a.write_over("f", Some(plain("v1")), me, fbody("precious"), 4, 4);
+        merge_all(&mut a, &others);
+        let shown: Vec<_> = a.records["f"].heads.iter().map(|h| h.body.clone()).collect();
+        assert!(shown.len() == 2 && shown.contains(&fbody("precious")) && shown.contains(&fbody("v3")), "{shown:?}");
     }
 }

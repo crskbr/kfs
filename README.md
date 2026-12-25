@@ -94,7 +94,7 @@ files another member added. Readers can see changes but cannot make them.
 If two members change the same file before either sees the other's change, kfs keeps
 both. The version with the newest modification time keeps the name. The other appears
 next to it as `name (conflict 1a2b3c4d).ext`. The eight hex digits come from the
-contents, so every device shows the same name.
+contents, so every device shows the same name. A long name is cut short to make room.
 
 ## History and restore
 
@@ -204,7 +204,8 @@ files. It refuses, and says how many are affected, while any of these is true:
 
 kfs then unmounts the pool and saves every file stored here, decrypted, into
 `~/family (left kfs)`. If that name is taken it uses ` 2`, ` 3` and so on. Anything in the
-work folder moves there too. The folder must be on the same disk as `~/.kfs`;
+work folder moves there too. If the disk cannot tell two names apart, such as `Notes.txt`
+and `notes.txt` on a Mac, the second is saved as `notes (conflict 1a2b3c4d).txt`. The folder must be on the same disk as `~/.kfs`;
 `--files-to DIR` picks another place on it. Then kfs deletes the pool's keys, settings,
 index, cache and snapshots from this device. Other pools are not touched. If leaving is
 interrupted, kfs will not start that pool until you finish with
@@ -243,7 +244,7 @@ In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 
 | Part | Approach |
 | --- | --- |
-| Volume | macOS: a writable NFSv3 server on localhost, mounted by the built-in client (`src/mount/nfs.rs`). Linux: FUSE (`src/mount/fuse.rs`) |
+| Volume | macOS: a writable NFSv3 server on a private socket, mounted by the built-in client (`src/mount/nfs.rs`). Linux: FUSE (`src/mount/fuse.rs`) |
 | Membership | A signed log of operations: adds, invites, joins, removals, key changes. Every device computes the same member list from it (`src/members.rs`) |
 | Index | One merged index with version vectors. Editors publish it as encrypted buckets: 16, 256 or 4096, by file count. Devices fetch only the buckets that changed (`src/index.rs`) |
 | Encryption | Files are cut into 64 KiB segments, each encrypted with ChaCha20-Poly1305. A file's key comes from its contents and the pool secret. Listings use XChaCha20-Poly1305. Keys reach each device through HPKE with X25519. BLAKE3 derives keys. Device identities are Ed25519 (`src/crypto.rs`) |

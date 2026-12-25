@@ -100,6 +100,7 @@ mod tests {
             name: "alice".into(),
             role: "admin".into(),
             online: true,
+            withheld: false,
             removable: false,
             files: 0,
             downloaded: 0,

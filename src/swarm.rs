@@ -19,6 +19,8 @@ use n0_future::StreamExt;
 use rand::seq::SliceRandom;
 use tokio::{sync::watch, task::JoinSet, time::timeout};
 
+use crate::gate::Gate;
+
 pub const PIECE: u64 = 1 << 20;
 /// Pieces fetched at once when copying a whole file.
 const PARALLEL: usize = 32;
@@ -69,6 +71,7 @@ struct ReadState {
 pub struct Swarm {
     store: Store,
     ep: Endpoint,
+    gate: Gate,
     alpn: Vec<u8>,
     find: RwLock<Arc<FindProviders>>,
     conns: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
@@ -93,10 +96,11 @@ fn missing(have: &ChunkRanges, range: Range<u64>, size: u64) -> Vec<u64> {
 }
 
 impl Swarm {
-    pub fn new(store: Store, ep: Endpoint, alpn: Vec<u8>) -> Arc<Self> {
+    pub fn new(store: Store, ep: Endpoint, gate: Gate, alpn: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             store,
             ep,
+            gate,
             alpn,
             find: RwLock::new(Arc::new(|_| Default::default())),
             conns: Default::default(),
@@ -123,12 +127,22 @@ impl Swarm {
         if let Some(c) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
             return Ok(c.clone());
         }
-        let c = timeout(Duration::from_secs(10), self.ep.connect(peer, &self.alpn))
-            .await
-            .context("connect timed out")?
-            .map_err(|e| anyhow!("connect: {e}"))?;
+        let c = match self.dial(peer).await {
+            // While any connection to a device is open, iroh dials the address it last
+            // chose for it, even when that belonged to a process that has since died.
+            // Only closing them all makes it look up where the device is now.
+            Err(_) if self.gate.reset(&peer) => self.dial(peer).await?,
+            r => r?,
+        };
         *slot = Some(c.clone());
         Ok(c)
+    }
+
+    async fn dial(&self, peer: EndpointId) -> Result<Connection> {
+        timeout(Duration::from_secs(10), self.ep.connect(peer, &self.alpn))
+            .await
+            .context("connect timed out")?
+            .map_err(|e| anyhow!("connect: {e}"))
     }
 
     /// Stop reusing a connection. A peer that restarted leaves one behind that

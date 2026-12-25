@@ -33,6 +33,9 @@ pub const OWN_FILES: &[&str] = &[
     "status.json",
     "last-error",
     "control.sock",
+    "nfs.sock",
+    "life.json",
+    "life.tmp",
     "pool.lock",
     // Leftovers of write_private, which writes `<file>.tmp` before renaming it into place.
     "config.tmp",
@@ -133,7 +136,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
-    save_files(home, &dest).with_context(|| {
+    let renamed = save_files(home, &dest).with_context(|| {
         format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
     })?;
     // Fails unless it is empty.
@@ -148,7 +151,14 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     }
     drop(lock);
     Ok(match dest {
-        Some(dest) => format!("Left {name:?}. The files stored on this device are in {}", dest.display()),
+        Some(dest) => {
+            let note = match renamed {
+                0 => String::new(),
+                1 => ". This disk cannot tell the name of 1 file from another's, so it has \"(conflict …)\" in its name".into(),
+                n => format!(". This disk cannot tell the names of {n} files from others', so they have \"(conflict …)\" in their names"),
+            };
+            format!("Left {name:?}. The files stored on this device are in {}{note}", dest.display())
+        }
         None => format!("Left {name:?}. No files were stored on this device"),
     })
 }
@@ -197,12 +207,11 @@ fn unmark(home: &Path) {
 
 /// Move the files being edited to `dest`, then decrypt everything stored here next to
 /// them. Can be repeated: files already there are left alone.
-fn save_files(home: &Path, dest: &Path) -> Result<()> {
+fn save_files(home: &Path, dest: &Path) -> Result<usize> {
     let work = home.join("work");
     move_files(&work, dest)?;
     let export = crate::node::export(home, dest);
-    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(export))?;
-    Ok(())
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(export))
 }
 
 /// Files being edited are moved, not copied, so that none can be lost halfway.

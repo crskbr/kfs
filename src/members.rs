@@ -17,11 +17,15 @@ use crate::index::Keep;
 pub type KeyId = [u8; 16];
 pub type Ring = BTreeMap<KeyId, Key>;
 
-const MAX_OPS: usize = 20_000;
+const MAX_OPS: usize = if cfg!(test) { 2_000 } else { 20_000 };
+/// Half of what others accept, so a full log can still be passed on.
+const MAX_LOG_BYTES: usize = 32 << 20;
 const MAX_OP_BYTES: usize = 64 * 1024;
 const MAX_NAME: usize = 64;
 /// Times are milliseconds since the epoch.
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+/// A device let in just before its invite expired still gets the key this much later.
+const LATE_MS: u64 = 7 * DAY_MS;
 const SIG_PREFIX: &[u8] = b"kfs-member-v2";
 const JOIN_PREFIX: &[u8] = b"kfs-member-join-v2";
 
@@ -120,6 +124,13 @@ pub struct SignedOp {
     sig: Vec<u8>,
 }
 
+impl SignedOp {
+    /// Roughly what it takes up in an encoded log.
+    fn size(&self) -> usize {
+        self.body.len() + self.sig.len() + 4
+    }
+}
+
 type OpHash = [u8; 32];
 
 #[derive(Clone)]
@@ -154,6 +165,8 @@ pub struct View {
     nodes: BTreeMap<EndpointId, Node>,
     invites: BTreeMap<EndpointId, InviteRec>,
     invite_uses: BTreeMap<EndpointId, u32>,
+    /// The invite each device used, and when it says it did.
+    joined: BTreeMap<EndpointId, (EndpointId, u64)>,
     epochs: Vec<EpochRec>,
     grants: Vec<GrantRec>,
     /// The number, operation and value of the history setting, if an admin made one.
@@ -292,8 +305,7 @@ impl Log {
     }
 
     /// Adds the operations we do not have yet. Returns true if any were kept.
-    /// Bad operations are ignored. Over the cap, the smallest hashes are kept,
-    /// so every device keeps the same set whatever order it heard them in.
+    /// Bad operations are ignored. Over the cap, `trim` decides what stays.
     pub fn merge(&mut self, ops: Vec<SignedOp>) -> bool {
         let mut fresh = Vec::new();
         for s in ops {
@@ -305,10 +317,69 @@ impl Log {
             self.ops.insert(hash, Stored { hash, signed: s, op });
             fresh.push(hash);
         }
-        while self.ops.len() > MAX_OPS {
-            self.ops.pop_last();
-        }
+        self.trim();
         fresh.iter().any(|h| self.ops.contains_key(h))
+    }
+
+    /// Anybody can sign any number of operations and any member can pass them on, so
+    /// what is dropped from a log that is too long must never be something the view needs.
+    /// The root's operations come first, then those of admins and the joins that admitted
+    /// somebody, then other members', and those of strangers last. Within a group every
+    /// author gets an equal share of the space, so one can only push out its own. Whoever
+    /// has an invite can sign joins under any number of names, so only as many as it has
+    /// uses count as members here, first those that were given a key.
+    /// The choice depends only on the set, never on the order it arrived in.
+    fn trim(&mut self) {
+        let bytes = |ops: &BTreeMap<OpHash, Stored>| ops.values().map(|s| s.signed.size()).sum::<usize>();
+        if self.ops.len() <= MAX_OPS && bytes(&self.ops) <= MAX_LOG_BYTES {
+            return;
+        }
+        let view = self.view();
+        let sealed: BTreeSet<EndpointId> = view.epochs.iter().flat_map(|e| e.sealed.iter().map(|s| s.0)).collect();
+        let granted: BTreeSet<EndpointId> = view.grants.iter().map(|g| g.to).collect();
+        let mut by_invite: BTreeMap<EndpointId, Vec<_>> = BTreeMap::new();
+        for (id, (invite, _)) in &view.joined {
+            by_invite.entry(*invite).or_default().push((!sealed.contains(id), !granted.contains(id), *id));
+        }
+        let mut extra = BTreeSet::new();
+        for (invite, mut list) in by_invite {
+            list.sort();
+            let uses = view.invites.get(&invite).map_or(0, |i| i.uses as usize);
+            extra.extend(list.into_iter().skip(uses).map(|(.., id)| id));
+        }
+        let mut by_author: BTreeMap<EndpointId, Vec<&Stored>> = BTreeMap::new();
+        for s in self.ops.values() {
+            by_author.entry(s.op.author).or_default().push(s);
+        }
+        let mut ranked = Vec::with_capacity(self.ops.len());
+        for (author, mut list) in by_author {
+            let node = view.nodes.get(&author).filter(|_| !extra.contains(&author));
+            let group = match node {
+                _ if author == self.pool => 0,
+                Some(n) if n.role == Role::Admin => 1,
+                Some(_) => 2,
+                None => 3,
+            };
+            let admits = |s: &Stored| matches!(&s.op.body, Body::Join { .. }) && node.is_some_and(|n| n.floor == s.op.n);
+            // The join that counts takes its space first, wherever its counter puts it.
+            list.sort_by_key(|s| (!admits(s), s.op.n, s.hash));
+            let mut used = 0;
+            for s in list {
+                ranked.push((if admits(s) { group.min(1) } else { group }, used, s.hash, s.signed.size()));
+                used += s.signed.size();
+            }
+        }
+        ranked.sort();
+        let (mut count, mut total) = (0, 0);
+        let keep: BTreeSet<OpHash> = ranked
+            .into_iter()
+            .take_while(|(.., size)| {
+                (count, total) = (count + 1, total + size);
+                count <= MAX_OPS && total <= MAX_LOG_BYTES
+            })
+            .map(|(_, _, hash, _)| hash)
+            .collect();
+        self.ops.retain(|hash, _| keep.contains(hash));
     }
 
     pub fn ops(&self) -> Vec<SignedOp> {
@@ -423,7 +494,7 @@ impl Log {
         let key: Key = rand::random();
         let kid = key_id(&key);
         let mut sealed = Vec::new();
-        for m in view.members.values().filter(|m| m.role.trusted()) {
+        for m in view.members.values().filter(|m| m.role.trusted() && !view.withheld(&m.device.id, now)) {
             let env = seal_to(&m.device.seal, &envelope_ctx(&self.pool, &kid, &m.device.id), &key)?;
             sealed.push((m.device.id, env));
         }
@@ -567,6 +638,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut removed = BTreeSet::new();
     let mut invites: BTreeMap<EndpointId, InviteRec> = BTreeMap::new();
     let mut invite_uses: BTreeMap<EndpointId, u32> = BTreeMap::new();
+    let mut joined: BTreeMap<EndpointId, (EndpointId, u64)> = BTreeMap::new();
     let mut epochs = Vec::new();
     let mut grants = Vec::new();
     let mut keep: Option<(u32, OpHash, Keep)> = None;
@@ -607,6 +679,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         let Body::Join { device, .. } = &j.op.body else { continue };
                         if admit(&mut nodes, &mut queue, device, *role, x, j.op.n) {
                             *invite_uses.entry(*id).or_insert(0) += 1;
+                            joined.insert(device.id, (*id, j.op.time));
                         }
                     }
                 }
@@ -686,7 +759,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         })
         .collect();
 
-    View { pool, members, removed, nodes, invites, invite_uses, epochs, grants, keep }
+    View { pool, members, removed, nodes, invites, invite_uses, joined, epochs, grants, keep }
 }
 
 impl View {
@@ -720,13 +793,33 @@ impl View {
         sealed_to.chain(granted_to).any(|id| self.removed.contains(id))
     }
 
-    /// Active trusted devices with no way to read the current key.
-    pub fn without_key(&self) -> Vec<EndpointId> {
+    /// Whether a device must not be handed the pool's key, because it was let in against
+    /// the limits of its invite. Each member checks those when it lets a device in, but a
+    /// member that does not play by the rules can add a join later, for instance a storage
+    /// device that got hold of a used invite. Which of several joins was the extra one
+    /// cannot be told, so none is handed the key unless it already had one.
+    pub fn withheld(&self, id: &EndpointId, now: u64) -> bool {
+        let Some((invite, at)) = self.joined.get(id) else { return false };
+        let Some(inv) = self.invites.get(invite) else { return false };
+        let had_key = self.epochs.iter().any(|e| e.sealed.iter().any(|(to, _)| to == id))
+            || self.grants.iter().any(|g| g.to == *id);
+        let used = self.invite_uses.get(invite).copied().unwrap_or(0);
+        !had_key
+            && self.role(id).is_some_and(Role::trusted)
+            && (used > inv.uses
+                || inv.epoch != self.epoch().map_or(0, |(n, _)| n)
+                || *at >= inv.expires
+                || now > inv.expires.saturating_add(LATE_MS))
+    }
+
+    /// Active trusted devices with no way to read the current key, except withheld ones.
+    pub fn without_key(&self, now: u64) -> Vec<EndpointId> {
         let current = self.current();
         self.members
             .values()
             .filter(|m| m.role.trusted())
             .map(|m| m.device.id)
+            .filter(|id| !self.withheld(id, now))
             .filter(|id| {
                 let Some(e) = current else { return true };
                 !e.sealed.iter().any(|(s, _)| s == id)
@@ -804,8 +897,8 @@ impl View {
         ring
     }
 
-    /// Checks a join that a member is accepting in person. Expiry and use count can
-    /// only be judged now, so the evaluation does not check them.
+    /// Checks a join that a member is accepting in person. The evaluation cannot check
+    /// expiry and use count, which depend on when; see `withheld`.
     pub fn check_join(&self, op: &SignedOp, from: &EndpointId, now: u64) -> Result<()> {
         let decoded = verify(&self.pool, op)?;
         ensure!(decoded.author == *from, "the join is not from the device that sent it");
@@ -960,7 +1053,7 @@ mod tests {
         assert!(v.removed.contains(&ed.device.id));
         assert!(!v.needs_rotation());
         assert_eq!(v.epoch().unwrap().0, 2);
-        assert!(v.without_key().is_empty());
+        assert!(v.without_key(NOW).is_empty());
         // It keeps what it could read before, and gets nothing new.
         assert_eq!(ring_of(&log, &ed).into_keys().collect::<Vec<_>>(), [key_id(&k1)]);
         // The admin's ring has both keys: the new one sealed for it, and the old one in the ring.
@@ -1010,7 +1103,7 @@ mod tests {
         // And the rotation seals to trusted members only.
         log.rotate(&creator.key, &ring, NOW).unwrap();
         let v = log.view();
-        assert!(v.without_key().is_empty());
+        assert!(v.without_key(NOW).is_empty());
         assert!(v.current().unwrap().sealed.iter().all(|(id, _)| *id != st.device.id));
     }
 
@@ -1442,4 +1535,107 @@ mod tests {
         }
     }
 
+
+    /// A device that has made up this many operations, ground so that their hashes sort
+    /// before most others.
+    fn flood(log: &Log, author: &SecretKey, count: usize) -> Vec<SignedOp> {
+        let mut ops = Vec::new();
+        for n in 1.. {
+            let body = Body::Grant { key: [0; 16], to: author.public(), sealed: vec![] };
+            let op = Op { author: author.public(), n, prev: [0; 32], time: 0, body };
+            let body = postcard::to_stdvec(&op).unwrap();
+            if blake3::hash(&body).as_bytes()[0] < 16 {
+                let sig = author.sign(&sig_message(&log.pool, &body)).to_bytes().to_vec();
+                ops.push(SignedOp { body, sig });
+                if ops.len() == count {
+                    break;
+                }
+            }
+        }
+        ops
+    }
+
+    #[test]
+    fn a_flooded_log_keeps_its_members() {
+        let (_root, creator, mut log, _) = pool();
+        let server = join(&mut log, &creator.key, Role::Storage, "server");
+        let reader = join(&mut log, &creator.key, Role::Reader, "reader");
+        let ring = ring_of(&log, &creator);
+        log.grant(&creator.key, reader.device.id, &ring, NOW).unwrap();
+        let seed = log.invite(&creator.key, Role::Reader, 1, NOW + DAY_MS, NOW).unwrap();
+        let before = summary(&log.view());
+
+        // By a stranger, by a member, and by many devices that share one invite.
+        let stranger = SecretKey::generate();
+        let own = |log: &Log| log.by(&reader.device.id);
+        let mut floods = vec![flood(&log, &stranger, MAX_OPS), flood(&log, &server.key, MAX_OPS)];
+        floods.push((0..MAX_OPS).map(|_| join_op(&log, &seed, "eve").0).collect());
+        for (i, ops) in floods.into_iter().enumerate() {
+            let mut flooded = log.clone();
+            flooded.merge(ops.clone());
+            assert_eq!(flooded.ops.len(), MAX_OPS);
+            // The other way round it comes to the same.
+            let mut other = Log::new(log.pool);
+            other.merge(ops);
+            other.merge(log.ops());
+            let view = flooded.view();
+            for (id, member) in &before.0 {
+                assert_eq!(view.members.get(id).map(|m| m.role), Some(*member), "flood {i}");
+                assert_eq!(other.view().members.get(id).map(|m| m.role), Some(*member), "flood {i}");
+            }
+            assert_eq!((own(&flooded), own(&other)), (own(&log), own(&log)));
+            assert_eq!(ring_of(&flooded, &creator), ring);
+            assert_eq!(ring_of(&flooded, &reader), ring);
+            // It still takes changes, and passes them on.
+            flooded.keep_history(&creator.key, Keep::Forever, NOW).unwrap();
+            assert_eq!(Log::decode(log.pool, &flooded.encode()).unwrap().view().keep(), Keep::Forever);
+        }
+    }
+
+    #[test]
+    fn large_operations_do_not_push_out_the_members() {
+        let (_root, creator, mut log, _) = pool();
+        let server = join(&mut log, &creator.key, Role::Storage, "server");
+        let before = summary(&log.view());
+        for _ in 0..MAX_LOG_BYTES / 60_000 + 10 {
+            let body = Body::Grant { key: [0; 16], to: server.device.id, sealed: vec![0; 60_000] };
+            let (n, prev) = (log.next_n(&server.device.id).unwrap(), log.last(&server.device.id).1);
+            let body = postcard::to_stdvec(&Op { author: server.device.id, n, prev, time: 0, body }).unwrap();
+            let sig = server.key.sign(&sig_message(&log.pool, &body)).to_bytes().to_vec();
+            log.merge(vec![SignedOp { body, sig }]);
+        }
+        assert!(log.encode().len() <= MAX_LOG_BYTES + 1024);
+        assert_eq!(summary(&log.view()), before);
+    }
+
+    #[test]
+    fn a_join_against_the_limits_of_its_invite_gets_no_key() {
+        let (_root, creator, mut log, _) = pool();
+        let ring = ring_of(&log, &creator);
+        let seed = log.invite(&creator.key, Role::Editor, 1, NOW + 10, NOW).unwrap();
+        let late = log.invite(&creator.key, Role::Editor, 1, NOW + 10, NOW).unwrap();
+        let (op, bob) = join_op(&log, &seed, "bob");
+        log.merge(vec![op]);
+        assert_eq!(log.view().without_key(NOW), vec![bob]);
+        log.grant(&creator.key, bob, &ring, NOW).unwrap();
+        // A member adds a second join for the same invite to its log.
+        let (op, eve) = join_op(&log, &seed, "eve");
+        log.merge(vec![op]);
+        assert!(log.view().withheld(&eve, NOW) && !log.view().withheld(&bob, NOW));
+        assert!(log.view().without_key(NOW).is_empty());
+        // One that was let in in time, but could not be given the key until much later.
+        let (op, carol) = join_op(&log, &late, "carol");
+        log.merge(vec![op]);
+        assert_eq!(log.view().without_key(NOW + LATE_MS), vec![carol]);
+        assert!(log.view().without_key(NOW + LATE_MS + 11).is_empty());
+        // A new key goes to the members only.
+        log.rotate(&creator.key, &ring, NOW).unwrap();
+        let sealed = |id: &EndpointId| log.view().current().unwrap().sealed.iter().any(|(to, _)| to == id);
+        assert!(sealed(&bob) && sealed(&carol) && !sealed(&eve));
+        // And a cancelled invite is no use either.
+        let mut log = log.clone();
+        let (op, dan) = join_op(&log, &late, "dan");
+        log.merge(vec![op]);
+        assert!(log.view().without_key(NOW).is_empty() && log.view().withheld(&dan, NOW));
+    }
 }

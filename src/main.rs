@@ -385,7 +385,9 @@ async fn main() -> Result<()> {
             let s = read_status(&first)?;
             println!("{}  {} ({}), this device", s.id, s.device, s.role.as_deref().unwrap_or("waiting"));
             for p in serde_json::from_value::<Vec<node::PeerStatus>>(reply)? {
-                println!("{}  {} ({}), {}", p.id, p.name, p.role, if p.online { "online" } else { "offline" });
+                let online = if p.online { "online" } else { "offline" };
+                let note = if p.withheld { "; no access, because its invite was no longer valid: remove it and invite it again" } else { "" };
+                println!("{}  {} ({}), {online}{note}", p.id, p.name, p.role);
             }
         }
         Cmd::Remove { device, recovery } => {
