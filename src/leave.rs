@@ -61,7 +61,7 @@ fn lock_path(home: &Path) -> PathBuf {
 
 /// The lock a running pool holds for its whole life. None if another kfs holds it.
 pub fn try_lock(home: &Path) -> Result<Option<File>> {
-    let file = File::options().create(true).write(true).open(lock_path(home))?;
+    let file = File::options().create(true).truncate(false).write(true).open(lock_path(home))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -179,7 +179,7 @@ fn plural(n: usize, word: &str) -> String {
 
 /// Wait for the pool's lock, which a running pool holds until it has fully stopped.
 fn acquire(home: &Path) -> Result<File> {
-    let file = File::options().create(true).write(true).open(lock_path(home)).context("opening pool.lock")?;
+    let file = File::options().create(true).truncate(false).write(true).open(lock_path(home)).context("opening pool.lock")?;
     let end = Instant::now() + WAIT;
     loop {
         match file.try_lock() {

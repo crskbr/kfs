@@ -581,11 +581,11 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         // leave beyond the cutoff it sets is itself ignored.
         if x != pool {
             for s in &list {
-                if let Body::Remove { device, upto, .. } = &s.op.body {
-                    if *device == x && s.op.n <= cut && s.op.n <= *upto {
-                        cut = cut.min(*upto);
-                        removed.insert(x);
-                    }
+                if let Body::Remove { device, upto, .. } = &s.op.body
+                    && *device == x && s.op.n <= cut && s.op.n <= *upto
+                {
+                    cut = cut.min(*upto);
+                    removed.insert(x);
                 }
             }
         }
@@ -647,21 +647,21 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         list.retain(|s| s.op.n > floor);
         let mut cut = limit.map_or(u64::MAX, |c| c.0);
         for s in &list {
-            if let Body::Remove { device, upto, .. } = &s.op.body {
-                if *device == d && s.op.n <= cut && s.op.n <= *upto {
-                    cut = cut.min(*upto);
-                    removed.insert(d);
-                }
+            if let Body::Remove { device, upto, .. } = &s.op.body
+                && *device == d && s.op.n <= cut && s.op.n <= *upto
+            {
+                cut = cut.min(*upto);
+                removed.insert(d);
             }
         }
         for s in &list {
             if s.op.n > cut {
                 break;
             }
-            if let Body::Grant { key, to, sealed } = &s.op.body {
-                if role.trusted() {
-                    grants.push(GrantRec { key: *key, to: *to, sealed: sealed.clone() });
-                }
+            if let Body::Grant { key, to, sealed } = &s.op.body
+                && role.trusted()
+            {
+                grants.push(GrantRec { key: *key, to: *to, sealed: sealed.clone() });
             }
         }
     }
@@ -771,18 +771,18 @@ impl View {
                 if id != me {
                     continue;
                 }
-                if let Some(key) = open_key(seal, &envelope_ctx(&self.pool, &e.key, me), env) {
-                    if learn(&mut ring, e.key, key) {
-                        todo.push(e.key);
-                    }
+                if let Some(key) = open_key(seal, &envelope_ctx(&self.pool, &e.key, me), env)
+                    && learn(&mut ring, e.key, key)
+                {
+                    todo.push(e.key);
                 }
             }
         }
         for g in self.grants.iter().filter(|g| g.to == *me) {
-            if let Some(key) = open_key(seal, &grant_ctx(&self.pool, &g.key, me), &g.sealed) {
-                if learn(&mut ring, g.key, key) {
-                    todo.push(g.key);
-                }
+            if let Some(key) = open_key(seal, &grant_ctx(&self.pool, &g.key, me), &g.sealed)
+                && learn(&mut ring, g.key, key)
+            {
+                todo.push(g.key);
             }
         }
         let mut by_key: BTreeMap<KeyId, Vec<&EpochRec>> = BTreeMap::new();
@@ -910,7 +910,9 @@ mod tests {
         }
     }
 
-    fn summary(v: &View) -> (Vec<(EndpointId, Role)>, Vec<EndpointId>, Option<(u32, KeyId)>) {
+    type Summary = (Vec<(EndpointId, Role)>, Vec<EndpointId>, Option<(u32, KeyId)>);
+
+    fn summary(v: &View) -> Summary {
         (
             v.members.iter().map(|(id, m)| (*id, m.role)).collect(),
             v.removed.iter().copied().collect(),

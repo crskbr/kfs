@@ -776,7 +776,7 @@ mod tests {
         let _ = sealed_range(0..u64::MAX, u64::MAX);
         let _ = sealed_range(u64::MAX - 1..u64::MAX, u64::MAX);
         assert!(open_range(&key, u64::MAX, 0..u64::MAX, &[]).is_err());
-        assert!(open_range(&key, 10, 5..3, &[]).is_err());
+        assert!(open_range(&key, 10, std::ops::Range { start: 5, end: 3 }, &[]).is_err());
         assert!(open_range(&key, 10, 0..11, &[]).is_err());
         assert!(open_range(&key, 1 << 50, (1 << 49)..(1 << 49) + 10, &[0; 100]).is_err());
 
@@ -793,7 +793,7 @@ mod tests {
         assert!(open_bytes(&key, b"", &[0xff; 5]).is_err());
         assert!(open_bytes(&key, b"", &vec![0xff; 100_000]).is_err());
         assert!(SealKey::from_bytes(&key).open(b"", &[0xff; 3]).is_err());
-        assert!(SealKey::from_bytes(&key).open(b"", &vec![0; 100]).is_err());
+        assert!(SealKey::from_bytes(&key).open(b"", &[0; 100]).is_err());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use nfs3_server::{
     nfs3_types::nfs3::{createverf3, sattr3, set_mode3, set_mtime, set_size3, stable_how},
     vfs::NfsFileSystem,
 };
-use tokio::sync::RwLockReadGuard;
+use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use super::*;
 use crate::node::storage::hidden;
@@ -27,6 +27,16 @@ impl Kfs {
     /// Allows one change. Sharing and switching snapshots wait until it is made.
     pub(super) async fn mutation(&self) -> Res<RwLockReadGuard<'_, ()>> {
         let guard = self.core.mount_gate.read().await;
+        if !self.writable() {
+            return Err(NFS3ERR_ROFS);
+        }
+        Ok(guard)
+    }
+
+    // Keep path checks, disk operations and handle updates together. In
+    // particular, a writer must not open a replacement under an old handle.
+    async fn namespace_change(&self) -> Res<RwLockWriteGuard<'_, ()>> {
+        let guard = self.core.mount_gate.write().await;
         if !self.writable() {
             return Err(NFS3ERR_ROFS);
         }
@@ -59,7 +69,7 @@ impl Kfs {
             };
             // Fetching can take long, and must not hold up everything else.
             drop(guard);
-            match tokio::time::timeout(WAIT, self.core.stage(&path, Some(body), mtime, empty)).await {
+            match tokio::time::timeout(WAIT, self.core.stage(&path, body, mtime, empty)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     tracing::warn!("opening {path:?} for editing: {e:#}");
@@ -143,11 +153,11 @@ impl Kfs {
             Item::Remote { body, mtime } if hidden(to) => return Ok(Some((body, mtime))),
             Item::Remote { .. } if hidden(from) => return Err(NFS3ERR_ACCES),
             Item::Remote { .. } => {
-                self.core.rename(from, to);
                 // A copy being edited there is what was replaced.
-                if self.local(to).is_some() {
+                if self.local(to)?.is_some() {
                     fs::remove_file(self.work(to)).map_err(error)?;
                 }
+                self.core.rename(from, to);
                 self.core.unstage(to);
             }
             Item::Local { path, .. } => {
@@ -167,22 +177,24 @@ impl Kfs {
     }
 
     fn move_folder(&self, from: &str, to: &str) -> Res<()> {
-        match (hidden(from), hidden(to)) {
+        if !hidden(from) && hidden(to) {
             // Everything in it would have to be fetched. Programs then copy instead.
-            (false, true) => return Err(NFS3ERR_XDEV),
-            (false, false) => self.core.rename(from, to),
-            (true, _) => {}
+            return Err(NFS3ERR_XDEV);
         }
-        let Some((src, _)) = self.local(from) else { return Ok(()) };
-        let dst = self.make_way(to)?;
-        // Known to hold nothing.
-        fs::remove_dir(&dst).ok();
-        fs::rename(&src, &dst).map_err(error)?;
-        self.core.prune_work(&src);
-        if hidden(from) && !hidden(to) {
+        // Let rename replace an empty directory atomically. A disk failure must
+        // leave the shared tree and the previous destination intact.
+        let local = self.local(from)?;
+        if let Some((src, _)) = &local {
+            fs::rename(src, self.make_way(to)?).map_err(error)?;
+            self.core.prune_work(src);
+        }
+        if !hidden(from) {
+            self.core.rename(from, to);
+            if local.is_some() {
+                self.core.restage(from, to);
+            }
+        } else if !hidden(to) {
             self.core.adopt(to).map_err(|_| NFS3ERR_IO)?;
-        } else if !hidden(from) {
-            self.core.restage(from, to);
         }
         Ok(())
     }
@@ -239,28 +251,28 @@ impl NfsFileSystem for Kfs {
     }
 
     async fn create(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        let _guard = self.mutation().await?;
+        let _guard = self.namespace_change().await?;
         self.add(dir, name, false, &attr)
     }
 
     async fn create_exclusive(&self, dir: &Handle, name: &filename3<'_>, _: createverf3) -> Res<Handle> {
-        let _guard = self.mutation().await?;
+        let _guard = self.namespace_change().await?;
         self.add(dir, name, false, &sattr3::default()).map(|v| v.0)
     }
 
     async fn mkdir(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        let _guard = self.mutation().await?;
+        let _guard = self.namespace_change().await?;
         self.add(dir, name, true, &attr)
     }
 
     async fn remove(&self, dir: &Handle, name: &filename3<'_>) -> Res<()> {
-        let _guard = self.mutation().await?;
+        let _guard = self.namespace_change().await?;
         self.delete(&self.child(dir, name)?)
     }
 
     async fn rename<'a>(&self, from: &Handle, name: &filename3<'a>, to: &Handle, new: &filename3<'a>) -> Res<()> {
         loop {
-            let guard = self.mutation().await?;
+            let guard = self.namespace_change().await?;
             let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
             let item = self.look(&src)?.ok_or(NFS3ERR_NOENT)?;
             if src == dst {
@@ -280,7 +292,7 @@ impl NfsFileSystem for Kfs {
             } else if let Some((body, mtime)) = self.move_file(&src, &dst, item)? {
                 // It leaves the pool, so its contents have to be here first.
                 drop(guard);
-                match tokio::time::timeout(WAIT, self.core.stage(&src, Some(body), mtime, false)).await {
+                match tokio::time::timeout(WAIT, self.core.stage(&src, body, mtime, false)).await {
                     Ok(Ok(())) => continue,
                     Ok(Err(_)) => return Err(NFS3ERR_IO),
                     Err(_) => return Err(NFS3ERR_JUKEBOX),
