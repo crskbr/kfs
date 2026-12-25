@@ -484,6 +484,16 @@ def history(t):
               and (n.mnt / "folder/sub/c.txt").read_text() == "folder file c")
     t.ok("a deleted folder with three files comes back in full")
 
+    # macOS programs may pass on an accented letter in another form than the pool has.
+    (a.mnt / "caf\u00e9.txt").write_text("first")
+    until("the accented file is shared", lambda: json.loads(a.cli("history", "caf\u00e9.txt", "--json"))["versions"])
+    assert json.loads(a.cli("history", "cafe\u0301.txt", "--json"))["versions"]
+    os.unlink(a.mnt / "caf\u00e9.txt")
+    until("the accented file is gone", lambda: gone(a.mnt / "caf\u00e9.txt"))
+    a.cli("restore", "cafe\u0301.txt")
+    until("it comes back", lambda: (a.mnt / "caf\u00e9.txt").read_text() == "first")
+    t.ok("history and restore find an accented name in either spelling")
+
     pool_wide = {f["path"] for f in json.loads(a.cli("history", "--json"))["files"]}
     assert {"gone.txt", "history.txt", "folder/a.txt", "folder/sub/c.txt"} <= pool_wide, pool_wide
     assert "changed" in a.cli("history") or "deleted" in a.cli("history")
@@ -539,6 +549,50 @@ def storage(t):
     assert (carol.mnt / "zz-secret-folder/inner-kx9.bin").read_bytes() == inner
     assert box.status()["cached"] >= total
     t.ok("with the author offline again, the newcomer still reads every file from its own copies and the storage member's")
+
+
+def file_info(t):
+    """`kfs info` says whether a storage device has the exact version of a file that is shown."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+
+    def info(path):
+        return json.loads(a.cli("info", str(path), "--json"))
+
+    (a.mnt / "docs").mkdir()
+    (a.mnt / "docs/one.txt").write_text("first version")
+    assert info("docs/one.txt")["state"] == "saving"
+    until("it is saved", lambda: info("docs/one.txt")["state"] == "missing")
+    assert "no storage device" in info("docs/one.txt")["detail"]
+    t.ok("without a storage device, a file is saving and then not stored")
+
+    box = t.node("box", flags=[])
+    box.join(a.invite("storage")).start().wait_role("storage")
+    until("box reports the file", lambda: info(a.mnt / "docs/one.txt")["state"] == "stored", 60)
+    i = info(a.mnt / "docs/one.txt")
+    assert i["path"] == "docs/one.txt" and i["pool"] == POOL, i
+    assert {d["name"]: d["holds"] for d in i["devices"]} == {"alice": "full", "box": "full"}, i
+    assert info("docs")["stored"] == info(a.mnt)["files"] == 1
+    t.ok("a full path works, and the storage device is listed with a full copy")
+
+    box.stop()
+    a.loses("box")
+    i = info("docs/one.txt")
+    assert i["state"] == "stored" and "offline" in i["detail"], i
+    (a.mnt / "docs/one.txt").write_text("the second version")
+    seen = set()
+    until("the edit is saved", lambda: seen.add(info("docs/one.txt")["state"]) or "missing" in seen)
+    assert "stored" not in seen, "the older version on the storage device was taken for the new one"
+    i = info("docs")
+    assert (i["stored"], i["files"], i["pending"]) == (0, 1, ["docs/one.txt"]), i
+    assert [v["size"] for v in info("docs/one.txt")["versions"]] == [18, 13]
+    t.ok("an edit made while the storage device is away does not count as stored")
+
+    box.start()
+    until("box has the edit", lambda: info("docs/one.txt")["state"] == "stored", 60)
+    assert "On a storage device" in a.cli("info", "docs/one.txt")
+    a.refusal("info", "nothing.txt", contains="there is no file")
+    a.refusal("info", "/etc/hosts", contains="not in a pool")
+    t.ok("it is stored again once the storage device is back")
 
 
 # ---- invites ----
@@ -1257,7 +1311,7 @@ def settings(t):
     t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
 
 
-SCENARIOS = [sharing, editing, conflicts, history, storage, invites, removing, recovery, leaving,
+SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, invites, removing, recovery, leaving,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":

@@ -19,7 +19,14 @@ rm -rf "$APP" dist/KFS.dmg
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos14.0" \
-    macos/App.swift macos/Engine.swift macos/MainView.swift -o "$APP/Contents/MacOS/KFSApp"
+    macos/App.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift -o "$APP/Contents/MacOS/KFSApp"
+# The Finder extension: its entry point is in the system, not in our code.
+FINDER="$APP/Contents/PlugIns/KFSFinder.appex"
+mkdir -p "$FINDER/Contents/MacOS"
+swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name KFSFinder \
+    -target "$ARCH-apple-macos14.0" -Xlinker -e -Xlinker _NSExtensionMain \
+    macos/Finder/FinderMenu.swift -o "$FINDER/Contents/MacOS/KFSFinder"
+sed "s/@VERSION@/$VERSION/" macos/Finder/Info.plist > "$FINDER/Contents/Info.plist"
 cp target/release/kfs "$APP/Contents/Helpers/kfs"
 cp assets/kfs-mascot.png "$APP/Contents/Resources/Mascot.png"
 swiftc macos/icon.swift -o "$WORK/icon"
@@ -28,13 +35,17 @@ iconutil -c icns "$WORK/KFS.iconset" -o "$APP/Contents/Resources/KFS.icns"
 sed "s/@VERSION@/$VERSION/" macos/Info.plist > "$APP/Contents/Info.plist"
 
 sign() {
+    file=$1
+    shift
     if [ "$SIGN_ID" = - ]; then
-        codesign --force --sign - "$1"
+        codesign --force --sign - "$@" "$file"
     else
-        codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$1"
+        codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$@" "$file"
     fi
 }
 sign "$APP/Contents/Helpers/kfs"
+# macOS only loads extensions that run in a sandbox.
+sign "$FINDER" --entitlements macos/Finder/KFSFinder.entitlements
 sign "$APP"
 codesign --verify --deep --strict "$APP"
 

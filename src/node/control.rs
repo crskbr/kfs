@@ -26,6 +26,7 @@ pub enum Request {
     DeleteTag { name: String },
     Checkout { name: String },
     History { path: String },
+    Info { path: String },
     Restore { path: String, version: Option<String> },
     Invite { role: Role, uses: u32, days: u32 },
     Address,
@@ -138,8 +139,9 @@ impl Core {
                 self.show(name.clone(), body).await?;
                 Ok(json!(format!("Showing snapshot {name:?}, read-only. `kfs checkout HEAD` returns to the live pool")))
             }
-            Request::History { path } => self.history(path.trim_matches('/')),
-            Request::Restore { path, version } => self.restore(path.trim_matches('/'), version).await,
+            Request::History { path } => self.history(&self.spelled(path.trim_matches('/'))),
+            Request::Info { path } => self.info(path.trim_matches('/')).await,
+            Request::Restore { path, version } => self.restore(&self.spelled(path.trim_matches('/')), version).await,
             _ => unreachable!("handled above"),
         }
     }
@@ -235,27 +237,15 @@ impl Core {
         let m = self.members.read().unwrap();
         let keep = m.view.keep();
         let st = self.state.read().unwrap();
-        let name = |id: &EndpointId| m.view.name(id).unwrap_or_else(|| id.fmt_short().to_string());
-        let past = |p: &Past| {
-            json!({ "version": version_id(&p.body.plain), "size": p.body.size, "modified": p.mtime,
-                    "by": name(&p.author), "replaced": p.replaced, "replaced_by": name(&p.by) })
-        };
-        if let Some(r) = st.index.records.get(path)
-            && r.heads.iter().any(|h| matches!(h.body, Body::File(_))) | !r.past.is_empty()
-        {
-            let current = r.heads.iter().filter_map(|h| match &h.body {
-                Body::File(f) => Some(json!({ "version": version_id(&f.plain), "size": f.size, "modified": h.mtime,
-                                              "by": name(&h.author), "current": true })),
-                _ => None,
-            });
-            let versions: Vec<Value> = current.chain(r.past.iter().filter(|p| p.kept(keep, now)).map(past)).collect();
+        let versions = versions(&st.index, path, &m.view, now);
+        if !versions.is_empty() {
             return Ok(json!({ "path": path, "versions": versions }));
         }
         let mut files: Vec<(u64, Value)> = below(&st.index, path)
             .filter_map(|(p, r)| {
                 let newest = r.past.iter().find(|x| x.kept(keep, now))?;
                 let deleted = !r.heads.iter().any(|h| matches!(h.body, Body::File(_)));
-                let mut v = past(newest);
+                let mut v = past(newest, &m.view);
                 v["path"] = json!(p);
                 v["deleted"] = json!(deleted);
                 Some((newest.replaced, v))
@@ -363,6 +353,26 @@ impl Core {
         }
         Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")))
     }
+}
+
+fn author(id: &EndpointId, view: &View) -> String {
+    view.name(id).unwrap_or_else(|| id.fmt_short().to_string())
+}
+
+fn past(p: &Past, view: &View) -> Value {
+    json!({ "version": version_id(&p.body.plain), "size": p.body.size, "modified": p.mtime,
+            "by": author(&p.author, view), "replaced": p.replaced, "replaced_by": author(&p.by, view) })
+}
+
+/// Every version of one file that can still be had, the current one first.
+pub(super) fn versions(index: &Index, path: &str, view: &View, now: u64) -> Vec<Value> {
+    let Some(r) = index.records.get(path) else { return vec![] };
+    let current = r.heads.iter().filter_map(|h| match &h.body {
+        Body::File(f) => Some(json!({ "version": version_id(&f.plain), "size": f.size, "modified": h.mtime,
+                                      "by": author(&h.author, view), "current": true })),
+        _ => None,
+    });
+    current.chain(r.past.iter().filter(|p| p.kept(view.keep(), now)).map(|p| past(p, view))).collect()
 }
 
 /// Records at or below a folder, without snapshots.

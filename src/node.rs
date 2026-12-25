@@ -2,11 +2,12 @@
 //! `storage` holds the blobs and the files being edited, `join` lets devices in, and
 //! `control` answers the command line.
 pub mod control;
+mod info;
 mod join;
 pub mod storage;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,

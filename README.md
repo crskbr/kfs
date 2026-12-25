@@ -26,7 +26,7 @@ newest build of `main` for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
 
 Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old
-versions, changes settings and leaves pools. A new pool's recovery code is shown once.
+versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is shown once.
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
@@ -119,6 +119,19 @@ versions of kfs cannot read the setting and stop syncing with devices that have 
 
 Any leading part of a version id works. `kfs history --json` prints the same data as JSON.
 A restore is a change like any other, so it shows in the history too.
+
+## Where a file is
+
+    kfs info docs/cat.jpg        # is it on a storage device, who else has it, its versions
+    kfs info ~/kfs/family/docs   # a full path works too; a folder lists what is not there yet
+
+A file counts as on a storage device once one reports a full copy of the exact version you
+see. A storage device that is offline still counts, for 30 days after it was last heard
+from; kfs says when that was. An edit you just made does not count until it is copied too.
+
+In the Mac app, drop a file on the window or choose File Info from the pool's menu. To
+right-click a file in Finder and choose KFS Info and History, first choose Turn On Finder
+Menu from the KFS icon in the menu bar.
 
 ## Snapshots
 
