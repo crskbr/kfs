@@ -164,7 +164,7 @@ pub struct Core {
     state: RwLock<State>,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
-    /// Held for reading by every change made through the mount.
+    /// File writes share this gate. Namespace changes and publication take it exclusively.
     pub mount_gate: tokio::sync::RwLock<()>,
     /// One lock per file being fetched for editing.
     staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -210,14 +210,20 @@ pub async fn open_store(home: &std::path::Path) -> Result<Store> {
 }
 
 /// Where the last published index is, and the key it is encrypted with.
-fn saved_index(home: &std::path::Path) -> Option<(KeyId, Hash)> {
-    serde_json::from_slice(&std::fs::read(home.join("index.json")).ok()?).ok()
+fn saved_index(home: &std::path::Path) -> Result<Option<(KeyId, Hash)>> {
+    // Only a new pool can start without an index. Treating a read or parse
+    // failure as an empty list would let the next publication overwrite it.
+    match std::fs::read(home.join("index.json")) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("damaged index.json")?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("reading index.json"),
+    }
 }
 
 /// Read the index this device published last. Also returns the bucket hashes.
 async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<(Index, HashSet<Hash>)> {
     let (mut index, mut seen) = (Index::default(), HashSet::new());
-    let Some((key, root)) = saved_index(home) else { return Ok((index, seen)) };
+    let Some((key, root)) = saved_index(home)? else { return Ok((index, seen)) };
     let key = listing_key(ring.get(&key).context("the key of the saved file list is missing")?);
     let root: Root = wire::read(&store.blobs().get_bytes(root).await?)?;
     for hash in root.buckets.into_iter().flatten() {
@@ -820,9 +826,7 @@ impl Core {
             write_private(&self.set.home.join("index.json"), &serde_json::to_vec(&(id, hash))?)?;
             last.index_blobs = root.buckets.iter().flatten().copied().collect();
             last.index = Some((generation, id, hash));
-            let mut st = self.state.write().unwrap();
-            st.published = generation;
-            st.merged.extend(&last.index_blobs);
+            self.mark_published(generation, &last.index_blobs).await;
         }
         // Snapshots and listings that cannot be read leave gaps. Better to announce the
         // previous complete list than one that makes storage members drop files.

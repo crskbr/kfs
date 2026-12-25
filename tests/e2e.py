@@ -13,7 +13,8 @@ Environment:
     KFS_LOG         the log level kfs runs with [error,kfs=debug]
 
 Every kfs process gets its own HOME inside the temporary folder, and every command
-gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs.
+gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs. The binary is
+copied there first, so a build that finishes during the run does not change what is tested.
 
 Files are written into a node's work folder when the node is not mounted: they are
 imported and shared, and the readable copy goes away about a minute later. Files
@@ -23,12 +24,13 @@ import errno, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, t
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BIN = os.environ.get("KFS_BIN", str(ROOT / "target/debug/kfs"))
+BUILT = os.environ.get("KFS_BIN", str(ROOT / "target/debug/kfs"))
 # On Linux /tmp is often held in memory, which these files would fill. /var/tmp is on disk.
 TMP = pathlib.Path(tempfile.mkdtemp(
     prefix="kfs-e2e-", dir="/var/tmp" if sys.platform == "linux" and "TMPDIR" not in os.environ else None)).resolve()
 MB = 1 << 20
 SEGMENT = 64 << 10
+BIN = str(TMP / "bin/kfs")
 POOL = "e2e"
 MEMORY = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 # Scenarios mostly wait, so a machine with room for more finishes much sooner.
@@ -279,6 +281,17 @@ def sharing(t):
         assert (n.mnt / "copied.txt").read_text() == "copied with cp"
         assert os.stat(n.mnt / "run.sh").st_mode & 0o111, "executable bit lost"
     t.ok("nested folders, empty file and folder, 3 MB file, cp and the executable bit arrive everywhere")
+    os.chmod(m / "run.sh", 0o644)
+    until("bob receives a mode-only edit", lambda: not (b.mnt / "run.sh").stat().st_mode & 0o111)
+    copied = m / "copied.txt"
+    old = copied.stat()
+    copied.write_text("edited with cp")
+    os.utime(copied, ns=(old.st_atime_ns, old.st_mtime_ns))
+    until("bob indexes the same-size edit",
+          lambda: len(json.loads(b.cli("history", "copied.txt", "--json"))["versions"]) == 2)
+    until("bob receives a same-size edit with restored mtime",
+          lambda: (b.mnt / "copied.txt").read_text() == "edited with cp")
+    t.ok("mode-only changes and same-size edits with restored timestamps arrive")
     assert (m / ".private").read_text() == "only mine"
     assert gone(b.mnt / ".private") and gone(c.mnt / ".private"), "a dotfile was shared"
     if links:
@@ -1064,6 +1077,39 @@ def swarming(t):
     t.ok(f"one read swarmed {got['alice'] / MB:.0f} MB from alice + {got['bob'] / MB:.0f} MB from bob, {300 / dt:.0f} MB/s")
 
 
+def publication_crash(t):
+    """Fail the index rename after import, kill the writer, then recover from the last good index."""
+    a = t.node("alice").create().start()
+    index = a.home / "index.json"
+    initial = until("initial index", index.read_bytes)
+    path = a.work / "draft.txt"
+    path.write_text("published")
+    until("original published", lambda: index.read_bytes() != initial and (a.home / "work.json").is_file())
+    backup = a.home / "last-good"
+    index.rename(backup)
+    index.mkdir()  # A file cannot be renamed over a directory, even as root.
+    log_start = a.log.stat().st_size
+    path.write_text("unpublished edit")
+    (a.work / "new.txt").write_text("brand new")
+    until("both imports recorded", lambda: "new.txt" in json.loads((a.home / "work.json").read_bytes())
+          and len(json.loads(a.cli("history", path.name, "--json"))["versions"]) == 2)
+    until("index publication failed", lambda: b"announcing:" in a.log.read_bytes()[log_start:])
+    a.stop(signal.SIGKILL)
+    index.rmdir()
+    backup.rename(index)
+    assert path.read_text() == "unpublished edit"
+    a.start()
+    until("alice replays the failed publication",
+          lambda: len(json.loads(a.cli("history", path.name, "--json"))["versions"]) == 2)
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    until("bob gets both recovered files", lambda: (b.mnt / path.name).read_text() == "unpublished edit"
+          and (b.mnt / "new.txt").read_text() == "brand new")
+    assert listing(b.mnt) == {"draft.txt", "new.txt"}
+    versions = json.loads(b.cli("history", path.name, "--json"))["versions"]
+    assert len(versions) == 2 and sum(bool(v.get("current")) for v in versions) == 1
+    t.ok("failed publication and abrupt restart preserve the old version and both pending edits")
+
+
 def crashing(t):
     """A member killed mid-read is replaced by the others; it remounts and shares again."""
     a = t.node("alice").create().start()
@@ -1266,7 +1312,7 @@ def settings(t):
 
 
 SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, invites, removing, recovery, leaving,
-             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, replicating, replicating_many,
+             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
@@ -1277,6 +1323,8 @@ if __name__ == "__main__":
     unknown = set(sys.argv[1:]) - {s.__name__ for s in SCENARIOS}
     if unknown:
         sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
+    os.mkdir(TMP / "bin")
+    shutil.copy2(BUILT, BIN)
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))

@@ -1,0 +1,139 @@
+# Design
+
+How the pool format (version 2) works and why. It covers decisions and limits that are hard
+to see from the code. The code has the details, and the README explains use.
+[SECURITY.md](../SECURITY.md) lists what is protected and from whom.
+
+The first user is one person replacing Syncthing across their own devices. The same design
+should then hold for families, small teams and, later, companies.
+
+## Decisions
+
+1. **Encryption is always on.** A choice would mean two storage paths to build and test, and
+   pools that turn out to be unprotected.
+2. **A storage device only stores.** It never gets a key and never mounts. A device that
+   should read files is an editor or a reader.
+3. **The kfs folder is enough.** kfs does not sync an existing folder in place. That would
+   take twice the space, since files are kept encrypted.
+4. **Editors can delete other people's files.** History makes that safe, so it is not optional.
+5. **Only admins invite.** There is no pool setting for it.
+6. **No upgrade from version 1.** Copy files by hand into a new pool.
+
+## Files and history
+
+One index is shared by the whole pool. Each path has a record with its current versions and
+its replaced ones. A version holds a version vector (which edits its author had seen), a
+modified time, an author, and a file, a folder or a deletion. When records merge:
+
+- A version covered by another is replaced, and goes into the history.
+- If neither covers the other, the two were edited apart. Both stay, one under a conflict name.
+- An edit made without seeing a deletion wins over it. Losing an edit is worse than seeing a
+  file come back.
+
+Clocks never decide which edit survives. They only choose which conflicting version keeps the
+plain name: the newest, except that a version some online device can serve goes before one
+that none can.
+
+Replaced and deleted versions are kept for 90 days, up to 30 per file. The number of days is
+an operation in the member log, so that every device applies the same one. The record of a
+deletion is kept for good: forgetting it would let a device that was away bring the file back.
+
+## The mounted folder
+
+The mount shows the pool's tree with the `work` folder on top. A file being written or edited
+is a plain file in `work`. Anything else is decrypted as it is read.
+
+- Opening a file to write copies it into `work` first, which may download it. Opening it to
+  replace all of it skips the download.
+- Folder changes, deletes and renames are recorded at once. A rename moves no data.
+- Changed contents are found by a scan every two seconds, and published once the file has
+  stayed the same for one full scan.
+- The readable copy goes away about a minute after the last change. This spares editors that
+  save often from encrypting and decrypting each time.
+
+macOS mounts an NFS server on localhost and Linux uses FUSE, because only root may mount NFS
+on Linux.
+
+## Members
+
+The member list is a signed log of operations that only grows. Every device works out the
+same list from the same operations, in whatever order they arrive. Each operation names the
+one before it by the same author.
+
+- **Connections.** The transport proves which device is at the other end. Each side checks it
+  against the member list, which is what makes removal real. Only asking to join is open to
+  others.
+- **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
+  it. Two members out of contact can both accept a single-use invite. Both devices then show
+  in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
+- **Removal.** It names the last operation of the removed device that still counts, so the
+  device cannot rewrite its past. If it held the pool key, a new key is sealed to the
+  remaining devices. A member that has not heard of the removal keeps serving the device
+  until it does.
+- **Admins** can remove other admins only if they brought them in, directly or through
+  admins they brought in.
+- **The recovery code** is the pool's first admin, kept offline.
+
+## Encryption
+
+- **Each file has its own key,** made from its contents and a secret that storage devices do
+  not have. The same photo added twice gives the same encrypted file, so it is stored once
+  and fetched from every device that has it. Without the secret, nobody can test for a known
+  file.
+- **The file must not change** between computing its key and encrypting it, or two contents
+  would share a key. kfs hashes the file, then hashes it again while encrypting, and gives up
+  if the two differ.
+- **Contents are cut into 64 KiB segments,** numbered and with the last one marked, so none
+  can be moved or cut off. Seeking in a video fetches only the parts it needs. The cost is 16
+  bytes for each segment.
+- **Blobs are named by the hash of their encrypted bytes,** so storage devices can check what
+  they hold.
+- **Names, folders, dates and file keys** are in the index, encrypted with the pool key.
+- **The pool key** changes when a device that held it is removed. Only the index is encrypted
+  again. Files keep their keys, because the removed device could already read them, so removal
+  is quick however large the pool is.
+- **Only the encrypted copy is kept on disk.** A readable copy exists only while a file is
+  being edited. `kfs leave` therefore needs free space to decrypt into.
+
+| Alternative | Why not |
+| --- | --- |
+| Rely on disk encryption | Still recommended, but a running server could read everything |
+| Encrypt only what goes to storage devices | Every file would have two identities, and downloads could not be combined |
+| One key for all files | After a removal, every file would have to be encrypted and sent again |
+| A random key for each file | The same file added twice would be stored and sent twice |
+
+## Large pools
+
+Sending the whole index after every change would cost megabytes in a pool of 100,000 files.
+The index is split into 16, 256 or 4,096 buckets by a hash of the path, depending on the
+number of paths. A device fetches a small root that names each bucket's hash, then only the
+buckets that changed. The list of blobs a device holds works the same way. Storage devices
+cannot read the index, so they get a separate list of the blobs the pool needs.
+
+An append-only log was the alternative. It needs compaction, and a device that was away for
+long can fall off its end.
+
+## Compatibility
+
+- Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
+  other instead of misreading each other.
+- Announcements carry a version, and readers ignore bytes after the fields they know. New
+  fields go at the end.
+- The member log is stricter. An operation has exactly one valid encoding, and one unknown
+  operation makes a device reject the log it came in. After `kfs set --history`, devices with
+  a kfs from before that setting stop syncing with those that have it.
+
+## Not built
+
+| Missing | Notes |
+| --- | --- |
+| Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
+| A passphrase on the recovery code, or asking for part of it back | |
+| Pausing after a mass deletion | A bad script on one device can delete everything. History is the way back |
+| Sharing dotfiles, or an ignore file | Needed for project folders. Dot names stay on the device |
+| Symlinks | Skipped |
+| Sending only the changed parts of a file | Matters for disk images and databases |
+| Forgetting old deletions | Their records stay in the index |
+| Measurements | Index size and merge time in pools of 100,000 files and more, and encryption speed |
+| Outside review of the encryption | |
+| Single sign-on and an audit log, for companies | |

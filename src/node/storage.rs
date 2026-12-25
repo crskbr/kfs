@@ -31,20 +31,47 @@ pub struct Item {
     pub used: Instant,
 }
 
-type Meta = (u64, u128);
+// Copy tools can restore mtime after rewriting a file. Include inode and change
+// time so those writes, replacements and chmod do not look clean. Old work.json
+// entries lack this fingerprint and must be checked again before eviction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Meta(u64, u128, #[serde(default)] Option<(u64, i64, i64, u32)>);
 
 /// A readable file in the work folder.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Staged {
     /// The version it started from: changes replace that one and no other.
     pub base: Option<Key>,
-    /// Size and time at which it was equal to `base`.
+    /// Metadata when it was equal to `base`.
     clean: Option<Meta>,
     #[serde(skip, default = "Instant::now")]
     since: Instant,
+    /// Until index.json commits, a restart may need to replay this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<Pending>,
     /// The index generation that includes it.
     #[serde(skip)]
     generation: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Pending {
+    previous: Option<Key>,
+    exec: bool,
+}
+
+impl Staged {
+    fn recover(&mut self, record: Option<&Record>) {
+        let Some(pending) = self.pending.take() else { return };
+        // A crash may have occurred on either side of the index rename.
+        let committed = record.is_some_and(|r| r.heads.iter().any(|h| {
+            matches!(&h.body, Body::File(f) if Some(f.plain) == self.base && f.exec == pending.exec)
+        }));
+        if !committed {
+            self.base = pending.previous;
+            self.clean = None;
+        }
+    }
 }
 
 fn blob_tag(h: &Hash) -> String {
@@ -63,8 +90,9 @@ pub fn hidden(path: &str) -> bool {
 }
 
 fn stat(m: &std::fs::Metadata) -> Meta {
+    use std::os::unix::fs::MetadataExt;
     let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    (m.len(), t.unwrap_or_default().as_nanos())
+    Meta(m.len(), t.unwrap_or_default().as_nanos(), Some((m.ino(), m.ctime(), m.ctime_nsec(), m.mode())))
 }
 
 /// List regular files. Hidden files and symlinks are skipped, so a link inside the
@@ -83,7 +111,11 @@ fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
             if entry.file_name().as_encoded_bytes().starts_with(b".") {
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            let meta = match std::fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| entry.path().display().to_string()),
+            };
             if meta.is_dir() {
                 todo.push(entry.path());
             } else if meta.is_file()
@@ -148,13 +180,21 @@ impl Core {
         let ring = self.members.read().unwrap().ring.clone();
         // Without it this device would forget its own latest changes, so do not go on.
         let (index, merged) = load_index(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
-        let staged = std::fs::read(self.set.home.join("work.json"))
+        let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let mut st = self.state.write().unwrap();
-        (st.blobs, st.kept, st.index, st.merged, st.staged) = (blobs, kept, index, merged, staged);
-        drop(st);
+        for (path, file) in &mut staged {
+            file.recover(index.records.get(path));
+        }
+        {
+            let mut st = self.state.write().unwrap();
+            st.blobs = blobs;
+            st.kept = kept;
+            st.index = index;
+            st.merged = merged;
+            st.staged = staged;
+        }
         let work = self.set.work.clone();
         let count = match tokio::task::spawn_blocking(move || scan(&work)).await? {
             Ok(found) => self.count_unindexed(&found),
@@ -165,9 +205,30 @@ impl Core {
         Ok(())
     }
 
+    pub(super) async fn mark_published(&self, generation: u64, buckets: &HashSet<Hash>) {
+        let _gate = self.mount_gate.write().await;
+        let mut st = self.state.write().unwrap();
+        st.published = generation;
+        st.merged.extend(buckets);
+        let mut changed = false;
+        for file in st.staged.values_mut() {
+            if file.generation <= generation && file.pending.take().is_some() {
+                changed = true;
+            }
+        }
+        drop(st);
+        if changed {
+            self.save_staged();
+        }
+    }
+
+    fn persist_staged(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.state.read().unwrap().staged)?;
+        write_private(&self.set.home.join("work.json"), &bytes)
+    }
+
     fn save_staged(&self) {
-        let bytes = serde_json::to_vec(&self.state.read().unwrap().staged).expect("serializes");
-        if let Err(e) = write_private(&self.set.home.join("work.json"), &bytes) {
+        if let Err(e) = self.persist_staged() {
             tracing::warn!("saving the list of files being edited: {e:#}");
         }
     }
@@ -271,48 +332,74 @@ impl Core {
 
     /// Put a readable copy of a file into the work folder so that it can be changed.
     /// With `empty`, its contents are about to be replaced and are not fetched.
-    pub async fn stage(self: &Arc<Self>, path: &str, f: Option<FileBody>, mtime: u64, empty: bool) -> Result<()> {
+    pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
         // In a task of its own: the caller may stop waiting and ask again later.
         let (this, path) = (self.clone(), path.to_string());
         tokio::spawn(async move { this.stage_now(&path, f, mtime, empty).await }).await?
     }
 
-    async fn stage_now(&self, path: &str, f: Option<FileBody>, mtime: u64, empty: bool) -> Result<()> {
+    async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
         let lock = self.staging.lock().unwrap().entry(path.to_string()).or_default().clone();
         let _one = lock.lock().await;
         let target = self.set.work.join(path);
-        if target.exists() {
-            return Ok(());
-        }
-        let parent = target.parent().context("no parent folder")?;
-        std::fs::create_dir_all(parent)?;
         let tmp = self.temp("edit");
-        let mut clean = None;
-        match &f {
-            Some(f) if !empty => {
-                self.fetch_file(f, &tmp).await?;
-                let file = std::fs::File::options().write(true).open(&tmp)?;
-                if f.exec {
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
-                }
-                file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
-                clean = Some(stat(&file.metadata()?));
+        let result = async {
+            if target.try_exists()? {
+                return Ok(());
             }
-            _ => drop(std::fs::File::create_new(&tmp)?),
+            if !empty {
+                self.fetch_file(&f, &tmp).await?;
+            } else {
+                std::fs::File::create_new(&tmp)?;
+            }
+            let file = std::fs::File::options().write(true).open(&tmp)?;
+            if f.exec {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            }
+            if !empty {
+                file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
+            }
+
+            // Fetching can outlive the request. Recheck before creating even the
+            // parent folders, so a concurrent rename or deletion stays in effect.
+            let _gate = self.mount_gate.write().await;
+            let base = Some(f.plain);
+            if target.try_exists()? || !self.edits() || self.checkout().is_some()
+                || (!hidden(path) && self.shown(path).1 != base)
+            {
+                return Ok(());
+            }
+            std::fs::create_dir_all(target.parent().context("no parent folder")?)?;
+            self.staged_new(path, base);
+            // Persist the base before exposing the file. A crash here leaves it dirty.
+            if let Err(e) = self.persist_staged() {
+                self.unstage(path);
+                return Err(e);
+            }
+            if let Err(e) = std::fs::hard_link(&tmp, &target) {
+                self.unstage(path);
+                self.save_staged();
+                return Err(e.into());
+            }
+            // Both link and unlink change ctime. Sample only after the last unlink.
+            std::fs::remove_file(&tmp)?;
+            if !empty {
+                let clean = stat(&file.metadata()?);
+                if let Some(s) = self.state.write().unwrap().staged.get_mut(path) {
+                    s.clean = Some(clean);
+                }
+                self.save_staged();
+            }
+            Ok(())
         }
-        let staged = Staged { base: f.map(|f| f.plain), clean, since: Instant::now(), generation: 0 };
-        self.state.write().unwrap().staged.insert(path.to_string(), staged);
-        // Record the version before the file can be changed, or a crash would lose it.
-        self.save_staged();
-        // Never replace a file that appeared meanwhile.
-        let linked = std::fs::hard_link(&tmp, &target);
+        .await;
         std::fs::remove_file(&tmp).ok();
-        self.staging.lock().unwrap().remove(path);
-        match linked {
-            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e.into()),
-            _ => Ok(()),
+        let mut staging = self.staging.lock().unwrap();
+        if Arc::strong_count(&lock) == 2 {
+            staging.remove(path);
         }
+        result
     }
 
     /// A private file name next to the blobs. Leftovers are cleared at each start.
@@ -337,7 +424,7 @@ impl Core {
 
     /// Note that a new file in the work folder replaces what is shown at that path.
     pub fn staged_new(&self, path: &str, base: Option<Key>) {
-        let staged = Staged { base, clean: None, since: Instant::now(), generation: 0 };
+        let staged = Staged { base, clean: None, pending: None, since: Instant::now(), generation: 0 };
         self.state.write().unwrap().staged.insert(path.to_string(), staged);
     }
 
@@ -358,7 +445,7 @@ impl Core {
             if !heads.iter().any(|h| matches!(&h.body, Body::File(f) if Some(f.plain) == s.base)) {
                 // The pool had no such version to move along, for example because another
                 // device deleted it just before. So this one is new there.
-                (s.base, s.clean) = (None, None);
+                (s.base, s.clean, s.pending) = (None, None, None);
             }
             st.staged.insert(new, s);
         }
@@ -475,7 +562,11 @@ impl Core {
     pub(super) fn drop_staged(&self, path: &str) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let full = self.set.work.join(path);
-        let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(()) };
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
         let shared = self.state.read().unwrap().staged.get(path).is_some_and(|s| s.clean == Some(stat(&meta)));
         ensure!(shared && !self.pins.lock().unwrap().contains_key(&meta.ino()), "{path:?} is being edited; try again in a moment");
         std::fs::remove_file(&full)?;
@@ -575,6 +666,7 @@ impl Core {
             });
         }
         while running.join_next().await.is_some() {}
+        let _gate = self.mount_gate.write().await;
         self.save_staged();
     }
 
@@ -610,7 +702,16 @@ impl Core {
         let mut st = self.state.write().unwrap();
         let generation = st.generation;
         st.mine.insert(f.hash);
-        let staged = Staged { base: Some(f.plain), clean: Some(meta), since: Instant::now(), generation };
+        // Several imports can finish while the same publication is failing.
+        // Replay against the last published base, not an intermediate edit.
+        let previous = st.staged.get(path).and_then(|s| s.pending.as_ref()).map_or(base, |p| p.previous);
+        let staged = Staged {
+            base: Some(f.plain),
+            clean: Some(meta),
+            pending: Some(Pending { previous, exec: f.exec }),
+            since: Instant::now(),
+            generation,
+        };
         st.staged.insert(path.to_string(), staged);
         drop(st);
         self.tree.write().unwrap().put_file(path, f, mtime, now_ms());
@@ -690,7 +791,6 @@ impl Core {
                 self.prune_work(&full);
             }
         }
-        drop(_gate);
         self.save_staged();
     }
 
@@ -943,6 +1043,115 @@ pub async fn export(home: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_publication_is_never_loaded_as_an_empty_index() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("kfs-index-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("index.json");
+        assert_eq!(saved_index(&dir).unwrap(), None);
+        let pointer = ([1u8; 16], Hash::new(b"root"));
+        let bytes = serde_json::to_vec(&pointer).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(saved_index(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(saved_index(&dir).is_err());
+        fs::remove_dir(&path).unwrap();
+        write_private(&path, &bytes).unwrap();
+        assert_eq!(saved_index(&dir).unwrap(), Some(pointer));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_distinguishes_both_sides_of_the_index_rename() {
+        let meta = Meta(4, 12, Some((1, 2, 3, 0o755)));
+        let staged = Staged {
+            base: Some([2; 32]),
+            clean: Some(meta),
+            pending: Some(Pending { previous: Some([1; 32]), exec: true }),
+            since: Instant::now(),
+            generation: 5,
+        };
+        let bytes = serde_json::to_vec(&staged).unwrap();
+        let restart = |record: Option<&Record>| {
+            let mut file: Staged = serde_json::from_slice(&bytes).unwrap();
+            file.recover(record);
+            assert!(file.pending.is_none());
+            (file.base, file.clean)
+        };
+        assert_eq!(restart(None), (Some([1; 32]), None));
+        let mut index = Index::default();
+        let me = SecretKey::generate().public();
+        let body = FileBody {
+            hash: Hash::new(b"blob"), size: 4, key: [0; 32], plain: [2; 32], exec: false,
+        };
+        index.write("file", me, Body::File(body.clone()), 1, 1);
+        // Matching bytes alone cannot prove a chmod was published.
+        assert_eq!(restart(index.records.get("file")), (Some([1; 32]), None));
+        index.write("file", me, Body::File(FileBody { exec: true, ..body }), 2, 2);
+        assert_eq!(restart(index.records.get("file")), (Some([2; 32]), Some(meta)));
+    }
+
+    #[test]
+    fn scan_excludes_private_subtrees_and_links_outside_work() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = std::env::temp_dir().join(format!("kfs-scan-{}", rand::random::<u64>()));
+        let work = dir.join("work");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(work.join("docs/.private")).unwrap();
+        fs::create_dir(dir.join("outside")).unwrap();
+        fs::write(dir.join("outside/secret"), b"secret").unwrap();
+        fs::write(work.join("docs/.private/secret"), b"secret").unwrap();
+        fs::write(work.join("docs/.swap"), b"draft").unwrap();
+        fs::write(work.join("docs/public"), b"share").unwrap();
+        symlink(dir.join("outside"), work.join("folder-link")).unwrap();
+        symlink(dir.join("outside/secret"), work.join("docs/file-link")).unwrap();
+        symlink(dir.join("missing"), work.join("broken")).unwrap();
+
+        let found = scan(&work).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found["docs/public"], stat(&fs::metadata(work.join("docs/public")).unwrap()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_work_folder_is_not_an_empty_scan() {
+        let root = std::env::temp_dir().join(format!("kfs-missing-{}", rand::random::<u64>()));
+        assert!(scan(&root).is_err());
+    }
+
+    #[test]
+    fn legacy_work_records_preserve_the_base_but_require_rechecking() {
+        let base = [7u8; 32];
+        let old = serde_json::json!({
+            "edited": {"base": base, "clean": [4, 12]},
+            "new": {"base": null, "clean": null}
+        });
+        let staged: HashMap<String, Staged> = serde_json::from_value(old).unwrap();
+        assert_eq!(staged["edited"].base, Some(base));
+        assert_ne!(staged["edited"].clean, Some(Meta(4, 12, Some((1, 2, 3, 0o644)))));
+        assert_eq!(staged["edited"].clean, Some(Meta(4, 12, None)));
+        assert_eq!(staged["new"].clean, None);
+    }
+
+    #[test]
+    fn clean_files_detect_metadata_changes_and_replacements() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("kfs-stat-{}", rand::random::<u64>()));
+        let file = std::fs::File::create_new(&path).unwrap();
+        let before = file.metadata().unwrap();
+        let clean = stat(&before);
+        file.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(stat(&file.metadata().unwrap()), clean);
+        std::fs::remove_file(&path).unwrap();
+        let replacement = std::fs::File::create_new(&path).unwrap();
+        replacement.set_modified(before.modified().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_ne!(stat(&replacement.metadata().unwrap()), clean);
+        assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&clean).unwrap()).unwrap(), clean);
+    }
 
     #[test]
     fn copies_cost_pieces() {

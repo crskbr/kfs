@@ -3,10 +3,15 @@
 # needs Linux and its own tests. The image does not wait for the Mac.
 #
 #   Image: ghcr.io/<owner>/<repo>, tagged sha-<commit>, plus latest on main
-#   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page
+#   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page.
+#          On main, also in the "latest" pre-release.
 #
 # GitHub is often short of Mac runners and gives up on a job after 15 minutes in
 # the queue. So there is one Mac job, and it only queues once Linux has passed.
+#
+# A branch that changes only Markdown files, compared with main, skips the tests and
+# builds. The jobs are skipped one by one because GitHub counts a skipped job as passed,
+# while a required job of a workflow that never ran would block the merge.
 name: Build
 
 on:
@@ -28,18 +33,38 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y fuse3
-      - uses: Swatinem/rust-cache@v2
+        with:
+          fetch-depth: 0
+      # main always runs everything: a push there cancels the run before it, which may
+      # have had code in it. If the comparison itself fails, everything runs too.
+      - id: changes
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" != refs/heads/main ] &&
+              git diff --quiet origin/main...HEAD -- . ':(exclude)*.md'; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.code == 'true'
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+      - if: steps.changes.outputs.code == 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test --locked
-      - run: cargo build --locked
-      - run: python3 tests/e2e.py
+      - if: steps.changes.outputs.code == 'true'
+        run: cargo test --locked
+      - if: steps.changes.outputs.code == 'true'
+        run: cargo build --locked
+      - if: steps.changes.outputs.code == 'true'
+        run: python3 tests/e2e.py
 
   macos:
     needs: linux
+    if: needs.linux.outputs.code == 'true'
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -63,8 +88,43 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  # Puts the app from main at a fixed address that needs no GitHub login:
+  # https://github.com/<owner>/<repo>/releases/download/latest/KFS.dmg
+  release:
+    needs: macos
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: KFS.dmg
+      # The release is updated in place, so the link is only missing for a moment
+      # while the new file replaces the old one.
+      - run: |
+          cat > notes.md <<EOF
+          The Mac app built from the newest commit on main that passed its tests: $GITHUB_SHA
+
+          It needs an Apple silicon Mac with macOS 14 or later. It is not notarized, so macOS
+          blocks it the first time. Allow it under System Settings > Privacy & Security.
+          EOF
+          if gh release view latest > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true
+            gh release upload latest KFS.dmg --clobber
+            gh release edit latest --notes-file notes.md
+          else
+            gh release create latest KFS.dmg --prerelease --target "$GITHUB_SHA" \
+              --title "Latest build" --notes-file notes.md
+          fi
+
   docker:
     needs: linux
+    if: needs.linux.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
