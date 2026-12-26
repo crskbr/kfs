@@ -156,6 +156,14 @@ enum Cmd {
         /// Which version, as listed by `kfs history` [default: the latest one replaced]
         version: Option<String>,
     },
+    /// Show how many files were deleted on this device lately, bring them back, or allow more
+    ///
+    /// After a quarter of the pool (at least 100 files, at most 1000) is deleted on this
+    /// device within 10 minutes, no more can be until you choose `undo` or `allow`.
+    Deletes {
+        #[command(subcommand)]
+        answer: Option<Answer>,
+    },
     /// Print an invite for one device (admins only)
     ///
     /// Send it over something private: whoever has it can join until it is used or expires.
@@ -227,6 +235,14 @@ enum Cmd {
         #[arg(long, hide = true)]
         files_to: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum Answer {
+    /// Bring back the files deleted on this device in the last 10 minutes or before the pause
+    Undo,
+    /// Allow deleting any number of files on this device for 10 minutes
+    Allow,
 }
 
 #[derive(Args, Clone)]
@@ -458,6 +474,14 @@ async fn main() -> Result<()> {
         }
         Cmd::Get { link, to, relay, no_discovery } => get(&link, to, relay, no_discovery).await?,
         Cmd::Restore { path, version } => say(request(&first, &Request::Restore { path, version }).await?),
+        Cmd::Deletes { answer } => {
+            let ask = match answer {
+                None => Request::Deletes,
+                Some(Answer::Undo) => Request::UndoDeletes,
+                Some(Answer::Allow) => Request::AllowDeletes,
+            };
+            say(request(&first, &ask).await?)
+        }
         Cmd::Invite { role, uses, days } => {
             // Tell "no pool" apart from "not running".
             Config::load(&first)?;
@@ -790,6 +814,9 @@ fn print_status(s: &node::Status) {
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
+    if let Some(n) = s.deletes_paused {
+        println!("Deleting is paused after {n} files. Run `kfs deletes undo` to bring them back or `kfs deletes allow` to go on");
+    }
     println!("Added {} files", s.shared);
     if let Some(line) = copies_line(s) {
         println!("{line}");
@@ -956,6 +983,7 @@ mod tests {
             cache_limit: 0,
             replicas: 0,
             history_days: Some(90),
+            deletes_paused: None,
             peers: vec![],
         }
     }
