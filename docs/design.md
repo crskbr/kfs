@@ -162,6 +162,10 @@ published beside it. An app never installs an older build. The new app is downlo
 checked while the pools run. They then stop as they do on Quit, and the two apps swap places in
 one step, so a failure leaves the old app whole.
 
+GitHub signs and notarizes the builds of `main`, with secrets only `main` can read. A signed
+app only accepts updates signed by the same developer, so a build that cannot be signed fails
+instead of being published unsigned.
+
 Installing without asking was rejected: it would unmount pools while files in them are open.
 
 ## Not built

@@ -36,10 +36,10 @@ Restart, because your pools close for a moment. Turn the checks off with Check f
 Automatically in the menu. A copy from before this was added has to be replaced by hand once.
 A `kfs` you built for the command line is not updated.
 
-The app needs macOS 14 and runs on the kind of Mac that built it. The download is not
-notarized. Without a Developer ID certificate, other Macs block a downloaded copy until
-you allow it under System Settings > Privacy & Security. `macos/build.sh` explains how to
-sign and notarize it.
+The app needs macOS 14 and runs on the kind of Mac that built it. The download
+from `main` is signed and notarized. One you build yourself is not, so other Macs block a
+downloaded copy until you allow it under System Settings > Privacy & Security.
+`macos/build.sh` explains how to sign and notarize it.
 
 ## Start from the command line
 
