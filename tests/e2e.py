@@ -1115,7 +1115,9 @@ def tag_replication(t):
     until("live file gone", lambda: creator.status()["files"] == 0)
     until("the snapshot and the deletion reach the replica",
           lambda: "v1" in replica.cli("tag").split() and replica.status()["files"] == 0)
-    until("replica pins the tag", lambda: replica.status()["cached"] >= sealed(len(text)), 45)
+    # The two live files alone meet a byte threshold before the manifest arrives.
+    until("replica has both files and the snapshot manifest",
+          lambda: json.loads(replica.cli("verify", "--json"))["verified"] == 3, 45)
     creator.stop()
     replica.stop()
     replica.start()
@@ -1124,6 +1126,7 @@ def tag_replication(t):
     newcomer = t.node("newcomer", mount=True)
     newcomer.join(replica.invite()).start().wait_role().wait_mounted()
     until("tag is available from replica", lambda: "v1" in newcomer.cli("tag"), 45)
+    newcomer.hears("replica")
     newcomer.cli("checkout", "v1")
     until("historical content restored", lambda: (newcomer.mnt / "history.txt").read_bytes() == text, 45)
     assert (newcomer.mnt / "empty").read_bytes() == b""
