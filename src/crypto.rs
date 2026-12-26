@@ -1,6 +1,10 @@
 //! Encryption for pool data: file segments, small blobs, recovery codes and
-//! HPKE for sending a secret to one device. A thin layer over RustCrypto and
-//! hpke; BLAKE3 only derives keys. Nothing here is hand-rolled.
+//! HPKE for sending a secret to one device. A thin layer over ring, RustCrypto
+//! and hpke; BLAKE3 only derives keys. Nothing here is hand-rolled.
+//!
+//! File segments use ring because RustCrypto's Poly1305 has no NEON code, which
+//! makes it half as fast on ARM. Both write the same bytes. Small blobs need
+//! XChaCha20, which ring does not have.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -9,7 +13,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, XNonce};
 use data_encoding::BASE32_NOPAD;
 use hpke::aead::ChaCha20Poly1305 as HpkeAead;
 use hpke::kdf::HkdfSha256;
@@ -18,6 +22,7 @@ use hpke::{
     Deserializable, Kem, OpModeR, OpModeS, Serializable, single_shot_open, single_shot_seal,
 };
 use rand::Rng;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroize;
 
 pub type Key = [u8; 32];
@@ -74,11 +79,11 @@ fn chunk_nonce(index: u64, last: bool) -> Nonce {
     let mut n = [0u8; 12];
     n[..8].copy_from_slice(&index.to_le_bytes());
     n[11] = u8::from(last);
-    Nonce::from(n)
+    Nonce::assume_unique_for_key(n)
 }
 
-fn segment_cipher(key: &Key) -> ChaCha20Poly1305 {
-    ChaCha20Poly1305::new(&chacha20poly1305::Key::from(*key))
+fn segment_cipher(key: &Key) -> LessSafeKey {
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, key).expect("the key is 32 bytes"))
 }
 
 /// Per-file key: bound to the content and its size, so the same content under
@@ -156,7 +161,7 @@ fn seal_pass(
         input.read_exact(&mut buf).map_err(read_err)?;
         hasher.update(&buf);
         cipher
-            .encrypt_in_place(&chunk_nonce(i, i + 1 == n), b"", &mut buf)
+            .seal_in_place_append_tag(chunk_nonce(i, i + 1 == n), Aad::empty(), &mut buf)
             .map_err(|_| anyhow!("encryption failed"))?;
         out.write_all(&buf)?;
     }
@@ -180,10 +185,10 @@ fn open_pass(input: &mut impl Read, out: &mut impl Write, key: &Key, plain: u64)
         buf.clear();
         buf.resize((seg_len(i, plain) + TAG) as usize, 0);
         input.read_exact(&mut buf).map_err(read_err)?;
-        cipher
-            .decrypt_in_place(&chunk_nonce(i, i + 1 == n), b"", &mut buf)
+        let plain = cipher
+            .open_in_place(chunk_nonce(i, i + 1 == n), Aad::empty(), &mut buf)
             .map_err(|_| anyhow!("segment {i} failed to authenticate"))?;
-        out.write_all(&buf)?;
+        out.write_all(plain)?;
     }
     Ok(())
 }
@@ -207,20 +212,22 @@ pub fn open_range(key: &Key, plain: u64, range: Range<u64>, sealed: &[u8]) -> Re
     let cipher = segment_cipher(key);
     let n = segments(plain);
     let mut out = Vec::with_capacity((range.end - range.start) as usize);
+    let mut buf = Vec::with_capacity(sealed.len().min(SEALED_SEGMENT as usize));
     let mut pos = 0usize;
     for i in range.start / SEGMENT..=(range.end - 1) / SEGMENT {
         let len = seg_len(i, plain) as usize + TAG as usize;
         let chunk = sealed
             .get(pos..pos + len)
             .ok_or_else(|| anyhow!("sealed bytes are too short"))?;
-        let mut buf = chunk.to_vec();
-        cipher
-            .decrypt_in_place(&chunk_nonce(i, i + 1 == n), b"", &mut buf)
+        buf.clear();
+        buf.extend_from_slice(chunk);
+        let plain = cipher
+            .open_in_place(chunk_nonce(i, i + 1 == n), Aad::empty(), &mut buf)
             .map_err(|_| anyhow!("segment {i} failed to authenticate"))?;
         let start = i * SEGMENT;
         let lo = range.start.max(start) - start;
-        let hi = range.end.min(start + buf.len() as u64) - start;
-        out.extend_from_slice(&buf[lo as usize..hi as usize]);
+        let hi = range.end.min(start + plain.len() as u64) - start;
+        out.extend_from_slice(&plain[lo as usize..hi as usize]);
         pos += len;
     }
     Ok(out)
@@ -676,6 +683,38 @@ mod tests {
         // An unchanged file seals fine.
         fs::write(&src, noise(1000, 6)).unwrap();
         seal_file(&src, &dst, &[6; 32]).unwrap();
+    }
+
+    /// Pools mix kfs versions, and older ones seal segments with RustCrypto.
+    #[test]
+    fn segments_match_rustcrypto() {
+        use chacha20poly1305::ChaCha20Poly1305;
+        let dir = Scratch::new("rustcrypto");
+        for (k, size) in SIZES.into_iter().enumerate() {
+            let data = noise(size as usize, 21 + k as u64);
+            let (src, dst) = (dir.path(&format!("src{k}")), dir.path(&format!("dst{k}")));
+            fs::write(&src, &data).unwrap();
+            let key = seal_file(&src, &dst, &[6; 32]).unwrap().key;
+
+            let cipher = ChaCha20Poly1305::new(&chacha20poly1305::Key::from(key));
+            let n = segments(size);
+            let mut expected = Vec::new();
+            for i in 0..n {
+                let start = (i * SEGMENT) as usize;
+                let mut buf = data[start..start + seg_len(i, size) as usize].to_vec();
+                let mut nonce = [0u8; 12];
+                nonce[..8].copy_from_slice(&i.to_le_bytes());
+                nonce[11] = u8::from(i + 1 == n);
+                cipher
+                    .encrypt_in_place(&chacha20poly1305::Nonce::from(nonce), b"", &mut buf)
+                    .unwrap();
+                expected.extend_from_slice(&buf);
+            }
+            assert!(fs::read(&dst).unwrap() == expected, "size {size}");
+            let back = dir.path(&format!("back{k}"));
+            open_file(&key, size, &dst, &back).unwrap();
+            assert!(fs::read(&back).unwrap() == data);
+        }
     }
 
     #[test]
