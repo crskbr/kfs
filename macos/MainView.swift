@@ -12,6 +12,7 @@ enum AddMode: String, Identifiable {
 
 struct MainView: View {
     @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var updater: Updater
     @LocalState private var adding: AddMode?
     /// Owned here, not by PoolRow, because the row disappears once the pool is left.
     @LocalState private var leaving: Pool?
@@ -28,6 +29,18 @@ struct MainView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                     .background(.yellow.opacity(0.2))
+            }
+            if updater.available {
+                HStack {
+                    Label("A new version of KFS is available.", systemImage: "arrow.down.circle.fill")
+                    Spacer()
+                    Button(updater.busy ? "Updating…" : "Update and Restart") { Task { await updater.install() } }
+                        .disabled(updater.busy)
+                        .help("Your pools close for a moment, so save open files first.")
+                }
+                .font(.callout)
+                .padding(12)
+                .background(.teal.opacity(0.15))
             }
             if !engine.loaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)

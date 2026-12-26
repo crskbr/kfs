@@ -9,6 +9,8 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=14.0
 SIGN_ID=${SIGN_ID:--}
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+# Orders builds for the app's updater. 0, outside git, turns the updater off.
+BUILD=$(git log -1 --format=%ct 2>/dev/null || echo 0)
 ARCH=$(uname -m)
 APP=dist/KFS.app
 
@@ -19,7 +21,8 @@ rm -rf "$APP" dist/KFS.dmg
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos14.0" \
-    macos/App.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift -o "$APP/Contents/MacOS/KFSApp"
+    macos/App.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift \
+    macos/Updater.swift -o "$APP/Contents/MacOS/KFSApp"
 # The Finder extension: its entry point is in the system, not in our code.
 FINDER="$APP/Contents/PlugIns/KFSFinder.appex"
 mkdir -p "$FINDER/Contents/MacOS"
@@ -32,7 +35,7 @@ cp assets/kfs-mascot.png "$APP/Contents/Resources/Mascot.png"
 swiftc macos/icon.swift -o "$WORK/icon"
 "$WORK/icon" assets/kfs-mascot.png "$WORK/KFS.iconset"
 iconutil -c icns "$WORK/KFS.iconset" -o "$APP/Contents/Resources/KFS.icns"
-sed "s/@VERSION@/$VERSION/" macos/Info.plist > "$APP/Contents/Info.plist"
+sed "s/@VERSION@/$VERSION/; s/@BUILD@/$BUILD/" macos/Info.plist > "$APP/Contents/Info.plist"
 
 sign() {
     file=$1

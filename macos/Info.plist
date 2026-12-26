@@ -9,6 +9,9 @@
     <key>CFBundleIconFile</key><string>KFS</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>
+    <!-- The time of the commit it was built from. The app compares it with the one in KFSUpdates. -->
+    <key>KFSBuild</key><integer>@BUILD@</integer>
+    <key>KFSUpdates</key><string>https://github.com/crskbr/kfs/releases/download/latest/KFS.json</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>CFBundleURLTypes</key>
