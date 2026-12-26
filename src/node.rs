@@ -374,6 +374,11 @@ fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, discovery:
         )
         .relay_mode(relay)
         .address_lookup(lookup.clone());
+    // The throwaway iOS harness only uses synthetic, local pools.
+    #[cfg(target_os = "ios")]
+    {
+        b = b.clear_ip_transports().bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>()?)?;
+    }
     if discovery.local_discovery {
         b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
     }

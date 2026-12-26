@@ -100,3 +100,6 @@ fn indexed(st: &State) -> Option<crate::index::FileBody> {
         _ => None,
     })
 }
+
+#[path = "memory.rs"]
+mod memory;
