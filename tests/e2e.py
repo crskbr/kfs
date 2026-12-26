@@ -86,9 +86,11 @@ def listing(root):
     """What a folder shows: every visible path below it, folders with a trailing slash."""
     out = set()
     for dirpath, dirnames, filenames in os.walk(root):
+        # macOS keeps folders such as .fseventsd on every disk.
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
         prefix = os.path.relpath(dirpath, root)
         prefix = "" if prefix == "." else prefix + "/"
-        out.update(prefix + d + "/" for d in dirnames if not d.startswith("."))
+        out.update(prefix + d + "/" for d in dirnames)
         out.update(prefix + f for f in filenames if not f.startswith("."))
     return out
 
@@ -1656,7 +1658,7 @@ def offline_files(t):
     (a.work / "docs/deep.txt").write_text("deep down")
     a.create().start()
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
-    until("both files listed", lambda: sorted(os.listdir(b.mnt)) == ["docs", "note.txt"])
+    until("both files listed", lambda: listing(b.mnt) == {"docs/", "docs/deep.txt", "note.txt"})
     until("only alice has them", lambda: a.status()["only_here"] == 2)
     assert a.status()["only_here_bytes"] == sealed(len("alice's note")) + sealed(len("deep down"))
     t.ok("status counts the two files that exist only on alice, at their encrypted size")
@@ -1665,7 +1667,7 @@ def offline_files(t):
     a.stop()
     b.loses("alice")
     until("bob counts two unavailable", lambda: b.status()["unavailable"] == 2)
-    assert sorted(os.listdir(b.mnt)) == ["docs", "note.txt"] and os.listdir(b.mnt / "docs") == ["deep.txt"]
+    assert listing(b.mnt) == {"docs/", "docs/deep.txt", "note.txt"} and os.listdir(b.mnt / "docs") == ["deep.txt"]
     read = time.time()
     try:
         (b.mnt / "note.txt").read_text()

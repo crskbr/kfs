@@ -673,7 +673,11 @@ impl Conn {
                     // Not `sync_all`, which empties the drive's cache too: see `commit`.
                     Some(Opened::Local(file)) => rustix::fs::fsync(&*file)?,
                     Some(Opened::Remote(..)) => {}
-                    None => fs.commit(&id(item), 0, 0).await.map_err(errno)?,
+                    None => match fs.commit(&id(item), 0, 0).await {
+                        // Deleted since it was written, so there is nothing left to save.
+                        Err(NFS3ERR_STALE) => {}
+                        r => r.map_err(errno)?,
+                    },
                 }
                 vec![]
             }
@@ -1237,6 +1241,7 @@ mod tests {
         let folder = attr_from(&mut found).id;
         core.delete("elsewhere");
         c.pushed((GONE, folder)).await;
+        c.call(SYNC, &n(folder)).await.ok().expect("what is deleted needs no saving");
 
         // A dropped connection closes what it had open.
         assert!(!core.pins.lock().unwrap().is_empty());
