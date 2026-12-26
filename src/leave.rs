@@ -25,6 +25,7 @@ const SETTLED: u64 = 12;
 pub const OWN_FILES: &[&str] = &[
     "config.json",
     "settings.json",
+    "keep.json",
     "members.bin",
     "index.json",
     "work.json",

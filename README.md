@@ -157,6 +157,23 @@ right-click a file in Finder and choose KFS Info and History, first click Turn O
 window and switch on KFS in System Settings. Finder Menu Settings in the KFS menu opens the
 same place, to turn it on or off later.
 
+## Keep files on this device
+
+    kfs keep docs/cat.jpg        # one file
+    kfs keep ~/kfs/family/docs   # a folder, including files added later
+    kfs keep .                   # the whole pool
+    kfs keep                     # what is marked here and how much has arrived
+    kfs keep --stop docs         # remove the mark on docs
+
+In File Info on a Mac, turn on **Keep on this Mac**. Before going offline, check
+`kfs keep` or File Info for “Available offline”. If space runs short, free some disk
+space and kfs will try again. `kfs keep --json` gives the same progress as JSON.
+
+Anyone who can read the pool can do this while kfs is running. The marks stay on this
+device and apply to the latest version in the live pool. If you rename a marked folder
+or file, mark the new name too. The old mark covers anything put back at the old name.
+Stopping one mark leaves any others in place, including a mark on a parent folder.
+
 ## Share a file with somebody outside the pool
 
     kfs share docs/cat.jpg            # prints a link that works for 7 days
@@ -255,7 +272,9 @@ already disappeared from the local inventory.
 
 `--cache` is the disk space this device uses for other members' files, per pool (default
 5G). `--replicas` is how many copies of each file the pool keeps (default 2). A storage
-device keeps as many as it can fit. `--replicas 0` stops new copies. A running pool
+device keeps as many as it can fit. `--replicas 0` stops automatic replication. Files
+kept with `kfs keep` still download. Other members’ files kept this way count toward
+the cache limit and can take it over the limit. A running pool
 applies a change within seconds. `kfs set --history` is different: it changes the whole
 pool (see History and restore). A `--cache` or `--replicas` given to `kfs start` wins
 until that kfs stops. Lowering the cache never removes a copy used in the last minute.

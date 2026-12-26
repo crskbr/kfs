@@ -115,6 +115,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Keep a file or folder offline here, or list marked paths and progress
+    Keep {
+        /// A pool path, a full mounted path, or . for the whole pool
+        path: Option<String>,
+        #[arg(long, requires = "path")]
+        stop: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Make a link to one file, for somebody outside the pool to download with `kfs get`
     ///
     /// The link is for the version shown now. Later edits are not shared. Send it over
@@ -399,6 +408,26 @@ async fn main() -> Result<()> {
             let reply = request(&first, &Request::History { path }).await?;
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_history(&reply) }
         }
+        Cmd::Keep { path, stop, json } => {
+            let (home, path) = match path {
+                Some(p) if Path::new(&p).is_absolute() => {
+                    let (home, path) = find_mounted(&base, &p)?;
+                    (home, Some(path))
+                }
+                path => (first, path),
+            };
+            let reply = request(&home, &Request::Keep { path, stop }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+            } else if let Some(rows) = reply.as_array() {
+                if rows.is_empty() { println!("No paths marked on this device") }
+                for row in rows {
+                    println!("{}  {}", row["path"].as_str().unwrap_or_default(), row["message"].as_str().unwrap_or_default());
+                }
+            } else {
+                say(reply);
+            }
+        }
         Cmd::Info { path, json } => {
             let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };
             let mut reply = request(&home, &Request::Info { path }).await?;
@@ -675,6 +704,13 @@ fn print_info(reply: &Value) {
     println!("{}\n{}", text(reply, "summary"), text(reply, "detail"));
     for path in reply["pending"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         println!("  {path}");
+    }
+    if let Some(kept) = reply["kept"].as_bool() {
+        if kept {
+            println!("Kept on this device: {}", reply["keep_status"].as_str().unwrap_or_default());
+        } else {
+            println!("Not marked to keep on this device");
+        }
     }
     if let Some(devices) = reply["devices"].as_array() {
         println!("\nCopies:");

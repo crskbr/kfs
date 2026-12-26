@@ -4,6 +4,7 @@
 pub mod control;
 mod info;
 mod join;
+mod offline;
 mod share;
 pub mod storage;
 mod verify;
@@ -180,6 +181,7 @@ pub struct Core {
     members: RwLock<Membership>,
     member_writer: Mutex<()>,
     cache_gate: tokio::sync::Mutex<()>,
+    marks: RwLock<offline::Marks>,
     tree: RwLock<Tree>,
     state: RwLock<State>,
     /// The snapshot being shown instead of the live pool.
@@ -414,6 +416,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         store,
         state: Default::default(),
         cache_gate: Default::default(),
+        marks: Default::default(),
         tree: RwLock::new(Tree::empty()),
         checkout: Default::default(),
         shares: Mutex::new(made),
@@ -434,6 +437,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     core.role_changed();
     let weak = Arc::downgrade(&core);
     swarm.set_providers(Arc::new(move |h| weak.upgrade().map(|c| c.providers(h)).unwrap_or_default()));
+    core.load_marks()?;
     core.load_storage().await?;
     core.refresh_wanted().await;
     core.rebuild();
@@ -1204,6 +1208,7 @@ impl Core {
         let missing = Self::missing(&st);
         let records = st.index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
         let next = Tree::build(records, &missing, &tree, now_ms());
+        self.marks.write().unwrap().refresh(&next, st.generation);
         *tree = next;
     }
 

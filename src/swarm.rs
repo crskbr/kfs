@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Torrent-style transfer: blobs are cut into pieces, and every piece is fetched
 //! from whichever peer currently looks fastest. BLAKE3 tree hashing lets each
 //! piece be verified on its own, so partially downloaded blobs are served too.
@@ -284,7 +285,7 @@ impl Swarm {
 
     /// Copy a whole blob. Pieces go in random order so that peers downloading at
     /// the same time end up with different parts to trade.
-    pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64) -> Result<()> {
+    pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64, space: impl Fn() -> bool) -> Result<()> {
         let have = self.store.blobs().observe(hash).await?;
         if size == 0 && !have.is_complete() {
             // Empty files have no pieces to request. Verify their content ID.
@@ -309,6 +310,8 @@ impl Swarm {
             if running.len() >= PARALLEL {
                 download.verified(running.join_next().await.unwrap()??);
             }
+            // Other pools and applications can consume space during a long copy.
+            if !space() { bail!("not enough disk space") }
             let rx = self.start_piece(hash, p, size);
             let range = piece_range(p, size);
             running.spawn(async move {
