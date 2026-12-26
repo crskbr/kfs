@@ -178,6 +178,24 @@ struct PoolRow: View {
                 .fixedSize()
                 .accessibilityLabel("More actions for \(pool.name)")
             }
+            if let transfer = engine.transfers[pool.name] {
+                if let speed = transfer.bytesPerSecond {
+                    Label("Receiving \(transferBytes(speed))/s", systemImage: "arrow.down.circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(transfer.downloads) { download in
+                    ProgressView(value: download.fraction) {
+                        Text("Downloading \(transferBytes(Double(download.verified))) of \(transferBytes(Double(download.total)))")
+                    } currentValueLabel: {
+                        if let remaining = transfer.secondsRemaining[download.id],
+                           let estimate = transferETA(remaining) {
+                            Text("About \(estimate) left")
+                        }
+                    }
+                    .font(.callout)
+                }
+            }
             if let waiting = pool.status?.waiting {
                 Label(waiting, systemImage: "hourglass")
                     .font(.callout)
@@ -240,6 +258,19 @@ struct PoolRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func transferBytes(_ bytes: Double) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, Double(Int64.max).nextDown)), countStyle: .file)
+    }
+
+    private func transferETA(_ seconds: Double) -> String? {
+        guard seconds < 7 * 24 * 60 * 60 else { return nil }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 1
+        return formatter.string(from: seconds.rounded(.up))
     }
 
     private var summary: String {

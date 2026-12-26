@@ -177,6 +177,14 @@ and 256 MB for each of the others.
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.
 
+## Transfer status
+
+The Mac app samples local daemon status to measure the rate of verified piece downloads.
+A whole-blob fetch also reports its verified and total sealed bytes for a progress bar.
+The app estimates time remaining from that fetch's own progress over successive samples.
+Transfer counters live in memory and are exposed through local status JSON. Older status
+files can omit them, and the peer protocol and disk formats are independent of this data.
+
 ## Compatibility
 
 - Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each

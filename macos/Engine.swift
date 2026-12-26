@@ -16,6 +16,8 @@ struct Peer: Decodable, Identifiable {
 }
 
 struct PoolStatus: Decodable {
+    let transfer: TransferSample?
+    let updated: UInt64?
     /// This device, as other members see it.
     let id: String
     let device: String
@@ -127,6 +129,7 @@ final class Engine: ObservableObject {
     static let shared = Engine()
 
     @Published private(set) var pools: [Pool] = []
+    @Published private(set) var transfers: [String: TransferStatus] = [:]
     @Published private(set) var loaded = false
     @Published private(set) var problem: String?
 
@@ -138,6 +141,9 @@ final class Engine: ObservableObject {
     private var lifeline: Pipe?
     private var onExit: (() -> Void)?
     private var quitting = false
+    private var transferSamples: [String: PoolStatus] = [:]
+    private var refreshSequence = 0
+    private var appliedRefresh = 0
 
     func start() {
         launch()
@@ -207,9 +213,35 @@ final class Engine: ObservableObject {
     }
 
     func refresh() async {
-        guard let text = try? await run("pools", "--json"),
-              let list = try? decode([Pool].self, text)
-        else { return }
+        refreshSequence += 1
+        let sequence = refreshSequence
+        let text = try? await run("pools", "--json")
+        guard sequence > appliedRefresh else { return }
+        appliedRefresh = sequence
+        guard let text, let list = try? decode([Pool].self, text) else {
+            transfers = [:]
+            transferSamples = [:]
+            return
+        }
+        var samples: [String: PoolStatus] = [:]
+        var transferStatus: [String: TransferStatus] = [:]
+        let now = Date().timeIntervalSince1970
+        for pool in list {
+            guard pool.error == nil, let status = pool.status, status.role != nil, status.waiting == nil,
+                  let sample = status.transfer, let updated = status.updated,
+                  abs(now - Double(updated) / 1_000) < 4 else { continue }
+            let previous = transferSamples[pool.name]
+            if let previous, previous.id == status.id, previous.transfer?.pid == sample.pid,
+               previous.transfer?.sample == sample.sample {
+                // Commands can refresh the window between daemon status writes.
+                transferStatus[pool.name] = transfers[pool.name]
+            } else {
+                transferStatus[pool.name] = TransferStatus(current: sample, previous: previous?.id == status.id ? previous?.transfer : nil)
+            }
+            samples[pool.name] = status
+        }
+        transferSamples = samples
+        transfers = transferStatus
         pools = list
         loaded = true
     }

@@ -1257,6 +1257,12 @@ impl Core {
         Status {
             pid: std::process::id(),
             updated: now,
+            transfer: Some(crate::swarm::TransferSample {
+                pid: std::process::id(),
+                sample: self.started.elapsed().as_millis() as u64,
+                downloaded: self.swarm.downloaded_total(),
+                downloads: self.swarm.download_progress(),
+            }),
             uptime: self.started.elapsed().as_secs(),
             pool: self.name.clone(),
             id: self.ep.id().fmt_short().to_string(),
@@ -1299,6 +1305,8 @@ struct Published {
 pub struct Status {
     pub pid: u32,
     pub updated: u64,
+    #[serde(default)]
+    pub transfer: Option<crate::swarm::TransferSample>,
     /// Seconds since the pool started. The first few say little about other members.
     pub uptime: u64,
     pub pool: String,

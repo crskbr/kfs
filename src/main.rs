@@ -917,6 +917,7 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
 mod tests {
     pub fn status(only_here: usize, only_here_bytes: u64, unindexed: usize, shared: usize) -> crate::node::Status {
         crate::node::Status {
+            transfer: None,
             pid: 0,
             updated: 0,
             uptime: 0,
