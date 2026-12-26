@@ -27,6 +27,7 @@ pub enum Request {
     Checkout { name: String },
     History { path: String },
     Info { path: String },
+    Keep { path: Option<String>, stop: bool },
     Restore { path: String, version: Option<String> },
     Invite { role: Role, uses: u32, days: u32 },
     Address,
@@ -143,7 +144,13 @@ impl Core {
                 Ok(json!(format!("Showing snapshot {name:?}, read-only. `kfs checkout HEAD` returns to the live pool")))
             }
             Request::History { path } => self.history(&self.spelled(path.trim_matches('/'))),
-            Request::Info { path } => self.info(path.trim_matches('/')).await,
+            Request::Keep { path, stop } => self.offline(path, stop).await,
+            Request::Info { path } => {
+                let path = if path == "." { "" } else { path.trim_matches('/') };
+                let mut reply = self.info(path).await?;
+                self.offline_info(&mut reply);
+                Ok(reply)
+            }
             Request::Share { path, days } => self.share(path.trim_matches('/'), days).await,
             Request::Shares => Ok(self.made()),
             Request::CancelShare { id } => self.cancel(&id),

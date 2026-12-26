@@ -20,25 +20,36 @@ as your normal user, not root.
 ## Mac app
 
 Download [KFS.dmg](https://github.com/crskbr/kfs/releases/download/latest/KFS.dmg), the
-newest build of `main` for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
+newest numbered alpha for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
 
     macos/build.sh
+
+Maintainers can follow the [alpha release instructions](docs/releases.md).
 
 Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old
 versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is
 shown once, and the app asks for a part of it back to check that you saved it.
+
+Turn on **Pool Notifications** in the menu bar and allow notifications when macOS asks.
+KFS warns you about conflicting edits and less than 512 MiB free on the pool disk.
+It waits an hour before warning that this Mac appears to have the only copy of some
+files, and a day before warning that a storage device is offline. Open the KFS window
+to see which pool needs attention and expand Devices to check connections.
+Alerts leave out pool, file and device names. Each warning appears once until the
+problem clears. Turn the same switch off to stop notifications and forget the timers.
+
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
-The app looks for a newer build of `main` on GitHub when it starts and every six hours, and
+The app looks for a newer alpha release on GitHub when it starts and every six hours, and
 shows it in the window and the menu bar. It installs one only when you choose Update and
 Restart, because your pools close for a moment. Turn the checks off with Check for Updates
 Automatically in the menu. A copy from before this was added has to be replaced by hand once.
 A `kfs` you built for the command line is not updated.
 
 The app needs macOS 14 and runs on the kind of Mac that built it. The download
-from `main` is signed and notarized. One you build yourself is not, so other Macs block a
+from the release page is signed and notarized. One you build yourself is not, so other Macs block a
 downloaded copy until you allow it under System Settings > Privacy & Security.
 `macos/build.sh` explains how to sign and notarize it.
 
@@ -146,6 +157,23 @@ right-click a file in Finder and choose KFS Info and History, first click Turn O
 window and switch on KFS in System Settings. Finder Menu Settings in the KFS menu opens the
 same place, to turn it on or off later.
 
+## Keep files on this device
+
+    kfs keep docs/cat.jpg        # one file
+    kfs keep ~/kfs/family/docs   # a folder, including files added later
+    kfs keep .                   # the whole pool
+    kfs keep                     # what is marked here and how much has arrived
+    kfs keep --stop docs         # remove the mark on docs
+
+In File Info on a Mac, turn on **Keep on this Mac**. Before going offline, check
+`kfs keep` or File Info for “Available offline”. If space runs short, free some disk
+space and kfs will try again. `kfs keep --json` gives the same progress as JSON.
+
+Anyone who can read the pool can do this while kfs is running. The marks stay on this
+device and apply to the latest version in the live pool. If you rename a marked folder
+or file, mark the new name too. The old mark covers anything put back at the old name.
+Stopping one mark leaves any others in place, including a mark on a parent folder.
+
 ## Share a file with somebody outside the pool
 
     kfs share docs/cat.jpg            # prints a link that works for 7 days
@@ -227,7 +255,9 @@ kfs asks for the recovery code, or you can pipe it in. The new device becomes an
 
 `--cache` is the disk space this device uses for other members' files, per pool (default
 5G). `--replicas` is how many copies of each file the pool keeps (default 2). A storage
-device keeps as many as it can fit. `--replicas 0` stops new copies. A running pool
+device keeps as many as it can fit. `--replicas 0` stops automatic replication. Files
+kept with `kfs keep` still download. Other members’ files kept this way count toward
+the cache limit and can take it over the limit. A running pool
 applies a change within seconds. `kfs set --history` is different: it changes the whole
 pool (see History and restore). A `--cache` or `--replicas` given to `kfs start` wins
 until that kfs stops. Lowering the cache never removes a copy used in the last minute.

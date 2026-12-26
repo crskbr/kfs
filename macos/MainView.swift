@@ -169,6 +169,14 @@ struct PoolRow: View {
                 .fixedSize()
                 .accessibilityLabel("More actions for \(pool.name)")
             }
+            if pool.lowDisk == true {
+                Label("Disk almost full. Free up space on this Mac.", systemImage: "externaldrive.badge.exclamationmark")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            if let n = pool.status?.conflicts, n > 0 {
+                Label("Compare \(n == 1 ? "1 conflict copy" : "\(n) conflict copies") in Finder", systemImage: "doc.on.doc")
+                    .font(.callout).foregroundStyle(.orange)
+            }
             if let waiting = pool.status?.waiting {
                 Label(waiting, systemImage: "hourglass")
                     .font(.callout)

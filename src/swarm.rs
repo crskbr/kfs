@@ -231,7 +231,7 @@ impl Swarm {
 
     /// Copy a whole blob. Pieces go in random order so that peers downloading at
     /// the same time end up with different parts to trade.
-    pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64) -> Result<()> {
+    pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64, space: impl Fn() -> bool) -> Result<()> {
         let have = self.store.blobs().observe(hash).await?;
         if size == 0 && !have.is_complete() {
             // Empty files have no pieces to request. Verify their content ID.
@@ -248,6 +248,8 @@ impl Swarm {
             if running.len() >= PARALLEL {
                 running.join_next().await.unwrap()??;
             }
+            // Other pools and applications can consume space during a long copy.
+            if !space() { bail!("not enough disk space") }
             running.spawn(wait_piece(self.start_piece(hash, p, size)));
         }
         while let Some(r) = running.join_next().await {

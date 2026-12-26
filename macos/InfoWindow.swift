@@ -25,6 +25,9 @@ struct FileInfo: Decodable {
     let pool: String
     let path: String
     let folder: Bool
+    let kept: Bool?
+    let inherited: Bool?
+    let keepStatus: String?
     /// "stored", "copying", "saving" or "missing".
     let state: String
     let summary: String
@@ -95,6 +98,15 @@ struct InfoView: View {
                 header
                 if let info {
                     status(info)
+                    if let kept = info.kept {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle("Keep on this Mac", isOn: Binding(get: { kept }, set: setKept))
+                                .disabled(busy || info.inherited == true)
+                            if let progress = info.keepStatus {
+                                Text(progress).font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     if let devices = info.devices, !devices.isEmpty { copies(devices) }
                     if let versions = info.versions, !versions.isEmpty { history(info, versions) }
                     if let pending = info.pending, !pending.isEmpty { waiting(pending) }
@@ -239,6 +251,20 @@ struct InfoView: View {
             // Also shown while the pool is still starting; the next try clears it.
             info = nil
             self.error = error.localizedDescription
+        }
+    }
+
+    private func setKept(_ enabled: Bool) {
+        busy = true
+        note = nil
+        Task {
+            do {
+                try await engine.keep(path, enabled: enabled)
+                await load()
+            } catch {
+                note = error.localizedDescription
+            }
+            busy = false
         }
     }
 

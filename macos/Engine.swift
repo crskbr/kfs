@@ -44,10 +44,12 @@ struct PoolStatus: Decodable {
     /// Why this device is not taking part (yet).
     let waiting: String?
     let files: Int
+    let uptime: Int
     let shared: Int
     let mount: String?
     let peers: [Peer]
     // Missing from older versions of kfs, so optional.
+    let conflicts: Int?
     let onlyHere: Int?
     let lastCopies: Int?
     let unindexed: Int?
@@ -63,6 +65,7 @@ struct Pool: Decodable, Identifiable {
     let name: String
     /// Missing while the pool is starting or has failed.
     let status: PoolStatus?
+    let lowDisk: Bool?
     let error: String?
     var id: String { name }
     var folder: URL? { status?.mount.map { URL(fileURLWithPath: $0, isDirectory: true) } }
@@ -163,7 +166,7 @@ final class Engine: ObservableObject {
         launch()
         Task {
             while !quitting {
-                await refresh()
+                await refresh(checkAlerts: true)
                 try? await Task.sleep(for: .seconds(2))
             }
         }
@@ -226,10 +229,11 @@ final class Engine: ObservableObject {
         }
     }
 
-    func refresh() async {
+    func refresh(checkAlerts: Bool = false) async {
         guard let text = try? await run("pools", "--json"),
               let list = try? decode([Pool].self, text)
         else { return }
+        if checkAlerts { await PoolNotifications.shared.refresh(list) }
         pools = list
         loaded = true
     }
@@ -291,6 +295,10 @@ final class Engine: ObservableObject {
     /// Copies and versions of a file or folder, given its full path in a mounted pool.
     func info(_ path: String) async throws -> FileInfo {
         try decode(FileInfo.self, try await run("info", "--json", "--", path))
+    }
+
+    func keep(_ path: String, enabled: Bool) async throws {
+        _ = try await run(["keep"] + (enabled ? [] : ["--stop"]) + ["--", path])
     }
 
     /// The device gets no further changes, but may keep what it already has.

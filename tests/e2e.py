@@ -407,6 +407,8 @@ def conflicts(t):
 
     until("alice sees a conflict copy", lambda: copies(a))
     until("bob sees a conflict copy", lambda: copies(b))
+    until("status reports the conflict", lambda: a.status()["conflicts"] == 1)
+    assert isinstance(json.loads(a.cli("pools", "--json"))[0]["low_disk"], bool)
     copy = copies(a)[0]
     assert copies(b) == [copy], (copies(a), copies(b))
     versions = {"alice's version", "bob's version"}
@@ -428,6 +430,7 @@ def conflicts(t):
     until("the conflict copy is gone everywhere", lambda: not copies(a) and not copies(b))
     until("the plain name stays on both", lambda: (a.mnt / "shared.txt").read_text() == kept
           and (b.mnt / "shared.txt").read_text() == kept)
+    until("status clears the conflict", lambda: a.status()["conflicts"] == 0)
     t.ok("deleting the conflict copy resolves it on every device")
 
     # Round two: alice deletes a file while bob is apart; bob's edit of it, made in his work folder, survives.
@@ -543,6 +546,7 @@ def storage(t):
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
     box.refusal("tag", "x", contains="only stores encrypted data")
+    box.refusal("keep", ".", contains="only stores encrypted data")
     box.refusal("history", contains="only stores encrypted data")
     t.ok("storage member refuses to list history or make snapshots")
 
@@ -831,6 +835,8 @@ def leaving(t):
         until("alice's note", lambda: (mnt / "e2e/note.txt").read_text() == "from alice")
         until("bob's files are shared", lambda: b.status()["only_here"] == 3)
 
+        b.cli("--pool", "e2e", "keep", "bobs.txt")
+        assert (b.home / "keep.json").exists()
         r = leave("leave")
         assert r.returncode and "choose one with --pool" in r.stderr, r.stderr
         r = leave("--pool", "e2e", "leave")
@@ -847,6 +853,7 @@ def leaving(t):
         dest = b.dir / "e2e (left kfs)"
         done = leave("--pool", "e2e", "leave", "--files-to", str(b.dir))
         assert done.returncode == 0, done.stderr
+        assert not (b.home / "keep.json").exists()
         assert done.stdout.startswith('Left "e2e".') and str(dest) in done.stdout, done.stdout
         moved = {p.relative_to(dest): sha(p) for p in dest.rglob("*") if p.is_file()}
         for rel, digest in expected_all.items():
@@ -1413,6 +1420,56 @@ def replicating_many(t):
     t.ok("copies stay within a small cache limit")
 
 
+def keeping(t):
+    """A reader can keep a folder larger than its cache, even with replication off."""
+    a = t.node("alice")
+    (a.work / "docs").mkdir()
+    data = os.urandom(2 * MB)
+    (a.work / "docs/one").write_bytes(data)
+    (a.work / "other").write_text("outside")
+    a.create().start()
+    b = t.admit(a, t.node("bob", flags=["--cache", "1M", "--replicas", "0"], mount=True), "reader").wait_mounted()
+    # Two other holders so eviction is safe regardless of device ids.
+    c = t.admit(a, t.node("carol", flags=["--replicas", "1000"]))
+
+    def marks():
+        return json.loads(b.cli("keep", "--json"))
+
+    def here(path):
+        return json.loads(b.cli("info", path, "--json"))["devices"][0]["holds"] == "full"
+
+    until("the folder appears", lambda: (b.mnt / "docs/one").exists())
+    b.cli("keep", str(b.mnt / "docs"))
+    until("the folder arrives", lambda: marks()[0]["complete"])
+    assert json.loads(b.cli("info", "docs/one", "--json"))["inherited"]
+    assert json.loads(a.cli("keep", "--json")) == []
+    b.cli("keep", ".")
+    assert json.loads(b.cli("info", ".", "--json"))["kept"]
+    until("the whole pool arrives", lambda: here("other"))
+    b.cli("keep", "--stop", ".")
+    b.stop()
+    b.start().wait_mounted()
+    assert marks()[0]["path"] == "docs" and here("other")
+    (a.work / "docs/two").write_bytes(os.urandom(2 * MB))
+    until("a new file arrives after restart", lambda: marks()[0]["here"] == 2)
+    until("carol has all three", lambda: c.status()["cached"] == 2 * sealed(len(data)) + sealed(7), 60)
+    until("only the unmarked file is evicted", lambda: not here("other"), 85)
+    assert marks()[0]["complete"]
+    t.ok("the mark survives restart, covers a new file and protects both from eviction")
+    a.stop()
+    c.stop()
+    assert (b.mnt / "docs/one").read_bytes() == data
+    t.ok("the folder reads with both other devices stopped")
+    a.start()
+    c.start()
+    b.hears("alice").hears("carol")
+    b.cli("keep", "--stop", "docs")
+    assert not marks()
+    # Reading one restarted its grace period, but two is already idle.
+    until("unmarked copy is evicted", lambda: not here("docs/two"), 60)
+    t.ok("removing the mark allows eviction")
+
+
 def offline_files(t):
     """Files stay listed while their only holder is offline, and read again when it returns."""
     a = t.node("alice")
@@ -1526,7 +1583,7 @@ def settings(t):
     t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
 
 
-SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":

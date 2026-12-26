@@ -71,6 +71,18 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   its index is safely on disk. Failed publications are retried. After a restart the scan
   checks the files again if the list of edits in `work.json` was lost.
 
+`kfs keep` saves paths in the pool's private `keep.json`. They stay on this device.
+A mark belongs to a name, so a rename needs no special handling and a replacement at
+the same name is kept. The live tree gives the current blobs under each marked path,
+including visible conflict copies. Names are compared in NFC. Eviction waits for this
+set to catch up after a change. History and snapshots get no extra protection.
+
+Marked copies go first in the same queue as replicas, even with replication off. They
+count against the cache like other copies but can exceed the limit. Background copies
+reserve their missing bytes and leave 256 MiB plus room for overhead on disk. The space
+offered to peers is bounded by both the cache and the disk after reservations. A long
+copy checks the disk again before asking for each piece.
+
 On a Mac, pools are mounted in `~/Library/KFS`, out of sight, because macOS shows each mount as
 a volume named after its folder. `/Volumes` would need root. A File Provider extension, as cloud
 drives use, was rejected: macOS would keep readable copies of files on disk. While kfs is
@@ -195,9 +207,24 @@ long can fall off its end.
   Devices compare the builds in the latest announcements they have from members with
   their own. These are claims by members, used only for display.
 
+## Mac notifications
+
+The app uses its usual local pool status poll. The conflict count comes from the tree,
+so a file with a name that happens to look like a conflict does not trigger an alert.
+The pools command checks free space even when the daemon cannot write its status file.
+Only the Mac holding the last known copy can warn about that copy. Its evidence is
+the same remembered peer inventory used in the window.
+
+The app saves incident times and delivery state under short device IDs in local
+preferences. Time away counts toward the grace periods. After a pool starts, the app
+allows a minute for devices to reconnect before checking copies or offline storage.
+Missing status does not resolve an incident. Alerts of one kind due in the same poll
+share one notification. No notification data is exchanged between devices.
+
 ## Updating the Mac app
 
-Every push to `main` replaces one rolling release, so there are no version numbers to compare.
+A maintainer publishes a numbered alpha from `main` after choosing the package version.
+The updater keeps its original download URLs so installed copies can follow the releases.
 Builds are ordered by the time of their commit in seconds. The same number goes in the
 app, the `KFS.json` published beside it and the kfs binary. Docker builds get it from
 the workflow. A build without a known commit time uses zero and cannot be compared.
@@ -206,7 +233,7 @@ An app never installs an older build. The new app is downloaded and checked whil
 pools run. They then stop as they do on Quit, and the two apps swap places in
 one step, so a failure leaves the old app whole.
 
-GitHub signs and notarizes the builds of `main`, with secrets only `main` can read. A signed
+GitHub signs and notarizes releases from `main`, with secrets only `main` can read. A signed
 app only accepts updates signed by the same developer, so a build that cannot be signed fails
 instead of being published unsigned.
 
