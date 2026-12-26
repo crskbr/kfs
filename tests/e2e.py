@@ -532,6 +532,13 @@ def storage(t):
     box.join(a.invite("storage")).start().wait_role("storage")
     until("the storage member holds everything", lambda: box.status()["cached"] >= total, 60)
     assert box.status()["files"] == 2
+    for node, other in ((a, box), (box, a)):
+        node.hears(other.name)
+        local = node.status()["kfs"]
+        assert local["version"] and not local["older"]
+        assert node.peer(other.name)["kfs"] == local
+        members = json.loads(node.cli("--pool", POOL, "members", "--json"))
+        assert {m["name"] for m in members if m["kfs"] == local} == {node.name, other.name}
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")

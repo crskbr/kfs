@@ -184,9 +184,12 @@ jobs:
           tags: |
             type=sha
             type=raw,value=latest,enable={{is_default_branch}}
+      - name: Read the commit time
+        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

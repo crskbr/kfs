@@ -1221,6 +1221,10 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
+        let local = wire::Kfs::local();
+        let newest = m.view.members.keys()
+            .filter_map(|id| st.peers.get(id)?.ann.kfs.as_ref().map(|k| k.build))
+            .fold(local.build, u64::max);
         let mut peers: Vec<_> = m
             .view
             .members
@@ -1230,6 +1234,7 @@ impl Core {
                 id: id.fmt_short().to_string(),
                 name: member.device.name.clone(),
                 role: member.role.to_string(),
+                kfs: st.peers.get(id).map(|p| KfsStatus::new(p.ann.kfs.as_ref(), newest)),
                 online: st.peers.get(id).is_some_and(Peer::online),
                 removable: m.view.may_remove(&self.ep.id(), id),
                 withheld: m.view.withheld(id, now),
@@ -1247,6 +1252,7 @@ impl Core {
         let lonely: Vec<&Hash> = st.mine.iter().filter(|h| alone(h)).collect();
         let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
         Status {
+            kfs: Some(KfsStatus::new(Some(&local), newest)),
             pid: std::process::id(),
             updated: now,
             uptime: self.started.elapsed().as_secs(),
@@ -1287,8 +1293,30 @@ struct Published {
     current: HashSet<Hash>,
 }
 
+/// No status until we hear from a device. A missing version inside it means
+/// we heard an announcement from before kfs reported its build.
+#[derive(Serialize, Deserialize)]
+pub struct KfsStatus {
+    pub version: Option<String>,
+    pub build: u64,
+    pub older: bool,
+}
+
+impl KfsStatus {
+    fn new(kfs: Option<&wire::Kfs>, newest: u64) -> Self {
+        let build = kfs.map_or(0, |k| k.build);
+        Self {
+            version: kfs.map(|k| k.version.clone()),
+            build,
+            older: kfs.is_none() || (build != 0 && build < newest),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Status {
+    #[serde(default)]
+    pub kfs: Option<KfsStatus>,
     pub pid: u32,
     pub updated: u64,
     /// Seconds since the pool started. The first few say little about other members.
@@ -1324,6 +1352,8 @@ pub struct Status {
 
 #[derive(Serialize, Deserialize)]
 pub struct PeerStatus {
+    #[serde(default)]
+    pub kfs: Option<KfsStatus>,
     pub id: String,
     pub name: String,
     pub role: String,
@@ -1340,6 +1370,17 @@ pub struct PeerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compare_known_builds_even_when_the_version_is_the_same() {
+        let mut kfs = wire::Kfs::local();
+        kfs.build = 123;
+        assert!(KfsStatus::new(Some(&kfs), 124).older);
+        assert!(!KfsStatus::new(Some(&kfs), 123).older);
+        kfs.build = 0;
+        assert!(!KfsStatus::new(Some(&kfs), 124).older);
+        assert!(KfsStatus::new(None, 0).older);
+    }
 
     #[test]
     fn one_wrong_clock_decides_nothing() {

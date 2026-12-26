@@ -1,8 +1,27 @@
 import AppKit
 import Foundation
 
+struct KfsStatus: Decodable {
+    let version: String?
+    let build: UInt64?
+    let older: Bool?
+
+    var description: String {
+        guard let version else { return "Older than the first kfs that reports its version" }
+        let detail: String
+        if let build, build > 0, build < 253_402_300_800 { // Before year 10000.
+            let date = Date(timeIntervalSince1970: TimeInterval(build))
+            detail = "built " + date.formatted(date: .abbreviated, time: .omitted)
+        } else {
+            detail = "unknown build"
+        }
+        return "kfs \(version) (\(detail))" + (older == true ? ", older kfs" : "")
+    }
+}
+
 struct Peer: Decodable, Identifiable {
     let id: String
+    let kfs: KfsStatus?
     let name: String
     /// "admin", "editor", "reader" or "storage".
     let role: String
@@ -18,6 +37,7 @@ struct Peer: Decodable, Identifiable {
 struct PoolStatus: Decodable {
     /// This device, as other members see it.
     let id: String
+    let kfs: KfsStatus?
     let device: String
     /// Nil until an admin has let this device into the pool.
     let role: String?

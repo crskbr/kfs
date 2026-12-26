@@ -189,6 +189,11 @@ admin or editor can delete a snapshot, not only the device that made it.
     kfs remove laptop              # by name, or by the id that kfs members shows
     kfs remove --recovery laptop   # with the recovery code, typed or piped in
 
+The Mac app's Devices list, `kfs members` and `kfs status` show which kfs each device
+runs. The version number can stay the same across many builds. “Older kfs” means another
+device in the pool has a newer build. Some devices run a kfs too old to report its
+version. For an offline device you see its last report, if one is available.
+
 Who may remove whom:
 
 - An editor or reader can remove only itself, with `kfs leave`.
@@ -301,8 +306,9 @@ closes its open connections.
 - **Keys are in `config.json`,** readable only by your user. They are not in the Keychain.
 - **Files being edited are on disk in plain form,** in the pool's `work` folder, until
   about a minute after the last change.
-- **Storage devices and people on the network can see some things:** how many blobs there
-  are, their sizes, when they change, device names, roles, and which device holds which.
+- **Members, including storage devices, can see** how many blobs there are, their sizes,
+  when they change, device names, roles, kfs versions and builds, and which device holds
+  which blobs. People on the network can see traffic between addresses.
 - **Anyone with the pool key can check for a known file.** The same contents always
   encrypt to the same bytes.
 - **Names that start with a dot stay on the device.** Symbolic links, owners and

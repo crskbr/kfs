@@ -432,17 +432,21 @@ async fn main() -> Result<()> {
         }
         Cmd::Address => say(request(&first, &Request::Address).await?),
         Cmd::Members { json } => {
-            let reply = request(&first, &Request::Members).await?;
+            let mut reply = request(&first, &Request::Members).await?;
+            let s = read_status(&first)?;
             if json {
+                reply.as_array_mut().context("expected a member list")?.push(serde_json::json!({
+                    "id": s.id, "name": s.device, "role": s.role, "online": true,
+                    "this_device": true, "removable": false, "kfs": s.kfs,
+                }));
                 println!("{}", serde_json::to_string_pretty(&reply)?);
                 return Ok(());
             }
-            let s = read_status(&first)?;
-            println!("{}  {} ({}), this device", s.id, s.device, s.role.as_deref().unwrap_or("waiting"));
+            println!("{}  {} ({}), this device{}", s.id, s.device, s.role.as_deref().unwrap_or("waiting"), kfs_note(&s.kfs));
             for p in serde_json::from_value::<Vec<node::PeerStatus>>(reply)? {
                 let online = if p.online { "online" } else { "offline" };
                 let note = if p.withheld { "; no access, because its invite was no longer valid: remove it and invite it again" } else { "" };
-                println!("{}  {} ({}), {online}{note}", p.id, p.name, p.role);
+                println!("{}  {} ({}), {online}{}{note}", p.id, p.name, p.role, kfs_note(&p.kfs));
             }
         }
         Cmd::Remove { device, recovery } => {
@@ -745,8 +749,18 @@ fn copies_line(s: &node::Status) -> Option<String> {
     Some(line)
 }
 
+fn kfs_note(kfs: &Option<node::KfsStatus>) -> String {
+    let Some(k) = kfs else { return String::new() };
+    let Some(version) = &k.version else {
+        return ", older than the first kfs that reports its version".into();
+    };
+    let build = if k.build == 0 { "unknown build".into() } else { format!("build {}", k.build) };
+    let older = if k.older { ", older kfs" } else { "" };
+    format!(", kfs {version} ({build}){older}")
+}
+
 fn print_status(s: &node::Status) {
-    println!("Pool {:?}: {} files, this device is {}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"));
+    println!("Pool {:?}: {} files, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), kfs_note(&s.kfs));
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
@@ -767,7 +781,7 @@ fn print_status(s: &node::Status) {
     println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}, {}): holds {} files, sent you {}", p.name, p.role, p.id, p.files, human(p.downloaded));
+        println!("  {state} {} ({}, {}): holds {} files, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));
     }
 }
 
@@ -893,8 +907,21 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_before_devices_reported_versions() {
+        let mut old = serde_json::to_value(status(0, 0, 0, 0)).unwrap();
+        old.as_object_mut().unwrap().remove("kfs");
+        old["peers"] = serde_json::json!([{
+            "id": "ab", "name": "box", "role": "storage", "online": false,
+            "removable": false, "files": 0, "downloaded": 0
+        }]);
+        let s: crate::node::Status = serde_json::from_value(old).unwrap();
+        assert!(s.kfs.is_none() && s.peers[0].kfs.is_none());
+    }
+
     pub fn status(only_here: usize, only_here_bytes: u64, unindexed: usize, shared: usize) -> crate::node::Status {
         crate::node::Status {
+            kfs: None,
             pid: 0,
             updated: 0,
             uptime: 0,
