@@ -317,7 +317,10 @@ pub async fn open_store(home: &std::path::Path) -> Result<Store> {
     let dir = home.join("blobs");
     std::fs::create_dir_all(&dir)?;
     let mut opts = Options::new(&dir);
-    opts.crash_consistency = CrashConsistency::PowerLoss;
+    // Spike only: PowerLoss flushes the volume on open, which the iOS sandbox refuses with EPERM.
+    if !cfg!(target_os = "ios") {
+        opts.crash_consistency = CrashConsistency::PowerLoss;
+    }
     opts.gc = Some(GcConfig { interval: Duration::from_secs(30), add_protected: None });
     let store = FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await

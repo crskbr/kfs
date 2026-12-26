@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import FileProvider
 import SwiftUI
+import UIKit
 
 @main
 struct MemoryApp: App {
@@ -38,7 +39,11 @@ struct MemoryApp: App {
         guard !running else { return }
         running = true
         export = nil
-        defer { running = false }
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            running = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
         status = "Generating synthetic pools"
         let output = URL.documentsDirectory.appending(path: "kfs-memory-results.txt")
         let done = URL.documentsDirectory.appending(path: "kfs-memory-done.txt")
