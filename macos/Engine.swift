@@ -273,6 +273,10 @@ final class Engine: ObservableObject {
         try decode(FileInfo.self, try await run("info", "--json", "--", path))
     }
 
+    func keep(_ path: String, enabled: Bool) async throws {
+        _ = try await run(["keep"] + (enabled ? [] : ["--stop"]) + ["--", path])
+    }
+
     /// The device gets no further changes, but may keep what it already has.
     func remove(_ pool: Pool, _ peer: Peer) async throws {
         _ = try await run(["--pool=\(pool.name)", "remove", "--", peer.id])

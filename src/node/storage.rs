@@ -133,6 +133,13 @@ fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
 /// including a panic or cancellation.
 struct Flight(Arc<Core>, Hash);
 
+#[derive(Clone, Copy)]
+struct Candidate {
+    hash: Hash,
+    size: u64,
+    marked: bool,
+}
+
 impl Flight {
     fn new(core: Arc<Core>, hash: Hash, size: u64) -> Self {
         core.inflight.lock().unwrap().insert(hash, size);
@@ -146,7 +153,24 @@ impl Drop for Flight {
     }
 }
 
+pub(super) fn remaining(st: &State, hash: &Hash, size: u64) -> u64 {
+    size.saturating_sub(st.blobs.get(hash).map_or(0, |b| b.bytes))
+}
+
+fn owed(st: &State, flight: &HashMap<Hash, u64>) -> u64 {
+    flight.iter().map(|(h, &size)| remaining(st, h, size)).sum()
+}
+
+fn disk_budget(available: u64) -> u64 {
+    let room = available.saturating_sub(256 << 20);
+    room - room / 100
+}
+
 impl Core {
+    fn disk_available(&self) -> u64 {
+        rustix::fs::statvfs(&self.set.home).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize))
+    }
+
     pub(super) async fn tagged(&self, prefix: &str) -> HashSet<Hash> {
         let mut out = HashSet::new();
         if let Ok(tags) = self.store.tags().list_prefix(prefix).await {
@@ -410,7 +434,7 @@ impl Core {
     /// Fetch a whole file and write it out decrypted.
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
         self.keep(f.hash).await?;
-        self.swarm.fetch_all(f.hash, crypto::sealed_size(f.size)).await?;
+        self.swarm.fetch_all(f.hash, crypto::sealed_size(f.size), || true).await?;
         let sealed = self.temp("sealed");
         let result = async {
             self.store.blobs().export(f.hash, &sealed).finish().await?;
@@ -824,28 +848,49 @@ impl Core {
         st.blobs.iter().filter(|(h, _)| !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
     }
 
+    // Leave room for the database, filesystem overhead and other applications.
+    // If the volume cannot report its free space, pause background copies.
+    pub(super) fn disk_room(&self, st: &State, flight: &HashMap<Hash, u64>) -> u64 {
+        disk_budget(self.disk_available()).saturating_sub(owed(st, flight))
+    }
+
     pub(super) fn free(&self) -> u64 {
         if self.set.replicas() == 0 || self.leaving.load(Ordering::Relaxed) {
             return 0;
         }
-        self.set.cache_limit().saturating_sub(self.cache_used(&self.state.read().unwrap()))
+        let st = self.state.read().unwrap();
+        let flight = self.inflight.lock().unwrap();
+        self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight))
+            .min(self.disk_room(&st, &flight))
     }
 
     /// Keep up to `BUDGET` units of copies running. A finished copy frees its units
     /// at once; the wait only happens when nothing is wanted.
     pub(super) async fn storage_loop(self: Arc<Self>) {
         let mut running = JoinSet::new();
-        let mut queue: std::collections::VecDeque<(Hash, u64)> = Default::default();
+        let mut queue: std::collections::VecDeque<Candidate> = Default::default();
         loop {
             if queue.is_empty() {
                 queue = self.next_replicas().into();
             }
-            while let Some(&(hash, size)) = queue.front() {
+            while let Some(&Candidate { hash, size, marked }) = queue.front() {
                 let in_use: u64 = self.inflight.lock().unwrap().values().map(|&s| units(s)).sum();
                 if in_use + units(size) > BUDGET {
                     break;
                 }
                 queue.pop_front();
+                // Space can change while a batch waits for its turn.
+                {
+                    let st = self.state.read().unwrap();
+                    if marked {
+                        let marks = self.marks.read().unwrap();
+                        if !marks.current(st.generation) || !marks.blobs.contains(&hash) { continue }
+                    }
+                    let flight = self.inflight.lock().unwrap();
+                    if remaining(&st, &hash, size) > self.disk_room(&st, &flight) {
+                        continue;
+                    }
+                }
                 let flight = Flight::new(self.clone(), hash, size);
                 let this = self.clone();
                 running.spawn(async move {
@@ -864,7 +909,7 @@ impl Core {
     async fn copy(self: &Arc<Self>, hash: Hash, size: u64) {
         let res = async {
             self.keep(hash).await?;
-            self.swarm.fetch_all(hash, size).await
+            self.swarm.fetch_all(hash, size, || disk_budget(self.disk_available()) > 0).await
         };
         match res.await {
             Ok(()) => tracing::info!(hash = %hash.fmt_short(), size, "replicated"),
@@ -900,14 +945,21 @@ impl Core {
         let _gate = self.cache_gate.lock().await;
         let limit = self.set.cache_limit();
         let me = self.ep.id();
+        let generation;
         let drop: Vec<Hash> = {
             let st = self.state.read().unwrap();
+            let marks = self.marks.read().unwrap();
+            if !marks.current(st.generation) { return Ok(()) }
             let flight = self.inflight.lock().unwrap();
+            generation = st.generation;
             let mut used = self.cache_used(&st);
             let mut idle: Vec<_> = st
                 .blobs
                 .iter()
-                .filter(|(h, b)| !st.mine.contains(*h) && !flight.contains_key(*h) && b.used.elapsed() > RECENT)
+                .filter(|(h, b)| {
+                    !st.mine.contains(*h) && !marks.blobs.contains(*h)
+                        && !flight.contains_key(*h) && b.used.elapsed() > RECENT
+                })
                 .collect();
             idle.sort_by_key(|(_, b)| b.used);
             // Two devices holding the last two copies must not both drop theirs, so with
@@ -936,6 +988,8 @@ impl Core {
             {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
+                // A new version or rename can bring a candidate under a mark.
+                if st.generation != generation { break }
                 if self.inflight.lock().unwrap().contains_key(&h) {
                     continue;
                 }
@@ -951,13 +1005,12 @@ impl Core {
     /// Pick blobs with too few copies that this device should hold, up to `BATCH`.
     /// Rendezvous hashing makes peers agree on who takes which one without talking.
     /// The space each pick needs is reserved, so the batch as a whole fits.
-    fn next_replicas(&self) -> Vec<(Hash, u64)> {
+    fn next_replicas(&self) -> Vec<Candidate> {
         // Let the listings settle first, or everything looks short of copies. Read the
         // setting once: it can change while this runs.
         let replicas = self.set.replicas();
-        if replicas == 0 || self.role().is_none() || self.started.elapsed() < Duration::from_secs(8) {
-            return vec![];
-        }
+        let Some(role) = self.role() else { return vec![] };
+        let automatic = replicas != 0 && self.started.elapsed() >= Duration::from_secs(8);
         let me = self.ep.id();
         let skip = {
             let mut skip = self.skip.lock().unwrap();
@@ -965,18 +1018,37 @@ impl Core {
             skip.clone()
         };
         let st = self.state.read().unwrap();
+        let marks = self.marks.read().unwrap();
         let flight = self.inflight.lock().unwrap();
-        // Copies in flight still owe the bytes they have not received yet.
-        let arrived = |h: &Hash| st.blobs.get(h).map_or(0, |c| c.bytes);
-        let owed: u64 = flight.iter().map(|(h, size)| size.saturating_sub(arrived(h))).sum();
-        let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st) + owed);
+        let empty = HashSet::new();
+        let marked = if role.trusted() && marks.current(st.generation) { &marks.blobs } else { &empty };
+        if !automatic && marked.is_empty() { return vec![] }
+        let mut disk = self.disk_room(&st, &flight);
+        let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.iter().filter(|(_, p)| p.online()).collect();
         let mut batch = Vec::new();
+        // Explicit requests go first, even when automatic replication is off.
+        for hash in marked {
+            let Some(&size) = st.wanted.get(hash) else { continue };
+            let needed = remaining(&st, hash, size);
+            if needed > disk || flight.contains_key(hash) || skip.contains_key(hash)
+                || st.blobs.get(hash).is_some_and(|b| b.complete)
+                || !online.iter().any(|(_, p)| p.complete.contains(hash))
+            {
+                continue;
+            }
+            disk -= needed;
+            free = free.saturating_sub(needed);
+            batch.push(Candidate { hash: *hash, size, marked: true });
+            if batch.len() == BATCH { return batch }
+        }
+        if !automatic { return batch }
+        free = free.min(disk);
         for (hash, &size) in &st.wanted {
             if batch.len() >= BATCH {
                 break;
             }
-            if st.blobs.get(hash).is_some_and(|b| b.complete)
+            if marked.contains(hash) || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || flight.contains_key(hash)
                 || size > free
                 || skip.contains_key(hash)
@@ -995,7 +1067,7 @@ impl Core {
                 .count();
             if ahead < replicas - holders {
                 free -= size;
-                batch.push((*hash, size));
+                batch.push(Candidate { hash: *hash, size, marked: false });
             }
         }
         batch
@@ -1279,6 +1351,13 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_ne!(stat(&replacement.metadata().unwrap()), clean);
         assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&clean).unwrap()).unwrap(), clean);
+    }
+
+    #[test]
+    fn background_copies_leave_disk_space() {
+        assert_eq!(disk_budget(0), 0);
+        assert_eq!(disk_budget(256 << 20), 0);
+        assert_eq!(disk_budget(356 << 20), 99 << 20);
     }
 
     #[test]
