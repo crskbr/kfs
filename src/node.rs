@@ -8,6 +8,9 @@ mod info;
 mod join;
 mod offline;
 mod share;
+#[cfg(target_os = "ios")]
+#[path = "../ios/spike/probe.rs"]
+mod ios_spike;
 pub mod storage;
 mod verify;
 
@@ -69,15 +72,17 @@ const MAX_STRANGERS: usize = 8;
 /// Copies a storage member keeps unless told otherwise: of everything.
 const EVERYTHING: usize = 1000;
 
-#[derive(clap::Args, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(target_os = "ios"), derive(clap::Args))]
 pub struct Discovery {
     /// Advertise and find devices on the local network using mDNS
-    #[arg(long)]
+    #[cfg_attr(not(target_os = "ios"), arg(long))]
     pub local_discovery: bool,
     /// Publish and look up addresses on the public BitTorrent DHT
-    #[arg(long)]
+    #[cfg_attr(not(target_os = "ios"), arg(long))]
     pub dht: bool,
     // Older scripts explicitly requested what is now the default.
+    #[cfg(not(target_os = "ios"))]
     #[arg(long, hide = true, conflicts_with_all = ["local_discovery", "dht"])]
     no_discovery: bool,
 }
@@ -227,6 +232,8 @@ pub struct Core {
     clock: AtomicU64,
     /// See `Index::slot`.
     slot: u64,
+    #[cfg(target_os = "ios")]
+    spike_announced: AtomicU64,
     started: Instant,
 }
 
@@ -238,6 +245,17 @@ pub fn now_ms() -> u64 {
         return now + ahead;
     }
     now
+}
+
+pub fn ago(ms: u64) -> String {
+    let s = now_ms().saturating_sub(ms) / 1000;
+    let (n, unit) = match s {
+        0..60 => return "just now".into(),
+        60..3600 => (s / 60, "minute"),
+        3600..86400 => (s / 3600, "hour"),
+        _ => (s / 86400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// The name under which this installation counts its writes: see `Index::slot`. It is kept
@@ -452,6 +470,8 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         waiting: Default::default(),
         clock: AtomicU64::new(0),
         slot,
+        #[cfg(target_os = "ios")]
+        spike_announced: AtomicU64::new(0),
         started: Instant::now(),
     });
     core.role_changed();
@@ -461,6 +481,8 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     core.load_storage().await?;
     core.refresh_wanted().await;
     core.rebuild();
+    // The app container's temporary path can exceed sockaddr_un's capacity.
+    #[cfg(not(target_os = "ios"))]
     core.start_control().await?;
     core.restore_checkout().await;
     joins.serve(&core);
@@ -1086,6 +1108,10 @@ impl Core {
         ann.cancelled = Some(self.cancelled());
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
         self.gossip.broadcast(postcard::to_stdvec(&msg)?.into()).await?;
+        #[cfg(target_os = "ios")]
+        if ann.index.is_some() && let Some((generation, _, _)) = last.index {
+            self.spike_announced.store(generation, Ordering::Release);
+        }
 
         // Drop what this announcement no longer refers to, one announcement later, so
         // that peers still fetching the previous one can finish.

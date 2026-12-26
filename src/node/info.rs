@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    ago,
     index::{FileBody, Kind},
     layout::nfc,
 };

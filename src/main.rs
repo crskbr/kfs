@@ -16,6 +16,8 @@ mod supervisor;
 mod swarm;
 mod wire;
 
+use node::ago;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -650,17 +652,6 @@ fn device_name(given: Option<String>) -> Result<String> {
         "a device name is 1–64 bytes without line breaks"
     );
     Ok(name.trim().to_string())
-}
-
-fn ago(ms: u64) -> String {
-    let s = node::now_ms().saturating_sub(ms) / 1000;
-    let (n, unit) = match s {
-        0..60 => return "just now".into(),
-        60..3600 => (s / 60, "minute"),
-        3600..86400 => (s / 3600, "hour"),
-        _ => (s / 86400, "day"),
-    };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn print_history(reply: &Value) {
