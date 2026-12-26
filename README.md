@@ -26,7 +26,8 @@ newest build of `main` for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
 
 Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old
-versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is shown once.
+versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is
+shown once, and the app asks for a part of it back to check that you saved it.
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
