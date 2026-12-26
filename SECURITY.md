@@ -26,6 +26,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Threat | Protected? |
 | --- | --- |
 | Someone reads the disk of a storage device | Yes. It never has a key |
+| A device advertises itself through mDNS or contacts the public BitTorrent DHT | Yes, by default. `--local-discovery` advertises addresses on the local network. `--dht` publishes the endpoint ID and relay address, and DHT nodes contacted can see the source IP. Peers and relays still see connections with discovery off |
 | Someone copies a pool's data from a member's disk | No. The keys are beside it in `config.json`, readable only by the user. Disk encryption helps |
 | A removed device reads files added later | Yes, once the other members have heard of the removal. The pool key changes |
 | A removed device keeps files it already had | No. Nothing can take them back |

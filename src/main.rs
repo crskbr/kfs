@@ -74,8 +74,8 @@ enum Cmd {
         device: Option<String>,
         #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
         relay: RelayMode,
-        #[arg(long, hide = true)]
-        no_discovery: bool,
+        #[command(flatten)]
+        discovery: node::Discovery,
     },
     /// Mount every pool you belong to (runs until Ctrl-C)
     ///
@@ -146,8 +146,8 @@ enum Cmd {
         to: Option<PathBuf>,
         #[arg(long, default_value = "default", value_parser = parse_relay)]
         relay: RelayMode,
-        #[arg(long, hide = true)]
-        no_discovery: bool,
+        #[command(flatten)]
+        discovery: node::Discovery,
     },
     /// Bring back an older version of a file, or every deleted file in a folder
     Restore {
@@ -266,9 +266,8 @@ struct StartArgs {
     /// "default", "none", or the URL of your own iroh relay
     #[arg(long, default_value = "default", value_parser = parse_relay)]
     relay: RelayMode,
-    /// Do not use the local network or the DHT to find members
-    #[arg(long)]
-    no_discovery: bool,
+    #[command(flatten)]
+    discovery: node::Discovery,
     /// Invites to pools to join first, separated by spaces
     ///
     /// Pools this device is already in are left alone, so the same value can be given at
@@ -393,14 +392,14 @@ async fn main() -> Result<()> {
             let (name, role) = enroll::join(&home, cli.pool.as_deref(), &ticket, device)?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
-        Cmd::Recover { from, device, relay, no_discovery } => {
+        Cmd::Recover { from, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
             let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
             let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
             cfg.peers = t.peers;
-            node::recover(&cfg, &home, &root, relay, no_discovery).await?;
+            node::recover(&cfg, &home, &root, relay, discovery).await?;
             println!("This device is now an admin of {:?}. {}", t.name, next_step(&base, &t.name));
         }
         Cmd::Tag { name: None, .. } => {
@@ -472,7 +471,7 @@ async fn main() -> Result<()> {
                 eprintln!("No storage device that can serve links has the file, so the link only works while a device with a copy is online.");
             }
         }
-        Cmd::Get { link, to, relay, no_discovery } => get(&link, to, relay, no_discovery).await?,
+        Cmd::Get { link, to, relay, discovery } => get(&link, to, relay, discovery).await?,
         Cmd::Restore { path, version } => say(request(&first, &Request::Restore { path, version }).await?),
         Cmd::Deletes { answer } => {
             let ask = match answer {
@@ -679,7 +678,7 @@ fn print_shares(reply: &Value) {
     }
 }
 
-async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, no_discovery: bool) -> Result<()> {
+async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, discovery: node::Discovery) -> Result<()> {
     use std::io::IsTerminal;
     let link = share::Link::decode(link)?;
     let to = to.unwrap_or_else(|| ".".into());
@@ -693,7 +692,7 @@ async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, no_discovery: bo
         }
     };
     let result = tokio::select! {
-        r = node::get(&link, &dest, relay, no_discovery, progress) => r,
+        r = node::get(&link, &dest, relay, discovery, progress) => r,
         // Returning, rather than being killed, removes the unfinished file.
         _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("stopped")),
     };
@@ -889,7 +888,7 @@ async fn start_pool(home: &Path, user: &Path, args: StartArgs, stop: watch::Rece
         Some(dir)
     };
     let flags = settings::Saved { cache: args.cache, replicas: args.replicas };
-    let set = node::Settings::new(home.to_owned(), work, args.relay, args.no_discovery, flags);
+    let set = node::Settings::new(home.to_owned(), work, args.relay, args.discovery, flags);
     let result = run(cfg, set, mount.clone(), &pool, stop).await;
     // Left there, it would look like the pool, and take files that nobody else gets.
     if let Some(dir) = mount.filter(|_| own) {
@@ -960,6 +959,33 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_is_opt_in_for_every_network_command() {
+        use super::{Cli, Cmd, Parser};
+        for command in ["start", "get link", "recover --from address"] {
+            let parse = |flags: &str| {
+                let args = format!("kfs {command} {flags}");
+                Cli::try_parse_from(args.split_whitespace()).map(|cli| match cli.cmd {
+                    Cmd::Start(args) => args.discovery,
+                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } => discovery,
+                    _ => unreachable!(),
+                })
+            };
+            for (flags, local, public) in [
+                ("", false, false),
+                ("--no-discovery", false, false),
+                ("--local-discovery", true, false),
+                ("--dht", false, true),
+                ("--local-discovery --dht", true, true),
+            ] {
+                let d = parse(flags).unwrap();
+                assert_eq!((d.local_discovery, d.dht), (local, public), "{command} {flags}");
+            }
+            assert!(parse("--no-discovery --dht").is_err());
+            assert!(parse("--no-discovery --local-discovery").is_err());
+        }
+    }
+
     pub fn status(only_here: usize, only_here_bytes: u64, unindexed: usize, shared: usize) -> crate::node::Status {
         crate::node::Status {
             pid: 0,
