@@ -45,16 +45,12 @@
 		<false/>
 		<key>FSShortName</key>
 		<string>kfs</string>
-		<key>FSSupportedSchemes</key>
-		<array>
-			<string>kfspool</string>
-		</array>
 		<key>FSSupportsBlockResources</key>
 		<false/>
 		<key>FSSupportsGenericURLResources</key>
-		<true/>
-		<key>FSSupportsPathURLs</key>
 		<false/>
+		<key>FSSupportsPathURLs</key>
+		<true/>
 	</dict>
 </dict>
 </plist>

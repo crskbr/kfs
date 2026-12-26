@@ -709,7 +709,8 @@ impl Tree {
     pub fn put_dir(&mut self, path: &str, now: u64) {
         if self.find(path).is_none() {
             self.place(path, None);
-            self.touch_above(path, now);
+            // The new folder itself too, or it would be from 1970.
+            self.touch_above(&format!("{path}/"), now);
         }
     }
 
@@ -1576,6 +1577,14 @@ mod tests {
         // The same contents again change nothing, whatever they are said to replace.
         ia.write_over("f", None, a, fbody("mine"), 9, 9);
         assert_eq!(files(&ia), 2);
+    }
+
+    #[test]
+    fn a_new_folder_is_dated_when_it_is_made() {
+        let mut tree = Tree::empty();
+        tree.put_dir("a/b", 5000);
+        assert_eq!(tree.find("a/b").unwrap().mtime, 5000);
+        assert_eq!(tree.find("a").unwrap().mtime, 5000);
     }
 
     #[test]

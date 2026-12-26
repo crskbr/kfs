@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 //! macOS: a server on a private socket for the file system extension in KFS.app. The
-//! system mounts `kfspool://<id>/`, which starts the extension; it passes every file
-//! operation on to here. The URL holds neither a key nor the pool's folder.
+//! system mounts the socket's path, which starts the extension; it passes every file
+//! operation on to here. The path holds neither a key nor the pool's folder. Mounting a
+//! path makes the volume a local one. Finder leaves out of its sidebar what is mounted
+//! from a URL of our own.
 //!
 //! A frame is its length and then that many bytes. Integers are big endian. A request is
 //! a tag, an operation and its arguments; a reply is the tag, an errno and the results;
@@ -864,12 +866,12 @@ impl Mounted {
     }
 }
 
-/// The volume's id, which follows from where the pool is kept and says nothing else.
-fn volume(home: &Path) -> String {
+/// Follows from where the pool is kept and says nothing else. The extension makes the
+/// volume's id from it.
+fn socket_name(home: &Path) -> String {
     let mut hash = blake3::Hasher::new();
     hash.update(b"kfs volume").update(home.as_os_str().as_bytes());
-    let hex = hash.finalize().to_hex();
-    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+    format!("{}.sock", &hash.finalize().to_hex()[..16])
 }
 
 /// The folder shared with the extension. macOS makes it, and lets a program in only after
@@ -880,8 +882,8 @@ fn group_folder(group: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url.path()?.to_string()))
 }
 
-/// Where the server listens, which the extension works out in the same way.
-fn socket_path(volume: &str) -> Result<PathBuf> {
+/// Where the server listens. The extension accepts no other folder.
+fn socket_path(name: &str) -> Result<PathBuf> {
     let dir = match std::env::var_os("KFS_SOCKET_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => option_env!("KFS_APP_GROUP")
@@ -889,7 +891,7 @@ fn socket_path(volume: &str) -> Result<PathBuf> {
             .context("this kfs has no file system extension; use the one inside KFS.app")?,
     };
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-    let path = dir.join(format!("{}.sock", &volume.replace('-', "")[..16]));
+    let path = dir.join(name);
     ensure!(path.as_os_str().len() <= 103, "the socket path is too long: {}", path.display());
     Ok(path)
 }
@@ -927,8 +929,7 @@ fn serve(server: Arc<Server>, socket: &Path) -> Result<JoinHandle<()>> {
 }
 
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
-    let volume = volume(&fs.core.set.home.canonicalize()?);
-    let socket = socket_path(&volume)?;
+    let socket = socket_path(&socket_name(&fs.core.set.home.canonicalize()?))?;
     let live: Arc<Live> = Default::default();
     let name = dir.file_name().map_or_else(|| "kfs".into(), |n| n.to_string_lossy().into_owned());
     let server = Arc::new(Server {
@@ -944,7 +945,7 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     let mounted = Mounted { dir: dir.to_owned(), socket, server, live, attached };
     if attached {
         let mut mount = Command::new("/sbin/mount");
-        mount.args(["-F", "-t", "kfs", "-o", "nosuid,nodev,noexec", &format!("kfspool://{volume}/")]).arg(dir);
+        mount.args(["-F", "-t", "kfs", "-o", "nosuid,nodev,noexec", "--"]).arg(&mounted.socket).arg(dir);
         let out = tokio::time::timeout(Duration::from_secs(60), mount.kill_on_drop(true).output())
             .await
             .context("mounting took too long")??;
@@ -971,9 +972,9 @@ pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {
 fn listed(mounts: &str, dir: &Path) -> bool {
     let needle = format!(" on {} (", dir.display());
     mounts.lines().any(|line| {
-        line.split_once(&needle).is_some_and(|(from, _)| {
+        line.split_once(&needle).is_some_and(|(from, what)| {
             // An older kfs that was killed leaves an NFS mount behind.
-            from.starts_with("kfspool://") || from == "127.0.0.1:/" || from.ends_with("nfs.sock>:/")
+            what.starts_with("kfs,") || from == "127.0.0.1:/" || from.ends_with("nfs.sock>:/")
         })
     })
 }
@@ -1080,17 +1081,15 @@ mod tests {
     }
 
     #[test]
-    fn volume_ids_are_uuids() {
-        let id = volume(Path::new("/Users/me/Library/KFS/family"));
-        assert_eq!(id.split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
-        assert!(id.bytes().all(|b| b == b'-' || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    fn socket_names_are_as_the_extension_expects() {
+        let name = socket_name(Path::new("/Users/me/Library/KFS/family"));
         let hash = blake3::hash(b"kfs volume/Users/me/Library/KFS/family").to_hex();
-        assert_eq!(id.replace('-', ""), hash[..32]);
+        assert_eq!(name, format!("{}.sock", &hash[..16]));
     }
 
     #[test]
     fn finds_only_kfs_mounts() {
-        let mounts = "kfspool://1234/ on /Users/me/kfs/a b (kfs, local)\n\
+        let mounts = "file:///Users/me/Group%20Containers/T.kfs/1234.sock on /Users/me/kfs/a b (kfs, local)\n\
                       127.0.0.1:/ on /Users/me/kfs/old (nfs)\n\
                       <\\/Users/me/nfs.sock>:/ on /Users/me/kfs/older (nfs)\n\
                       server:/ on /Users/me/kfs/other (nfs)\n\

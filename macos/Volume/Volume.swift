@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// The file system macOS loads for kfspool://<UUID>/. It only forwards: the pool logic is in kfs.
+// The file system macOS loads for the socket of a running kfs. It only forwards: the pool logic is in kfs.
 import FSKit
 import Foundation
 import os
@@ -13,21 +13,16 @@ private let log = Logger(subsystem: "io.kmbr.kfs.fs", category: "volume")
 private func posix(_ code: Int32) -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
 private func posix(_ failure: Failure) -> NSError { posix(failure.errno) }
 
-/// The URL only names the volume, so it can never choose a path outside the group container.
-private func volumeUUID(_ resource: FSResource) -> UUID? {
-    guard let url = (resource as? FSGenericURLResource)?.url,
-          let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
-          parts.scheme == "kfspool", parts.user == nil, parts.password == nil, parts.port == nil,
-          parts.query == nil, parts.fragment == nil, parts.path == "" || parts.path == "/",
-          let host = parts.host else { return nil }
-    return UUID(uuidString: host)
-}
-
-private func socketPath(_ uuid: UUID) -> String? {
-    guard let group = Bundle.main.object(forInfoDictionaryKey: "KFSAppGroup") as? String,
+/// The socket of a running kfs, which is what gets mounted. Only one in the group container counts.
+private func socket(_ resource: FSResource) -> (path: String, id: UUID)? {
+    guard let url = (resource as? FSPathURLResource)?.url,
+          let group = Bundle.main.object(forInfoDictionaryKey: "KFSAppGroup") as? String,
           let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return nil }
-    let name = uuid.uuidString.lowercased().filter { $0 != "-" }.prefix(16)
-    return container.appendingPathComponent("\(name).sock").path
+    let name = url.lastPathComponent
+    guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == container.resolvingSymlinksInPath().path,
+          name.hasSuffix(".sock"), name.utf8.count == 21, let number = UInt64(name.dropLast(5), radix: 16) else { return nil }
+    let id = withUnsafeBytes(of: (number.bigEndian, UInt64(0))) { UUID(uuid: $0.load(as: uuid_t.self)) }
+    return (container.appendingPathComponent(name).path, id)
 }
 
 final class FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
@@ -35,13 +30,12 @@ final class FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
     private var client: Client?
 
     func probeResource(resource: FSResource, replyHandler reply: @escaping (FSProbeResult?, (any Error)?) -> Void) {
-        guard let uuid = volumeUUID(resource) else { return reply(.notRecognized, nil) }
+        guard let (_, uuid) = socket(resource) else { return reply(.notRecognized, nil) }
         reply(.usable(name: "kfs", containerID: FSContainerIdentifier(uuid: uuid)), nil)
     }
 
     func loadResource(resource: FSResource, options: FSTaskOptions, replyHandler reply: @escaping (FSVolume?, (any Error)?) -> Void) {
-        guard let uuid = volumeUUID(resource) else { return reply(nil, posix(EINVAL)) }
-        guard let path = socketPath(uuid) else { return reply(nil, posix(ENOENT)) }
+        guard let (path, uuid) = socket(resource) else { return reply(nil, posix(EINVAL)) }
         let client: Client
         do {
             client = try Client(path: path)
