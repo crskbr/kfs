@@ -696,7 +696,7 @@ impl Core {
         let this = self.clone();
         tokio::spawn(async move {
             let seq = a.seq;
-            let res = this.load_peer(&a, via).await;
+            let res = this.load_peer(&a, live, via).await;
             let mut relay = None;
             {
                 let mut st = this.state.write().unwrap();
@@ -746,11 +746,12 @@ impl Core {
     async fn load_peer(
         self: &Arc<Self>,
         a: &Announcement,
+        live: bool,
         via: Vec<EndpointId>,
     ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
         let id = a.addr.id;
         let mut keep = HashSet::new();
-        let result = self.load_listings(a, via, &mut keep).await;
+        let result = self.load_listings(a, live, via, &mut keep).await;
         // Let go of listings this peer has replaced.
         let old = {
             let mut st = self.state.write().unwrap();
@@ -775,6 +776,7 @@ impl Core {
     async fn load_listings(
         self: &Arc<Self>,
         a: &Announcement,
+        live: bool,
         via: Vec<EndpointId>,
         keep: &mut HashSet<Hash>,
     ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
@@ -788,6 +790,11 @@ impl Core {
         }
         from.extend(via.into_iter().filter(|v| *v != id));
 
+        // A stored announcement can outlive its author. The neighbor that relayed
+        // it already fetched the listings, so try it before dialing a lost device.
+        if !live && from.first() == Some(&id) && from.len() > 1 {
+            from.rotate_left(1);
+        }
         let have = self.state.read().unwrap().kept.get(&id).is_some_and(|k| k.contains(&a.log));
         // Kept only once it turns out to be from a member.
         let _guard = self.store.tags().temp_tag(raw(a.log)).await?;
@@ -810,7 +817,7 @@ impl Core {
         self.keep_listing(a.log, &id, keep).await?;
         self.lookup.add_endpoint_info(a.addr.clone());
         if !from.contains(&id) {
-            from.insert(0, id);
+            if live { from.insert(0, id) } else { from.push(id) }
         }
 
         let holds: Holds = wire::read(&self.fetch(a.holds, &from, MAX_ROOT, &id, keep).await?)?;

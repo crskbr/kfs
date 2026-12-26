@@ -8,6 +8,7 @@ failed or something is still mounted, in which case its path is printed.
 
 Environment:
     KFS_BIN         the kfs binary [target/debug/kfs]
+    KFS_PREVIOUS    optional second kfs binary for mixed_versions
     KFS_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
     KFS_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
     KFS_LOG         the log level kfs runs with [error,kfs=debug]
@@ -119,6 +120,7 @@ class Node:
     """One kfs device: its own home, mount point and log, run as separate processes."""
 
     def __init__(self, pool, name, flags=DEFAULT_FLAGS, mount=False):
+        self.binary = BIN
         self.pool, self.name, self.flags, self.mount = pool, name, list(flags), mount
         self.dir = pool.dir / name
         self.home, self.mnt = self.dir / "home", self.dir / "mnt"
@@ -132,7 +134,7 @@ class Node:
         return {**os.environ, "HOME": str(self.dir), "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug")}
 
     def run(self, *args, input=None):
-        return subprocess.run([BIN, "--home", str(self.home), *args], capture_output=True, text=True,
+        return subprocess.run([self.binary, "--home", str(self.home), *args], capture_output=True, text=True,
                               input=input, timeout=120, env=self.env())
 
     def cli(self, *args, input=None):
@@ -151,7 +153,7 @@ class Node:
 
     def start(self):
         m = ["--mount", str(self.mnt)] if self.mount else ["--no-mount"]
-        cmd = [BIN, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
+        cmd = [self.binary, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
         self.proc = subprocess.Popen(cmd, stdout=open(self.log, "a"), stderr=subprocess.STDOUT, env=self.env())
         until(f"{self.name} is running", lambda: self.status() is not None)
         return self
@@ -248,6 +250,31 @@ class Pool:
 
 
 # ---- sharing and editing ----
+
+def mixed_versions(t):
+    """The previous binary can host or join, edit both ways, then upgrade in place."""
+    for old_hosts in [True, False]:
+        name = "oldhost" if old_hosts else "newhost"
+        host = t.node(name, mount=True)
+        guest = t.node(name + "-guest", mount=True)
+        old = host if old_hosts else guest
+        old.binary = str(TMP / "bin/previous")
+        host.create().start().wait_mounted()
+        t.admit(host, guest).wait_mounted()
+        original = os.urandom(SEGMENT + 11)
+        (host.mnt / "shared.bin").write_bytes(original)
+        until("guest reads host file", lambda: (guest.mnt / "shared.bin").read_bytes() == original)
+        edited = os.urandom(SEGMENT + 31)
+        (guest.mnt / "shared.bin").write_bytes(edited)
+        until("host reads guest edit", lambda: (host.mnt / "shared.bin").read_bytes() == edited)
+        old.stop()
+        old.binary = BIN
+        old.start().wait_mounted()
+        until("upgraded device reads the edit", lambda: (old.mnt / "shared.bin").read_bytes() == edited)
+        host.stop()
+        guest.stop()
+        t.ok(f"{name} shares edits both ways and the old device upgrades in place")
+
 
 def sharing(t):
     """Writes on one mount reach every other mount, with everything a folder can hold."""
@@ -792,6 +819,38 @@ def recovery(t):
     print("  " + carol.cli("remove", "alice", "--recovery", input=code + "\n"))
     until("carol lists alice as removed", lambda: not any(p["name"] == "alice" for p in carol.status()["peers"]), 30)
     t.ok("the recovered admin removes the lost creator with the code")
+
+
+def storage_recovery(t):
+    """Only a restarted storage device and the paper recovery code survive."""
+    a = t.node("laptop", mount=True).create().start().wait_mounted()
+    files = {"notes.txt": b"private family notes for recovery", "photos/trip.bin": os.urandom(2 * MB + 17)}
+    (a.mnt / "photos").mkdir()
+    for path, data in files.items():
+        (a.mnt / path).write_bytes(data)
+    box = t.node("box", flags=[])
+    box.join(a.invite("storage")).start().wait_role("storage")
+    total = sum(sealed(len(data)) for data in files.values())
+    until("storage holds both files", lambda: box.status()["cached"] >= total, 60)
+    a.stop(signal.SIGKILL)
+    box.stop()
+    box.start().wait_role("storage")
+    t.ok("the only surviving device restarts without a key")
+
+    new = t.node("replacement", flags=[], mount=True)
+    new.cli("recover", "--from", box.cli("address"), "--name", new.name,
+            "--relay", "none", "--no-discovery", input=a.recovery + "\n")
+    new.start().wait_role("admin").wait_mounted()
+    for path, data in files.items():
+        until("replacement reads " + path, lambda: (new.mnt / path).read_bytes() == data, 60)
+    until("replacement has complete copies", lambda: new.status()["cached"] >= total, 60)
+    assert not leaks(box.home, [b"notes.txt", b"trip.bin", files["notes.txt"], files["photos/trip.bin"][:512]])
+    box.stop()
+    new.stop()
+    new.start().wait_role("admin").wait_mounted()
+    for path, data in files.items():
+        assert (new.mnt / path).read_bytes() == data
+    t.ok("the replacement admin reads every byte after restarting offline")
 
 
 # ---- leaving ----
@@ -1520,10 +1579,12 @@ def settings(t):
 
 
 SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
-             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
+             every_pool, join_at_start, storage_recovery, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
+if os.environ.get("KFS_PREVIOUS"):
+    SCENARIOS.append(mixed_versions)
 
 
 if __name__ == "__main__":
@@ -1533,6 +1594,8 @@ if __name__ == "__main__":
         sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
     os.mkdir(TMP / "bin")
     shutil.copy2(BUILT, BIN)
+    if mixed_versions in chosen:
+        shutil.copy2(os.environ["KFS_PREVIOUS"], TMP / "bin/previous")
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))

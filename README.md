@@ -210,10 +210,17 @@ Use the recovery code when every admin device is lost, or a new device needs to 
 an admin. One device of the pool must be online. On that device, run `kfs address` and
 copy the output. Then, on the new device:
 
-    kfs recover --from <address> --name laptop
+    kfs recover --from <address> --name replacement
+    kfs start
 
 kfs asks for the recovery code, or you can pipe it in. The new device becomes an admin.
 `kfs address` only says where to find the pool. It does not let anyone in.
+
+If only a storage device survives, use its address. Enter the recovery code on
+the replacement computer. The storage device never needs the code or a pool key.
+Open the recovered files and copy them to a separate backup while the storage
+device is online. The code cannot restore data that no surviving device holds.
+Once you have checked the backup, remove the lost devices as described above.
 
 ## Settings
 
@@ -322,3 +329,8 @@ closes its open connections.
 
     cargo test
     cargo build && python3 tests/e2e.py     # real processes and mounts, 1-3 min
+
+Linux CI also tests each branch against `main`. To check a particular older build,
+run `KFS_PREVIOUS=/path/to/older/kfs python3 tests/e2e.py mixed_versions` after
+building the current version. Each version takes a turn hosting the pool, both
+edit a file, then the older device upgrades in place.

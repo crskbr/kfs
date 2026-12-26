@@ -61,6 +61,13 @@ jobs:
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'
         run: python3 tests/e2e.py
+      - name: Check interoperability with main
+        if: steps.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref != 'refs/heads/main'
+        run: |
+          cp target/debug/kfs "$RUNNER_TEMP/candidate"
+          git worktree add --detach "$RUNNER_TEMP/baseline" origin/main
+          cargo build --locked --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --target-dir "$PWD/target"
+          KFS_BIN="$RUNNER_TEMP/candidate" KFS_PREVIOUS="$PWD/target/debug/kfs" python3 tests/e2e.py mixed_versions
 
   macos:
     needs: linux
