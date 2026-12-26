@@ -32,6 +32,7 @@ pub const OWN_FILES: &[&str] = &[
     "config.json",
     "settings.json",
     "keep.json",
+    "deletes.bin",
     "members.bin",
     "index.json",
     "work.json",

@@ -9,7 +9,7 @@ failed or something is still mounted, in which case its path is printed.
 
 Environment:
     KFS_BIN         the kfs binary [target/debug/kfs]
-    KFS_PREVIOUS    optional second kfs binary for mixed_versions
+    KFS_PREVIOUS    optional second kfs binary for mixed_versions and phone
     KFS_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
     KFS_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
     KFS_LOG         the log level kfs runs with [error,kfs=debug]
@@ -1572,6 +1572,87 @@ def replicating(t):
     t.ok("a file outlives its owner going offline, and any admin can invite")
 
 
+def phone(t):
+    """A phone can supply a file, but the pool must never depend on its copy."""
+    def both_macs(prefix, binary):
+        a = t.node(prefix + "alice", flags=[], mount=True)
+        b = t.node(prefix + "bob", flags=[], mount=True)
+        a.binary = b.binary = binary
+        a.create().start().wait_mounted()
+        data = {"photo": os.urandom(2 * MB), "note": b"from alice"}
+        for path, contents in data.items():
+            (a.mnt / path).write_bytes(contents)
+        p = t.admit(a, t.node(prefix + "phone", flags=["--transient"]))
+        until("phone knows both files", lambda: p.status()["files"] == len(data))
+        assert p.status()["replicas"] == 0
+        p.cli("keep", ".")
+        until("phone has both files", lambda: json.loads(p.cli("keep", "--json"))[0]["complete"])
+        a.hears(p.name)
+        # Let a heartbeat pass before admitting Bob. Even an old Bob must see
+        # just one copy and replicate, without a read through either mount.
+        time.sleep(11)
+        assert a.peer(p.name)["files"] == 0 and a.status()["only_here"] == len(data)
+        t.admit(a, b).wait_mounted().hears(p.name)
+        total = sum(sealed(len(v)) for v in data.values())
+        until("second Mac has every byte", lambda: b.status()["cached"] == total, 60)
+        until("both copies announced", lambda: a.peer(b.name)["files"] == len(data))
+        p.stop(signal.SIGKILL)
+        for mac in (a, b):
+            assert mac.status()["replicas"] == 2
+            for path, contents in data.items():
+                assert (mac.mnt / path).read_bytes() == contents
+        t.ok(prefix + "Macs both hold every file before the phone is killed")
+        return a, b, p, data
+
+    a, b, p, data = both_macs("", BIN)
+    # Pause automatic copying just long enough to share an index without
+    # racing a download on the loopback interface.
+    for mac in (a, b):
+        mac.cli("set", "--replicas", "0")
+        until("automatic copies off", lambda: mac.status()["replicas"] == 0)
+    p.start().hears(a.name)
+    data["new"] = os.urandom(SEGMENT + 13)
+    (p.work / "new").write_bytes(data["new"])
+    until("both Macs see the new file", lambda: a.status()["files"] == b.status()["files"] == len(data))
+    until("only on the phone", lambda: p.status()["only_here"] == 1)
+    p.stop()
+    for mac in (a, b):
+        mac.loses(p.name)
+        until("unavailable", lambda: mac.status()["unavailable"] == 1)
+        assert (mac.mnt / "new").stat().st_size == len(data["new"])
+        mac.cli("set", "--replicas", "2")
+    p.start().hears(a.name)
+    until("both Macs copied from the returning phone",
+          lambda: all(mac.peer(p.name)["files"] == 0 and mac.status()["unavailable"] == 0
+                      and mac.peer(other.name)["files"] == len(data) for mac, other in [(a, b), (b, a)]), 75)
+    until("phone sees a backup", lambda: p.status()["only_here"] == 0)
+    t.ok("the file stays listed but unavailable until the phone returns, then both Macs copy it")
+
+    # Two phones so neither possible ordering of device ids can hide a bug
+    # in the tie-break for the last two copies.
+    q = t.admit(a, t.node("second-phone", flags=["--transient"]))
+    until("second phone knows every file", lambda: q.status()["files"] == len(data))
+    q.cli("keep", ".")
+    until("second phone has every file", lambda: json.loads(q.cli("keep", "--json"))[0]["complete"])
+    a.stop()
+    b.loses(a.name)
+    b.hears(p.name).hears(q.name)
+    b.cli("set", "--cache", "1M")
+    until("cache limit below the photo", lambda: b.status()["cache_limit"] == MB)
+    # The photo has been idle for over a minute across the two offline waits.
+    time.sleep(7)
+    assert b.status()["cached"] == sum(sealed(len(v)) for v in data.values())
+    p.stop()
+    q.stop()
+    for path, contents in data.items():
+        assert (b.mnt / path).read_bytes() == contents
+    b.stop()
+    t.ok("the last online Mac keeps its copies over the limit with two phones online")
+
+    if os.environ.get("KFS_PREVIOUS"):
+        both_macs("previous-", str(TMP / "bin/previous"))
+
+
 def replicating_many(t):
     """Many small files copy in parallel; one big file must not block them, and a small cache is kept."""
     a = t.node("alice")
@@ -1960,7 +2041,7 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [phone, keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
@@ -1979,7 +2060,7 @@ if __name__ == "__main__":
         sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
     os.mkdir(TMP / "bin")
     shutil.copy2(BUILT, BIN)
-    if mixed_versions in chosen:
+    if mixed_versions in chosen or phone in chosen and os.environ.get("KFS_PREVIOUS"):
         shutil.copy2(os.environ["KFS_PREVIOUS"], TMP / "bin/previous")
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:

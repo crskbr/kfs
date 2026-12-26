@@ -71,8 +71,12 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   replace all of it skips the download.
 - Folder changes, deletes and renames are recorded at once. A rename moves no data.
 - Deletions are counted, and past a limit refused until the user answers. Holding them back from
-  other devices instead would also hold back the edits made after them. The count is kept in
-  memory: starting kfs again ends a pause. Moving a file to a hidden folder counts, since others
+  other devices instead would also hold back the edits made after them. Ordinary devices keep
+  the count in memory. A phone stops whenever the app goes into the background, so it saves
+  the pause and up to 1,000 recent deletions in a private, checksummed `deletes.bin` before
+  changing the index. A failed operation can count once too. A missing file means a fresh
+  start, a damaged file pauses deletions, and future times count as recent. An answer allowing
+  more deletions expires on restart. Moving a file to a hidden folder counts, since others
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
@@ -203,6 +207,18 @@ cannot read the index, so they get a separate list of the blobs the pool needs. 
 handled one by one as they arrive, and a member's lists are refused beyond 4 GB for the index
 and 256 MB for each of the others.
 
+A full copy counts on any ordinary member, including a reader or a storage device.
+Replication and eviction use online members. Status and the checks before leaving also
+remember offline copies for 30 days on ordinary devices. A transient device such as a phone
+can supply a download, even the only copy, but never counts towards the target. It offers
+no free space and defaults to zero automatic copies. Explicitly kept paths still download.
+
+On a phone, only a full copy reported by another online, non-transient member counts as a
+backup. Until then the phone lists its copy and keeps its own uploads even over the cache
+limit. Afterwards they can be evicted like other cached files. Ordinary devices always
+keep their own current files. The backup count includes unsaved edits as still waiting.
+It can fall when a member goes offline. No device can prove that a peer kept what it listed.
+
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.
 
@@ -235,7 +251,20 @@ files can omit them, and the peer protocol and disk formats are independent of t
   readers stop at the build, after the links or before them. A missing or malformed version
   leaves earlier fields usable and the device counts as an ordinary member.
   Devices compare the builds in the latest announcements they have from members with
-  their own. These are claims by members, used only for display.
+  their own. These builds are claims by members, used only for display.
+- Older readers count every complete copy they see. To avoid discouraging a second ordinary
+  copy, a phone withdraws even partial listings for blobs that an online ordinary member lists
+  in full. It waits for signed announcements and verified listing buckets. A changed claim
+  under review, a withdrawal or a timeout makes the phone offer its copy again. Phones never
+  withdraw in favour of each other. On a clean stop the final announcement also takes account
+  of ordinary members heard live during this run, even if now offline.
+- An old reader can still count the phone before withdrawal, after a crash or missed update,
+  or when the phone cannot see the other holder. Two phones alone can look like two copies
+  to an old reader. This may postpone replication or permit eviction of the last ordinary
+  copy. Upgrade all members to enforce the counting rule.
+- The transient setting belongs to one run. Older builds and ordinary sessions ignore
+  `deletes.bin`. It contains local paths and version hashes, so use a current build to
+  leave a pool that has run in transient mode. Older builds leave the file behind.
 
 ## Mac notifications
 

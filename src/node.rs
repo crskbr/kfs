@@ -132,8 +132,9 @@ impl Settings {
 
     /// Copies to keep of every file across the pool. Zero turns copying off.
     pub fn replicas(&self) -> usize {
-        let default =
-            if self.storage.load(Ordering::Relaxed) { EVERYTHING } else { settings::DEFAULT_REPLICAS };
+        let default = if self.transient { 0 }
+            else if self.storage.load(Ordering::Relaxed) { EVERYTHING }
+            else { settings::DEFAULT_REPLICAS };
         self.flags.replicas.or(self.saved.read().unwrap().replicas).unwrap_or(default)
     }
 
@@ -169,7 +170,9 @@ struct State {
     wanted: HashMap<Hash, u64>,
     /// False while some listing or snapshot could not be read, so `wanted` has gaps.
     wanted_known: bool,
-    /// Blobs of files this device added or changed last. These are never evicted.
+    /// The index version used for wanted and mine.
+    wanted_generation: u64,
+    /// Blobs of files this device added or changed last. Permanent on ordinary devices.
     mine: HashSet<Hash>,
     /// File blobs stored here, whole or in part.
     blobs: HashMap<Hash, storage::Item>,
@@ -177,6 +180,9 @@ struct State {
     /// Blobs named by each snapshot manifest read so far.
     snapshots: HashMap<Hash, Vec<(Hash, u64)>>,
     peers: HashMap<EndpointId, Peer>,
+    /// A newer signed claim invalidated a listing we might otherwise rely on. Keep
+    /// the sequence even if loading fails or an older fetch finishes out of order.
+    unconfirmed: HashMap<EndpointId, u64>,
     /// Newest sequence number being processed per peer.
     pending: HashMap<EndpointId, u64>,
     /// How many of its announcements are being loaded.
@@ -188,6 +194,34 @@ struct State {
     /// The same for the last announcement that could not be fetched in full, so that the
     /// next attempt does not start from nothing.
     tried: HashMap<EndpointId, HashSet<Hash>>,
+}
+
+impl State {
+    /// Only full copies on non-transient members count. Callers choose the time
+    /// window. A phone can still supply a download, as can a peer updating its list.
+    fn copies<'a>(&'a self, peers: impl IntoIterator<Item = &'a Peer>, hash: &'a Hash) -> impl Iterator<Item = &'a Peer> {
+        peers.into_iter().filter(move |p| {
+            !p.ann.transient && p.complete.contains(hash) && !self.unconfirmed.contains_key(&p.ann.addr.id)
+        })
+    }
+
+    fn backed_up(&self, hash: &Hash) -> bool {
+        let live = self.peers.values().filter(|p| p.online() && !self.pending.contains_key(&p.ann.addr.id));
+        self.copies(live, hash).next().is_some()
+    }
+
+    fn list_blob(&self, hash: &Hash, stopping: bool) -> bool {
+        // Avoid leaving an old reader counting our copy after we go away. Only
+        // extend the window to members heard live during this session.
+        let peers = self.peers.values().filter(|p| p.online() || stopping && p.last_seen.is_some());
+        self.copies(peers, hash).next().is_none()
+    }
+
+    fn confirmed(&mut self, id: EndpointId, seq: u64) -> bool {
+        if self.unconfirmed.get(&id).is_none_or(|&n| n > seq) { return false }
+        self.unconfirmed.remove(&id);
+        true
+    }
 }
 
 pub struct Core {
@@ -404,6 +438,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         return Ok(None);
     }
     let made = share::load_made(&set.home)?;
+    let deletes = if set.transient { deletes::Deletes::load(&set.home) } else { Default::default() };
     let slot = write_slot(&set.home).context("reading the write counter's name")?;
     let (key, seal, pool) = (cfg.key(), cfg.seal(), cfg.pool);
     let log = Log::decode(pool, &std::fs::read(set.home.join("members.bin")).context("reading the member list")?)
@@ -494,7 +529,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         marks: Default::default(),
         tree: RwLock::new(Tree::empty()),
         checkout: Default::default(),
-        deletes: Default::default(),
+        deletes: Mutex::new(deletes),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
         imports: tokio::sync::Semaphore::new(4),
@@ -674,6 +709,7 @@ impl Core {
         {
             let mut st = self.state.write().unwrap();
             st.peers.retain(|id, _| members.contains(id));
+            st.unconfirmed.retain(|id, _| members.contains(id));
         }
         self.gate.set(members);
         if removed {
@@ -768,6 +804,9 @@ impl Core {
                     && a.seq == newest
                     && let Some(p) = st.peers.get_mut(&id)
                 {
+                    if !p.online() && self.set.transient {
+                        self.publish.notify_one();
+                    }
                     p.last_seen = heard;
                 }
                 return;
@@ -776,6 +815,7 @@ impl Core {
                 && (p.ann.log, p.ann.holds, p.ann.index, p.ann.wanted) == (a.log, a.holds, a.index, a.wanted)
             {
                 let was_online = p.online();
+                let changed = p.ann.transient != a.transient;
                 p.ann = a.clone();
                 p.signed = s;
                 if live {
@@ -784,8 +824,25 @@ impl Core {
                         self.dirty.notify_one();
                     }
                 }
+                let confirmed = st.confirmed(id, a.seq);
+                if self.set.transient && (changed || confirmed || live && !was_online) {
+                    self.publish.notify_one();
+                }
                 self.lookup.add_endpoint_info(a.addr);
                 return;
+            }
+            // A new holds root may withdraw the very copy a phone relies on.
+            // Invalidate before starting I/O, including when all load slots are busy.
+            // Ordinary pools keep using the last loaded listing as before.
+            if (self.set.transient || a.transient) && self.gate.allows(&id)
+                && (st.unconfirmed.contains_key(&id)
+                    || st.peers.get(&id).is_none_or(|p| p.ann.holds != a.holds || p.ann.transient != a.transient))
+            {
+                let seq = st.unconfirmed.entry(id).or_default();
+                *seq = (*seq).max(a.seq);
+                if self.set.transient {
+                    self.publish.notify_one();
+                }
             }
             // Members may pass on what any number of strangers signed, and that must not
             // keep out other members. The next heartbeat gives another chance.
@@ -829,7 +886,11 @@ impl Core {
                                 wanted: wanted.or(old.map(|p| p.wanted)).unwrap_or_default(),
                                 last_seen: heard.or(seen),
                             };
+                            st.confirmed(id, seq);
                             st.peers.insert(id, peer);
+                            if this.set.transient {
+                                this.publish.notify_one();
+                            }
                         }
                     }
                     Ok(_) => {}
@@ -1114,10 +1175,11 @@ impl Core {
         let key = self.pool_key();
         let (complete, partial, index) = {
             let st = self.state.read().unwrap();
+            let list = |h: &Hash| !leaving && (!self.set.transient || st.list_blob(h, deadline.is_some()));
             let complete: BTreeMap<Hash, ()> =
-                st.blobs.iter().filter(|(_, b)| b.complete && !leaving).map(|(h, _)| (*h, ())).collect();
+                st.blobs.iter().filter(|(h, b)| b.complete && list(h)).map(|(h, _)| (*h, ())).collect();
             let mut partial: Vec<Hash> =
-                st.blobs.iter().filter(|(_, b)| !b.complete && !leaving).map(|(h, _)| *h).take(10_000).collect();
+                st.blobs.iter().filter(|(h, b)| !b.complete && list(h)).map(|(h, _)| *h).take(10_000).collect();
             partial.sort_by_key(|h| *h.as_bytes());
             // The index and what it needs, unless neither it nor the key has changed.
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
@@ -1270,6 +1332,9 @@ impl Core {
                 let st = self.state.read().unwrap();
                 (st.peers.iter().filter(|(_, p)| p.online()).map(|(id, _)| *id).collect(), st.generation)
             };
+            if self.set.transient && now_online != online {
+                self.publish.notify_one();
+            }
             let incomplete = !self.state.read().unwrap().wanted_known;
             if forced || now_online != online || generation != now_generation || incomplete {
                 self.refresh_wanted().await;
@@ -1388,10 +1453,15 @@ impl Core {
             .collect();
         peers.sort_by(|a, b| (!a.online, &a.name, &a.id).cmp(&(!b.online, &b.name, &b.id)));
 
-        let others: Vec<_> = st.peers.values().filter(|p| p.remembered(now)).collect();
-        let elsewhere = |h: &Hash| others.iter().any(|p| p.complete.contains(h));
+        // Leave uses these same counts. On a phone only a live holder is
+        // evidence of backup. Desktops keep their usual 30-day window.
+        let others: Vec<_> = st.peers.values()
+            .filter(|p| if self.set.transient { p.online() } else { p.remembered(now) }).collect();
+        let elsewhere = |h: &Hash| st.copies(others.iter().copied(), h).next().is_some();
         let alone = |h: &Hash| {
-            st.blobs.get(h).is_some_and(|b| b.complete) && st.wanted.contains_key(h) && !elsewhere(h)
+            st.blobs.get(h).is_some_and(|b| b.complete)
+                && (st.wanted.contains_key(h) || self.set.transient && st.mine.contains(h))
+                && !elsewhere(h)
         };
         let lonely: Vec<&Hash> = st.mine.iter().filter(|h| alone(h)).collect();
         let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
@@ -1416,7 +1486,7 @@ impl Core {
             conflicts: tree.conflicts.len(),
             shared: st.mine.len(),
             only_here: lonely.len(),
-            only_here_bytes: lonely.iter().filter_map(|h| st.wanted.get(*h)).sum(),
+            only_here_bytes: lonely.iter().map(|h| st.wanted.get(*h).copied().unwrap_or(st.blobs[*h].bytes)).sum(),
             last_copies,
             unindexed: self.unindexed.load(Ordering::Relaxed),
             unavailable: tree.unavailable,
@@ -1490,10 +1560,10 @@ pub struct Status {
     #[serde(default)]
     pub conflicts: usize,
     pub shared: usize,
-    /// Files added here that no other remembered member has a copy of.
+    /// Local uploads without another counted copy. Phones require live evidence.
     pub only_here: usize,
     pub only_here_bytes: u64,
-    /// Other members' files that no other remembered member has any more.
+    /// Other members' files without another counted copy.
     pub last_copies: usize,
     /// Files on disk not yet published, or changed since they were published.
     pub unindexed: usize,
@@ -1527,8 +1597,61 @@ pub struct PeerStatus {
 }
 
 #[cfg(test)]
+fn holder(hash: Hash, transient: bool) -> Peer {
+    let key = SecretKey::generate();
+    let mut ann = Announcement::new(EndpointAddr::new(key.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
+    ann.transient = transient;
+    Peer {
+        signed: Signed::new(&ann, &key, &key.public()),
+        ann, complete: HashSet::from([hash]), partial: HashSet::new(),
+        wanted: HashMap::new(), last_seen: Some(Instant::now()),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_copies() {
+        let h = Hash::new("photo");
+        for (phones, macs, expected) in [(0, 0, 0), (1, 0, 0), (1, 1, 1), (2, 0, 0), (2, 1, 1), (0, 2, 2)] {
+            let mut st = State::default();
+            for i in 0..phones + macs {
+                let p = holder(h, i < phones);
+                st.peers.insert(p.ann.addr.id, p);
+            }
+            assert_eq!(st.copies(st.peers.values(), &h).count(), expected, "{phones} phones, {macs} Macs");
+            assert_eq!(st.list_blob(&h, false), macs == 0);
+        }
+    }
+
+    #[test]
+    fn transient_lists_again_when_holder_goes_away() {
+        let h = Hash::new("photo");
+        let mut st = State::default();
+        let p = holder(h, false);
+        let id = p.ann.addr.id;
+        st.peers.insert(id, p);
+        assert!(!st.list_blob(&h, false));
+        st.unconfirmed.insert(id, 3);
+        st.confirmed(id, 2);
+        assert!(st.list_blob(&h, false) && st.list_blob(&h, true));
+        assert!(!st.backed_up(&h));
+        st.confirmed(id, 3);
+        assert!(!st.list_blob(&h, false));
+        st.peers.get_mut(&id).unwrap().last_seen = Some(Instant::now() - wire::OFFLINE_AFTER);
+        assert!(st.list_blob(&h, false));
+        assert!(!st.backed_up(&h));
+        assert!(!st.list_blob(&h, true), "final announcement");
+        st.peers.get_mut(&id).unwrap().last_seen = None;
+        assert!(st.list_blob(&h, true), "only heard about it second hand");
+        let p = st.peers.get_mut(&id).unwrap();
+        p.last_seen = Some(Instant::now());
+        p.partial.insert(h);
+        p.complete.clear();
+        assert!(st.list_blob(&h, false), "a partial copy cannot take over");
+    }
 
     #[test]
     fn compare_known_builds_even_when_the_version_is_the_same() {

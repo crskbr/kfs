@@ -15,7 +15,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
 | Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
-| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, when they change, device names, roles, kfs versions and builds, and which device holds what | Read file names, folders or contents, or hold a key |
+| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, when they change, device names, roles, kfs versions and builds, the transient flag and advertised holdings | Read file names, folders or contents, or hold a key |
 | Reader | Read everything in the pool | Change files |
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
@@ -38,6 +38,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Another user of the same computer reaches a pool through the mount's socket | Yes. It has no network port, the socket is open only to the user, and the extension holds no keys |
 | A member with an invite that was used up, expired or cancelled lets in another device | Partly. The device appears in the member list and can fetch encrypted files, but honest members give it no key. A member that has the key can always pass it on. When a storage device accepted it, the expiry is only enforced a week later |
 | A link is passed on, or used after it was cancelled | Partly. Anyone who has it can use it. A cancelled link is refused by every device that has heard of it, and one that has not heard from the link's maker at all refuses it too. An offline device can serve it until it hears, or until it expires |
+| A member lies about keeping a copy, loses it or stops serving it | No. Signatures identify who made a claim. They cannot prove continued storage. A stale or false full listing can suppress replication, make a phone withdraw its offer, show a backup that does not exist, or let a device evict the last copy or leave. Claiming to be transient only excludes a member from copy counts. Older versions ignore that flag and can count even a phone until they receive its withdrawal |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
 
 ## What counts as a vulnerability

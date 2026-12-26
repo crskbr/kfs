@@ -101,6 +101,14 @@ pub struct Entry {
     pub is_conflict: bool,
 }
 
+/// Files in a view and how many have a complete copy on another online,
+/// non-transient member. This is a report by that member, not proof of storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backup {
+    pub files: usize,
+    pub backed_up: usize,
+}
+
 /// What is at a path.
 pub(crate) enum Item {
     Dir { mtime: u64 },
@@ -289,7 +297,11 @@ impl Files {
         // Moving a file to a hidden folder, such as a trash, deletes it for everybody else.
         // A hidden name beside it is only a step in how some programs save.
         let away = to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
-        let counted = if away && !hidden(from) { self.may_delete(from)? } else { None };
+        // A move into the trash can first request staging, then retry the
+        // move. Count just the attempt which can actually change the index.
+        let counted = if away && !hidden(from) && (!self.core.set.transient || matches!(item, Item::Local { .. })) {
+            self.may_delete(from)?
+        } else { None };
         match item {
             Item::Remote { body, mtime } if hidden(to) => return Ok(Some((body, mtime))),
             Item::Remote { .. } if hidden(from) => return Err(Error::Io(io::ErrorKind::PermissionDenied.into())),
@@ -408,6 +420,18 @@ impl Files {
         let _gate = self.core.mount_gate.read().await;
         self.require_readable()?;
         self.with_view(|tree| tree.find(path).map(|node| entry(tree, node)).ok_or(Error::NotFound))
+    }
+
+    /// Backup of one file, a folder, or the whole pool (""). Includes visible
+    /// conflicts. Unsaved edits and offline claims never count as backed up.
+    /// On error the backup state is unknown.
+    pub async fn backup(&self, path: &str) -> Result<Backup> {
+        self.run(async {
+            validate(path, true)?;
+            let _gate = self.core.mount_gate.read().await;
+            self.require_readable()?;
+            self.core.backup(path).await.map_err(Error::from_engine)?.ok_or(Error::NotFound)
+        }).await
     }
 
     /// Read a range of a version resolved at the start of the call. Bounds beyond
