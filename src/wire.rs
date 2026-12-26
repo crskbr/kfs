@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! What devices send each other. Listings are split into buckets, each a blob of its
 //! own, so a change only resends the buckets it touches. Messages carry a version and
 //! readers ignore trailing bytes, so fields can be added at the end.
@@ -40,11 +41,36 @@ pub struct Announcement {
     /// (None) in what an older kfs sends, which cannot serve links either.
     #[serde(skip)]
     pub cancelled: Option<Vec<LinkId>>,
+    #[serde(skip)]
+    pub kfs: Option<Kfs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Kfs {
+    pub version: String,
+    pub build: u64,
+}
+
+impl Kfs {
+    pub fn local() -> Self {
+        Self { version: env!("CARGO_PKG_VERSION").into(), build: env!("KFS_BUILD").parse().unwrap() }
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        // Borrow until the length and characters have been checked.
+        let ((version, build), _) = postcard::take_from_bytes::<(&str, u64)>(bytes).ok()?;
+        if !(1..=32).contains(&version.len())
+            || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+        {
+            return None;
+        }
+        Some(Self { version: version.into(), build })
+    }
 }
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None }
+        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()) }
     }
 }
 
@@ -63,6 +89,9 @@ impl Signed {
         let mut body = postcard::to_stdvec(a).expect("announcement serializes");
         if let Some(cancelled) = &a.cancelled {
             body.extend(postcard::to_stdvec(cancelled).expect("announcement serializes"));
+            if let Some(kfs) = &a.kfs {
+                body.extend(postcard::to_stdvec(kfs).expect("kfs version serializes"));
+            }
         }
         let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
         Self { body, sig }
@@ -71,15 +100,17 @@ impl Signed {
     /// Returns the announcement only if its claimed author signed it for this pool.
     pub fn open(&self, pool: &EndpointId) -> Result<Announcement> {
         let (mut a, rest): (Announcement, _) = postcard::take_from_bytes(&self.body)?;
-        if !rest.is_empty() {
-            a.cancelled = Some(read(rest)?);
-        }
         let sig: [u8; 64] = self.sig.as_slice().try_into()?;
         ensure!(a.version >= VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
         a.addr
             .id
             .verify(&Self::message(pool, &self.body), &Signature::from_bytes(&sig))
             .map_err(|_| anyhow::anyhow!("bad signature"))?;
+        if !rest.is_empty() {
+            let (cancelled, tail) = postcard::take_from_bytes(rest)?;
+            a.cancelled = Some(cancelled);
+            a.kfs = Kfs::decode(tail);
+        }
         Ok(a)
     }
 }
@@ -178,6 +209,45 @@ mod tests {
         assert_eq!(signed.open(&pool).unwrap().cancelled, ann.cancelled);
         assert_eq!(read::<Announcement>(&signed.body).unwrap().free, 7, "an older kfs reads the rest");
         assert!(signed.body.len() < 6000, "gossip messages are limited to 8192 bytes");
+    }
+
+    #[test]
+    fn three_announcement_layouts_interoperate() {
+        let (alice, pool) = (SecretKey::generate(), SecretKey::generate().public());
+        let mut ann = Announcement::new(EndpointAddr::new(alice.public()), 1, Hash::new("l"), Hash::new("h"));
+        ann.free = 42;
+        let links = vec![[3u8; 8]];
+        ann.cancelled = Some(links.clone());
+        type Original = (u8, EndpointAddr, u64, Hash, Hash, Option<(KeyId, Hash)>, Option<Hash>, u64);
+        let original: Original = (VERSION, ann.addr.clone(), 1, ann.log, ann.holds, None, None, 42);
+        let prefix = postcard::to_stdvec(&original).unwrap();
+        let mut with_links = prefix.clone();
+        with_links.extend(postcard::to_stdvec(&links).unwrap());
+        let sign = |body: Vec<u8>| {
+            let sig = alice.sign(&Signed::message(&pool, &body)).to_bytes().to_vec();
+            Signed { body, sig }
+        };
+        let latest = Signed::new(&ann, &alice, &pool);
+        for (i, signed) in [sign(prefix), sign(with_links.clone()), latest].iter().enumerate() {
+            // Before links, read ignored all trailing bytes. With links it did
+            // the same after the list, if present.
+            assert_eq!(read::<Original>(&signed.body).unwrap().7, 42);
+            let (_, rest) = postcard::take_from_bytes::<Original>(&signed.body).unwrap();
+            let old_links = (!rest.is_empty()).then(|| read::<Vec<LinkId>>(rest).unwrap());
+            assert_eq!(old_links, (i > 0).then(|| links.clone()));
+            let opened = signed.open(&pool).unwrap();
+            assert_eq!(opened.cancelled, old_links);
+            assert_eq!(opened.kfs, (i == 2).then(Kfs::local));
+        }
+        for bad in ["", "0.1.0\x1b[2J", "line\nbreak", "ü", &"1".repeat(33)] {
+            let mut body = with_links.clone();
+            body.extend(postcard::to_stdvec(&(bad, 99u64)).unwrap());
+            let opened = sign(body).open(&pool).unwrap();
+            assert_eq!(opened.cancelled.as_ref(), Some(&links));
+            assert_eq!(opened.kfs, None);
+        }
+        with_links.push(0xff);
+        assert_eq!(sign(with_links).open(&pool).unwrap().kfs, None);
     }
 
     #[test]

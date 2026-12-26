@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Letting devices in. This is the only protocol open to devices that are not members.
 //! A device sends its signed request to join, any member checks the invite and answers
 //! with the member list. The recovery code lets a device in without an invite.
@@ -221,11 +222,11 @@ async fn ask(ep: &Endpoint, pool: &EndpointId, to: EndpointAddr, request: &Reque
 }
 
 /// Add this device to a pool with the recovery code. One member must be online.
-pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, relay: RelayMode, no_discovery: bool) -> Result<()> {
+pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, relay: RelayMode, discovery: Discovery) -> Result<()> {
     let pool = root.public();
     ensure!(pool == cfg.pool, "that recovery code belongs to another pool");
     let key = cfg.key();
-    let ep = endpoint(&key, &MemoryLookup::new(), relay, no_discovery)?.bind().await.map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+    let ep = endpoint(&key, &MemoryLookup::new(), relay, discovery)?.bind().await.map_err(|e| anyhow::anyhow!("binding: {e}"))?;
     let result = async {
         let proof = root.sign(&recovery_message(&pool, &key.public())).to_bytes().to_vec();
         let mut last = anyhow::anyhow!("the address names no devices");

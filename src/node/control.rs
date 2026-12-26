@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Commands from the command line to a running pool, over a local socket. Only the
 //! daemon touches the member list, the index and the blob store.
 use std::path::Path;
@@ -38,6 +39,9 @@ pub enum Request {
     Share { path: String, days: u32 },
     Shares,
     CancelShare { id: String },
+    Deletes,
+    AllowDeletes,
+    UndoDeletes,
 }
 
 /// A snapshot shown instead of the live pool.
@@ -156,12 +160,15 @@ impl Core {
             Request::Share { path, days } => self.share(path.trim_matches('/'), days).await,
             Request::Shares => Ok(self.made()),
             Request::CancelShare { id } => self.cancel(&id),
+            Request::Deletes => Ok(self.show_deletes()),
+            Request::AllowDeletes => self.allow_deletes(),
+            Request::UndoDeletes => self.undo_deletes().await,
             Request::Restore { path, version } => self.restore(&self.spelled(path.trim_matches('/')), version).await,
             _ => unreachable!("handled above"),
         }
     }
 
-    fn must_edit(&self) -> Result<()> {
+    pub(super) fn must_edit(&self) -> Result<()> {
         ensure!(self.edits(), "this device can only read the pool");
         ensure!(self.checkout.read().unwrap().is_none(), "a snapshot is being shown; run `kfs checkout HEAD` first");
         Ok(())
@@ -299,20 +306,26 @@ impl Core {
             }
         };
         ensure!(!chosen.is_empty(), "nothing to restore: no deleted files or older versions at {path:?} (this pool keeps them {keep})");
-        for (p, ..) in &chosen {
+        self.bring_back(&chosen)?;
+        Ok(json!(match chosen.as_slice() {
+            [(p, ..)] => format!("Restored {p:?}"),
+            many => format!("Restored {} files", many.len()),
+        }))
+    }
+
+    /// Makes these versions the current ones. The caller holds the mount gate.
+    pub(super) fn bring_back(&self, chosen: &[(String, FileBody, u64)]) -> Result<()> {
+        for (p, ..) in chosen {
             self.drop_staged(p)?;
         }
         self.edit(|index, me, now| {
-            for (p, f, mtime) in &chosen {
+            for (p, f, mtime) in chosen {
                 Self::put_dirs(index, p, me, now);
                 index.write(p, me, Body::File(f.clone()), *mtime, now);
             }
         });
         self.rebuild();
-        Ok(json!(match chosen.as_slice() {
-            [(p, ..)] => format!("Restored {p:?}"),
-            many => format!("Restored {} files", many.len()),
-        }))
+        Ok(())
     }
 
     // ---- members ----

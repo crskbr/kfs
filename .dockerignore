@@ -1,5 +1,8 @@
 *
+!LICENSE
+!SOURCE.txt
 !Cargo.toml
 !Cargo.lock
 !src
 !docker/kfs
+!build.rs

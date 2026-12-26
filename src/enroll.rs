@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Joining pools with invites, by `kfs join` or from the settings of `kfs start`.
 use std::path::Path;
 

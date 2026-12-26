@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # An always-on storage member: keeps an encrypted copy of every file in its pools, so
 # they stay available while other devices are off. It cannot read any of them.
 #
@@ -13,7 +14,7 @@ services:
     build: .
     image: kfs
     restart: unless-stopped
-    # Lets kfs find members on the local network and connect to them directly.
+    # Use the host network for direct connections. Discovery stays off by default.
     network_mode: host
     # Copy everything, up to 100 GB per pool.
     command: start --no-mount --cache 100G

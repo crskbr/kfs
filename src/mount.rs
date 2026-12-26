@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Presents the pool as a writable volume. `Kfs` implements the volume once, in NFS
 //! terms; `platform` connects it to the kernel. On macOS that is an NFS server on
 //! localhost, on Linux an adapter for FUSE, because only root may mount NFS there.

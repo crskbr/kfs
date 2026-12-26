@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Runs every known pool in one process and picks up new ones as they appear.
 //! `kfs join` and `kfs create` write a pool's config atomically, so watching for
 //! config files is all the coordination needed.

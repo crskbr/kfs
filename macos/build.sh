@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
 # Builds dist/KFS.app and dist/KFS.dmg. Needs Rust and the Xcode command line tools.
 #
 # By default the app is signed for local use only. To give it to others without
@@ -33,6 +34,10 @@ swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name
     macos/Finder/FinderMenu.swift -o "$FINDER/Contents/MacOS/KFSFinder"
 sed "s/@VERSION@/$VERSION/" macos/Finder/Info.plist > "$FINDER/Contents/Info.plist"
 cp target/release/kfs "$APP/Contents/Helpers/kfs"
+cp LICENSE SOURCE.txt "$APP/Contents/Resources/"
+if revision=$(git rev-parse --verify HEAD 2>/dev/null); then
+    echo "Source for this revision: https://github.com/crskbr/kfs/tree/$revision" >> "$APP/Contents/Resources/SOURCE.txt"
+fi
 cp assets/kfs-mascot.png "$APP/Contents/Resources/Mascot.png"
 swiftc macos/icon.swift -o "$WORK/icon"
 "$WORK/icon" assets/kfs-mascot.png "$WORK/KFS.iconset"
@@ -55,6 +60,7 @@ sign "$APP"
 codesign --verify --deep --strict "$APP"
 
 mkdir "$WORK/dmg"
+cp "$APP/Contents/Resources/SOURCE.txt" "$WORK/dmg/"
 cp -R "$APP" "$WORK/dmg/"
 ln -s /Applications "$WORK/dmg/Applications"
 hdiutil create -quiet -volname KFS -srcfolder "$WORK/dmg" -format UDZO dist/KFS.dmg

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
 # Runs kfs as PUID:PGID instead of root, both for the container itself and for
 # `docker exec <container> kfs ...`, so that all files get the same owner.
 set -eu

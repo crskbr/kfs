@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 import FinderSync
 import SwiftUI
 import UniformTypeIdentifiers
@@ -191,6 +192,17 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            if let files = pool.status?.deletesPaused {
+                HStack {
+                    Label("Deleting is paused after \(count(files, "file"))", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Bring Them Back") { answerDeletes(undo: true) }
+                    Button("Allow Deleting") { answerDeletes(undo: false) }
+                }
+                .font(.callout)
+                .controlSize(.small)
+            }
             if let safety {
                 Label(safety.text, systemImage: safety.symbol)
                     .font(.callout)
@@ -229,9 +241,9 @@ struct PoolRow: View {
             }
             if let status = pool.status {
                 DisclosureGroup("Devices", isExpanded: $showPeers) {
-                    deviceLine("\(status.device) (this device)", role: status.role, online: true, files: nil, remove: nil)
+                    deviceLine("\(status.device) (this device)", kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
                     ForEach(status.peers) { peer in
-                        deviceLine(peer.withheld == true ? "\(peer.name) (no access: remove it and invite it again)" : peer.name, role: peer.role, online: peer.online, files: peer.files,
+                        deviceLine(peer.withheld == true ? "\(peer.name) (no access: remove it and invite it again)" : peer.name, kfs: peer.kfs, role: peer.role, online: peer.online, files: peer.files,
                                    remove: peer.removable ? { removing = peer } : nil)
                     }
                 }
@@ -249,10 +261,15 @@ struct PoolRow: View {
         }
     }
 
-    private func deviceLine(_ name: String, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
+    private func deviceLine(_ name: String, kfs: KfsStatus?, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
         HStack {
             Circle().fill(online ? .green : .gray).frame(width: 8, height: 8)
-            Text(name)
+            VStack(alignment: .leading) {
+                Text(name)
+                if let kfs {
+                    Text(kfs.description).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Text(roleTitle(role)).foregroundStyle(.secondary)
             if role != nil {
                 Text(online ? "online" : "offline").foregroundStyle(.secondary)
@@ -266,6 +283,12 @@ struct PoolRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func answerDeletes(undo: Bool) {
+        Task {
+            do { note = try await engine.answerDeletes(pool, undo: undo) } catch { note = error.localizedDescription }
+        }
     }
 
     private var summary: String {

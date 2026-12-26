@@ -84,6 +84,17 @@ it. On Linux, if kfs stops, the mount shows an error until you restart it or run
 `fusermount3 -u <mount>`. Before you turn a device off, run `kfs status`. If it says "All
 your files have a copy on another device", they stay available without this one.
 
+By default, kfs uses addresses from invites, links, other members and previous connections.
+Relays stay enabled. The Mac app and Docker use the same defaults. If all known addresses
+stop working, devices may be unable to reconnect until a member becomes reachable again.
+
+For `kfs start`, `kfs get` and `kfs recover`, you can enable either or both kinds of discovery
+for that run. Both are off by default. Older commands with `--no-discovery` still work.
+
+- `--local-discovery` advertises this device and finds others on the local network using mDNS.
+- `--dht` publishes and looks up addresses on the public BitTorrent Mainline DHT. Other DHT
+  nodes can see your IP address. Your device may also answer unrelated directory requests.
+
 ## Create a pool
 
     kfs create family
@@ -124,6 +135,17 @@ answer is online, and keeps retrying if the member has not heard of the invite y
 
 Any admin or editor can add, change, rename or delete any file in the pool, including
 files another member added. Readers can see changes but cannot make them.
+
+kfs stops a script, or a slip, that deletes a large part of the pool. Once a quarter of its
+files are deleted on one device within 10 minutes, but at least 100 and at most 1000, that
+device refuses to delete more until you answer. The Mac app asks. On the command line:
+
+    kfs deletes          # how many files were deleted on this device lately
+    kfs deletes undo     # bring them back
+    kfs deletes allow    # delete what you like for 10 minutes
+
+Files deleted before the pause are gone on every device until you bring them back. Files
+that are overwritten do not count, but their old versions are in the history.
 
 If two members change the same file before either sees the other's change, kfs keeps
 both. The version with the newest modification time keeps the name. The other appears
@@ -227,6 +249,11 @@ admin or editor can delete a snapshot, not only the device that made it.
     kfs members                    # devices, their roles and whether they are online
     kfs remove laptop              # by name, or by the id that kfs members shows
     kfs remove --recovery laptop   # with the recovery code, typed or piped in
+
+The Mac app's Devices list, `kfs members` and `kfs status` show which kfs each device
+runs. The version number can stay the same across many builds. “Older kfs” means another
+device in the pool has a newer build. Some devices run a kfs too old to report its
+version. For an offline device you see its last report, if one is available.
 
 Who may remove whom:
 
@@ -350,7 +377,7 @@ In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 | Index | One merged index with version vectors. Editors publish it as encrypted buckets: 16, 256 or 4096, by file count. Devices fetch only the buckets that changed (`src/index.rs`) |
 | Encryption | Files are cut into 64 KiB segments, each encrypted with ChaCha20-Poly1305. A file's key comes from its contents and the pool secret. Listings use XChaCha20-Poly1305. Keys reach each device through HPKE with X25519. BLAKE3 derives keys. Device identities are Ed25519 (`src/crypto.rs`) |
 | Transfer | 1 MiB pieces, each from the peer expected to be fastest. Blobs are named by the BLAKE3 hash of their encrypted bytes and checked on arrival (`src/swarm.rs`) |
-| Networking | [iroh](https://iroh.computer): encrypted QUIC with hole punching. Peers are found through the ticket, other members, the local network and the BitTorrent DHT |
+| Networking | [iroh](https://iroh.computer): encrypted QUIC with hole punching. Peers use known addresses by default. Local mDNS and public BitTorrent DHT discovery are optional |
 
 Only members can connect, except to ask to join or to download a file with a link. Every
 other connection is checked against the member list in both directions. Removing a device
@@ -364,8 +391,9 @@ closes its open connections.
 - **Keys are in `config.json`,** readable only by your user. They are not in the Keychain.
 - **Files being edited are on disk in plain form,** in the pool's `work` folder, until
   about a minute after the last change.
-- **Storage devices and people on the network can see some things:** how many blobs there
-  are, their sizes, when they change, device names, roles, and which device holds which.
+- **Members, including storage devices, can see** how many blobs there are, their sizes,
+  when they change, device names, roles, kfs versions and builds, and which device holds
+  which blobs. People on the network can see traffic between addresses.
 - **Anyone with the pool key can check for a known file.** The same contents always
   encrypt to the same bytes.
 - **Names that start with a dot stay on the device.** Symbolic links, owners and
@@ -380,6 +408,12 @@ closes its open connections.
 - **Members see each other's IP addresses.** When a direct connection is impossible,
   traffic passes through a relay run by n0. Use `kfs start --relay URL` for your own, or
   `--relay none` to turn relays off.
+
+## License
+
+The kfs source code is licensed under the [Mozilla Public License 2.0](LICENSE).
+For a numbered release, the [source repository](https://github.com/crskbr/kfs/tags)
+has a matching version tag. Dependencies retain their own licenses.
 
 ## Tests
 

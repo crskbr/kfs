@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Per-pool settings in `settings.json`. `kfs set` changes them, and a running pool
 //! re-reads them every second. A value given to `kfs start` as a flag wins over them.
 use std::path::{Path, PathBuf};

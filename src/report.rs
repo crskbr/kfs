@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! What a running pool says in the log: enough to follow from `docker compose logs`
 //! whether it was let in, which members it can reach and how copying is going.
 use std::{
@@ -96,6 +97,7 @@ mod tests {
 
         (s.role, s.waiting) = (Some("storage".into()), None);
         s.peers = vec![PeerStatus {
+            kfs: None,
             id: "a1".into(),
             name: "alice".into(),
             role: "admin".into(),

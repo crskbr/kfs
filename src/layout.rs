@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Pool names from tickets are untrusted filesystem components.
 use crate::config::Config;
 use anyhow::{Result, bail};

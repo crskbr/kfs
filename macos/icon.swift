@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Usage: icon <mascot.png> <output.iconset>. Draws the app icon at every size.
 import AppKit
 

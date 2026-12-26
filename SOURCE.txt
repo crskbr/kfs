@@ -1,0 +1,4 @@
+KFS source code is available under the Mozilla Public License, version 2.0.
+Download the source from https://github.com/crskbr/kfs at the revision used
+to build this copy. For a numbered release, select the matching version tag.
+The license is included in LICENSE and at https://mozilla.org/MPL/2.0/.

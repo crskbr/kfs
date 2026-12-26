@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Changes made through the mount. New and edited files live in the work folder until
 //! they are shared. Folders, deletions and renames of shared files go straight into
 //! the index. Names starting with a dot never leave the work folder.
@@ -8,7 +9,7 @@ use nfs3_server::{
 use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use super::*;
-use crate::node::storage::hidden;
+use crate::node::{deletes::Deleted, storage::hidden};
 
 type Handle = FileHandleU64;
 
@@ -115,12 +116,17 @@ impl Kfs {
         Ok((Handle::new(id), self.attr(id, &item)))
     }
 
+    fn may_delete(&self, path: &str) -> Res<Option<Deleted>> {
+        self.core.may_delete(path).map_err(|_| NFS3ERR_PERM)
+    }
+
     fn delete(&self, path: &str) -> Res<()> {
         let item = self.look(path)?.ok_or(NFS3ERR_NOENT)?;
         if self.ghosts.lock().unwrap().remove(path).is_some() {
             self.ids.lock().unwrap().remove(path);
             return Ok(());
         }
+        let counted = if item.is_dir() || hidden(path) { None } else { self.may_delete(path)? };
         let full = self.work(path);
         match &item {
             Item::Dir { .. } => {
@@ -138,6 +144,7 @@ impl Kfs {
         if !hidden(path) {
             self.core.delete(path);
         }
+        self.core.deleted(counted);
         self.core.prune_work(&full);
         self.ids.lock().unwrap().remove(path);
         Ok(())
@@ -145,6 +152,10 @@ impl Kfs {
 
     /// Rename one file. Returns a version that has to be fetched first, if any.
     fn move_file(&self, from: &str, to: &str, item: Item) -> Res<Option<(FileBody, u64)>> {
+        // Moving a file to a hidden folder, such as a trash, deletes it for everybody else.
+        // A hidden name beside it is only a step in how some programs save.
+        let away = ghost(to) || to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
+        let counted = if away && !hidden(from) { self.may_delete(from)? } else { None };
         match item {
             Item::Remote { body, mtime } if ghost(to) => {
                 self.ghosts.lock().unwrap().insert(to.to_string(), (body, mtime));
@@ -173,6 +184,7 @@ impl Kfs {
             }
             Item::Dir { .. } => unreachable!("only for files"),
         }
+        self.core.deleted(counted);
         Ok(None)
     }
 

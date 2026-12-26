@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """End-to-end tests for pool format v2: real kfs processes on this machine, with real mounts.
 
     cargo build && python3 tests/e2e.py [scenario ...]
@@ -562,6 +563,13 @@ def storage(t):
     box.join(a.invite("storage")).start().wait_role("storage")
     until("the storage member holds everything", lambda: box.status()["cached"] >= total, 60)
     assert box.status()["files"] == 2
+    for node, other in ((a, box), (box, a)):
+        node.hears(other.name)
+        local = node.status()["kfs"]
+        assert local["version"] and not local["older"]
+        assert node.peer(other.name)["kfs"] == local
+        members = json.loads(node.cli("--pool", POOL, "members", "--json"))
+        assert {m["name"] for m in members if m["kfs"] == local} == {node.name, other.name}
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
@@ -1065,6 +1073,56 @@ def coming_back(t):
             node.proc.send_signal(signal.SIGCONT)
     until("both versions are shown", lambda: a.status()["files"] == files + 1, 60)
     t.ok("an edit made on a restored backup survives next to the newer version")
+
+
+def mass_deletion(t):
+    """Deleting much of the pool stops until the user answers, and can be taken back."""
+    a = t.node("alice", mount=True)
+    names = [f"photos/{i:03}" for i in range(130)]
+    (a.work / "photos").mkdir()
+    for name in names:
+        (a.work / name).write_text(name)
+    a.create().start().wait_mounted()
+    b = t.admit(a, t.node("bob"))
+    until("both have the files", lambda: a.status()["files"] == b.status()["files"] == 130)
+    a.settled()
+
+    def delete():
+        gone = 0
+        for name in names:
+            if (a.mnt / name).exists():
+                try:
+                    (a.mnt / name).unlink()
+                    gone += 1
+                except OSError as e:
+                    assert e.errno in {errno.EPERM, errno.EACCES}, e
+        return gone
+
+    assert delete() == 100
+    until("the pause shows", lambda: a.status()["deletes_paused"] == 100)
+    # A trash folder is no way around it, and everything else goes on.
+    (a.mnt / ".Trash").mkdir()
+    refuses(lambda: (a.mnt / names[-1]).rename(a.mnt / ".Trash/x"), {errno.EPERM, errno.EACCES})
+    (a.mnt / names[-1]).write_text("edited")
+    (a.mnt / names[-2]).rename(a.mnt / "photos/renamed")
+    (a.mnt / names[0]).write_text("a new file under an old name")
+    until("the other device sees what was deleted", lambda: b.status()["files"] == 31, 60)
+    assert "Deleting is paused" in a.cli("deletes")
+    t.ok("deleting stops after 100 files; edits and renames go on")
+
+    a.settled()
+    assert "Brought back 99 files. 1 were left" in a.cli("deletes", "undo")
+    assert [(a.mnt / n).read_text() for n in names[1:100]] == names[1:100]
+    assert (a.mnt / names[0]).read_text() == "a new file under an old name"
+    until("all are counted again", lambda: a.status()["files"] == 130)
+    until("nothing is paused", lambda: a.status()["deletes_paused"] is None)
+    until("the other device has them back", lambda: b.status()["files"] == 130)
+    t.ok("undo brings back exactly those files and keeps a newer one with the same name")
+
+    a.cli("deletes", "allow")
+    assert delete() == 129  # all but the renamed one
+    until("the deletions are shared", lambda: b.status()["files"] == 1)
+    t.ok("once allowed, everything can be deleted")
 
 
 # ---- snapshots ----
@@ -1666,7 +1724,7 @@ def settings(t):
 
 SCENARIOS = [keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
-             offline_files, offline_partial, settings]
+             offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
 SCENARIOS.append(storage_recovery)

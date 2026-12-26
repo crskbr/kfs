@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Tells the system how much space is free. nfs3_server always answers 1 TiB and has no way
 //! to change that, so Finder would start copies that cannot fit. This stream sits between
 //! the server and its socket and corrects that one reply.

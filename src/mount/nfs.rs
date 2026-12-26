@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! macOS: an NFSv3 server on a private socket, mounted by the client built into the
 //! system, so nothing has to be installed.
 use std::{
