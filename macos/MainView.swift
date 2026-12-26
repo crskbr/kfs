@@ -805,6 +805,7 @@ struct RecoverSheet: View {
 struct InviteSheet: View {
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
     let pool: Pool
     @LocalState private var role = DeviceRole.editor
     @LocalState private var devices = 1
@@ -816,25 +817,38 @@ struct InviteSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Invite a Device to \(pool.name)").font(.title3.bold())
-            Form {
-                Picker("Role", selection: $role) {
-                    ForEach(DeviceRole.allCases) { Text($0.title).tag($0) }
+            if ticket == nil {
+                Form {
+                    Picker("Role", selection: $role) {
+                        ForEach(DeviceRole.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text(role.detail).font(.callout).foregroundStyle(.secondary)
+                    Stepper("Devices that can join: \(devices)", value: $devices, in: 1...20)
+                    Stepper("Invite expires in \(days) day\(days == 1 ? "" : "s")", value: $days, in: 1...365)
                 }
-                Text(role.detail).font(.callout).foregroundStyle(.secondary)
-                Stepper("Devices that can join: \(devices)", value: $devices, in: 1...20)
-                Stepper("Invite expires in \(days) day\(days == 1 ? "" : "s")", value: $days, in: 1...365)
+                .formStyle(.grouped)
             }
-            .formStyle(.grouped)
-            .disabled(ticket != nil)
             if let ticket {
-                Text(ticket)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
-                Text("Send it privately. Anyone who has it can join as \(role.title) until it is used up or expires.")
+                if let code = InviteCode.image(ticket, scale: displayScale) {
+                    Image(nsImage: code)
+                        .interpolation(.none)
+                        .accessibilityLabel("Invite QR code")
+                        .frame(maxWidth: .infinity)
+                } else {
+                    Text("This invite is too long to show as a QR code.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    Text(ticket)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .frame(maxHeight: 120)
+                Text("Send it privately. Anyone who has it or photographs the code can join as \(role.title) until it is used up or expires.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

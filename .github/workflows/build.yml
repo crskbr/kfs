@@ -107,8 +107,8 @@ jobs:
       - name: Test Mac notifications, transfer estimates and diagnostics privacy
         run: |
           mkdir -p target
-          for test in AlertTests TransferTests DiagnosticsTests; do
-            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift "tests/$test.swift" -o "target/$test"
+          for test in AlertTests TransferTests DiagnosticsTests InviteCodeTests; do
+            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
       # Linux tests the debug build. This tests the one that ships, compiled once.
