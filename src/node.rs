@@ -8,7 +8,11 @@ mod info;
 mod join;
 mod offline;
 mod share;
+mod stop;
+#[cfg(test)]
+mod stop_tests;
 pub mod storage;
+pub(crate) mod tasks;
 mod verify;
 
 use std::{
@@ -27,7 +31,7 @@ use iroh::{
     address_lookup::memory::MemoryLookup, endpoint::{QuicTransportConfig, presets}, protocol::Router,
 };
 use iroh_blobs::{
-    BlobFormat, BlobsProtocol, Hash, HashAndFormat,
+    BlobFormat, Hash, HashAndFormat,
     api::Store,
     store::{
         GcConfig,
@@ -88,6 +92,7 @@ pub struct Discovery {
 }
 
 pub struct Settings {
+    pub control: bool,
     pub home: PathBuf,
     /// Files being written or edited, and names that are never shared.
     pub work: PathBuf,
@@ -104,6 +109,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, discovery: Discovery, flags: settings::Saved) -> Self {
         let set = Self {
+            control: false,
             home,
             work,
             relay,
@@ -183,6 +189,11 @@ struct State {
 }
 
 pub struct Core {
+    pub(crate) tasks: tasks::Tasks,
+    router: Router,
+    stopped: std::sync::OnceLock<watch::Receiver<Option<Duration>>>,
+    socket: Mutex<Option<PathBuf>>,
+    last: tokio::sync::Mutex<Published>,
     pub set: Settings,
     key: SecretKey,
     seal: SealKey,
@@ -311,9 +322,14 @@ pub async fn open_store(home: &std::path::Path) -> Result<Store> {
         .await
         .context("opening the blob store (is another kfs using this --home?)")?;
     // The database and data directory, and the blobs directory itself, may be new.
-    std::fs::File::open(&dir)?.sync_all()?;
-    std::fs::File::open(home)?.sync_all()?;
-    Ok(store.into())
+    let store: Store = store.into();
+    for path in [dir.as_path(), home] {
+        if let Err(e) = std::fs::File::open(path).and_then(|f| f.sync_all()) {
+            store.shutdown().await.ok();
+            return Err(e.into());
+        }
+    }
+    Ok(store)
 }
 
 async fn save_index(store: &Store, home: &std::path::Path, id: KeyId, hash: Hash) -> Result<()> {
@@ -377,8 +393,11 @@ fn endpoint(
     Ok(b)
 }
 
-pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
-    let store = open_store(&set.home).await?;
+pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>) -> Result<Option<Arc<Core>>> {
+    if *stop.borrow() || stop.has_changed().is_err() {
+        return Ok(None);
+    }
+    let made = share::load_made(&set.home)?;
     let slot = write_slot(&set.home).context("reading the write counter's name")?;
     let (key, seal, pool) = (cfg.key(), cfg.seal(), cfg.pool);
     let log = Log::decode(pool, &std::fs::read(set.home.join("members.bin")).context("reading the member list")?)
@@ -397,11 +416,18 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         .await
         .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
 
+    let store = match open_store(&set.home).await {
+        Ok(store) => store,
+        Err(e) => {
+            ep.close().await;
+            return Err(e);
+        }
+    };
     let (blob_alpn, gossip_alpn) = (alpn(&pool, "blobs"), alpn(&pool, "gossip"));
     let gossip = Gossip::builder().alpn(&gossip_alpn).max_message_size(8192).spawn(ep.clone());
     let (joins, shares) = (join::Joins::default(), share::Shares::default());
     let router = Router::builder(ep.clone())
-        .accept(&blob_alpn, BlobsProtocol::new(&store, None))
+        .accept(&blob_alpn, stop::ServeBlobs(store.clone(), gate.tasks().clone()))
         .accept(&gossip_alpn, gossip.clone())
         .accept(&join_alpn, joins.clone())
         .accept(&share_alpn, shares.clone())
@@ -421,10 +447,23 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     boot.retain(|id| *id != ep.id() && view.role(id).is_some());
     gate.set(view.members.keys().copied().collect());
     let topic = TopicId::from_bytes(blake3::derive_key("kfs 2026 v2 topic", pool.as_bytes()));
-    let (sender, mut events) = gossip.subscribe(topic, boot.into_iter().collect()).await?.split();
+    let subscription = gossip.subscribe(topic, boot.into_iter().collect()).await;
+    let (sender, mut events) = match subscription {
+        Ok(topic) => topic.split(),
+        Err(e) => {
+            gate.tasks().cancel();
+            gate.tasks().drained().await;
+            stop::close(&router, &ep, &store).await;
+            return Err(e.into());
+        }
+    };
 
-    let made = share::load_made(&set.home)?;
     let core = Arc::new(Core {
+        tasks: gate.tasks().clone(),
+        router,
+        stopped: Default::default(),
+        socket: Default::default(),
+        last: Default::default(),
         pool,
         name: cfg.name.clone(),
         device: cfg.device.clone(),
@@ -470,12 +509,28 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     core.role_changed();
     let weak = Arc::downgrade(&core);
     swarm.set_providers(Arc::new(move |h| weak.upgrade().map(|c| c.providers(h)).unwrap_or_default()));
-    core.load_marks()?;
-    core.load_storage().await?;
-    core.refresh_wanted().await;
-    core.rebuild();
-    core.start_control().await?;
-    core.restore_checkout().await;
+    // No publication or peer save until we have loaded the previous run in full.
+    let ready = tokio::select! {
+        biased;
+        _ = stop.wait_for(|s| *s) => Ok(false),
+        result = async {
+            core.load_marks()?;
+            core.load_storage().await?;
+            core.refresh_wanted().await;
+            core.rebuild();
+            core.restore_checkout().await;
+            if core.set.control {
+                core.start_control()?;
+            }
+            anyhow::Ok(true)
+        } => result,
+    };
+    if !matches!(ready, Ok(true)) {
+        core.tasks.cancel();
+        core.tasks.drained().await;
+        core.close().await;
+        return ready.map(|_| None);
+    }
     joins.serve(&core);
     shares.serve(&core);
     for s in known {
@@ -483,7 +538,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     }
 
     let c = core.clone();
-    tokio::spawn(async move {
+    core.tasks.spawn(async move {
         while let Some(ev) = events.next().await {
             match ev {
                 Ok(Event::Received(m)) => match postcard::from_bytes(&m.content) {
@@ -513,18 +568,20 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         }
         spawn_loop(&core, |c| async move { c.join_loop(cfg, invite).await });
     }
-    spawn_loop(&core, |c| async move { c.scan_loop().await });
-    spawn_loop(&core, |c| async move { c.publish_loop().await });
+    let c = core.clone();
+    tokio::spawn(core.tasks.track(c.scan_loop()));
+    let c = core.clone();
+    tokio::spawn(core.tasks.track(async move { c.publish_loop().await }));
     spawn_loop(&core, |c| async move { c.tree_loop().await });
     spawn_loop(&core, |c| async move { c.rejoin_loop().await });
     spawn_loop(&core, |c| async move { c.storage_loop().await });
     spawn_loop(&core, |c| async move { c.evict_loop().await });
     spawn_loop(&core, |c| async move { c.keys_loop().await });
-    Ok((core, router))
+    Ok(Some(core))
 }
 
 fn spawn_loop<F: Future<Output = ()> + Send + 'static>(c: &Arc<Core>, f: impl FnOnce(Arc<Core>) -> F) {
-    tokio::spawn(f(c.clone()));
+    c.tasks.spawn(f(c.clone()));
 }
 
 impl Core {
@@ -733,7 +790,7 @@ impl Core {
             st.pending.insert(id, a.seq);
         }
         let this = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let seq = a.seq;
             let res = this.load_peer(&a, live, via).await;
             let mut relay = None;
@@ -1000,15 +1057,19 @@ impl Core {
     // ---- announcing ----
 
     async fn publish_loop(&self) {
-        let mut last = Published { own: self.tagged("own/").await, ..Default::default() };
-        loop {
+        let mut last = self.last.lock().await;
+        last.own = self.tagged("own/").await;
+        while !self.tasks.stopping() {
             if (self.role().is_some() || self.leaving.load(Ordering::Relaxed))
-                && let Err(e) = self.publish_once(&mut last).await
+                && let Err(e) = self.publish_once(&mut last, None).await
             {
                 tracing::warn!("announcing: {e:#}");
             }
             tokio::select! {
-                _ = self.publish.notified() => tokio::time::sleep(Duration::from_millis(500)).await,
+                _ = self.tasks.cancelled() => break,
+                _ = self.publish.notified() => {
+                    self.tasks.until_stop(tokio::time::sleep(Duration::from_millis(500))).await;
+                }
                 _ = tokio::time::sleep(HEARTBEAT) => {}
             }
         }
@@ -1035,7 +1096,7 @@ impl Core {
         Ok(hash)
     }
 
-    async fn publish_once(&self, last: &mut Published) -> Result<()> {
+    async fn publish_once(&self, last: &mut Published, deadline: Option<Instant>) -> Result<()> {
         self.refresh_blobs().await?;
         let mut used = last.own.clone();
         let log = self.members.read().unwrap().log.encode();
@@ -1098,7 +1159,20 @@ impl Core {
         ann.free = self.free();
         ann.cancelled = Some(self.cancelled());
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
-        self.gossip.broadcast(postcard::to_stdvec(&msg)?.into()).await?;
+        let send = self.gossip.broadcast(postcard::to_stdvec(&msg)?.into());
+        match deadline {
+            Some(end) => {
+                if Instant::now() < end {
+                    tokio::time::timeout_at(end.into(), send).await??;
+                }
+                // No need to collect old tags now. The next start loads them.
+                return Ok(());
+            }
+            None => match self.tasks.until_stop(send).await {
+                Some(result) => result?,
+                None => return Ok(()),
+            },
+        }
 
         // Drop what this announcement no longer refers to, one announcement later, so
         // that peers still fetching the previous one can finish.
@@ -1129,7 +1203,7 @@ impl Core {
         }
     }
 
-    fn addr(&self) -> EndpointAddr {
+    pub(crate) fn addr(&self) -> EndpointAddr {
         let a = self.ep.addr();
         EndpointAddr::from_parts(a.id, a.addrs.into_iter().take(24))
     }

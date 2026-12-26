@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MPL-2.0
+//! One stop signal per pool. Each task subscribes *before* it is spawned. The
+//! receiver is also its ticket: closed() waits even for aborted JoinSet children
+//! and blocking work whose caller has gone away.
+use tokio::{sync::watch, task::JoinHandle};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Tasks(watch::Sender<bool>);
+
+impl Tasks {
+    pub fn ticket(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+
+    pub fn stopping(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub async fn drained(&self) {
+        self.0.closed().await;
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.0.receiver_count()
+    }
+
+    pub async fn cancelled(&self) {
+        self.ticket().wait_for(|done| *done).await.ok();
+    }
+
+    /// Work with its own safe stopping points (imports, publication, staging).
+    pub fn track<F: Future>(&self, work: F) -> impl Future<Output = F::Output> + use<F> {
+        // Drop the work (and any Core in it) before the ticket, even when
+        // an enclosing JoinSet aborts a task before its first poll.
+        let tracked = (work, self.ticket());
+        async move {
+            let (work, _ticket) = tracked;
+            work.await
+        }
+    }
+
+    /// For waits and network work that can be dropped at any await point.
+    pub fn until_stop<F: Future>(&self, work: F) -> impl Future<Output = Option<F::Output>> + use<F> {
+        let tracked = (work, self.ticket());
+        async move {
+            let (work, mut stop) = tracked;
+            tokio::select! {
+                biased;
+                _ = stop.wait_for(|done| *done) => None,
+                output = work => Some(output),
+            }
+        }
+    }
+
+    pub fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        if !self.stopping() {
+            tokio::spawn(self.until_stop(work));
+        }
+    }
+
+    pub fn blocking<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> JoinHandle<T> {
+        let ticket = self.ticket();
+        tokio::task::spawn_blocking(move || {
+            let _ticket = ticket;
+            f()
+        })
+    }
+}

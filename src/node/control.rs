@@ -58,7 +58,7 @@ pub struct Checkout {
 // a per-user temporary directory, so use that with a digest of the canonical pool
 // path. On Linux /tmp is shared with other users, so it is only the fallback for
 // a pool path that is too long.
-fn socket_path(home: &Path) -> Result<PathBuf> {
+pub(super) fn socket_path(home: &Path) -> Result<PathBuf> {
     let home = home.canonicalize()?;
     let private = home.join("control.sock");
     if cfg!(target_os = "linux") && private.as_os_str().len() <= 107 {
@@ -84,28 +84,40 @@ fn version_id(plain: &Key) -> String {
 }
 
 impl Core {
-    pub(super) async fn start_control(self: &Arc<Self>) -> Result<()> {
+    pub(super) fn start_control(self: &Arc<Self>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let socket = socket_path(&self.set.home)?;
         if socket.try_exists()? {
             std::fs::remove_file(&socket)?;
         }
         let listener = UnixListener::bind(&socket)?;
+        *self.socket.lock().unwrap() = Some(socket.clone());
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
         spawn_loop(self, |core| async move {
             while let Ok((mut stream, _)) = listener.accept().await {
+                let tasks = &core.tasks;
                 let core = core.clone();
-                tokio::spawn(async move {
+                tokio::spawn(tasks.track(async move {
                     let mut data = Vec::new();
                     let result = async {
                         let mut limited = (&mut stream).take(16 * 1024);
-                        tokio::time::timeout(Duration::from_secs(5), limited.read_to_end(&mut data)).await??;
-                        core.command(serde_json::from_slice(&data)?).await
+                        let read = tokio::time::timeout(Duration::from_secs(5), limited.read_to_end(&mut data));
+                        let received = core.tasks.until_stop(read).await.context("stopping")?;
+                        received??;
+                        let request = serde_json::from_slice(&data)?;
+                        // A snapshot seals a temporary plaintext manifest. Let it
+                        // finish and unlink that file even if the client goes away.
+                        if matches!(request, Request::Tag { .. }) {
+                            core.command(request).await
+                        } else {
+                            core.tasks.until_stop(core.command(request)).await.context("stopping")?
+                        }
                     }
                     .await
                     .map_err(|e: anyhow::Error| format!("{e:#}"));
-                    stream.write_all(&serde_json::to_vec(&result).expect("serializes")).await.ok();
-                });
+                    let reply = serde_json::to_vec(&result).expect("serializes");
+                    core.tasks.until_stop(stream.write_all(&reply)).await;
+                }));
             }
         });
         Ok(())

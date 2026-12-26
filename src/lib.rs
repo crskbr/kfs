@@ -112,6 +112,8 @@ pub fn read_status(home: &Path) -> Result<node::Status> {
 /// Options for starting one pool, independent of command-line parsing.
 #[derive(Clone)]
 pub struct StartOptions {
+    /// Listen for local CLI requests. Always disabled on iOS.
+    pub control: bool,
     pub mount: Option<MountOptions>,
     pub relay: RelayMode,
     pub discovery: Discovery,
@@ -167,7 +169,8 @@ pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receive
     {
         ensure!(options.mount.is_none(), "mounting is unavailable on this platform");
     }
-    let set = node::Settings::new(home.to_owned(), work, options.relay, options.discovery, options.settings);
+    let mut set = node::Settings::new(home.to_owned(), work, options.relay, options.discovery, options.settings);
+    set.control = options.control && !cfg!(target_os = "ios");
     let result = run(cfg, set, &pool, stop,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         mount.clone(),
@@ -197,7 +200,7 @@ async fn run(
     report: &impl Fn(Event<'_>),
 ) -> Result<()> {
     let home = set.home.clone();
-    let (core, router) = node::start(cfg, set).await?;
+    let Some(core) = node::start(cfg, set, &mut stop).await? else { return Ok(()) };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut mounted: Option<mount::Mounted> = None;
     let mut reporter = report::Reporter::default();
@@ -205,6 +208,7 @@ async fn run(
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tokio::select! {
+                biased;
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {
                     // Stop the same way as on Ctrl-C, so `kfs leave` can finish.
@@ -248,9 +252,7 @@ async fn run(
     {
         report(Event::UnmountError(&e));
     }
-    core.save_peers();
-    std::fs::remove_file(home.join("status.json")).ok();
-    router.shutdown().await.ok();
+    core.stop(std::time::Instant::now() + std::time::Duration::from_secs(2)).await;
     result
 }
 

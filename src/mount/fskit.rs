@@ -647,7 +647,7 @@ impl Conn {
                     files.release(id);
                 }
                 let this = self.clone();
-                tokio::task::spawn_blocking(move || this.check(id)).await.map_err(|_| Errno::IO)?;
+                fs.core.tasks.blocking(move || this.check(id)).await.map_err(|_| Errno::IO)?;
                 vec![]
             }
             Request::Read { id, offset, len } => {
@@ -784,17 +784,18 @@ async fn connection(server: Arc<Server>, stream: UnixStream) {
     });
     conn.tx.send((reply(tag, hello), None)).ok();
 
-    // Dropped with this function, which stops them all.
+    // These can outlive the connection briefly while JoinSet aborts them.
+    let pool = &server.files.fs.core.tasks;
     let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
+    tasks.spawn(pool.track(async move {
         while let Some((frame, _permit)) = rx.recv().await {
             if to.write_all(&frame).await.is_err() {
                 break;
             }
         }
-    });
+    }));
     let watcher = conn.clone();
-    tasks.spawn(async move {
+    tasks.spawn(pool.track(async move {
         let mut pause = SETTLE;
         loop {
             let changed = tokio::select! {
@@ -807,11 +808,11 @@ async fn connection(server: Arc<Server>, stream: UnixStream) {
             changes.borrow_and_update();
             let (conn, started) = (watcher.clone(), Instant::now());
             // It reads folders, which takes a while for many known ids.
-            tokio::task::spawn_blocking(move || conn.refresh(all)).await.ok();
+            watcher.files.fs.core.tasks.blocking(move || conn.refresh(all)).await.ok();
             // Passes that are slow come less often, so as not to hold up a big copy.
             pause = SETTLE.max(started.elapsed() * 4);
         }
-    });
+    }));
     let slots = Arc::new(Semaphore::new(IN_FLIGHT));
     loop {
         let Ok(permit) = slots.clone().acquire_owned().await else { break };
@@ -821,10 +822,10 @@ async fn connection(server: Arc<Server>, stream: UnixStream) {
             break;
         }
         let conn = conn.clone();
-        tasks.spawn(async move {
+        tasks.spawn(pool.track(async move {
             let result = conn.handle(request).await;
             conn.tx.send((reply(tag, result), Some(permit))).ok();
-        });
+        }));
         while tasks.try_join_next().is_some() {}
     }
 }
@@ -908,10 +909,12 @@ fn serve(server: Arc<Server>, socket: &Path) -> Result<JoinHandle<()>> {
     let listener = UnixListener::bind(socket).context("starting the file system server")?;
     std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     let me = rustix::process::geteuid().as_raw();
-    Ok(tokio::spawn(async move {
+    let pool = server.files.fs.core.tasks.clone();
+    Ok(tokio::spawn(pool.track(async move {
         let mut connections = JoinSet::new();
         loop {
-            let stream = match listener.accept().await {
+            let Some(accepted) = server.files.fs.core.tasks.until_stop(listener.accept()).await else { break };
+            let stream = match accepted {
                 Ok((stream, _)) => stream,
                 Err(e) => {
                     tracing::warn!("file system server: {e}");
@@ -926,10 +929,10 @@ fn serve(server: Arc<Server>, socket: &Path) -> Result<JoinHandle<()>> {
                     continue;
                 }
             }
-            connections.spawn(connection(server.clone(), stream));
+            connections.spawn(server.files.fs.core.tasks.until_stop(connection(server.clone(), stream)));
             while connections.try_join_next().is_some() {}
         }
-    }))
+    })))
 }
 
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
@@ -1113,7 +1116,7 @@ mod tests {
     impl Client {
         fn new(server: &Arc<Server>) -> Self {
             let (stream, other) = UnixStream::pair().unwrap();
-            tokio::spawn(connection(server.clone(), other));
+            server.files.fs.core.tasks.spawn(connection(server.clone(), other));
             Self { stream, tag: 0, pushes: vec![] }
         }
 
@@ -1148,7 +1151,7 @@ mod tests {
         }
     }
 
-    async fn pool(home: &Path) -> (Arc<Server>, iroh::protocol::Router) {
+    async fn pool(home: &Path) -> Arc<Server> {
         let root = iroh::SecretKey::generate();
         let cfg = Config::new(root.public(), "test".into(), "mac".into());
         let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms()).unwrap();
@@ -1156,7 +1159,8 @@ mod tests {
         std::fs::create_dir(home.join("work")).unwrap();
         let flags = crate::settings::Saved { cache: None, replicas: None };
         let set = Settings::new(home.join("home"), home.join("work"), iroh::RelayMode::Disabled, Discovery::default(), flags);
-        let (core, router) = node::start(cfg, set).await.unwrap();
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             while !core.readable() || !core.edits() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1165,14 +1169,14 @@ mod tests {
         .await
         .unwrap();
         let files = Arc::new(Files::new(Kfs::new(core, 501, 20)));
-        (Arc::new(Server { files, name: "test".into(), live: Default::default(), conns: Default::default() }), router)
+        Arc::new(Server { files, name: "test".into(), live: Default::default(), conns: Default::default() })
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn serves_the_pool() {
         let home = std::env::temp_dir().join(format!("kfs-fskit-{}", rand::random::<u64>()));
         std::fs::create_dir(&home).unwrap();
-        let (server, router) = pool(&home).await;
+        let server = pool(&home).await;
         let core = server.files.fs.core.clone();
         let closed = async |mut c: Client| assert!(c.next().await.is_err());
 
@@ -1253,7 +1257,7 @@ mod tests {
         })
         .await
         .unwrap();
-        router.shutdown().await.ok();
+        core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }
 
@@ -1262,7 +1266,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let home = std::env::temp_dir().join(format!("kfs-fskit-{}", rand::random::<u64>()));
         std::fs::create_dir(&home).unwrap();
-        let (server, router) = pool(&home).await;
+        let server = pool(&home).await;
         let core = server.files.fs.core.clone();
         let conn = |i: usize| server.conns.lock().unwrap()[i].upgrade().unwrap();
 
@@ -1312,7 +1316,7 @@ mod tests {
         // 3000 files and a folder, less one moved, one replaced and one removed.
         assert_eq!(total, 2998);
         assert_eq!(conn(1).known.lock().unwrap().len(), 1);
-        router.shutdown().await.ok();
+        core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }
 }

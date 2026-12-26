@@ -22,6 +22,7 @@ pub struct Gate(Arc<Inner>);
 
 #[derive(Debug, Default)]
 struct Inner {
+    tasks: crate::node::tasks::Tasks,
     members: RwLock<HashSet<EndpointId>>,
     /// Asking to join, which is open to others.
     join_alpn: Vec<u8>,
@@ -33,6 +34,10 @@ struct Inner {
 impl Gate {
     pub fn new(join_alpn: Vec<u8>, share_alpn: Vec<u8>) -> Self {
         Self(Arc::new(Inner { join_alpn, share_alpn, ..Default::default() }))
+    }
+
+    pub fn tasks(&self) -> &crate::node::tasks::Tasks {
+        &self.0.tasks
     }
 
     pub fn allows(&self, id: &EndpointId) -> bool {
@@ -68,6 +73,7 @@ impl Gate {
 
 impl EndpointHooks for Gate {
     async fn before_connect<'a>(&'a self, addr: &'a EndpointAddr, alpn: &'a [u8]) -> BeforeConnectOutcome {
+        if self.tasks().stopping() { return BeforeConnectOutcome::Reject }
         if alpn == self.0.join_alpn || self.allows(&addr.id) {
             BeforeConnectOutcome::Accept
         } else {
@@ -76,6 +82,9 @@ impl EndpointHooks for Gate {
     }
 
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
+        if self.tasks().stopping() {
+            return AfterHandshakeOutcome::Reject { error_code: 0u32.into(), reason: b"stopping".to_vec() };
+        }
         if conn.alpn() == self.0.join_alpn || conn.alpn() == self.0.share_alpn {
             return AfterHandshakeOutcome::Accept;
         }

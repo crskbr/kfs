@@ -66,6 +66,10 @@ impl Shares {
 
     async fn answer(&self, conn: &Connection) -> Result<()> {
         let core = self.core.get().and_then(Weak::upgrade).context("not ready")?;
+        core.tasks.until_stop(Self::respond(&core, conn)).await.context("stopping")?
+    }
+
+    async fn respond(core: &Core, conn: &Connection) -> Result<()> {
         let (mut send, ask) = timeout(ASKING, async {
             let (send, mut recv) = conn.accept_bi().await?;
             anyhow::Ok((send, postcard::from_bytes::<Ask>(&recv.read_to_end(MAX_REQUEST).await?)?))

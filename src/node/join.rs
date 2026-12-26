@@ -72,6 +72,10 @@ impl Joins {
 
     async fn answer(&self, conn: &Connection) -> Result<()> {
         let core = self.core.get().and_then(Weak::upgrade).context("not ready")?;
+        core.tasks.until_stop(Self::respond(&core, conn)).await.context("stopping")?
+    }
+
+    async fn respond(core: &Core, conn: &Connection) -> Result<()> {
         let (mut send, mut recv) = conn.accept_bi().await?;
         let request: Request = postcard::from_bytes(&recv.read_to_end(MAX_REQUEST).await?)?;
         let reply: Reply = core.let_in(conn.remote_id(), request).map_err(|e| format!("{e:#}"));
@@ -172,7 +176,11 @@ impl Core {
         }
         drop(invite);
         tracing::info!("joined {:?}", self.name);
-        while let Err(e) = cfg.finish_join(&self.set.home) {
+        // Only the config is needed while retrying. The pool task group
+        // cancels the sleep on stop, after any synchronous save has finished.
+        let home = self.set.home.clone();
+        drop(self);
+        while let Err(e) = cfg.finish_join(&home) {
             tracing::warn!("saving the pool: {e:#}");
             tokio::time::sleep(Duration::from_secs(15)).await;
         }

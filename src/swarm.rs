@@ -297,7 +297,7 @@ impl Swarm {
         let ahead = range.end..(range.end + window * PIECE).min(size);
         if !ahead.is_empty() {
             let this = self.clone();
-            tokio::spawn(async move { this.ensure(hash, size, ahead).await.ok() });
+            self.gate.tasks().spawn(async move { this.ensure(hash, size, ahead).await.ok(); });
         }
     }
 
@@ -348,10 +348,10 @@ impl Swarm {
             if !space() { bail!("not enough disk space") }
             let rx = self.start_piece(hash, p, size);
             let range = piece_range(p, size);
-            running.spawn(async move {
+            running.spawn(self.gate.tasks().track(async move {
                 wait_piece(rx).await?;
                 anyhow::Ok(range.end - range.start)
-            });
+            }));
         }
         while let Some(r) = running.join_next().await {
             download.verified(r??);
@@ -371,11 +371,12 @@ impl Swarm {
         let (tx, rx) = watch::channel(None);
         inflight.insert((hash, piece), rx.clone());
         let this = self.clone();
-        tokio::spawn(async move {
-            let res = this.fetch_piece(hash, piece, size).await;
+        tokio::spawn(self.gate.tasks().track(async move {
+            let res = this.gate.tasks().until_stop(this.fetch_piece(hash, piece, size)).await
+                .unwrap_or_else(|| Err(anyhow!("stopping")));
             this.inflight.lock().unwrap().remove(&(hash, piece));
             tx.send(Some(res.map_err(|e| format!("{e:#}")))).ok();
-        });
+        }));
         rx
     }
 
@@ -394,10 +395,10 @@ impl Swarm {
                         let this = self.clone();
                         // Count the slot now, before anyone else picks this peer.
                         let slot = Slot::new(self, peer);
-                        running.spawn(async move {
+                        running.spawn(self.gate.tasks().track(async move {
                             let _slot = slot;
                             (peer, this.fetch_from(peer, hash, piece, size).await)
-                        });
+                        }));
                     }
                     Pick::Busy if running.is_empty() => {
                         tokio::time::sleep(Duration::from_millis(10)).await;
