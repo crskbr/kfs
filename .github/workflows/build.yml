@@ -1,30 +1,28 @@
-# Tests first, then builds the Docker image and the Mac app on every push.
-# Nothing is published unless its tests pass: the image needs Linux, and the app
-# needs Linux and its own tests. The image does not wait for the Mac.
-#
-#   Image: ghcr.io/<owner>/<repo>, tagged sha-<commit>, plus latest on main
-#   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page.
-#          On main, signed, notarized and also in the "latest" pre-release.
-#
 # GitHub is often short of Mac runners and gives up on a job after 15 minutes in
 # the queue. So there is one Mac job, and it only queues once Linux has passed.
 #
 # A branch that changes only Markdown files, compared with main, skips the tests and
 # builds. The jobs are skipped one by one because GitHub counts a skipped job as passed,
 # while a required job of a workflow that never ran would block the merge.
+# Pushes run CI and produce a local-use Mac artifact. Only a dispatch from
+# main can sign and publish a numbered alpha.
 name: Build
 
 on:
   push:
     branches: ["**"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version from Cargo.toml (for example, 0.1.0)"
+        required: true
+        type: string
 
-# A new push cancels the branch's older run, so an older commit cannot finish last
-# and take back the latest tag. This is on the whole workflow because runs start in
-# push order, while their Docker jobs may not.
+# Push CI and release runs have separate concurrency groups. Serialize releases
+# because they update the same app feed and Docker latest tag.
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'workflow_dispatch' && 'numbered-release' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -36,9 +34,29 @@ jobs:
     outputs:
       code: ${{ steps.changes.outputs.code }}
     steps:
+      - if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Dispatch releases from the main branch"
+          exit 1
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - &validate-release
+        name: Validate the release against the current updater feed
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          gh release download latest --pattern KFS.json --output "$RUNNER_TEMP/current.json"
+          python3 scripts/check-release.py "$RUNNER_TEMP/current.json"
+          tag="v$RELEASE_VERSION"
+          existing=$(git ls-remote origin "refs/tags/$tag" | cut -f 1)
+          if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
+            echo "::error::$tag already points to a different commit"
+            exit 1
+          fi
       # main always runs everything: a push there cancels the run before it, which may
       # have had code in it. If the comparison itself fails, everything runs too.
       - id: changes
@@ -55,6 +73,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - if: steps.changes.outputs.code == 'true'
+        run: python3 tests/release.py
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --locked
       - if: steps.changes.outputs.code == 'true'
@@ -75,7 +95,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 60
     # Holds the signing secrets, and only lets main have them.
-    environment: ${{ github.ref == 'refs/heads/main' && 'release' || '' }}
+    environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
     env:
       # The same as in macos/build.sh, so that it reuses what the tests compiled.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -93,11 +113,11 @@ jobs:
           done
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
-      - if: github.ref != 'refs/heads/main'
+      - if: github.event_name == 'push'
         run: macos/build.sh
       # Without its secrets this fails rather than publish an unsigned app, which
       # installed copies that are signed would refuse as an update.
-      - if: github.ref == 'refs/heads/main'
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           CERT_P12: ${{ secrets.MAC_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
@@ -135,11 +155,9 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  # Puts the app from main at a fixed address that needs no GitHub login:
-  # https://github.com/<owner>/<repo>/releases/download/latest/KFS.dmg
   release:
     needs: macos
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -147,36 +165,53 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      RELEASE_VERSION: ${{ inputs.version }}
     steps:
+      - uses: actions/checkout@v7
+      - *validate-release
       - uses: actions/download-artifact@v8
         with:
           name: KFS.dmg
-      # The release is updated in place, so the link is only missing for a moment
-      # while the new file replaces the old one.
-      # KFS.json tells installed apps about the build (macos/Updater.swift). Its build number
-      # is the commit's time, as in macos/build.sh. It goes last, once its KFS.dmg is there.
       - run: |
-          build=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.committer.date | fromdate')
-          sha256=$(sha256sum KFS.dmg | cut -d ' ' -f 1)
-          jq -n --argjson build "$build" --arg sha256 "$sha256" '{$build, $sha256}' > KFS.json
-          cat > notes.md <<EOF
-          The Mac app built from the newest commit on main that passed its tests: $GITHUB_SHA
-
-          It needs an Apple silicon Mac with macOS 14 or later.
-          EOF
-          if gh release view latest > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true
-            gh release upload latest KFS.dmg --clobber
-            gh release upload latest KFS.json --clobber
-            gh release edit latest --notes-file notes.md
+          tag="v$RELEASE_VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            # A retry uses the original numbered assets, including their checksum.
+            [ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" ]
+            gh release download "$tag" --pattern KFS.dmg --pattern KFS.json --clobber
           else
-            gh release create latest KFS.dmg KFS.json --prerelease --target "$GITHUB_SHA" \
-              --title "Latest build" --notes-file notes.md
+            build=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.committer.date | fromdate')
+            sha256=$(sha256sum KFS.dmg | cut -d ' ' -f 1)
+            jq -n --argjson build "$build" --arg sha256 "$sha256" \
+              --arg version "$RELEASE_VERSION" '{$build, $sha256, $version}' > KFS.json
+            gh release create "$tag" KFS.dmg KFS.json --prerelease --target "$GITHUB_SHA" \
+              --title "KFS $RELEASE_VERSION alpha" --notes "Built from $GITHUB_SHA. Requires Apple silicon and macOS 14 or later."
           fi
+          # Existing apps read these fixed URLs. Replace the feed after the DMG.
+          gh release upload latest KFS.dmg --clobber
+          gh release upload latest KFS.json --clobber
+          gh release edit latest --title "KFS $RELEASE_VERSION alpha (updates)" \
+            --notes "Current alpha release for installed apps. See $tag for the numbered release."
 
   docker:
     needs: linux
-    if: needs.linux.outputs.code == 'true'
+    if: github.event_name == 'push' && needs.linux.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Read the commit time
+        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  docker-release:
+    needs: release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -184,6 +219,7 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+      - *validate-release
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -192,15 +228,21 @@ jobs:
           password: ${{ github.token }}
       - uses: docker/metadata-action@v6
         id: meta
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         with:
           images: ghcr.io/${{ github.repository }}
           flavor: latest=false
           tags: |
             type=sha
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=v${{ env.RELEASE_VERSION }}
+            type=raw,value=latest
+      - name: Read the commit time
+        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
