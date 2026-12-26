@@ -40,6 +40,20 @@ const STORE_CALLS: usize = 4;
 /// Attempts at something in our own store, which can be busy for a moment.
 const STORE_TRIES: u32 = 6;
 
+/// Try a call to our own store again while it is busy. Adding a large file takes long, so
+/// it must not hold one of the turns that reads wait for.
+pub(crate) async fn again<T, F: Future<Output = Result<T>>>(call: impl Fn() -> F) -> Result<T> {
+    let mut attempt = 0;
+    loop {
+        let res = call().await;
+        attempt += 1;
+        if res.is_ok() || attempt == STORE_TRIES {
+            return res;
+        }
+        tokio::time::sleep(store_pause(attempt)).await;
+    }
+}
+
 fn store_pause(attempt: u32) -> Duration {
     Duration::from_millis(10 << attempt)
 }
@@ -249,17 +263,11 @@ impl Swarm {
 
     /// Call our own store, waiting for a turn and trying again while it is busy.
     async fn local<T, F: Future<Output = Result<T>>>(&self, call: impl Fn() -> F) -> Result<T> {
-        let mut attempt = 0;
-        loop {
-            let turn = self.store_calls.acquire().await?;
-            let res = call().await;
-            drop(turn);
-            attempt += 1;
-            if res.is_ok() || attempt == STORE_TRIES {
-                return res;
-            }
-            tokio::time::sleep(store_pause(attempt)).await;
-        }
+        again(|| async {
+            let _turn = self.store_calls.acquire().await?;
+            call().await
+        })
+        .await
     }
 
     /// Which parts of a blob are stored here.

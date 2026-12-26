@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use super::*;
 use crate::{
     index::FileBody,
-    swarm::PIECE,
+    swarm::{self, PIECE},
 };
 
 /// Larger sizes in a listing can only be nonsense.
@@ -168,7 +168,7 @@ fn disk_budget(available: u64) -> u64 {
 }
 
 impl Core {
-    fn disk_available(&self) -> u64 {
+    pub(crate) fn disk_available(&self) -> u64 {
         rustix::fs::statvfs(&self.set.home).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize))
     }
 
@@ -234,6 +234,7 @@ impl Core {
         let _gate = self.mount_gate.write().await;
         let mut st = self.state.write().unwrap();
         st.published = generation;
+        self.published.send_replace(generation);
         st.merged.extend(buckets);
         let mut changed = false;
         for file in st.staged.values_mut() {
@@ -247,13 +248,14 @@ impl Core {
         }
     }
 
-    fn persist_staged(&self) -> Result<()> {
+    fn persist_staged(&self, durable: bool) -> Result<()> {
         let bytes = serde_json::to_vec(&self.state.read().unwrap().staged)?;
-        write_private(&self.set.home.join("work.json"), &bytes)
+        let path = self.set.home.join("work.json");
+        if durable { write_durable(&path, &bytes) } else { write_private(&path, &bytes) }
     }
 
     fn save_staged(&self) {
-        if let Err(e) = self.persist_staged() {
+        if let Err(e) = self.persist_staged(false) {
             tracing::warn!("saving the list of files being edited: {e:#}");
         }
     }
@@ -402,7 +404,7 @@ impl Core {
             std::fs::create_dir_all(target.parent().context("no parent folder")?)?;
             self.staged_new(path, base);
             // Persist the base before exposing the file. A crash here leaves it dirty.
-            if let Err(e) = self.persist_staged() {
+            if let Err(e) = self.persist_staged(false) {
                 self.unstage(path);
                 return Err(e);
             }
@@ -432,7 +434,7 @@ impl Core {
     }
 
     /// A private file name next to the blobs. Leftovers are cleared at each start.
-    fn temp(&self, kind: &str) -> PathBuf {
+    pub(crate) fn temp(&self, kind: &str) -> PathBuf {
         self.set.home.join("tmp").join(format!("{kind}-{:016x}", rand::random::<u64>()))
     }
 
@@ -455,7 +457,6 @@ impl Core {
     }
 
     /// Note that a new file in the work folder replaces what is shown at that path.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn staged_new(&self, path: &str, base: Option<Key>) {
         let staged = Staged { base, clean: None, pending: None, since: Instant::now(), generation: 0 };
         self.state.write().unwrap().staged.insert(path.to_string(), staged);
@@ -467,7 +468,6 @@ impl Core {
     }
 
     /// Files being edited moved along with their folder.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn restage(&self, from: &str, to: &str) {
         let prefix = format!("{from}/");
         let mut st = self.state.write().unwrap();
@@ -489,7 +489,6 @@ impl Core {
 
     /// A folder that was private got a name that is shared. The scan finds its files;
     /// its folders are added here.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn adopt(&self, path: &str) -> Result<()> {
         let mut todo = vec![path.to_string()];
         while let Some(dir) = todo.pop() {
@@ -520,7 +519,6 @@ impl Core {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn make_dir(&self, path: &str) {
         self.edit(|index, me, now| {
             Self::put_dirs(index, path, me, now);
@@ -531,22 +529,35 @@ impl Core {
     }
 
     /// Delete the version the user saw at `path`. Other versions of the file stay.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn delete(&self, path: &str) {
         let (record, plain) = self.seen(path);
         self.unstage(path);
-        self.edit(|index, me, now| {
-            // The folder stays when its last file goes.
-            Self::put_dirs(index, &record, me, now);
-            index.write_over(&record, plain, me, Body::Deleted, now, now);
-        });
+        self.record_delete(&record, plain);
         self.tree.write().unwrap().remove(path, now_ms());
         self.changed();
     }
 
+    fn record_delete(&self, record: &str, plain: Option<Key>) {
+        self.edit(|index, me, now| {
+            // The folder stays when its last file goes.
+            Self::put_dirs(index, record, me, now);
+            index.write_over(record, plain, me, Body::Deleted, now, now);
+        });
+    }
+
+    pub(crate) fn has_version(&self, record: &str, base: Key) -> bool {
+        self.state.read().unwrap().index.records.get(record).is_some_and(|r| {
+            r.heads.iter().any(|h| matches!(&h.body, Body::File(f) if f.plain == base))
+        })
+    }
+
+    pub(crate) fn delete_version(&self, record: &str, base: Key) {
+        self.record_delete(record, Some(base));
+        self.rebuild();
+    }
+
     /// The record behind a path, and the version the user sees there: for a file being
     /// edited that is the one it started from, even if a newer one has arrived since.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn seen(&self, path: &str) -> (String, Option<Key>) {
         let (record, plain) = self.shown(path);
         match self.state.read().unwrap().staged.get(path) {
@@ -556,7 +567,6 @@ impl Core {
     }
 
     /// Rename a published file or folder. No contents move.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rename(&self, from: &str, to: &str) {
         let files: Vec<(String, FileBody, u64)> = {
             let tree = self.tree.read().unwrap();
@@ -600,7 +610,7 @@ impl Core {
 
     /// Take a file out of the work folder so that another version can be shown. The
     /// caller holds the mount gate.
-    pub(super) fn drop_staged(&self, path: &str) -> Result<()> {
+    pub(crate) fn drop_staged(&self, path: &str) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let full = self.set.work.join(path);
         let meta = match std::fs::symlink_metadata(&full) {
@@ -715,7 +725,7 @@ impl Core {
             }
             let this = self.clone();
             running.spawn(self.tasks.track(async move {
-                if let Err(e) = this.import_one(&path, meta).await
+                if let Err(e) = this.import_scanned(&path, meta).await
                     && !this.tasks.stopping()
                 {
                     tracing::warn!(path, "cannot share file: {e:#}");
@@ -727,20 +737,64 @@ impl Core {
         self.save_staged();
     }
 
-    /// Encrypt a file and make it part of the pool.
-    async fn import_one(&self, path: &str, meta: Meta) -> Result<()> {
+    /// Encrypt a work file seen in two successive scans.
+    async fn import_scanned(&self, path: &str, meta: Meta) -> Result<()> {
         let full = self.set.work.join(path);
-        let (f, _guard) = self.seal(&full).await?;
-        let now = std::fs::symlink_metadata(&full)?;
-        if stat(&now) != meta || f.size != meta.0 {
-            return Ok(()); // changed while importing; the next scan retries
-        }
-        // A change made through the mount must not slip in between the check and the record.
-        let _gate = self.mount_gate.write().await;
-        let Ok(now) = std::fs::symlink_metadata(&full) else { return Ok(()) };
-        if stat(&now) != meta {
+        // Only to save work. Both are checked again under the gate.
+        if self.already_imported(path, meta) {
             return Ok(());
         }
+        let (f, _guard) = self.seal(&full).await?;
+        let _gate = self.mount_gate.write().await;
+        let Ok(now) = std::fs::symlink_metadata(&full) else { return Ok(()) };
+        if stat(&now) == meta && f.size == meta.0 && !self.already_imported(path, meta) {
+            self.import_one(path, &now, f, false);
+        }
+        Ok(())
+    }
+
+    fn already_imported(&self, path: &str, meta: Meta) -> bool {
+        self.state.read().unwrap().staged.get(path).is_some_and(|s| s.clean == Some(meta))
+    }
+
+    /// Place a complete private copy in the work tree. The caller holds the mount
+    /// gate through the journal, hard link and index edit.
+    pub(crate) fn admit_import(&self, path: &str, tmp: &Path, base: Option<Key>, body: FileBody) -> Result<u64> {
+        let full = self.set.work.join(path);
+        self.staged_new(path, base);
+        if let Err(e) = self.persist_staged(true).and_then(|()| Ok(std::fs::hard_link(tmp, &full)?)) {
+            self.unstage(path);
+            return Err(e);
+        }
+        // The source inode was synced before the link. Sync the name and any new
+        // parent folders before making the index edit visible to publication.
+        for dir in full.ancestors().skip(1).take_while(|p| p.starts_with(&self.set.work)) {
+            std::fs::File::open(dir)?.sync_all()?;
+        }
+        // Unlink before sampling ctime, just as when staging an edit.
+        std::fs::remove_file(tmp)?;
+        let meta = std::fs::symlink_metadata(&full)?;
+        Ok(self.import_one(path, &meta, body, true))
+    }
+
+    /// The generation of an unpublished import of these contents here, so that asking
+    /// again after a slow publication does not add them a second time.
+    pub(crate) fn waiting_import(&self, path: &str, version: Key) -> Option<u64> {
+        let meta = stat(&std::fs::symlink_metadata(self.set.work.join(path)).ok()?);
+        let st = self.state.read().unwrap();
+        let file = st.staged.get(path)?;
+        (file.pending.is_some() && file.base == Some(version) && file.clean == Some(meta)).then_some(file.generation)
+    }
+
+    pub(crate) async fn wait_for_import(&self, generation: u64) -> bool {
+        tokio::time::timeout(Duration::from_secs(30), self.published.subscribe().wait_for(|g| *g >= generation))
+            .await.is_ok_and(|result| result.is_ok())
+    }
+
+    /// Commit an already sealed file under the mount gate. Scan candidates are
+    /// checked again under the same gate before they can reach here.
+    fn import_one(&self, path: &str, now: &std::fs::Metadata, f: FileBody, rebuild: bool) -> u64 {
+        let meta = stat(now);
         use std::os::unix::fs::PermissionsExt;
         let f = FileBody { exec: now.permissions().mode() & 0o100 != 0, ..f };
         let mtime = (meta.1 / 1_000_000) as u64;
@@ -771,13 +825,17 @@ impl Core {
         };
         st.staged.insert(path.to_string(), staged);
         drop(st);
-        self.tree.write().unwrap().put_file(path, f, mtime, now_ms());
-        self.changed();
-        Ok(())
+        if rebuild {
+            self.rebuild();
+        } else {
+            self.tree.write().unwrap().put_file(path, f, mtime, now_ms());
+            self.changed();
+        }
+        generation
     }
 
     /// Encrypt a file into the blob store.
-    pub(super) async fn seal(&self, src: &Path) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
+    pub(crate) async fn seal(&self, src: &Path) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
         let (_, key) = self.pool_key().context("this device does not have the pool's key")?;
         let secret = crypto::derive(&key, "files");
         let tmp = self.temp("import");
@@ -786,8 +844,10 @@ impl Core {
             // leaves it for the next scan instead of waiting for a large file.
             let (src, dst, tasks) = (src.to_owned(), tmp.clone(), self.tasks.clone());
             let sealed = self.tasks.blocking(move || crypto::seal_file(&src, &dst, &secret, || tasks.stopping())).await??;
-            let opts = AddPathOptions { path: tmp.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
-            let tag = self.store.blobs().add_path_with_opts(opts).temp_tag();
+            let tag = swarm::again(|| async {
+                let opts = AddPathOptions { path: tmp.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
+                Ok(self.store.blobs().add_path_with_opts(opts).temp_tag().await?)
+            });
             let tag = self.tasks.until_stop(tag).await.context("stopping")??;
             let hash = tag.hash();
             self.store.tags().set(blob_tag(&hash), raw(hash)).await?;

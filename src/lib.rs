@@ -3,6 +3,7 @@
 mod config;
 mod crypto;
 mod enroll;
+pub mod files;
 mod gate;
 mod index;
 mod layout;
@@ -21,6 +22,7 @@ mod wire;
 
 pub use config::KeyStore;
 pub use enroll::join;
+pub use files::Files;
 #[cfg(feature = "cli")]
 pub use leave::leave;
 pub use members::Role;
@@ -129,6 +131,9 @@ pub struct MountOptions {
 
 /// Notifications delivered synchronously to the caller as startup and shutdown progress.
 pub enum Event<'a> {
+    /// Access to the pool once the engine has started. Drop it when the pool has stopped:
+    /// every operation then fails with `Unavailable`.
+    FilesReady(Files),
     Joining { name: &'a str, role: Role },
     InviteError(&'a anyhow::Error),
     PoolError { home: &'a Path, error: &'a str },
@@ -201,6 +206,7 @@ async fn run(
 ) -> Result<()> {
     let home = set.home.clone();
     let Some(core) = node::start(cfg, set, &mut stop).await? else { return Ok(()) };
+    report(Event::FilesReady(Files::new(core.clone())));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut mounted: Option<mount::Mounted> = None;
     let mut reporter = report::Reporter::default();

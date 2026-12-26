@@ -9,7 +9,6 @@ use nfs3_server::{
 use tokio::sync::{RwLockReadGuard, RwLockWriteGuard};
 
 use super::*;
-use crate::node::{deletes::Deleted, storage::hidden};
 
 type Handle = FileHandleU64;
 
@@ -65,45 +64,20 @@ impl Kfs {
             };
             // Fetching can take long, and must not hold up everything else.
             drop(guard);
-            match tokio::time::timeout(WAIT, self.core.stage(&path, body, mtime, empty)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
+            if let Err(e) = self.files.stage(&path, body, mtime, empty, WAIT).await {
+                if !matches!(e, FileError::Unavailable) {
                     tracing::warn!("opening {path:?} for editing: {e:#}");
-                    return Err(NFS3ERR_IO);
                 }
-                Err(_) => return Err(NFS3ERR_JUKEBOX),
+                return Err(e.into());
             }
         }
         Err(NFS3ERR_IO)
     }
 
-    /// Create the folders in the work folder that lead to a path.
-    fn make_way(&self, path: &str) -> Res<PathBuf> {
-        let full = self.work(path);
-        fs::create_dir_all(full.parent().ok_or(NFS3ERR_INVAL)?).map_err(error)?;
-        Ok(full)
-    }
-
     fn add(&self, dir: &Handle, name: &filename3<'_>, folder: bool, attr: &sattr3) -> Res<(Handle, fattr3)> {
         let path = self.child(dir, name)?;
-        if self.look(&path)?.is_some() {
-            return Err(NFS3ERR_EXIST);
-        }
-        if folder && !hidden(&path) {
-            self.core.make_dir(&path);
-        } else if folder {
-            fs::create_dir(self.make_way(&path)?).map_err(error)?;
-        } else {
-            let file = fs::File::create_new(self.make_way(&path)?).map_err(error)?;
-            if let set_mode3::Some(mode) = attr.mode
-                && mode & 0o100 != 0
-            {
-                file.set_permissions(fs::Permissions::from_mode(0o755)).map_err(error)?;
-            }
-            if !hidden(&path) {
-                self.core.staged_new(&path, None);
-            }
-        }
+        let exec = matches!(attr.mode, set_mode3::Some(mode) if mode & 0o100 != 0);
+        self.files.add(&path, folder, exec)?;
         // Whatever had this name before, and may still be open, is another file.
         self.ids.lock().unwrap().remove(&path);
         let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
@@ -111,90 +85,9 @@ impl Kfs {
         Ok((Handle::new(id), self.attr(id, &item)))
     }
 
-    fn may_delete(&self, path: &str) -> Res<Option<Deleted>> {
-        self.core.may_delete(path).map_err(|_| NFS3ERR_PERM)
-    }
-
     pub(super) fn delete(&self, path: &str) -> Res<()> {
-        let item = self.look(path)?.ok_or(NFS3ERR_NOENT)?;
-        let counted = if item.is_dir() || hidden(path) { None } else { self.may_delete(path)? };
-        let full = self.work(path);
-        match &item {
-            Item::Dir { .. } => {
-                if !self.children(path)?.is_empty() {
-                    return Err(NFS3ERR_NOTEMPTY);
-                }
-                match fs::remove_dir(&full) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(error(e)),
-                    _ => {}
-                }
-            }
-            Item::Local { path, .. } => fs::remove_file(path).map_err(error)?,
-            Item::Remote { .. } => {}
-        }
-        if !hidden(path) {
-            self.core.delete(path);
-        }
-        self.core.deleted(counted);
-        self.core.prune_work(&full);
+        self.files.delete_current(path)?;
         self.ids.lock().unwrap().remove(path);
-        Ok(())
-    }
-
-    /// Rename one file. Returns a version that has to be fetched first, if any.
-    fn move_file(&self, from: &str, to: &str, item: Item) -> Res<Option<(FileBody, u64)>> {
-        // Moving a file to a hidden folder, such as a trash, deletes it for everybody else.
-        // A hidden name beside it is only a step in how some programs save.
-        let away = to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
-        let counted = if away && !hidden(from) { self.may_delete(from)? } else { None };
-        match item {
-            Item::Remote { body, mtime } if hidden(to) => return Ok(Some((body, mtime))),
-            Item::Remote { .. } if hidden(from) => return Err(NFS3ERR_ACCES),
-            Item::Remote { .. } => {
-                // A copy being edited there is what was replaced.
-                if self.local(to)?.is_some() {
-                    fs::remove_file(self.work(to)).map_err(error)?;
-                }
-                self.core.rename(from, to);
-                self.core.unstage(to);
-            }
-            Item::Local { path, .. } => {
-                let base = self.core.seen(to).1;
-                fs::rename(&path, self.make_way(to)?).map_err(error)?;
-                if !hidden(from) {
-                    self.core.delete(from);
-                }
-                if !hidden(to) {
-                    self.core.staged_new(to, base);
-                }
-                self.core.prune_work(&path);
-            }
-            Item::Dir { .. } => unreachable!("only for files"),
-        }
-        self.core.deleted(counted);
-        Ok(None)
-    }
-
-    fn move_folder(&self, from: &str, to: &str) -> Res<()> {
-        if !hidden(from) && hidden(to) {
-            // Everything in it would have to be fetched. Programs then copy instead.
-            return Err(NFS3ERR_XDEV);
-        }
-        // Let rename replace an empty directory atomically. A disk failure must
-        // leave the shared tree and the previous destination intact.
-        let local = self.local(from)?;
-        if let Some((src, _)) = &local {
-            fs::rename(src, self.make_way(to)?).map_err(error)?;
-            self.core.prune_work(src);
-        }
-        if !hidden(from) {
-            self.core.rename(from, to);
-            if local.is_some() {
-                self.core.restage(from, to);
-            }
-        } else if !hidden(to) {
-            self.core.adopt(to).map_err(|_| NFS3ERR_IO)?;
-        }
         Ok(())
     }
 }
@@ -273,31 +166,15 @@ impl NfsFileSystem for Kfs {
         loop {
             let guard = self.namespace_change().await?;
             let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
-            let item = self.look(&src)?.ok_or(NFS3ERR_NOENT)?;
-            if src == dst {
-                return Ok(());
-            }
-            if item.is_dir() && dst.strip_prefix(&src).is_some_and(|rest| rest.starts_with('/')) {
-                return Err(NFS3ERR_INVAL);
-            }
-            match self.look(&dst)? {
-                Some(Item::Dir { .. }) if !item.is_dir() => return Err(NFS3ERR_ISDIR),
-                Some(Item::Dir { .. }) if !self.children(&dst)?.is_empty() => return Err(NFS3ERR_NOTEMPTY),
-                Some(Item::Local { .. } | Item::Remote { .. }) if item.is_dir() => return Err(NFS3ERR_NOTDIR),
-                _ => {}
-            }
-            if item.is_dir() {
-                self.move_folder(&src, &dst)?;
-            } else if let Some((body, mtime)) = self.move_file(&src, &dst, item)? {
+            if let Some((body, mtime)) = self.files.move_item(&src, &dst)? {
                 // It leaves the pool, so its contents have to be here first.
                 drop(guard);
-                match tokio::time::timeout(WAIT, self.core.stage(&src, body, mtime, false)).await {
-                    Ok(Ok(())) => continue,
-                    Ok(Err(_)) => return Err(NFS3ERR_IO),
-                    Err(_) => return Err(NFS3ERR_JUKEBOX),
-                }
+                self.files.stage(&src, body, mtime, false, WAIT).await?;
+                continue;
             }
-            self.ids.lock().unwrap().rename(&src, &dst);
+            if src != dst {
+                self.ids.lock().unwrap().rename(&src, &dst);
+            }
             return Ok(());
         }
     }
