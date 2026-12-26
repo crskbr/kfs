@@ -146,6 +146,21 @@ right-click a file in Finder and choose KFS Info and History, first click Turn O
 window and switch on KFS in System Settings. Finder Menu Settings in the KFS menu opens the
 same place, to turn it on or off later.
 
+## Check the copies on this device
+
+    kfs verify
+    kfs --pool family verify --json
+
+While kfs is running, any member, including a storage device, can check every encrypted
+file copy this device lists as complete. kfs reads each distinct copy once and compares
+its hash with its content ID. It prints the IDs of missing, corrupt or unreadable copies
+and exits with an error if it finds any. It never downloads, deletes or repairs a copy.
+
+Uncached files and partial downloads are normal and are counted separately. A copy evicted
+during the scan is skipped. The counts reflect what this device knows when the scan starts.
+A clean result says nothing about other devices, unpublished edits or copies that have
+already disappeared from the local inventory.
+
 ## Share a file with somebody outside the pool
 
     kfs share docs/cat.jpg            # prints a link that works for 7 days

@@ -120,7 +120,10 @@ one before it by the same author.
   can be moved or cut off. Seeking in a video fetches only the parts it needs. The cost is 16
   bytes for each segment.
 - **Blobs are named by the hash of their encrypted bytes,** so storage devices can check what
-  they hold.
+  they hold. `kfs verify` streams each complete file blob from the local store and hashes
+  it again. It bypasses the swarm so a check cannot fetch data or refresh cache use.
+  The daemon's inventory determines which copies to expect. A rename or restore can
+  make this device the latest author without it ever having read the file.
 - **Names, folders, dates and file keys** are in the index, encrypted with the pool key.
 - **The pool key** changes when a device that held it is removed. Only the index is encrypted
   again. Files keep their keys, because the removed device could already read them, so removal

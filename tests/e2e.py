@@ -559,6 +559,8 @@ def storage(t):
     box.join(a.invite("storage")).start().wait_role("storage")
     until("the storage member holds everything", lambda: box.status()["cached"] >= total, 60)
     assert box.status()["files"] == 2
+    until("storage verifies both encrypted copies", lambda: json.loads(box.cli("verify", "--json"))["verified"] == 2)
+    assert "2 verified" in a.cli("verify")
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
@@ -587,6 +589,18 @@ def storage(t):
     assert (carol.mnt / "zz-secret-folder/inner-kx9.bin").read_bytes() == inner
     assert box.status()["cached"] >= total
     t.ok("with the author offline again, the newcomer still reads every file from its own copies and the storage member's")
+
+    # Flip a byte without changing the length or the store's record of completeness.
+    blob = next(f for f in (box.home / "blobs/data").glob("*.data") if f.stat().st_size == sealed(len(inner)))
+    damaged = blob.read_bytes()
+    damaged = bytes([damaged[0] ^ 1]) + damaged[1:]
+    blob.write_bytes(damaged)
+    result = box.run("verify", "--json")
+    report = json.loads(result.stdout)
+    assert result.returncode and not report["ok"] and report["verified"] == report["corrupt"] == 1, report
+    assert report["issues"] == [{"hash": blob.stem, "status": "corrupt"}]
+    assert blob.read_bytes() == damaged
+    t.ok("verification detects a damaged storage copy and leaves it alone")
 
 
 def file_info(t):
@@ -1514,6 +1528,7 @@ def offline_partial(t):
     a.create().start()
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     until("big.bin listed", lambda: (b.mnt / "big.bin").exists(), 60)
+    until("verify sees the uncached file", lambda: json.loads(b.cli("verify", "--json"))["uncached"] == 1)
     with open(b.mnt / "big.bin", "rb") as f:
         assert f.read(MB) == big[:MB]
     time.sleep(2)  # read-ahead fetches a few more pieces after the first read
@@ -1532,6 +1547,8 @@ def offline_partial(t):
         else:
             raise AssertionError("read a part that was never copied")
         assert time.time() - start < 10
+    report = json.loads(b.cli("verify", "--json"))
+    assert report["partial"] == 1 and report["verified"] == report["missing"] == 0, report
     t.ok("the part copied before alice left still reads; the rest fails fast")
 
 
