@@ -7,7 +7,7 @@ struct DiagnosticsTests {
         let data = Data("""
         [{"name":"PRIVATE","error":"PRIVATE"},{"name":"PRIVATE","status":{
           "id":"PRIVATE","device":"PRIVATE","role":"PRIVATE","waiting":"PRIVATE","mount":"/PRIVATE",
-          "files":12,"shared":2,"only_here":1,"peers":[{"name":"PRIVATE","id":"PRIVATE","role":"PRIVATE",
+          "uptime":90,"files":12,"shared":2,"only_here":1,"peers":[{"name":"PRIVATE","id":"PRIVATE","role":"PRIVATE",
           "online":true,"removable":false,"files":4}]}}]
         """.utf8)
         let decoder = JSONDecoder()
