@@ -20,7 +20,7 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import errno, hashlib, json, os, pathlib, re, shutil, signal, stat, subprocess, sys, tempfile, time, traceback
+import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, stat, subprocess, sys, tempfile, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -602,6 +602,86 @@ def file_info(t):
     a.refusal("info", "nothing.txt", contains="there is no file")
     a.refusal("info", "/etc/hosts", contains="not in a pool")
     t.ok("it is stored again once the storage device is back")
+
+
+def links(t):
+    """Somebody outside the pool downloads the file a link is for, and nothing else."""
+    a = t.node("alice", mount=True).create().start().wait_mounted()
+    box = t.node("box", flags=[])
+    box.join(a.invite("storage")).start().wait_role("storage")
+    big, other = os.urandom(3 * MB + 17), os.urandom(2 * MB + 5)
+    (a.mnt / "docs").mkdir()
+    (a.mnt / "docs/plan.txt").write_text("the first plan")
+    (a.mnt / "big.bin").write_bytes(big)
+    (a.mnt / "other.bin").write_bytes(other)
+    (a.mnt / "empty.txt").touch()
+    until("box has every file", lambda: (i := json.loads(a.cli("info", "", "--json")))["files"] == i["stored"] == 4, 60)
+
+    guest = t.node("guest")
+
+    def get(link, name):
+        guest.cli("get", link, "--to", str(guest.dir / name), "--relay", "none", "--no-discovery")
+        return (guest.dir / name).read_bytes()
+
+    def refused(link, contains):
+        guest.refusal("get", link, "--to", str(guest.dir / "never"), "--relay", "none", "--no-discovery", contains=contains)
+        assert gone(guest.dir / "never") and not list(guest.dir.glob(".kfs-*")), "a refused download left a file behind"
+
+    plan, whole, empty = (a.cli("share", p) for p in (str(a.mnt / "docs/plan.txt"), "big.bin", "empty.txt"))
+    assert get(plan, "plan") == b"the first plan" and get(whole, "big") == big and get(empty, "empty") == b""
+    into = guest.dir / "into"
+    into.mkdir()
+    guest.cli("get", plan, "--to", str(into), "--relay", "none", "--no-discovery")
+    assert listing(into) == {"plan.txt"}
+    guest.refusal("get", plan, "--to", str(into), "--relay", "none", "--no-discovery", contains="already exists")
+    assert guest.status() is None and not (guest.home / "config.json").exists()
+    t.ok("a device in no pool downloads a small, a large and an empty file, and replaces nothing")
+
+    # The encrypted copies are named by their hash. A link changed to name another one has no valid signature.
+    hashes = {f.stat().st_size: bytes.fromhex(f.stem) for f in (a.home / "blobs/data").glob("*.data")}
+    raw = base64.urlsafe_b64decode((body := whole.removeprefix("kfs://share/")) + "=" * (-len(body) % 4))
+    shared, unshared = hashes[sealed(len(big))], hashes[sealed(len(other))]
+    assert raw.count(shared) == 1
+    forged = base64.urlsafe_b64encode(raw.replace(shared, unshared)).decode().rstrip("=")
+    refused("kfs://share/" + forged, "not valid")
+    t.ok("a link changed to ask for another file is refused")
+
+    a.refusal("share", "docs", contains="is a folder")
+    a.refusal("share", "nothing.txt", contains="there is no file")
+    a.refusal("share", "big.bin", "--days", "31", contains="1–30 days")
+    r = t.admit(a, t.node("reader"), "reader")
+    r.refusal("share", "big.bin", contains="only admins and editors")
+    box.refusal("share", "big.bin", contains="only stores encrypted data")
+    b = t.admit(a, t.node("bob"))
+    until("bob sees the file", lambda: json.loads(b.cli("info", "big.bin", "--json"))["state"] == "stored")
+    bobs = b.cli("share", "big.bin")
+    until("the others have heard of bob", lambda: get(bobs, f"bobs-{time.time()}") == big)
+    a.cli("remove", "bob")
+    b.stop()
+    tries = (guest.dir / f"bob-{n}" for n in range(1000))
+    until("the others hear that bob is gone", lambda: guest.run(
+        "get", bobs, "--to", str(next(tries)), "--relay", "none", "--no-discovery").returncode)
+    refused(bobs, "not valid")
+    t.ok("readers and storage devices cannot share, and a removed device's link stops working")
+
+    (a.mnt / "docs/plan.txt").write_text("a second, secret plan")
+    until("the edit is stored", lambda: json.loads(a.cli("info", "docs/plan.txt", "--json"))["state"] == "stored", 60)
+    ids = {l["path"]: l["id"] for l in json.loads(a.cli("share", "--json"))}
+    assert set(ids) == {"docs/plan.txt", "big.bin", "empty.txt"}, ids
+    a.cli("share", "--cancel", ids["big.bin"])
+    a.refusal("share", "--cancel", ids["big.bin"], contains="no link")
+    a.settled()  # box learns of it with alice's next announcement
+    refused(whole, "was cancelled")
+    a.stop()
+    assert get(plan, "plan-again") == b"the first plan"
+    refused(whole, "was cancelled")
+    t.ok("with its author offline, the storage device serves the version that was shared and refuses the cancelled link")
+
+    a.start().wait_mounted().hears("box")
+    a.settled()
+    refused(whole, "was cancelled")
+    assert "big.bin" not in a.cli("share")
+    t.ok("a cancelled link stays cancelled after a restart")
 
 
 # ---- invites ----
@@ -1419,7 +1499,7 @@ def settings(t):
     t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
 
 
-SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":

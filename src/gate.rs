@@ -22,14 +22,16 @@ pub struct Gate(Arc<Inner>);
 #[derive(Debug, Default)]
 struct Inner {
     members: RwLock<HashSet<EndpointId>>,
-    /// The only protocol open to others: asking to join.
+    /// Asking to join, which is open to others.
     join_alpn: Vec<u8>,
+    /// Also open to others, who can only connect to this device and not be dialled by it.
+    share_alpn: Vec<u8>,
     open: Mutex<HashMap<EndpointId, Vec<WeakConnectionHandle>>>,
 }
 
 impl Gate {
-    pub fn new(join_alpn: Vec<u8>) -> Self {
-        Self(Arc::new(Inner { join_alpn, ..Default::default() }))
+    pub fn new(join_alpn: Vec<u8>, share_alpn: Vec<u8>) -> Self {
+        Self(Arc::new(Inner { join_alpn, share_alpn, ..Default::default() }))
     }
 
     pub fn allows(&self, id: &EndpointId) -> bool {
@@ -73,7 +75,7 @@ impl EndpointHooks for Gate {
     }
 
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
-        if conn.alpn() == self.0.join_alpn {
+        if conn.alpn() == self.0.join_alpn || conn.alpn() == self.0.share_alpn {
             return AfterHandshakeOutcome::Accept;
         }
         // Register first, then check: a removal in between then finds the connection.

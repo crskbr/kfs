@@ -33,6 +33,9 @@ pub enum Request {
     Members,
     Remove { device: String, recovery: Option<String> },
     KeepHistory { keep: Keep },
+    Share { path: String, days: u32 },
+    Shares,
+    CancelShare { id: String },
 }
 
 /// A snapshot shown instead of the live pool.
@@ -141,6 +144,9 @@ impl Core {
             }
             Request::History { path } => self.history(&self.spelled(path.trim_matches('/'))),
             Request::Info { path } => self.info(path.trim_matches('/')).await,
+            Request::Share { path, days } => self.share(path.trim_matches('/'), days).await,
+            Request::Shares => Ok(self.made()),
+            Request::CancelShare { id } => self.cancel(&id),
             Request::Restore { path, version } => self.restore(&self.spelled(path.trim_matches('/')), version).await,
             _ => unreachable!("handled above"),
         }

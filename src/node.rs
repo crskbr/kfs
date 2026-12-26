@@ -4,6 +4,7 @@
 pub mod control;
 mod info;
 mod join;
+mod share;
 pub mod storage;
 
 use std::{
@@ -42,10 +43,12 @@ use crate::{
     index::{Body, Index, Keep, Record, TAG_PREFIX, Tree},
     members::{KeyId, Log, Ring, Role, View},
     settings,
+    share::Made,
     swarm::Swarm,
     wire::{self, Announcement, GossipMsg, Holds, MAX_BUCKET, MAX_ROOT, Peer, Root, Signed},
 };
 pub use join::recover;
+pub use share::get;
 pub use storage::export;
 
 /// What a device whose key is withheld tells its user.
@@ -180,6 +183,8 @@ pub struct Core {
     state: RwLock<State>,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
+    /// Links made on this device. Holding it, take no other lock.
+    shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
     pub mount_gate: tokio::sync::RwLock<()>,
     /// One lock per file being fetched for editing.
@@ -351,7 +356,8 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         lookup.add_endpoint_info(p.clone());
     }
     let join_alpn = alpn(&pool, "join");
-    let gate = Gate::new(join_alpn.clone());
+    let share_alpn = alpn(&pool, "share");
+    let gate = Gate::new(join_alpn.clone(), share_alpn.clone());
     let ep = endpoint(&key, &lookup, set.relay.clone(), set.no_discovery)?
         .hooks(gate.clone())
         .bind()
@@ -360,11 +366,12 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
 
     let (blob_alpn, gossip_alpn) = (alpn(&pool, "blobs"), alpn(&pool, "gossip"));
     let gossip = Gossip::builder().alpn(&gossip_alpn).max_message_size(8192).spawn(ep.clone());
-    let joins = join::Joins::default();
+    let (joins, shares) = (join::Joins::default(), share::Shares::default());
     let router = Router::builder(ep.clone())
         .accept(&blob_alpn, BlobsProtocol::new(&store, None))
         .accept(&gossip_alpn, gossip.clone())
         .accept(&join_alpn, joins.clone())
+        .accept(&share_alpn, shares.clone())
         .spawn();
     let swarm = Swarm::new(store.clone(), ep.clone(), gate.clone(), blob_alpn);
 
@@ -383,6 +390,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     let topic = TopicId::from_bytes(blake3::derive_key("kfs 2026 v2 topic", pool.as_bytes()));
     let (sender, mut events) = gossip.subscribe(topic, boot.into_iter().collect()).await?.split();
 
+    let made = share::load_made(&set.home)?;
     let core = Arc::new(Core {
         pool,
         name: cfg.name.clone(),
@@ -407,6 +415,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         cache_gate: Default::default(),
         tree: RwLock::new(Tree::empty()),
         checkout: Default::default(),
+        shares: Mutex::new(made),
         mount_gate: Default::default(),
         staging: Default::default(),
         pins: Default::default(),
@@ -430,6 +439,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     core.start_control().await?;
     core.restore_checkout().await;
     joins.serve(&core);
+    shares.serve(&core);
     for s in known {
         core.accept(s, false, vec![]);
     }
@@ -1040,6 +1050,7 @@ impl Core {
             ann.wanted = last.wanted.as_ref().map(|w| w.1);
         }
         ann.free = self.free();
+        ann.cancelled = Some(self.cancelled());
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
         self.gossip.broadcast(postcard::to_stdvec(&msg)?.into()).await?;
 

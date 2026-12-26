@@ -14,9 +14,10 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | --- | --- | --- |
 | Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
-| Storage device | Keep and serve encrypted files, and let in devices that have an invite. See blob sizes, when they change, device names, roles and which device holds what | Read file names, folders or contents, or hold a key |
+| Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
+| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, when they change, device names, roles and which device holds what | Read file names, folders or contents, or hold a key |
 | Reader | Read everything in the pool | Change files |
-| Editor | Also change, delete and restore any file | Invite or remove others |
+| Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
 | Holder of the recovery code | Read everything, make any device an admin, remove any device | |
 
@@ -35,15 +36,18 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | GitHub learns which addresses run the Mac app | No. It sees each check for updates. They can be turned off, and send nothing about the pools |
 | Another user of the same computer reads the mounted folder's server | Yes. It has no network port, and its socket is open only to the user |
 | A member with an invite that was used up, expired or cancelled lets in another device | Partly. The device appears in the member list and can fetch encrypted files, but honest members give it no key. A member that has the key can always pass it on. When a storage device accepted it, the expiry is only enforced a week later |
+| A link is passed on, or used after it was cancelled | Partly. Anyone who has it can use it. A cancelled link is refused by every device that has heard of it, and one that has not heard from the link's maker at all refuses it too. An offline device can serve it until it hears, or until it expires |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
 
 ## What counts as a vulnerability
 
-1. A device that is not a member gets anything beyond an answer to its request to join.
+1. A device that is not a member gets anything beyond an answer to its request to join,
+   or the one encrypted file named by a valid link.
 2. A storage device gets a key, a file name or readable contents.
 3. A device does more than its role allows, or a removed device still gets new changes from
    a member that knows of the removal.
-4. An invite works after it has expired, or after a removal has changed the pool key.
+4. An invite works after it has expired, or after a removal has changed the pool key. A link
+   works after it has expired, or on a device that knows it was cancelled or its maker removed.
 5. Two different contents are encrypted under one key and nonce.
 6. Data from another device writes outside the pool's folders, crashes kfs or uses unlimited
    memory or disk.

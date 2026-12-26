@@ -30,6 +30,7 @@ pub const OWN_FILES: &[&str] = &[
     "work.json",
     "peers.bin",
     "checkout.json",
+    "shares.json",
     "status.json",
     "last-error",
     "control.sock",

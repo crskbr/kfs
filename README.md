@@ -139,6 +139,31 @@ In the Mac app, drop a file on the window or choose File Info from the pool's me
 right-click a file in Finder and choose KFS Info and History, first choose Turn On Finder
 Menu from the KFS icon in the menu bar.
 
+## Share a file with somebody outside the pool
+
+    kfs share docs/cat.jpg            # prints a link that works for 7 days
+    kfs share docs/cat.jpg --days 30  # 1 to 30 days
+    kfs share                         # links made on this device that still work
+    kfs share --cancel 3f9c2a1b       # stop one, by its id
+
+Admins and editors can share. The other person needs kfs, but no pool:
+
+    kfs get kfs://share/...           # saves the file in the current folder
+    kfs get kfs://share/... --to ~/Downloads
+
+A link is for one file, in the version you see when you make it. Later edits are not shared.
+It gives no access to anything else in the pool. Send it privately: whoever has it can
+download the file until it expires. `kfs get` never replaces a file that is there already.
+
+A device that has the file must be online. A storage device is best for this, and
+`kfs share` says so if none has the file yet. Every device that serves links needs a kfs that
+knows them, so update your storage devices first.
+
+A link stops early if you cancel it, if the device that made it leaves or is removed, or if
+the pool no longer keeps that version (see History and restore). A device that is offline
+when you cancel can still serve the link until it hears of it. Nobody can take back what was
+downloaded.
+
 ## Snapshots
 
     kfs tag holiday              # save every file in the pool under a name
@@ -257,8 +282,9 @@ In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 | Transfer | 1 MiB pieces, each from the peer expected to be fastest. Blobs are named by the BLAKE3 hash of their encrypted bytes and checked on arrival (`src/swarm.rs`) |
 | Networking | [iroh](https://iroh.computer): encrypted QUIC with hole punching. Peers are found through the ticket, other members, the local network and the BitTorrent DHT |
 
-Only members can connect. Every connection is checked against the member list in both
-directions. Removing a device closes its open connections.
+Only members can connect, except to ask to join or to download a file with a link. Every
+other connection is checked against the member list in both directions. Removing a device
+closes its open connections.
 
 ## Know before you share
 
@@ -279,6 +305,8 @@ directions. Removing a device closes its open connections.
   change the pool key, so it keeps that key. Removing another device does change it.
 - **kfs is not a backup.** A delete removes the file on every device. History helps for
   90 days, unless an admin changes that, and then the old versions are removed.
+- **Whoever has a link sees addresses.** It holds the IP addresses of up to four devices, and
+  the pool's id. The device that serves the file sees the address of whoever downloads it.
 - **Members see each other's IP addresses.** When a direct connection is impossible,
   traffic passes through a relay run by n0. Use `kfs start --relay URL` for your own, or
   `--relay none` to turn relays off.

@@ -82,8 +82,8 @@ same list from the same operations, in whatever order they arrive. Each operatio
 one before it by the same author.
 
 - **Connections.** The transport proves which device is at the other end. Each side checks it
-  against the member list, which is what makes removal real. Only asking to join is open to
-  others.
+  against the member list, which is what makes removal real. Only asking to join and
+  downloading a file with a link are open to others.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
@@ -131,6 +131,31 @@ one before it by the same author.
 | One key for all files | After a removal, every file would have to be encrypted and sent again |
 | A random key for each file | The same file added twice would be stored and sent twice |
 
+## Links to files
+
+A link lets somebody outside the pool download one version of one file. Each file has its own
+key, so the link holds that key and never the pool's. It also holds a grant: the hash of the
+encrypted file, an expiry and an id, signed by the device that made the link. The key and the
+file's name are not sent to the device that serves it, so a storage device can serve links and
+still learns neither.
+
+- **A protocol of its own.** The one members use serves any blob by its hash, so strangers
+  cannot be let in there. The one for links sends the file that the grant names, and only if
+  it is a file and the maker of the link is still a member that may edit.
+- **Cancelling.** Each device lists the links it cancelled in its announcements. The member log
+  would have been the other place, but a new operation there makes older versions reject the
+  log. A device that has no announcement from the maker of a link refuses it, since it cannot
+  know. A device keeps 500 links at most, so that the list fits in a gossip message.
+- **Versions are not kept for links.** The version goes when its history does. Keeping it
+  longer would need shared state for a rare case: links last 30 days at most, and history 90
+  unless an admin changes it.
+- **Pool names** are not in links. The pool's id is, because names need not be unique.
+
+| Alternative | Why not |
+| --- | --- |
+| A role that sees part of a pool | Needs a key and an index for each part. A second pool does that |
+| A web page for people without kfs | Whoever serves the page could take the key |
+
 ## Large pools
 
 Sending the whole index after every change would cost megabytes in a pool of 100,000 files.
@@ -149,7 +174,8 @@ long can fall off its end.
 - Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
   other instead of misreading each other.
 - Announcements carry a version, and readers ignore bytes after the fields they know. New
-  fields go at the end.
+  fields go at the end. One that older versions leave out is read on its own, as the list of
+  cancelled links is. Its absence shows that a device cannot serve links.
 - The member log is stricter. An operation has exactly one valid encoding, and one unknown
   operation makes a device reject the log it came in. After `kfs set --history`, devices with
   a kfs from before that setting stop syncing with those that have it.
