@@ -60,11 +60,11 @@ fn heard(p: &Peer, now: u64) -> u64 {
 
 /// Whether a storage device has this blob, and if not, why. `here` says whether anyone
 /// who is online could hand it over.
-fn judge(hash: &Hash, size: u64, boxes: &[StorageBox], here: bool, now: u64) -> (Safety, String) {
+fn judge(st: &State, hash: &Hash, size: u64, boxes: &[StorageBox], here: bool, now: u64) -> (Safety, String) {
     let known = || boxes.iter().filter_map(|b| Some((b.name, b.peer?)));
     // The most recent report counts. One from long ago says little.
     let holder = known()
-        .filter(|(_, p)| p.complete.contains(hash) && p.remembered(now))
+        .filter(|(_, p)| p.remembered(now) && st.copies([*p], hash).next().is_some())
         .max_by_key(|(_, p)| (p.online(), heard(p, now)));
     if let Some((name, p)) = holder {
         let detail = if p.online() {
@@ -124,6 +124,26 @@ impl Core {
         respell(path, known).unwrap_or(path).to_string()
     }
 
+    pub(crate) async fn backup(&self, path: &str) -> Result<Option<crate::files::Backup>> {
+        let snapshot = self.checkout();
+        let mut pending = if snapshot.is_some() { HashMap::new() } else { self.unsaved().await? };
+        let live = self.tree.read().unwrap();
+        let tree = snapshot.as_deref().unwrap_or(&live);
+        let st = self.state.read().unwrap();
+        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
+        pending.retain(|p, _| p == path || p.starts_with(&prefix));
+        if pending.is_empty() && tree.find(path).is_none() { return Ok(None) }
+        let mut result = crate::files::Backup::default();
+        for (name, file, _) in tree.files_under(path) {
+            result.files += 1;
+            if pending.remove(&name).is_none() && st.backed_up(&file.hash) {
+                result.backed_up += 1;
+            }
+        }
+        result.files += pending.len();
+        Ok(Some(result))
+    }
+
     pub(super) async fn info(&self, path: &str) -> Result<Value> {
         ensure!(!storage::hidden(path), "names that start with a dot stay on this device and are not shared");
         // A snapshot hides files being edited.
@@ -148,7 +168,7 @@ impl Core {
         let mine = |h: &Hash| st.blobs.get(h).is_some_and(|b| b.complete);
         let check = |f: &FileBody| {
             let here = mine(&f.hash) || st.peers.values().any(|p| p.online() && p.complete.contains(&f.hash));
-            judge(&f.hash, crypto::sealed_size(f.size), &boxes, here, now)
+            judge(&st, &f.hash, crypto::sealed_size(f.size), &boxes, here, now)
         };
         let saving = || (Safety::Saving, "The latest version has not left this device yet.".to_string());
 
@@ -242,10 +262,13 @@ mod tests {
     fn says_whether_a_storage_device_has_it() {
         let (h, old, now) = (Hash::new("new"), Hash::new("old"), 100 * DAY);
         let ask = |p: Option<&Peer>, here| {
-            let (safety, detail) = judge(&h, 50, &[StorageBox { name: "box", peer: p }], here, now);
+            let (safety, detail) = judge(&State::default(), &h, 50, &[StorageBox { name: "box", peer: p }], here, now);
             (safety, detail)
         };
         assert_eq!(ask(Some(&peer(now, true, 0, &[h], &[])), true).0, Safety::Stored);
+        let mut transient = peer(now, true, 0, &[h], &[]);
+        transient.ann.transient = true;
+        assert_eq!(ask(Some(&transient), true).0, Safety::Missing);
         let (safety, detail) = ask(Some(&peer(now - 2 * 3_600_000, false, 0, &[h], &[])), true);
         assert_eq!(safety, Safety::Stored, "an offline holder counts");
         assert!(detail.contains("offline"), "{detail}");
@@ -256,7 +279,7 @@ mod tests {
         assert!(ask(Some(&peer(now, true, 50, &[], &[])), true).1.starts_with("Waiting"));
         assert!(ask(Some(&peer(now, true, 50, &[], &[])), false).1.starts_with("No device"));
         assert!(ask(None, true).1.starts_with("Offline"));
-        assert!(judge(&h, 50, &[], true, now).1.contains("no storage device"));
+        assert!(judge(&State::default(), &h, 50, &[], true, now).1.contains("no storage device"));
     }
 
     #[test]

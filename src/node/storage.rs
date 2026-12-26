@@ -167,6 +167,38 @@ fn disk_budget(available: u64) -> u64 {
     room - room / 100
 }
 
+impl State {
+    fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
+        if !online.iter().any(|p| p.complete.contains(hash)) {
+            return 0;
+        }
+        replicas.saturating_sub(self.copies(online.iter().copied(), hash).count())
+    }
+
+    fn evictable(&self, hash: &Hash, me: EndpointId, transient: bool, over: bool) -> bool {
+        if !self.mine.contains(hash) {
+            if self.wanted_known && !self.wanted.contains_key(hash) { return true }
+            if !self.blobs[hash].complete { return over }
+        }
+        over && self.spare(hash, me, transient)
+    }
+
+    fn spare(&self, hash: &Hash, me: EndpointId, transient: bool) -> bool {
+        if transient {
+            // Updated peers never rely on us, so there is no tie to break.
+            return self.backed_up(hash);
+        }
+        if self.mine.contains(hash) { return false }
+        // With just two ordinary holders only the smaller id may evict.
+        let mut holders = self.copies(self.peers.values().filter(|p| p.online()), hash);
+        match (holders.next(), holders.next()) {
+            (Some(_), Some(_)) => true,
+            (Some(p), None) => me < p.ann.addr.id,
+            _ => false,
+        }
+    }
+}
+
 impl Core {
     pub(crate) fn disk_available(&self) -> u64 {
         rustix::fs::statvfs(&self.set.home).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize))
@@ -318,6 +350,7 @@ impl Core {
                 _ => None,
             })
             .collect();
+        st.wanted_generation = st.generation;
         st.wanted = wanted;
         st.wanted_known = known;
     }
@@ -850,6 +883,8 @@ impl Core {
             });
             let tag = self.tasks.until_stop(tag).await.context("stopping")??;
             let hash = tag.hash();
+            // A repeated import may be using the tag a phone is evicting.
+            let _gate = if self.set.transient { Some(self.cache_gate.lock().await) } else { None };
             self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
             let bytes = crypto::sealed_size(sealed.size);
             let item = Item { bytes, complete: true, used: Instant::now() };
@@ -950,9 +985,9 @@ impl Core {
         Ok(())
     }
 
-    /// Bytes held for other members. Files added here do not count against the limit.
+    /// A phone budgets for its own uploads too, even while they are pinned.
     pub(super) fn cache_used(&self, st: &State) -> u64 {
-        st.blobs.iter().filter(|(h, _)| !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+        st.blobs.iter().filter(|(h, _)| self.set.transient || !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
     }
 
     // Leave room for the database, filesystem overhead and other applications.
@@ -962,7 +997,7 @@ impl Core {
     }
 
     pub(super) fn free(&self) -> u64 {
-        if self.set.replicas() == 0 || self.leaving.load(Ordering::Relaxed) {
+        if self.set.transient || self.set.replicas() == 0 || self.leaving.load(Ordering::Relaxed) {
             return 0;
         }
         let st = self.state.read().unwrap();
@@ -1046,7 +1081,8 @@ impl Core {
     }
 
     /// Drop blobs the pool no longer needs, then the least recently used ones while over
-    /// the limit. Never the last known copy, a file added here, or one being copied.
+    /// the limit. Ordinary devices always keep their own files. A phone can
+    /// drop an upload once another device has a full copy.
     async fn evict(&self) -> Result<()> {
         self.refresh_blobs().await?;
         let _gate = self.cache_gate.lock().await;
@@ -1060,29 +1096,32 @@ impl Core {
             let flight = self.inflight.lock().unwrap();
             generation = st.generation;
             let mut used = self.cache_used(&st);
+            // An upload must be published and its readable work copy settled
+            // before its encrypted copy can leave a phone.
+            let mut staged = HashSet::new();
+            if self.set.transient {
+                if st.generation != st.wanted_generation || st.generation != st.published { return Ok(()) }
+                for path in st.staged.keys() {
+                    if let Some(record) = st.index.records.get(path) {
+                        for head in &record.heads {
+                            if let Body::File(f) = &head.body { staged.insert(f.hash); }
+                        }
+                    }
+                }
+            }
+            let protected = if self.set.transient { &staged } else { &st.mine };
             let mut idle: Vec<_> = st
                 .blobs
                 .iter()
                 .filter(|(h, b)| {
-                    !st.mine.contains(*h) && !marks.blobs.contains(*h)
+                    !protected.contains(*h) && !marks.blobs.contains(*h)
                         && !flight.contains_key(*h) && b.used.elapsed() > RECENT
                 })
                 .collect();
             idle.sort_by_key(|(_, b)| b.used);
-            // Two devices holding the last two copies must not both drop theirs, so with
-            // one other holder only the one with the smaller id may.
-            let spare = |h: &Hash| {
-                let mut holders = st.peers.iter().filter(|(_, p)| p.online() && p.complete.contains(h));
-                match (holders.next(), holders.next()) {
-                    (Some(_), Some(_)) => true,
-                    (Some((id, _)), None) => me < *id,
-                    _ => false,
-                }
-            };
             idle.into_iter()
                 .filter(|(h, b)| {
-                    let unwanted = st.wanted_known && !st.wanted.contains_key(*h);
-                    let go = unwanted || used > limit && (!b.complete || spare(h));
+                    let go = st.evictable(h, me, self.set.transient, used > limit);
                     if go {
                         used = used.saturating_sub(b.bytes);
                     }
@@ -1098,6 +1137,11 @@ impl Core {
                 // A new version or rename can bring a candidate under a mark.
                 if st.generation != generation { break }
                 if self.inflight.lock().unwrap().contains_key(&h) {
+                    continue;
+                }
+                // Other candidates may have taken time to delete. A phone must
+                // still see the backup, even if the holder just changed its list.
+                if self.set.transient && (st.blobs[&h].used.elapsed() <= RECENT || !st.evictable(&h, me, true, true)) {
                     continue;
                 }
                 st.blobs.remove(&h);
@@ -1132,7 +1176,7 @@ impl Core {
         if !automatic && marked.is_empty() { return vec![] }
         let mut disk = self.disk_room(&st, &flight);
         let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
-        let online: Vec<_> = st.peers.iter().filter(|(_, p)| p.online()).collect();
+        let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
         let mut batch = Vec::new();
         // Explicit requests go first, even when automatic replication is off.
         for hash in marked {
@@ -1140,7 +1184,7 @@ impl Core {
             let needed = remaining(&st, hash, size);
             if needed > disk || flight.contains_key(hash) || skip.contains_key(hash)
                 || st.blobs.get(hash).is_some_and(|b| b.complete)
-                || !online.iter().any(|(_, p)| p.complete.contains(hash))
+                || !online.iter().any(|p| p.complete.contains(hash))
             {
                 continue;
             }
@@ -1162,17 +1206,17 @@ impl Core {
             {
                 continue;
             }
-            let holders = online.iter().filter(|(_, p)| p.complete.contains(hash)).count();
-            if holders == 0 || holders >= replicas {
+            let needed = st.needs_replica(&online, hash, replicas);
+            if needed == 0 {
                 continue;
             }
             let score = |id: &EndpointId| *blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
             let my = score(&me);
             let ahead = online
                 .iter()
-                .filter(|(id, p)| !p.complete.contains(hash) && p.ann.free >= size && score(id) > my)
+                .filter(|p| !p.ann.transient && !p.complete.contains(hash) && p.ann.free >= size && score(&p.ann.addr.id) > my)
                 .count();
-            if ahead < replicas - holders {
+            if ahead < needed {
                 free -= size;
                 batch.push(Candidate { hash: *hash, size, marked: false });
             }
@@ -1461,6 +1505,85 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_ne!(stat(&replacement.metadata().unwrap()), clean);
         assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&clean).unwrap()).unwrap(), clean);
+    }
+
+    #[tokio::test]
+    async fn transient_upload_is_evicted_only_after_backup() -> Result<()> {
+        use crate::files::{Backup, Files};
+        let home = std::env::temp_dir().join(format!("kfs-phone-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let mut set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(),
+            settings::Saved { cache: Some(0), replicas: None });
+        set.transient = true;
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        let files = Files::new(core.clone());
+        assert_eq!(core.set.replicas(), 0);
+        assert_eq!(core.free(), 0);
+        std::fs::write(work.join("photo"), b"one")?;
+        core.import_now().await;
+        let generation = core.state.read().unwrap().generation;
+        assert!(core.wait_for_import(generation).await);
+        core.refresh_wanted().await;
+        core.settle_on_stop().await;
+        let h = {
+            let mut st = core.state.write().unwrap();
+            let h = *st.mine.iter().next().unwrap();
+            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT;
+            let other = holder(h, true);
+            st.peers.insert(other.ann.addr.id, other);
+            h
+        };
+        assert_eq!(files.backup("photo").await?, Backup { files: 1, backed_up: 0 });
+        assert_eq!(core.status().only_here, 1);
+        core.evict().await?;
+        assert!(core.store.tags().get(blob_tag(&h)).await?.is_some());
+        let mac = holder(h, false);
+        core.state.write().unwrap().peers.insert(mac.ann.addr.id, mac);
+        assert_eq!(files.backup("").await?, Backup { files: 1, backed_up: 1 });
+        assert_eq!(core.status().only_here, 0);
+        core.evict().await?;
+        assert!(core.store.tags().get(blob_tag(&h)).await?.is_none());
+        std::fs::write(work.join("photo"), b"two")?;
+        std::fs::write(work.join("new"), b"three")?;
+        assert_eq!(files.backup("photo").await?, Backup { files: 1, backed_up: 0 });
+        assert_eq!(files.backup("").await?, Backup { files: 2, backed_up: 0 });
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn transient_only_file_is_copied() {
+        let st = State::default();
+        let h = Hash::new("photo");
+        let phone = holder(h, true);
+        let mac = holder(h, false);
+        assert_eq!(st.needs_replica(&[&phone], &h, 2), 2);
+        assert_eq!(st.needs_replica(&[&phone, &mac], &h, 2), 1);
+        assert_eq!(st.needs_replica(&[&phone, &mac], &h, 1), 0);
+        assert_eq!(st.needs_replica(&[&phone], &Hash::new("other"), 2), 0);
+    }
+
+    #[test]
+    fn transient_eviction_needs_a_backup() {
+        let h = Hash::new("photo");
+        let mut st = State::default();
+        let phone = holder(h, true);
+        st.peers.insert(phone.ann.addr.id, phone);
+        let mac = holder(h, false);
+        let id = mac.ann.addr.id;
+        let me = SecretKey::generate().public().max(id);
+        st.mine.insert(h);
+        assert!(!st.spare(&h, me, true));
+        st.peers.insert(id, mac);
+        assert!(st.spare(&h, me, true));
+        assert!(!st.spare(&h, me, false), "ordinary devices keep their own files");
+        st.mine.clear();
+        assert!(!st.spare(&h, me, false), "a phone cannot break the tie between two Macs");
+        st.peers.get_mut(&id).unwrap().last_seen = None;
+        assert!(!st.spare(&h, me, true));
     }
 
     #[test]

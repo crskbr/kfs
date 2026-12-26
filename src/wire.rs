@@ -43,6 +43,9 @@ pub struct Announcement {
     pub cancelled: Option<Vec<LinkId>>,
     #[serde(skip)]
     pub kfs: Option<Kfs>,
+    /// May supply blobs, but its copies do not count towards replication.
+    #[serde(skip)]
+    pub transient: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -56,21 +59,21 @@ impl Kfs {
         Self { version: env!("CARGO_PKG_VERSION").into(), build: env!("KFS_BUILD").parse().unwrap() }
     }
 
-    fn decode(bytes: &[u8]) -> Option<Self> {
+    fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
         // Borrow until the length and characters have been checked.
-        let ((version, build), _) = postcard::take_from_bytes::<(&str, u64)>(bytes).ok()?;
+        let ((version, build), rest) = postcard::take_from_bytes::<(&str, u64)>(bytes).ok()?;
         if !(1..=32).contains(&version.len())
             || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
         {
             return None;
         }
-        Some(Self { version: version.into(), build })
+        Some((Self { version: version.into(), build }, rest))
     }
 }
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()) }
+        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()), transient: false }
     }
 }
 
@@ -91,6 +94,7 @@ impl Signed {
             body.extend(postcard::to_stdvec(cancelled).expect("announcement serializes"));
             if let Some(kfs) = &a.kfs {
                 body.extend(postcard::to_stdvec(kfs).expect("kfs version serializes"));
+                body.push(u8::from(a.transient));
             }
         }
         let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
@@ -109,7 +113,10 @@ impl Signed {
         if !rest.is_empty() {
             let (cancelled, tail) = postcard::take_from_bytes(rest)?;
             a.cancelled = Some(cancelled);
-            a.kfs = Kfs::decode(tail);
+            if let Some((kfs, rest)) = Kfs::decode(tail) {
+                a.kfs = Some(kfs);
+                a.transient = rest.first() == Some(&1);
+            }
         }
         Ok(a)
     }
@@ -211,8 +218,36 @@ mod tests {
         assert!(signed.body.len() < 6000, "gossip messages are limited to 8192 bytes");
     }
 
+    // The previous reader, including how it discarded bytes after the build.
+    fn decode(bytes: &[u8]) -> Option<Kfs> {
+        // Borrow until the length and characters have been checked.
+        let ((version, build), _) = postcard::take_from_bytes::<(&str, u64)>(bytes).ok()?;
+        if !(1..=32).contains(&version.len())
+            || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
+        {
+            return None;
+        }
+        Some(Kfs { version: version.into(), build })
+    }
+
+    fn old_open(s: &Signed, pool: &EndpointId) -> Result<Announcement> {
+        let (mut a, rest): (Announcement, _) = postcard::take_from_bytes(&s.body)?;
+        let sig: [u8; 64] = s.sig.as_slice().try_into()?;
+        ensure!(a.version >= VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
+        a.addr
+            .id
+            .verify(&Signed::message(pool, &s.body), &Signature::from_bytes(&sig))
+            .map_err(|_| anyhow::anyhow!("bad signature"))?;
+        if !rest.is_empty() {
+            let (cancelled, tail) = postcard::take_from_bytes(rest)?;
+            a.cancelled = Some(cancelled);
+            a.kfs = decode(tail);
+        }
+        Ok(a)
+    }
+
     #[test]
-    fn three_announcement_layouts_interoperate() {
+    fn announcement_layouts_interoperate() {
         let (alice, pool) = (SecretKey::generate(), SecretKey::generate().public());
         let mut ann = Announcement::new(EndpointAddr::new(alice.public()), 1, Hash::new("l"), Hash::new("h"));
         ann.free = 42;
@@ -227,8 +262,23 @@ mod tests {
             let sig = alice.sign(&Signed::message(&pool, &body)).to_bytes().to_vec();
             Signed { body, sig }
         };
+        let mut version = with_links.clone();
+        version.extend(postcard::to_stdvec(&Kfs::local()).unwrap());
+        ann.transient = true;
         let latest = Signed::new(&ann, &alice, &pool);
-        for (i, signed) in [sign(prefix), sign(with_links.clone()), latest].iter().enumerate() {
+        assert_eq!(latest.body, [&version[..], &[1]].concat());
+        for end in 0..latest.body.len() {
+            // Truncating a required field or the link list can reject the message.
+            let truncated = sign(latest.body[..end].to_vec());
+            assert!(!truncated.open(&pool).is_ok_and(|a| a.transient));
+            if end >= with_links.len() {
+                assert_eq!(truncated.open(&pool).unwrap().kfs.is_some(), end == version.len());
+            }
+        }
+        for flag in [0, 2, 255] {
+            assert!(!sign([&version[..], &[flag]].concat()).open(&pool).unwrap().transient);
+        }
+        for (i, signed) in [sign(prefix), sign(with_links.clone()), sign(version), latest].iter().enumerate() {
             // Before links, read ignored all trailing bytes. With links it did
             // the same after the list, if present.
             assert_eq!(read::<Original>(&signed.body).unwrap().7, 42);
@@ -237,12 +287,19 @@ mod tests {
             assert_eq!(old_links, (i > 0).then(|| links.clone()));
             let opened = signed.open(&pool).unwrap();
             assert_eq!(opened.cancelled, old_links);
-            assert_eq!(opened.kfs, (i == 2).then(Kfs::local));
+            assert_eq!(opened.kfs, (i >= 2).then(Kfs::local));
+            assert_eq!(opened.transient, i == 3);
+            let old = old_open(signed, &pool).unwrap();
+            assert_eq!(postcard::to_stdvec(&old).unwrap(), postcard::to_stdvec(&opened).unwrap());
+            assert_eq!((old.cancelled, old.kfs), (opened.cancelled, opened.kfs));
+            assert!(!old.transient);
         }
         for bad in ["", "0.1.0\x1b[2J", "line\nbreak", "ü", &"1".repeat(33)] {
             let mut body = with_links.clone();
             body.extend(postcard::to_stdvec(&(bad, 99u64)).unwrap());
+            body.push(1);
             let opened = sign(body).open(&pool).unwrap();
+            assert!(!opened.transient);
             assert_eq!(opened.cancelled.as_ref(), Some(&links));
             assert_eq!(opened.kfs, None);
         }

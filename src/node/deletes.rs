@@ -2,7 +2,7 @@
 //! made through this device's mount are counted. Past a limit no more are accepted until
 //! the user allows them or takes them back. Other devices see each deletion at once, as
 //! ever, so this limits the damage rather than hiding it.
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::Path};
 
 use serde_json::{Value, json};
 
@@ -28,6 +28,51 @@ pub struct Deletes {
 }
 
 impl Deletes {
+    // Persist ages against the wall clock only between runs. A clock rollback
+    // cannot age out an entry, and the permission to delete never survives stop.
+    fn save(&self, home: &Path) -> Result<()> {
+        let now = now_ms();
+        let recent: Vec<_> = self.recent.iter().map(|(at, file)| {
+            (now.saturating_sub(at.elapsed().as_millis() as u64), file)
+        }).collect();
+        let mut bytes = postcard::to_stdvec(&(self.paused, recent))?;
+        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        write_durable(&home.join("deletes.bin"), &bytes)
+    }
+
+    pub(super) fn load(home: &Path) -> Self {
+        let read = || -> Result<Self> {
+            use std::io::Read;
+            let file = match std::fs::File::open(home.join("deletes.bin")) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+                Err(e) => return Err(e.into()),
+            };
+            // At most 1000 paths of 1024 bytes, times and version hashes.
+            let mut bytes = Vec::new();
+            file.take(2 << 20).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() >= 32 && bytes.len() < 2 << 20, "bad deletion list size");
+            let (body, digest) = bytes.split_at(bytes.len() - 32);
+            ensure!(blake3::hash(body).as_bytes() == digest, "damaged deletion list");
+            let ((paused, files), rest): ((bool, Vec<(u64, Deleted)>), _) = postcard::take_from_bytes(body)?;
+            ensure!(rest.is_empty() && files.len() <= limit(usize::MAX), "bad deletion list");
+            let (now, wall) = (Instant::now(), now_ms());
+            let mut d = Self { paused, ..Self::default() };
+            for (time, file) in files {
+                ensure!(crate::index::path_ok(&file.0), "bad deleted path");
+                let age = Duration::from_millis(wall.saturating_sub(time));
+                if paused || age <= WINDOW {
+                    d.recent.push_back((now.checked_sub(age).unwrap_or(now), file));
+                }
+            }
+            Ok(d)
+        };
+        read().unwrap_or_else(|e| {
+            tracing::warn!("cannot restore recent deletions, pausing deletes: {e:#}");
+            Self { paused: true, ..Self::default() }
+        })
+    }
+
     /// Whether one more file may be deleted. `files` counts those in the pool now.
     fn admit(&mut self, files: impl FnOnce() -> usize, now: Instant) -> bool {
         if self.allowed.is_some_and(|until| now < until) {
@@ -77,6 +122,19 @@ impl Core {
                 deletes.recent.len()
             );
         }
+        if self.set.transient {
+            // Persist before the index can change. A failed filesystem operation
+            // may overcount, but a crash cannot erase a successful deletion.
+            if ok {
+                deletes.record((record, plain), Instant::now());
+            }
+            if !before && let Err(e) = deletes.save(&self.set.home) {
+                deletes.paused = true;
+                return Err(e);
+            }
+            ensure!(ok, "deleting is paused");
+            return Ok(None);
+        }
         ensure!(ok, "deleting is paused");
         Ok(Some((record, plain)))
     }
@@ -91,6 +149,7 @@ impl Core {
         let mut deletes = self.deletes.lock().unwrap();
         deletes.forget(Instant::now());
         json!(match (deletes.paused, deletes.recent.len()) {
+            (true, 0) => "Deleting is paused because the deletion list is damaged. Check history and run `kfs deletes allow` to continue".into(),
             (true, n) => format!("Deleting is paused: {n} files were deleted here in a short time. `kfs deletes undo` brings them back, `kfs deletes allow` lets you delete more"),
             (false, 0) => "No files were deleted on this device in the last 10 minutes".into(),
             (false, 1) => "1 file was deleted on this device in the last 10 minutes. `kfs deletes undo` brings it back".into(),
@@ -98,9 +157,20 @@ impl Core {
         })
     }
 
+    fn reset_deletes(&self, next: Deletes) -> Result<()> {
+        let mut current = self.deletes.lock().unwrap();
+        if self.set.transient {
+            next.save(&self.set.home)?;
+        }
+        *current = next;
+        Ok(())
+    }
+
     pub(super) fn allow_deletes(&self) -> Result<Value> {
         self.must_edit()?;
-        self.deletes.lock().unwrap().allow(Instant::now());
+        let mut next = Deletes::default();
+        next.allow(Instant::now());
+        self.reset_deletes(next)?;
         Ok(json!("You can delete any number of files on this device for the next 10 minutes"))
     }
 
@@ -129,7 +199,7 @@ impl Core {
                 .collect()
         };
         self.bring_back(&chosen)?;
-        *self.deletes.lock().unwrap() = Deletes::default();
+        self.reset_deletes(Deletes::default())?;
         let mut text = match chosen.len() {
             1 => "Brought back 1 file".to_string(),
             n => format!("Brought back {n} files"),
@@ -178,6 +248,80 @@ mod tests {
         // The answer does not hold for ever.
         let next = later + WINDOW;
         assert_eq!((0..250).take_while(|_| delete(&mut d, &mut left, next)).count(), 100);
+    }
+
+    #[test]
+    fn transient_pause_and_recent_deletes_survive_restart() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kfs-deletes-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let (mut d, mut left) = (Deletes::load(&dir), 130);
+        for _ in 0..100 {
+            assert!(delete(&mut d, &mut left, Instant::now()));
+        }
+        d.save(&dir)?;
+        let mut d = Deletes::load(&dir);
+        assert!(!delete(&mut d, &mut left, Instant::now()));
+        d.save(&dir)?;
+        let mut paused = Deletes::load(&dir);
+        assert_eq!(paused.paused(), Some(100));
+        assert_eq!(paused.recent.back().unwrap().1, ("30".to_string(), [0; 32]));
+        assert!(!delete(&mut paused, &mut left, Instant::now() + WINDOW * 2));
+        paused.allow(Instant::now());
+        paused.save(&dir)?;
+        assert_eq!(Deletes::load(&dir).paused(), None);
+        assert!(Deletes::load(&dir).allowed.is_none());
+        assert_eq!(std::fs::metadata(dir.join("deletes.bin"))?.permissions().mode() & 0o077, 0);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_restart_cannot_bypass_a_pause() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-pause-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
+        let open = || async {
+            let mut set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled,
+                Discovery::default(), settings::Saved::default());
+            set.transient = true;
+            let (_tx, mut rx) = watch::channel(false);
+            start(Config::load_with(&home, None)?, set, &mut rx).await?.context("stopped")
+        };
+        let phone = open().await?;
+        for i in 0..100 {
+            phone.deleted(phone.may_delete(i.to_string(), Some([1; 32]))?);
+        }
+        phone.stop(Instant::now()).await;
+        let phone = open().await?;
+        assert!(phone.may_delete("one more".into(), Some([2; 32])).is_err());
+        phone.stop(Instant::now()).await;
+        let phone = open().await?;
+        assert_eq!(phone.status().deletes_paused, Some(100));
+        phone.allow_deletes()?;
+        phone.stop(Instant::now()).await;
+        assert!(Deletes::load(&home).recent.is_empty());
+        assert_eq!(Deletes::load(&home).paused(), None);
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[test]
+    fn transient_damaged_pause_and_future_dates() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("kfs-deletes-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("deletes.bin");
+        let file: Deleted = ("file".to_string(), [3; 32]);
+        let mut bytes = postcard::to_stdvec(&(true, vec![(u64::MAX, file)]))?;
+        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        std::fs::write(&path, &bytes)?;
+        assert_eq!(Deletes::load(&dir).paused(), Some(1));
+        bytes[0] = 0;
+        for damaged in [&bytes[..], &bytes[..10], &[]] {
+            std::fs::write(&path, damaged)?;
+            assert!(!Deletes::load(&dir).admit(|| 1, Instant::now()));
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

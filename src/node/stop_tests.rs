@@ -100,7 +100,7 @@ async fn fifty_restarts() -> Result<()> {
 async fn interrupted_and_failed_start() -> Result<()> {
     let home = Home::new()?;
     let options = crate::StartOptions {
-        control: false, mount: None, relay: RelayMode::Disabled, discovery: Discovery::default(), settings: Saved::default(),
+        transient: false, control: false, mount: None, relay: RelayMode::Disabled, discovery: Discovery::default(), settings: Saved::default(),
     };
     let (tx, rx) = watch::channel(false);
     let run = crate::start_pool(&home.0, options, rx, |_| {}, None);

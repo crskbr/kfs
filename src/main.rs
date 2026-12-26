@@ -243,6 +243,8 @@ enum Answer {
 
 #[derive(Args)]
 struct StartArgs {
+    #[arg(long, hide = true)]
+    transient: bool,
     /// Override the mount point of a single pool [default: ~/Library/KFS/<pool> on macOS, ~/kfs/<pool> on Linux]
     #[arg(long)]
     mount: Option<PathBuf>,
@@ -567,6 +569,7 @@ async fn main() -> Result<()> {
             println!("Press Ctrl-C to stop.");
             tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
             let options = StartOptions {
+                transient: args.transient,
                 control: true,
                 mount: (!args.no_mount).then_some(MountOptions { user, path: args.mount }),
                 relay: args.relay,

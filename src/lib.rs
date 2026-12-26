@@ -114,6 +114,8 @@ pub fn read_status(home: &Path) -> Result<node::Status> {
 /// Options for starting one pool, independent of command-line parsing.
 #[derive(Clone)]
 pub struct StartOptions {
+    /// This session can supply files, but its copies must not be relied on.
+    pub transient: bool,
     /// Listen for local CLI requests. Always disabled on iOS.
     pub control: bool,
     pub mount: Option<MountOptions>,
@@ -175,6 +177,7 @@ pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receive
         ensure!(options.mount.is_none(), "mounting is unavailable on this platform");
     }
     let mut set = node::Settings::new(home.to_owned(), work, options.relay, options.discovery, options.settings);
+    set.transient = options.transient;
     set.control = options.control && !cfg!(target_os = "ios");
     let result = run(cfg, set, &pool, stop,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
