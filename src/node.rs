@@ -507,10 +507,10 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
             tracing::debug!("gossip stopped");
         }
     });
-    if let Some(invite) = cfg.joining.clone()
-        && core.role().is_none()
-    {
-        *core.waiting.write().unwrap() = Some("waiting for another device of the pool to come online".into());
+    if let Some(invite) = cfg.joining.clone() {
+        if core.role().is_none() {
+            *core.waiting.write().unwrap() = Some("waiting for another device of the pool to come online".into());
+        }
         spawn_loop(&core, |c| async move { c.join_loop(cfg, invite).await });
     }
     spawn_loop(&core, |c| async move { c.scan_loop().await });

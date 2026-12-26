@@ -19,7 +19,10 @@ mod supervisor;
 mod swarm;
 mod wire;
 
+pub use config::KeyStore;
 pub use enroll::join;
+#[cfg(feature = "cli")]
+pub use leave::leave;
 pub use members::Role;
 pub use node::{Discovery, KfsStatus, PeerStatus, Status};
 pub use settings::Saved;
@@ -30,7 +33,7 @@ pub use swarm::TransferSample;
 #[doc(hidden)]
 pub mod cli {
     pub use crate::report::{ago, human};
-    pub use crate::{enroll::join_all, leave::leave};
+    pub use crate::enroll::join_all;
     pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
     pub mod config { pub use crate::config::{Config, Ticket}; }
     pub mod crypto { pub use crate::crypto::recovery_decode; }
@@ -45,7 +48,7 @@ pub mod cli {
     pub mod share { pub use crate::share::Link; }
 }
 
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{RelayMode, SecretKey};
@@ -55,17 +58,25 @@ use config::{Config, write_private};
 use members::Log;
 
 /// Create a pool and return its name and recovery code.
-pub fn create_pool(home: &Path, selected: Option<&str>, name: &str, device: Option<String>) -> Result<(String, String)> {
+pub fn create_pool(home: &Path, selected: Option<&str>, name: &str, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, String)> {
     let name = layout::nfc(name);
     layout::validate(&name)?;
     let home = layout::new_home(home, &name, selected)?;
     let root = SecretKey::generate();
-    let cfg = Config::new(root.public(), name.clone(), device_name(device)?);
+    let cfg = Config::new(root.public(), name.clone(), device_name(device)?).with_store(store);
     let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms())?;
     cfg.init(&home, &log)?;
     let code = crypto::recovery_encode(&root.to_bytes());
     Ok((name, code))
 }
+
+/// The name of a pool home, readable without access to its key store.
+pub fn pool_name(home: &Path) -> Result<String> {
+    Ok(config::metadata(home)?.name)
+}
+
+/// Homes of pools under a base directory, including a pool directly in the base.
+pub use layout::private_homes as pool_homes;
 
 /// The name given, or the one in KFS_NAME, or what this computer is called.
 pub fn device_name(given: Option<String>) -> Result<String> {
@@ -125,10 +136,8 @@ pub enum Event<'a> {
 }
 
 /// Run one pool until stopped or left. Desktop callers can request a mount.
-pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receiver<bool>, report: impl Fn(Event<'_>)) -> Result<()> {
-    let cfg = Config::load(home)?;
-    layout::validate(&cfg.name)?;
-    let pool = cfg.name.clone();
+pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receiver<bool>, report: impl Fn(Event<'_>), store: Option<Arc<dyn KeyStore>>) -> Result<()> {
+    let pool = pool_name(home)?;
     // Held until this pool has fully stopped, so that `kfs leave` can wait for it.
     let Some(_lock) = leave::try_lock(home)? else {
         bail!("{pool:?} is already running");
@@ -136,6 +145,8 @@ pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receive
     if leave::is_leaving(home) {
         bail!("leaving this pool was interrupted; run `kfs --pool {pool:?} leave --force` to finish");
     }
+    let cfg = Config::load_with(home, store)?;
+    layout::validate(&cfg.name)?;
     let work = layout::work(home)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (mount, own) = if let Some(MountOptions { user, path }) = options.mount {

@@ -129,7 +129,7 @@ fn spawn(
 ) -> Result<JoinHandle<Result<()>>> {
     Ok(std::thread::Builder::new().name("pool".into()).spawn(move || {
         let runtime = tokio::runtime::Runtime::new()?;
-        let result = runtime.block_on(start_pool(&home, options, stop, report));
+        let result = runtime.block_on(start_pool(&home, options, stop, report, None));
         runtime.shutdown_timeout(Duration::from_secs(5));
         result
     })?)

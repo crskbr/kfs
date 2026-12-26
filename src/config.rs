@@ -4,11 +4,13 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     crypto::SealKey,
@@ -25,18 +27,98 @@ pub struct Ticket {
     pub peers: Vec<EndpointAddr>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Invite {
     pub seed: [u8; 32],
     pub role: Role,
     pub expires: u64,
 }
 
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invite").field("role", &self.role).field("expires", &self.expires).finish_non_exhaustive()
+    }
+}
+
+impl Drop for Invite {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+/// Durable storage for one device's private keys per pool copy. Implementations must
+/// atomically replace a record on save. Deleting an absent record must succeed.
+/// The id is a random, public string. Record bytes are opaque to the implementation.
+pub trait KeyStore: Send + Sync {
+    fn load(&self, id: &str) -> Result<Option<Vec<u8>>>;
+    fn save(&self, id: &str, record: &[u8]) -> Result<()>;
+    fn delete(&self, id: &str) -> Result<()>;
+}
+
+#[derive(Clone)]
+struct ExternalKeys {
+    id: String,
+    store: Arc<dyn KeyStore>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingInvite {
+    id: EndpointId,
+    role: Role,
+    expires: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExternalConfig {
+    pool: EndpointId,
+    name: String,
+    device: String,
+    peers: Vec<EndpointAddr>,
+    joining: Option<PendingInvite>,
+    key_store_id: String,
+    node_id: EndpointId,
+    seal_public: [u8; 32],
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Metadata {
+    pub pool: EndpointId,
+    pub name: String,
+    // Detect even null or malformed markers, rather than falling back to inline keys.
+    #[serde(default, deserialize_with = "store_id")]
+    key_store_id: Option<String>,
+}
+
+fn store_id<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    let id = String::deserialize(d)?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Err(serde::de::Error::custom("invalid key store id"));
+    }
+    Ok(Some(id))
+}
+
+impl Metadata {
+    fn check_store(&self, store: Option<&dyn KeyStore>) -> Result<()> {
+        match (&self.key_store_id, store) {
+            (None, Some(_)) => bail!("this pool keeps its keys in config.json; open it with the default key store"),
+            (Some(_), None) => bail!("this pool uses an external key store; open it with that key store"),
+            _ => Ok(()),
+        }
+    }
+}
+
+const BAD_KEYS: &str = "this copy of the pool cannot be used on this device because its keys are missing or damaged; join again";
+
+fn config_json<T: serde::de::DeserializeOwned>(home: &Path, raw: &[u8]) -> Result<T> {
+    // Without the cause, which may include the offending value.
+    serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("{} is damaged", path(home).display()))
+}
+
 impl Ticket {
     const PREFIX: &'static str = "kfs2";
 
     pub fn encode(&self) -> String {
-        let bytes = postcard::to_stdvec(self).expect("ticket serializes");
+        let bytes = Zeroizing::new(postcard::to_stdvec(self).expect("ticket serializes"));
         format!("{}{}", Self::PREFIX, data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase())
     }
 
@@ -48,9 +130,10 @@ impl Ticket {
         let Some(body) = s.strip_prefix(Self::PREFIX) else {
             bail!("not a kfs invite (it should start with \"kfs2\")");
         };
-        let bytes = data_encoding::BASE32_NOPAD
-            .decode(body.to_uppercase().as_bytes())
-            .context("the invite is damaged or incomplete")?;
+        let upper = Zeroizing::new(body.to_ascii_uppercase());
+        let bytes = Zeroizing::new(data_encoding::BASE32_NOPAD
+            .decode(upper.as_bytes())
+            .context("the invite is damaged or incomplete")?);
         postcard::from_bytes(&bytes).context("the invite is damaged or incomplete")
     }
 }
@@ -73,6 +156,8 @@ pub struct Config {
     pub peers: Vec<EndpointAddr>,
     /// Present until this device has been let in.
     pub joining: Option<Invite>,
+    #[serde(skip)]
+    external: Option<ExternalKeys>,
 }
 
 fn path(home: &Path) -> PathBuf {
@@ -89,7 +174,16 @@ impl Config {
             seal_key: SealKey::generate().to_bytes(),
             peers: vec![],
             joining: None,
+            external: None,
         }
+    }
+
+    pub(crate) fn with_store(mut self, store: Option<Arc<dyn KeyStore>>) -> Self {
+        self.external = store.map(|store| ExternalKeys {
+            id: format!("{:032x}", rand::random::<u128>()),
+            store,
+        });
+        self
     }
 
     pub fn key(&self) -> SecretKey {
@@ -106,24 +200,150 @@ impl Config {
 
     /// Write a new pool home. The member list goes first: a config marks a usable home.
     pub fn init(&self, home: &Path, log: &Log) -> Result<()> {
-        if path(home).exists() {
+        create_home(&std::path::absolute(home)?)?;
+        let Some(_lock) = crate::leave::try_lock(home)? else {
+            bail!("this pool home is already in use");
+        };
+        if path(home).try_exists()? || crate::leave::is_leaving(home) {
             bail!("you already have a pool named {:?}", self.name);
         }
-        create_home(&std::path::absolute(home)?)?;
         write_durable(&home.join("members.bin"), &log.encode())?;
         self.save(home)
     }
 
-    pub fn save(&self, home: &Path) -> Result<()> {
-        write_durable(&path(home), &serde_json::to_vec_pretty(self)?)
+    fn record(&self) -> Zeroizing<Vec<u8>> {
+        let mut record = Zeroizing::new(Vec::with_capacity(if self.joining.is_some() { 96 } else { 64 }));
+        record.extend_from_slice(&self.node_key);
+        record.extend_from_slice(&self.seal_key);
+        if let Some(invite) = &self.joining {
+            record.extend_from_slice(&invite.seed);
+        }
+        record
     }
 
-    pub fn load(home: &Path) -> Result<Self> {
-        let raw = std::fs::read(path(home)).with_context(|| {
-            format!("no pool in {}; run `kfs create` or `kfs join` first", home.display())
-        })?;
-        serde_json::from_slice(&raw).with_context(|| format!("{} is damaged", path(home).display()))
+    pub fn save(&self, home: &Path) -> Result<()> {
+        let Some(keys) = &self.external else {
+            return write_durable(&path(home), &Zeroizing::new(serde_json::to_vec_pretty(self)?));
+        };
+        let config = ExternalConfig {
+            pool: self.pool,
+            name: self.name.clone(),
+            device: self.device.clone(),
+            peers: self.peers.clone(),
+            joining: self.joining.as_ref().map(|i| PendingInvite {
+                id: SecretKey::from_bytes(&i.seed).public(), role: i.role, expires: i.expires,
+            }),
+            key_store_id: keys.id.clone(),
+            node_id: self.key().public(),
+            seal_public: self.seal().public(),
+        };
+        keys.store.save(&keys.id, &self.record()).map_err(|_| anyhow::anyhow!("could not save this pool's keys"))?;
+        write_durable(&path(home), &serde_json::to_vec_pretty(&config)?)
     }
+
+    /// The member log is already durable. Clear the pending flag before erasing the
+    /// seed so that a power cut cannot leave a pending config without its seed.
+    pub(crate) fn finish_join(&mut self, home: &Path) -> Result<()> {
+        let Some(keys) = &self.external else {
+            self.joining = None;
+            return self.save(home);
+        };
+        let mut config: ExternalConfig = config_json(home, &read_config(home)?)?;
+        config.joining = None;
+        write_durable(&path(home), &serde_json::to_vec_pretty(&config)?)?;
+        self.joining = None;
+        keys.store.save(&keys.id, &self.record()).map_err(|_| anyhow::anyhow!("could not erase the used invite seed"))
+    }
+
+    #[cfg(feature = "cli")]
+    pub fn load(home: &Path) -> Result<Self> {
+        Self::load_with(home, None)
+    }
+
+    /// Call with the pool lock held when opening an external store, since this can
+    /// finish erasing a seed after an interrupted join.
+    pub(crate) fn load_with(home: &Path, store: Option<Arc<dyn KeyStore>>) -> Result<Self> {
+        let raw = read_config(home)?;
+        let meta: Metadata = config_json(home, &raw)?;
+        meta.check_store(store.as_deref())?;
+        let Some(store) = store else { return config_json(home, &raw) };
+        let ExternalConfig { name, device, peers, joining, key_store_id: id, node_id, seal_public, .. } = config_json(home, &raw)?;
+        let record = store.load(&id).map_err(|_| anyhow::anyhow!("could not read this pool's keys from its key store"))?;
+        let record = Zeroizing::new(record.ok_or_else(|| anyhow::anyhow!(BAD_KEYS))?);
+        let valid_length = match joining {
+            Some(_) => record.len() == 96,
+            // A completed config may still have its seed if the process stopped after
+            // publishing config.json and before replacing the record.
+            None => matches!(record.len(), 64 | 96),
+        };
+        anyhow::ensure!(valid_length, BAD_KEYS);
+        let node_key = Zeroizing::new(record[..32].try_into()?);
+        let seal_key = Zeroizing::new(record[32..64].try_into()?);
+        anyhow::ensure!(SecretKey::from_bytes(&node_key).public() == node_id, BAD_KEYS);
+        anyhow::ensure!(SealKey::from_bytes(&seal_key).public() == seal_public, BAD_KEYS);
+        let joining = if let Some(invite) = joining {
+            let seed = Zeroizing::new(record[64..].try_into()?);
+            anyhow::ensure!(SecretKey::from_bytes(&seed).public() == invite.id, BAD_KEYS);
+            Some(Invite { seed: *seed, role: invite.role, expires: invite.expires })
+        } else {
+            None
+        };
+        if joining.is_none() && record.len() == 96 {
+            // Sync the config directory first in case the last writer's sync failed.
+            File::open(home)?.sync_all()?;
+            store.save(&id, &record[..64]).map_err(|_| anyhow::anyhow!("could not erase the used invite seed"))?;
+        }
+        Ok(Self {
+            pool: meta.pool, name, device, peers,
+            node_key: *node_key,
+            seal_key: *seal_key,
+            joining,
+            external: Some(ExternalKeys { id, store }),
+        })
+    }
+}
+
+fn read_config(home: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    fs::read(path(home)).map(Zeroizing::new).with_context(|| {
+        format!("no pool in {}; run `kfs create` or `kfs join` first", home.display())
+    })
+}
+
+pub(crate) fn metadata(home: &Path) -> Result<Metadata> {
+    config_json(home, &read_config(home)?)
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn retired_path(home: &Path) -> PathBuf {
+    home.join("leaving-config.json")
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn leaving_metadata(home: &Path, store: Option<&dyn KeyStore>) -> Result<Metadata> {
+    let backup = retired_path(home);
+    let meta: Metadata = if backup.try_exists()? {
+        anyhow::ensure!(!path(home).try_exists()?, "this pool has both an active and a retired config");
+        config_json(home, &fs::read(backup)?)?
+    } else {
+        metadata(home)?
+    };
+    meta.check_store(store)?;
+    Ok(meta)
+}
+
+/// The caller holds the pool lock and has saved the local files. The retired
+/// config contains only public metadata and keeps the id available for retries.
+#[cfg(feature = "cli")]
+pub(crate) fn delete_external_config(home: &Path, store: Option<&dyn KeyStore>) -> Result<()> {
+    let Some(store) = store else { return Ok(()) };
+    let meta = leaving_metadata(home, Some(store))?;
+    let retired = retired_path(home);
+    if !retired.try_exists()? {
+        fs::rename(path(home), retired)?;
+    }
+    File::open(home)?.sync_all()?;
+    let id = meta.key_store_id.context("missing key store id")?;
+    store.delete(&id).map_err(|_| anyhow::anyhow!("could not delete this pool's keys"))
 }
 
 // A sync inside a new directory does not persist its name in its parent.
@@ -176,6 +396,348 @@ fn write_private_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEGACY_CONFIG: &[u8] = br#"{
+  "pool": "5866666666666666666666666666666666666666666666666666666666666666",
+  "name": "family",
+  "device": "old Mac",
+  "node_key": [
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17,
+    17
+  ],
+  "seal_key": [
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34,
+    34
+  ],
+  "peers": [],
+  "joining": {
+    "seed": [
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51,
+      51
+    ],
+    "role": "editor",
+    "expires": 17
+  }
+}"#;
+
+    #[derive(Default)]
+    struct MemoryStore {
+        entries: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        fail_save: std::sync::atomic::AtomicBool,
+        fail_delete: std::sync::atomic::AtomicBool,
+    }
+
+    impl KeyStore for MemoryStore {
+        fn load(&self, id: &str) -> Result<Option<Vec<u8>>> {
+            Ok(self.entries.lock().unwrap().get(id).cloned())
+        }
+
+        fn save(&self, id: &str, record: &[u8]) -> Result<()> {
+            anyhow::ensure!(!self.fail_save.load(std::sync::atomic::Ordering::Relaxed), "injected save failure");
+            self.entries.lock().unwrap().insert(id.to_owned(), record.to_vec());
+            Ok(())
+        }
+
+        fn delete(&self, id: &str) -> Result<()> {
+            anyhow::ensure!(!self.fail_delete.load(std::sync::atomic::Ordering::Relaxed), "injected delete failure");
+            self.entries.lock().unwrap().remove(id);
+            Ok(())
+        }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("kfs-keys-{:032x}", rand::random::<u128>()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn legacy_config_roundtrips_byte_for_byte() -> Result<()> {
+        let home = TestDir::new();
+        fs::write(path(&home.0), LEGACY_CONFIG)?;
+        let cfg = Config::load_with(&home.0, None)?;
+        assert_eq!(cfg.name, "family");
+        assert!(cfg.node_key == [17; 32] && cfg.seal_key == [34; 32]);
+        assert!(cfg.joining.as_ref().is_some_and(|invite| invite.seed == [51; 32]));
+        cfg.save(&home.0)?;
+        assert!(fs::read(path(&home.0))? == LEGACY_CONFIG);
+        let bad = String::from_utf8(LEGACY_CONFIG.to_vec())?.replace("    17,", "    \"private value\",");
+        fs::write(path(&home.0), &bad)?;
+        let error = Config::load_with(&home.0, None).err().unwrap();
+        assert_eq!(format!("{error:#}"), format!("{} is damaged", path(&home.0).display()));
+        assert!(fs::read(path(&home.0))? == bad.as_bytes());
+        Ok(())
+    }
+
+    fn contains_secret(home: &Path, secret: &[u8]) -> Result<bool> {
+        use data_encoding::{BASE32, BASE32_NOPAD, BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+
+        let mut forms = vec![secret.to_vec(), serde_json::to_vec(secret)?, serde_json::to_vec_pretty(secret)?];
+        for encoding in [HEXLOWER, HEXUPPER, BASE32, BASE32_NOPAD, BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD] {
+            let encoded = encoding.encode(secret);
+            if encoding == BASE32 || encoding == BASE32_NOPAD {
+                forms.push(encoded.to_ascii_lowercase().into_bytes());
+            }
+            forms.push(encoded.into_bytes());
+        }
+        let mut dirs = vec![home.to_owned()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                } else if kind.is_file() {
+                    let bytes = fs::read(entry.path())?;
+                    // Normalize JSON whitespace for arrays nested at any depth.
+                    let compact: Vec<_> = bytes.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
+                    if forms.iter().any(|form| bytes.windows(form.len()).any(|w| w == form)
+                        || compact.windows(form.len()).any(|w| w == form))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[tokio::test]
+    async fn external_store_keeps_secrets_off_disk_and_finishes_a_restarted_join() -> Result<()> {
+        use crate::{node::{self, Settings}, Saved};
+        let dirs = TestDir::new();
+        let admin_home = dirs.0.join("admin");
+        let join_home = dirs.0.join("join");
+        let legacy_home = dirs.0.join("legacy");
+        let store = Arc::new(MemoryStore::default());
+        let device = Some("test device".into());
+        crate::create_pool(&admin_home, None, "family", device.clone(), Some(store.clone()))?;
+        let admin = Config::load_with(&admin_home, Some(store.clone()))?;
+        let admin_keys = admin.external.as_ref().unwrap();
+        let now = node::now_ms();
+        let expires = now + 60_000;
+        let members = admin_home.join("members.bin");
+        let mut log = Log::decode(admin.pool, &fs::read(&members)?)?;
+        let seed = log.invite(&admin.key(), Role::Editor, 1, expires, now)?;
+        write_durable(&members, &log.encode())?;
+        for secret in [&admin.node_key, &admin.seal_key, &seed] {
+            assert!(!contains_secret(&admin_home, secret)?);
+        }
+
+        let settings = |home: &Path| -> Result<Settings> {
+            Ok(Settings::new(home.to_owned(), crate::layout::work(home)?, iroh::RelayMode::Disabled,
+                node::Discovery::default(), Saved::default()))
+        };
+        let pool = admin.pool;
+        let (_, admin_router) = node::start(admin.clone(), settings(&admin_home)?).await?;
+        let ticket = Ticket {
+            pool, name: admin.name.clone(),
+            invite: Some(Invite { seed, role: Role::Editor, expires }),
+            peers: vec![admin_router.endpoint().addr()],
+        }.encode();
+        crate::join(&legacy_home, None, &ticket, device.clone(), None)?;
+        let legacy = Config::load_with(&legacy_home, None)?;
+        for secret in [&legacy.node_key, &legacy.seal_key, &seed] {
+            assert!(contains_secret(&legacy_home, secret)?, "leak detector missed an inline key");
+        }
+        assert!(Config::load_with(&legacy_home, Some(store.clone())).is_err());
+
+        crate::join(&join_home, None, &ticket, device, Some(store.clone()))?;
+        assert_eq!(crate::pool_name(&join_home)?, "family");
+        assert!(Config::load_with(&join_home, None).is_err());
+        let pending = Config::load_with(&join_home, Some(store.clone()))?;
+        let id = pending.external.as_ref().unwrap().id.clone();
+        assert_ne!(id, admin_keys.id);
+        assert!(pending.joining.as_ref().is_some_and(|invite| invite.seed == seed));
+        for secret in [&pending.node_key, &pending.seal_key, &seed] {
+            assert!(!contains_secret(&join_home, secret)?);
+        }
+        let moved = dirs.0.join("moved");
+        fs::rename(join_home, &moved)?;
+        let restarted = Config::load_with(&moved, Some(store.clone()))?;
+        assert_eq!(restarted.key().public(), pending.key().public());
+
+        let (_, join_router) = node::start(restarted, settings(&moved)?).await?;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while store.load(&id)?.is_none_or(|keys| keys.len() != 64) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            anyhow::Ok(())
+        }).await??;
+        join_router.shutdown().await?;
+        admin_router.shutdown().await?;
+        assert!(Config::load_with(&moved, Some(store))?.joining.is_none());
+        for secret in [&pending.node_key, &pending.seal_key, &seed] {
+            assert!(!contains_secret(&moved, secret)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_store_failures_preserve_the_config_and_never_regenerate_keys() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dirs = TestDir::new();
+        let home = dirs.0.join("pool");
+        let store = Arc::new(MemoryStore::default());
+        let pool = SecretKey::generate().public();
+        let mut cfg = Config::new(pool, "test".into(), "device".into()).with_store(Some(store.clone()));
+        cfg.joining = Some(Invite { seed: [42; 32], role: Role::Editor, expires: 100 });
+        let id = cfg.external.as_ref().unwrap().id.clone();
+        store.fail_save.store(true, Relaxed);
+        assert!(cfg.init(&home, &Log::new(pool)).is_err());
+        assert!(!path(&home).exists() && store.load(&id)?.is_none());
+
+        store.fail_save.store(false, Relaxed);
+        fs::create_dir(path(&home))?;
+        assert!(cfg.save(&home).is_err());
+        assert!(path(&home).is_dir() && store.load(&id)?.unwrap().len() == 96);
+        fs::remove_dir(path(&home))?;
+        cfg.init(&home, &Log::new(pool))?;
+        let original = fs::read(path(&home))?;
+        store.delete(&id)?;
+        assert_eq!(Config::load_with(&home, Some(store.clone())).err().unwrap().to_string(), BAD_KEYS);
+        store.save(&id, &[0; 95])?;
+        assert_eq!(Config::load_with(&home, Some(store.clone())).err().unwrap().to_string(), BAD_KEYS);
+        assert!(fs::read(path(&home))? == original);
+        assert!(store.load(&id)?.unwrap().len() == 95);
+        store.save(&id, &[0; 96])?;
+        assert_eq!(Config::load_with(&home, Some(store.clone())).err().unwrap().to_string(), BAD_KEYS);
+        store.save(&id, &cfg.record())?;
+
+        // The config reached disk, but removing the seed failed. Reopening repairs it.
+        store.fail_save.store(true, Relaxed);
+        assert!(cfg.finish_join(&home).is_err());
+        assert!(store.load(&id)?.unwrap().len() == 96);
+        store.fail_save.store(false, Relaxed);
+        assert!(Config::load_with(&home, Some(store.clone()))?.joining.is_none());
+        assert!(store.load(&id)?.unwrap().len() == 64);
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_leave_retires_the_config_before_deleting_keys_and_can_resume() -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dirs = TestDir::new();
+        let home = dirs.0.join("pool");
+        let store = Arc::new(MemoryStore::default());
+        crate::create_pool(&home, None, "family", Some("test device".into()), Some(store.clone()))?;
+        let id = metadata(&home)?.key_store_id.unwrap();
+
+        store.fail_delete.store(true, Relaxed);
+        let leave = || crate::leave(&dirs.0, &home, &dirs.0, true, None, Some(store.clone()));
+        assert_eq!(leave().unwrap_err().to_string(), "could not delete this pool's keys");
+        assert!(!path(&home).exists() && retired_path(&home).is_file());
+        assert!(store.load(&id)?.is_some());
+        assert!(crate::pool_homes(&home)?.is_empty());
+        assert!(crate::leave::is_leaving(&home));
+
+        store.fail_delete.store(false, Relaxed);
+        leave()?;
+        assert!(store.load(&id)?.is_none());
+        assert!(!home.exists());
+        Ok(())
+    }
 
     // Accept a short first write, fail the next call, then behave normally.
     struct Fault<'a> {
