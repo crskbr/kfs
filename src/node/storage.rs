@@ -444,9 +444,10 @@ impl Core {
         self.tasks.until_stop(fetch).await.context("stopping")??;
         let sealed = self.temp("sealed");
         let result = async {
-            self.store.blobs().export(f.hash, &sealed).finish().await?;
-            let (f, sealed, dst) = (f.clone(), sealed.clone(), dst.to_owned());
-            self.tasks.blocking(move || crypto::open_file(&f.key, f.size, &sealed, &dst)).await?
+            let export = self.store.blobs().export(f.hash, &sealed);
+            self.tasks.until_stop(export.finish()).await.context("stopping")??;
+            let (f, sealed, dst, tasks) = (f.clone(), sealed.clone(), dst.to_owned(), self.tasks.clone());
+            self.tasks.blocking(move || crypto::open_file(&f.key, f.size, &sealed, &dst, || tasks.stopping())).await?
         }
         .await;
         std::fs::remove_file(&sealed).ok();
@@ -781,13 +782,13 @@ impl Core {
         let secret = crypto::derive(&key, "files");
         let tmp = self.temp("import");
         let result = async {
-            let (src, dst) = (src.to_owned(), tmp.clone());
-            let sealed = self.tasks.blocking(move || crypto::seal_file(&src, &dst, &secret)).await??;
-            // Before any store write or edit, the original is still dirty in
-            // work. Leave it for the next scan instead of copying a large blob.
-            ensure!(!self.tasks.stopping(), "stopping");
+            // Until the index is edited, the original is still dirty in work. A stop
+            // leaves it for the next scan instead of waiting for a large file.
+            let (src, dst, tasks) = (src.to_owned(), tmp.clone(), self.tasks.clone());
+            let sealed = self.tasks.blocking(move || crypto::seal_file(&src, &dst, &secret, || tasks.stopping())).await??;
             let opts = AddPathOptions { path: tmp.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
-            let tag = self.store.blobs().add_path_with_opts(opts).temp_tag().await?;
+            let tag = self.store.blobs().add_path_with_opts(opts).temp_tag();
+            let tag = self.tasks.until_stop(tag).await.context("stopping")??;
             let hash = tag.hash();
             self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
             let bytes = crypto::sealed_size(sealed.size);
@@ -1154,7 +1155,7 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
                 store.blobs().export(f.hash, &sealed).finish().await?;
                 let (f, sealed, to) = (f.clone(), sealed.clone(), part.clone());
                 tokio::task::spawn_blocking(move || {
-                    crypto::open_file(&f.key, f.size, &sealed, &to)?;
+                    crypto::open_file(&f.key, f.size, &sealed, &to, || false)?;
                     let file = std::fs::File::options().write(true).open(&to)?;
                     use std::os::unix::fs::PermissionsExt;
                     file.set_permissions(std::fs::Permissions::from_mode(if f.exec { 0o755 } else { 0o644 }))?;

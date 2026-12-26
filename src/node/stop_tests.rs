@@ -188,6 +188,25 @@ async fn stop_during_import() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stop_does_not_wait_for_a_large_import() -> Result<()> {
+    let home = Home::new()?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    let core = home.open(false).await?;
+    // Sparse, so it takes no space here, but seconds to hash and encrypt.
+    let large = core.set.work.join("large");
+    fs::File::create(&large)?.set_len(8 << 30)?;
+    let c = core.clone();
+    tokio::spawn(core.tasks.track(async move { c.import_now().await }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(core.stop(deadline()).await < Duration::from_secs(2));
+    assert!(core.state.read().unwrap().index.records.get("large").is_none());
+    stop(core).await;
+    assert_eq!(fs::metadata(&large)?.len(), 8 << 30);
+    assert_eq!(fs::read_dir(home.0.join("tmp"))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stop_during_publication() -> Result<()> {
     let home = Home::new()?;
     let _lock = leave::try_lock(&home.0)?.unwrap();
