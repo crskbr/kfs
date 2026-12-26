@@ -104,7 +104,16 @@ pub enum Body {
     Grant { key: KeyId, to: EndpointId, sealed: Vec<u8> },
     /// How long the whole pool keeps old versions. The highest number wins.
     KeepHistory { number: u32, keep: Keep },
+    /// From a newer kfs. It is kept and passed on, and changes nothing here. Always the
+    /// last one: the position of the others is their number in the encoding.
+    #[serde(skip)]
+    Unknown,
 }
+
+/// How many kinds of operation this version reads.
+const KINDS: u32 = 7;
+/// How many there were when unknown kinds were first accepted. Never change this.
+const FIRST_KINDS: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Op {
@@ -251,21 +260,44 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
         }
         Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
         Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
-        Body::Remove { .. } | Body::Grant { .. } => {}
+        Body::Remove { .. } | Body::Grant { .. } | Body::Unknown => {}
     }
     Ok(())
 }
 
 /// Checks everything that does not depend on other operations. Returns the body.
+///
+/// Every version must accept the same operations, or one refuses the log of another. So a
+/// kind added after `FIRST_KINDS` is never refused for its contents, which an older kfs
+/// cannot check: what cannot be used is `Unknown` here too.
 fn verify(pool: &EndpointId, s: &SignedOp) -> Result<Op> {
     ensure!(s.body.len() <= MAX_OP_BYTES, "operation too large");
-    let op: Op = postcard::from_bytes(&s.body).context("damaged operation")?;
-    // One byte form per operation, so its hash identifies it.
-    ensure!(postcard::to_stdvec(&op)? == s.body, "operation is not in canonical form");
+    let (head, kind) = read_head(&s.body)?;
+    let op = match read_known(pool, &s.body, kind) {
+        Err(_) if kind >= FIRST_KINDS => head,
+        read => read?,
+    };
     let sig: [u8; 64] = s.sig.as_slice().try_into().map_err(|_| anyhow!("bad signature length"))?;
     op.author
         .verify(&sig_message(pool, &s.body), &Signature::from_bytes(&sig))
         .map_err(|_| anyhow!("bad signature"))?;
+    Ok(op)
+}
+
+/// The part that every kind of operation starts with, and the number of its kind.
+fn read_head(body: &[u8]) -> Result<(Op, u32)> {
+    type Head = (EndpointId, u64, OpHash, u64, u32);
+    let (head, _): (Head, _) = postcard::take_from_bytes(body).context("damaged operation")?;
+    ensure!(body.starts_with(&postcard::to_stdvec(&head)?), "operation is not in canonical form");
+    let (author, n, prev, time, kind) = head;
+    Ok((Op { author, n, prev, time, body: Body::Unknown }, kind))
+}
+
+fn read_known(pool: &EndpointId, body: &[u8], kind: u32) -> Result<Op> {
+    ensure!(kind < KINDS, "an operation from a newer kfs");
+    let op: Op = postcard::from_bytes(body).context("damaged operation")?;
+    // One byte form per operation, so its hash identifies it.
+    ensure!(postcard::to_stdvec(&op)? == body, "operation is not in canonical form");
     check_body(pool, &op)?;
     Ok(op)
 }
@@ -704,7 +736,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         keep = Some((*number, s.hash, *value));
                     }
                 }
-                Body::Join { .. } => {}
+                Body::Join { .. } | Body::Unknown => {}
             }
         }
     }
@@ -1434,6 +1466,65 @@ mod tests {
         ops[0].sig[0] ^= 1;
         let bytes = postcard::to_stdvec(&ops).unwrap();
         assert!(Log::decode(log.pool, &bytes).is_err());
+    }
+
+    /// An operation of a kind this version does not know, the author's next one.
+    fn newer(log: &Log, key: &SecretKey, kind: u32, rest: &[u8]) -> SignedOp {
+        let (n, prev) = log.last(&key.public());
+        let mut body = postcard::to_stdvec(&(key.public(), n + 1, prev, NOW, kind)).unwrap();
+        body.extend(rest);
+        let sig = key.sign(&sig_message(&log.pool, &body)).to_bytes().to_vec();
+        SignedOp { body, sig }
+    }
+
+    #[test]
+    fn operations_from_a_newer_kfs_are_passed_on_and_change_nothing() {
+        // `KINDS` is one more than the number of the last kind.
+        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::KeepHistory { number: 1, keep: Keep::Forever } };
+        assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
+
+        let (root, creator, mut log, _k1) = pool();
+        let editor = join(&mut log, &creator.key, Role::Editor, "editor");
+        let before = summary(&log.view());
+        let ops = [newer(&log, &creator.key, KINDS, b"anything"), newer(&log, &editor.key, u32::MAX, b"")];
+        assert!(log.merge(ops.to_vec()));
+        assert_eq!(summary(&log.view()), before);
+
+        // The device that wrote one goes on, and can still be cut off after it.
+        let helper = join(&mut log, &creator.key, Role::Editor, "helper");
+        assert!(log.view().members.contains_key(&helper.device.id));
+        let (upto, last) = log.last(&creator.device.id);
+        raw(&mut log, &root, Body::Remove { device: creator.device.id, upto, last });
+        let view = log.view();
+        assert!(view.removed.contains(&creator.device.id) && view.members.contains_key(&helper.device.id));
+
+        // Others take the log with them in it, in any order.
+        let copy = Log::decode(log.pool, &log.encode()).unwrap();
+        assert!(ops.iter().all(|op| copy.ops().contains(op)));
+        let mut shuffled = log.ops();
+        shuffled.reverse();
+        let mut other = Log::new(log.pool);
+        other.merge(shuffled);
+        assert_eq!(other.encode(), log.encode());
+        assert_eq!(summary(&other.view()), summary(&log.view()));
+    }
+
+    #[test]
+    fn only_the_kind_of_an_operation_may_be_unknown() {
+        let (_root, creator, mut log, _k1) = pool();
+        let mut forged = newer(&log, &creator.key, KINDS, b"x");
+        forged.body.push(0);
+        // 7 written in two bytes instead of one.
+        let mut long = newer(&log, &creator.key, KINDS, b"");
+        long.body.pop();
+        long.body.extend([0x87, 0]);
+        long.sig = creator.key.sign(&sig_message(&log.pool, &long.body)).to_bytes().to_vec();
+        // A kind that is known, with contents that are not.
+        let damaged = newer(&log, &creator.key, KINDS - 1, &[0xff; 3]);
+        for bad in [forged, long, damaged] {
+            assert!(verify(&log.pool, &bad).is_err());
+            assert!(!log.merge(vec![bad]));
+        }
     }
 
     #[test]

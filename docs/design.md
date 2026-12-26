@@ -181,9 +181,15 @@ long can fall off its end.
 - Announcements carry a version, and readers ignore bytes after the fields they know. New
   fields go at the end. One that older versions leave out is read on its own, as the list of
   cancelled links is. Its absence shows that a device cannot serve links.
-- The member log is stricter. An operation has exactly one valid encoding, and one unknown
-  operation makes a device reject the log it came in. After `kfs set --history`, devices with
-  a kfs from before that setting stop syncing with those that have it.
+- The member log is stricter: an operation has exactly one valid encoding, and one that is not
+  valid makes a device reject the log it came in. The exception is a kind of operation the
+  device does not know. It keeps that and passes it on, and it has no effect there. So a new
+  kind must be safe to ignore: a device with an older kfs goes on as if it had not been sent.
+  Contents of a new kind that a newer kfs cannot use are ignored too, never rejected, so that
+  all versions hold the same log.
+- A kfs from before unknown kinds were accepted still rejects the log. After
+  `kfs set --history`, devices with a kfs from before that setting stop syncing with those that
+  have it.
 
 ## Updating the Mac app
 
