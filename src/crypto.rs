@@ -250,6 +250,7 @@ pub fn open_range(key: &Key, plain: u64, range: Range<u64>, sealed: &[u8]) -> Re
 }
 
 /// Hashes a file in one streaming pass.
+#[cfg(any(feature = "cli", test))]
 pub fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     hash(&mut file).with_context(|| format!("read {}", path.display()))
