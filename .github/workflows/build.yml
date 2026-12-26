@@ -4,7 +4,7 @@
 #
 #   Image: ghcr.io/<owner>/<repo>, tagged sha-<commit>, plus latest on main
 #   App:   KFS.dmg (Apple silicon), under Artifacts on the workflow run's page.
-#          On main, also in the "latest" pre-release.
+#          On main, signed, notarized and also in the "latest" pre-release.
 #
 # GitHub is often short of Mac runners and gives up on a job after 15 minutes in
 # the queue. So there is one Mac job, and it only queues once Linux has passed.
@@ -67,6 +67,8 @@ jobs:
     if: needs.linux.outputs.code == 'true'
     runs-on: macos-26
     timeout-minutes: 60
+    # Holds the signing secrets, and only lets main have them.
+    environment: ${{ github.ref == 'refs/heads/main' && 'release' || '' }}
     env:
       # The same as in macos/build.sh, so that it reuses what the tests compiled.
       MACOSX_DEPLOYMENT_TARGET: "14.0"
@@ -77,7 +79,38 @@ jobs:
           cache-on-failure: true
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
-      - run: macos/build.sh
+      - if: github.ref != 'refs/heads/main'
+        run: macos/build.sh
+      # Without its secrets this fails rather than publish an unsigned app, which
+      # installed copies that are signed would refuse as an update.
+      - if: github.ref == 'refs/heads/main'
+        env:
+          CERT_P12: ${{ secrets.MAC_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          SIGN_ID: Developer ID Application
+        run: |
+          for name in CERT_P12 CERT_PASSWORD KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER; do
+            [ -n "${!name}" ] || { echo "::error::The release environment has no secret for $name"; exit 1; }
+          done
+          keys=$(mktemp -d)
+          keychain="$keys/sign.keychain-db"
+          trap 'security delete-keychain "$keychain" || true; rm -rf "$keys"' EXIT
+          password=$(uuidgen)
+          export NOTARY_KEY="$keys/notary.p8"
+          printf '%s\n' "$KEY_P8" > "$NOTARY_KEY"
+          printf %s "$CERT_P12" | base64 -D > "$keys/cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$keys/cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          # Lets codesign use the key without a dialog.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          unset CERT_P12 CERT_PASSWORD KEY_P8
+          macos/build.sh
       - run: python3 tests/e2e.py
         env:
           KFS_BIN: dist/KFS.app/Contents/Helpers/kfs
@@ -115,8 +148,7 @@ jobs:
           cat > notes.md <<EOF
           The Mac app built from the newest commit on main that passed its tests: $GITHUB_SHA
 
-          It needs an Apple silicon Mac with macOS 14 or later. It is not notarized, so macOS
-          blocks it the first time. Allow it under System Settings > Privacy & Security.
+          It needs an Apple silicon Mac with macOS 14 or later.
           EOF
           if gh release view latest > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true

@@ -4,6 +4,8 @@
 # By default the app is signed for local use only. To give it to others without
 # a security warning, use a Developer ID certificate and a notarytool profile:
 #   SIGN_ID="Developer ID Application: …" NOTARY_PROFILE=name macos/build.sh
+# Instead of a profile, NOTARY_KEY, NOTARY_KEY_ID and NOTARY_ISSUER can give an App Store
+# Connect team key: the path of its .p8 file, its ID and its issuer. GitHub uses these.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=14.0
@@ -57,8 +59,16 @@ cp -R "$APP" "$WORK/dmg/"
 ln -s /Applications "$WORK/dmg/Applications"
 hdiutil create -quiet -volname KFS -srcfolder "$WORK/dmg" -format UDZO dist/KFS.dmg
 if [ -n "${NOTARY_PROFILE:-}" ]; then
+    set -- --keychain-profile "$NOTARY_PROFILE"
+elif [ -n "${NOTARY_KEY:-}" ]; then
+    set -- --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+else
+    set --
+fi
+if [ $# -gt 0 ]; then
     sign dist/KFS.dmg
-    xcrun notarytool submit dist/KFS.dmg --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun notarytool submit dist/KFS.dmg "$@" --wait --timeout 20m
+    # Fails if Apple did not accept it.
     xcrun stapler staple dist/KFS.dmg
 fi
 echo "Built dist/KFS.dmg ($VERSION, $ARCH)"
