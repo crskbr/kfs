@@ -612,6 +612,7 @@ mod tests {
         let store = Arc::new(MemoryStore::default());
         let device = Some("test device".into());
         crate::create_pool(&admin_home, None, "family", device.clone(), Some(store.clone()))?;
+        let _admin_lock = crate::leave::try_lock(&admin_home)?.unwrap();
         let admin = Config::load_with(&admin_home, Some(store.clone()))?;
         let admin_keys = admin.external.as_ref().unwrap();
         let now = node::now_ms();
@@ -629,13 +630,15 @@ mod tests {
                 node::Discovery::default(), Saved::default()))
         };
         let pool = admin.pool;
-        let (_, admin_router) = node::start(admin.clone(), settings(&admin_home)?).await?;
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let server = node::start(admin.clone(), settings(&admin_home)?, &mut stop).await?.unwrap();
         let ticket = Ticket {
             pool, name: admin.name.clone(),
             invite: Some(Invite { seed, role: Role::Editor, expires }),
-            peers: vec![admin_router.endpoint().addr()],
+            peers: vec![server.addr()],
         }.encode();
         crate::join(&legacy_home, None, &ticket, device.clone(), None)?;
+        let _legacy_lock = crate::leave::try_lock(&legacy_home)?.unwrap();
         let legacy = Config::load_with(&legacy_home, None)?;
         for secret in [&legacy.node_key, &legacy.seal_key, &seed] {
             assert!(contains_secret(&legacy_home, secret)?, "leak detector missed an inline key");
@@ -644,6 +647,7 @@ mod tests {
 
         crate::join(&join_home, None, &ticket, device, Some(store.clone()))?;
         assert_eq!(crate::pool_name(&join_home)?, "family");
+        let _join_lock = crate::leave::try_lock(&join_home)?.unwrap();
         assert!(Config::load_with(&join_home, None).is_err());
         let pending = Config::load_with(&join_home, Some(store.clone()))?;
         let id = pending.external.as_ref().unwrap().id.clone();
@@ -657,19 +661,56 @@ mod tests {
         let restarted = Config::load_with(&moved, Some(store.clone()))?;
         assert_eq!(restarted.key().public(), pending.key().public());
 
-        let (_, join_router) = node::start(restarted, settings(&moved)?).await?;
+        let client = node::start(restarted, settings(&moved)?, &mut stop).await?.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             while store.load(&id)?.is_none_or(|keys| keys.len() != 64) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             anyhow::Ok(())
         }).await??;
-        join_router.shutdown().await?;
-        admin_router.shutdown().await?;
+        client.stop(std::time::Instant::now()).await;
+        server.stop(std::time::Instant::now()).await;
         assert!(Config::load_with(&moved, Some(store))?.joining.is_none());
         for secret in [&pending.node_key, &pending.seal_key, &seed] {
             assert!(!contains_secret(&moved, secret)?);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_during_invite_cleanup_retry() -> Result<()> {
+        use std::{sync::atomic::Ordering::Relaxed, time::{Duration, Instant}};
+        use crate::node::{self, Discovery, Settings};
+
+        // Already a member, but killed before the pending invite was cleared.
+        let home = TestDir::new();
+        let store = Arc::new(MemoryStore::default());
+        let root = SecretKey::generate();
+        let mut cfg = Config::new(root.public(), "test".into(), "one".into()).with_store(Some(store.clone()));
+        let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms())?;
+        cfg.joining = Some(Invite { seed: [1; 32], role: Role::Editor, expires: 1 });
+        cfg.init(&home.0, &log)?;
+        let _lock = crate::leave::try_lock(&home.0)?.unwrap();
+        let id = cfg.external.as_ref().unwrap().id.clone();
+        let settings = Settings::new(home.0.clone(), crate::layout::work(&home.0)?, iroh::RelayMode::Disabled,
+            Discovery::default(), Default::default());
+        store.fail_save.store(true, Relaxed);
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let core = node::start(cfg, settings, &mut stop).await?.unwrap();
+        let weak = Arc::downgrade(&core);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while config_json::<ExternalConfig>(&home.0, &read_config(&home.0)?)?.joining.is_some() {
+                tokio::task::yield_now().await;
+            }
+            anyhow::Ok(())
+        }).await??;
+        assert!(store.load(&id)?.unwrap().len() == 96);
+        tokio::time::timeout(Duration::from_secs(5), core.stop(Instant::now())).await?;
+        drop(core);
+        assert!(weak.upgrade().is_none());
+        store.fail_save.store(false, Relaxed);
+        assert!(Config::load_with(&home.0, Some(store.clone()))?.joining.is_none());
+        assert!(store.load(&id)?.unwrap().len() == 64);
         Ok(())
     }
 

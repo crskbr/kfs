@@ -1148,6 +1148,8 @@ def mass_deletion(t):
 
     a.settled()
     assert "Brought back 99 files. 1 were left" in a.cli("deletes", "undo")
+    # macOS hears of files that come back a moment later.
+    until("the files are back", lambda: all((a.mnt / n).exists() for n in names[1:100]))
     assert [(a.mnt / n).read_text() for n in names[1:100]] == names[1:100]
     assert (a.mnt / names[0]).read_text() == "a new file under an old name"
     until("all are counted again", lambda: a.status()["files"] == 130)
@@ -1251,6 +1253,8 @@ def every_pool(t):
     until("alice's note is shared", lambda: a.status()["files"] == 1)
     b = t.node("bob", flags=[])
     log, mnt = b.dir / "log", b.dir / ROOT_OF_POOLS
+    # Finder can leave a .DS_Store beside the pools.
+    folders = lambda: [p for p in mnt.iterdir() if p.name != ".DS_Store"]
 
     def start():
         b.proc = subprocess.Popen([BIN, "--home", str(b.home), "start", "--relay", "none", "--no-discovery"],
@@ -1317,7 +1321,7 @@ def every_pool(t):
         else:
             raise AssertionError("second supervisor started")
         b.stop()
-        assert b.proc.returncode == 0 and not list(mnt.iterdir()), "folders that look like pools are left"
+        assert b.proc.returncode == 0 and not folders(), "folders that look like pools are left"
         assert "kfs start" in b.cli("create", "third", "--name", "bob")
         start()
         until("known pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
@@ -1329,7 +1333,7 @@ def every_pool(t):
         b.proc = app
         until("app pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
         app.stdin.close()
-        assert app.wait(30) == 0 and not list(mnt.iterdir())
+        assert app.wait(30) == 0 and not folders()
         t.ok("kfs unmounts and stops when the app that runs it disappears")
     finally:
         b.stop()

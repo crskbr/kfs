@@ -9,7 +9,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -48,10 +48,15 @@ struct State {
     /// Reads in progress, which a signal to the reader cancels.
     reads: Mutex<HashMap<RequestId, oneshot::Sender<()>>>,
     next_dir: AtomicU64,
+    // Also covers synchronous callbacks already in progress at unmount.
+    _active: tokio::sync::watch::Receiver<bool>,
 }
 
 struct Fuse {
-    state: Arc<State>,
+    // A busy kernel mount can outlive unmount. Only Mounted and active
+    // requests may keep the files and the pool alive, never that thread.
+    state: Weak<State>,
+    tasks: crate::node::tasks::Tasks,
     rt: Handle,
 }
 
@@ -168,8 +173,16 @@ impl State {
 }
 
 impl Fuse {
+    fn active(&self) -> Option<Arc<State>> {
+        self.state.upgrade().filter(|_| !self.tasks.stopping())
+    }
+
+    fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
+        self.rt.spawn(self.tasks.until_stop(work));
+    }
+
     fn entry(&self, reply: ReplyEntry, f: impl Future<Output = Res<FileAttr>> + Send + 'static) {
-        self.rt.spawn(async move {
+        self.spawn(async move {
             match f.await {
                 Ok(a) => reply.entry(&TTL, &a, Generation(0)),
                 Err(e) => reply.error(errno(e)),
@@ -178,7 +191,7 @@ impl Fuse {
     }
 
     fn empty(&self, reply: ReplyEmpty, f: impl Future<Output = Res<()>> + Send + 'static) {
-        self.rt.spawn(async move {
+        self.spawn(async move {
             match f.await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(errno(e)),
@@ -187,7 +200,8 @@ impl Fuse {
     }
 
     fn remove(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let (s, name) = (self.state.clone(), name3(name));
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let name = name3(name);
         self.empty(reply, async move { s.files.fs.remove(&id(parent.0), &name).await });
     }
 }
@@ -202,7 +216,8 @@ impl Filesystem for Fuse {
     }
 
     fn interrupt(&self, _: &Request, request: RequestId) -> Result<(), Errno> {
-        match self.state.reads.lock().unwrap().remove(&request) {
+        let s = self.active().ok_or(Errno::EIO)?;
+        match s.reads.lock().unwrap().remove(&request) {
             Some(cancel) => {
                 cancel.send(()).ok();
                 Ok(())
@@ -212,13 +227,14 @@ impl Filesystem for Fuse {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let (s, name) = (self.state.clone(), name3(name));
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let name = name3(name);
         self.entry(reply, async move { s.lookup(parent, &name).await });
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        let s = self.state.clone();
-        self.rt.spawn(async move {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        self.spawn(async move {
             match s.getattr(ino) {
                 Ok(a) => reply.attr(&TTL, &a),
                 Err(e) => reply.error(errno(e)),
@@ -229,8 +245,8 @@ impl Filesystem for Fuse {
     /// Owners are not part of the pool. Accept and ignore them so that `cp -p` and
     /// similar tools work.
     fn setattr(&self, _: &Request, ino: INodeNo, set: SetAttr, _: Option<FileHandle>, _: bool, reply: ReplyAttr) {
-        let s = self.state.clone();
-        self.rt.spawn(async move {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        self.spawn(async move {
             match s.setattr(ino, set).await {
                 Ok(a) => reply.attr(&TTL, &a),
                 Err(e) => reply.error(errno(e)),
@@ -249,7 +265,8 @@ impl Filesystem for Fuse {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let (s, name) = (self.state.clone(), name3(name));
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let name = name3(name);
         self.entry(reply, async move {
             s.files.fs.mkdir(&id(parent.0), &name, sattr3::default()).await.map(|(_, a)| attr(&a))
         });
@@ -277,15 +294,16 @@ impl Filesystem for Fuse {
         if !RenameFlags::RENAME_NOREPLACE.contains(flags) {
             return reply.error(Errno::EINVAL);
         }
-        let (s, name, newname) = (self.state.clone(), name.to_owned(), newname.to_owned());
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let (name, newname) = (name.to_owned(), newname.to_owned());
         self.empty(reply, async move {
             s.files.rename(parent.0, &name3(&name), newparent.0, &name3(&newname), !flags.is_empty()).await
         });
     }
 
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
-        let s = self.state.clone();
-        self.rt.spawn(async move {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        self.spawn(async move {
             match s.files.open(ino.0).await {
                 Ok(()) => reply.opened(FILE, FopenFlags::empty()),
                 Err(e) => reply.error(errno(e)),
@@ -306,8 +324,9 @@ impl Filesystem for Fuse {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        let (s, name) = (self.state.clone(), name3(name));
-        self.rt.spawn(async move {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let name = name3(name);
+        self.spawn(async move {
             let result = async {
                 let set = sattr3 { mode: set_mode3::Some(mode.bits().into()), ..Default::default() };
                 let (_, a) = s.files.fs.create(&id(parent.0), &name, set).await?;
@@ -332,10 +351,11 @@ impl Filesystem for Fuse {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let (s, request) = (self.state.clone(), req.request_id());
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let request = req.request_id();
         let (cancel, cancelled) = oneshot::channel();
         s.reads.lock().unwrap().insert(request, cancel);
-        self.rt.spawn(async move {
+        self.spawn(async move {
             let result = tokio::select! {
                 r = s.files.read(ino.0, offset, size) => r.map_err(errno),
                 Ok(()) = cancelled => Err(Errno::EINTR),
@@ -360,8 +380,9 @@ impl Filesystem for Fuse {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let (s, data) = (self.state.clone(), data.to_vec());
-        self.rt.spawn(async move {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let data = data.to_vec();
+        self.spawn(async move {
             match s.files.write(ino.0, offset, &data).await {
                 Ok(()) => reply.written(data.len() as u32),
                 Err(e) => reply.error(errno(e)),
@@ -379,14 +400,14 @@ impl Filesystem for Fuse {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        if fh == FILE {
-            self.state.files.release(ino.0);
+        if fh == FILE && let Some(s) = self.active() {
+            s.files.release(ino.0);
         }
         reply.ok();
     }
 
     fn fsync(&self, _: &Request, ino: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
-        let s = self.state.clone();
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
         self.empty(reply, async move { match s.files.opened(ino.0) {
             Some(Opened::Local(f)) => f.sync_all().map_err(error),
             _ => Ok(()),
@@ -394,12 +415,13 @@ impl Filesystem for Fuse {
     }
 
     fn opendir(&self, _: &Request, _: INodeNo, _: OpenFlags, reply: ReplyOpen) {
-        reply.opened(FileHandle(self.state.next_dir.fetch_add(1, Ordering::Relaxed)), FopenFlags::empty());
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        reply.opened(FileHandle(s.next_dir.fetch_add(1, Ordering::Relaxed)), FopenFlags::empty());
     }
 
     fn readdirplus(&self, _: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
-        let s = self.state.clone();
-        self.rt.spawn(async move {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        self.spawn(async move {
             match s.readdir(ino, fh, offset, &mut reply).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(errno(e)),
@@ -408,13 +430,16 @@ impl Filesystem for Fuse {
     }
 
     fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
-        self.state.dirs.lock().unwrap().remove(&fh.0);
+        if let Some(s) = self.active() {
+            s.dirs.lock().unwrap().remove(&fh.0);
+        }
         reply.ok();
     }
 
     /// File managers refuse to copy to a volume that reports no free space.
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        match rustix::fs::statvfs(&self.state.files.fs.core.set.work) {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        match rustix::fs::statvfs(&s.files.fs.core.set.work) {
             Ok(v) => reply.statfs(
                 v.f_blocks,
                 v.f_bfree,
@@ -430,11 +455,12 @@ impl Filesystem for Fuse {
     }
 }
 
-pub struct Mounted(BackgroundSession);
+pub struct Mounted(BackgroundSession, Arc<State>);
 
 impl Mounted {
     pub async fn unmount(self) -> Result<()> {
-        match tokio::task::spawn_blocking(move || self.0.umount_and_join()).await? {
+        let Mounted(session, _state) = self;
+        match tokio::task::spawn_blocking(move || session.umount_and_join()).await? {
             // Detached, but a program still has a file open. The kernel lets go of
             // it when kfs exits.
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => Ok(()),
@@ -444,13 +470,15 @@ impl Mounted {
 }
 
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
-    let state = State {
+    let tasks = fs.core.tasks.clone();
+    let state = Arc::new(State {
         files: Files::new(fs),
         dirs: Default::default(),
         reads: Default::default(),
         next_dir: AtomicU64::new(FILE.0 + 1),
-    };
-    let fuse = Fuse { state: Arc::new(state), rt: Handle::current() };
+        _active: tasks.ticket(),
+    });
+    let fuse = Fuse { state: Arc::downgrade(&state), tasks, rt: Handle::current() };
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName(FS_TYPE.into()),
@@ -464,7 +492,7 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     let session = tokio::task::spawn_blocking(move || fuser::spawn_mount(fuse, dir, &config))
         .await?
         .context("mounting with FUSE, which needs /dev/fuse and the fuse3 package")?;
-    Ok(Mounted(session))
+    Ok(Mounted(session, state))
 }
 
 pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {

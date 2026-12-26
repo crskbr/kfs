@@ -567,6 +567,7 @@ async fn main() -> Result<()> {
             println!("Press Ctrl-C to stop.");
             tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
             let options = StartOptions {
+                control: true,
                 mount: (!args.no_mount).then_some(MountOptions { user, path: args.mount }),
                 relay: args.relay,
                 discovery: args.discovery,

@@ -221,7 +221,7 @@ impl Core {
             st.staged = staged;
         }
         let work = self.set.work.clone();
-        let count = match tokio::task::spawn_blocking(move || scan(&work)).await? {
+        let count = match self.tasks.blocking(move || scan(&work)).await? {
             Ok(found) => self.count_unindexed(&found),
             // The scan loop retries and reports it. Until then nothing is known to be safe.
             Err(_) => 1,
@@ -361,13 +361,15 @@ impl Core {
     pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
         // In a task of its own: the caller may stop waiting and ask again later.
         let (this, path) = (self.clone(), path.to_string());
-        tokio::spawn(async move { this.stage_now(&path, f, mtime, empty).await }).await?
+        ensure!(!self.tasks.stopping(), "stopping");
+        tokio::spawn(self.tasks.track(async move { this.stage_now(&path, f, mtime, empty).await })).await?
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
         let lock = self.staging.lock().unwrap().entry(path.to_string()).or_default().clone();
         let _one = lock.lock().await;
+        ensure!(!self.tasks.stopping(), "stopping");
         let target = self.set.work.join(path);
         let tmp = self.temp("edit");
         let result = async {
@@ -438,12 +440,14 @@ impl Core {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
         self.keep(f.hash).await?;
-        self.swarm.fetch_all(f.hash, crypto::sealed_size(f.size), || true).await?;
+        let fetch = self.swarm.fetch_all(f.hash, crypto::sealed_size(f.size), || true);
+        self.tasks.until_stop(fetch).await.context("stopping")??;
         let sealed = self.temp("sealed");
         let result = async {
-            self.store.blobs().export(f.hash, &sealed).finish().await?;
-            let (f, sealed, dst) = (f.clone(), sealed.clone(), dst.to_owned());
-            tokio::task::spawn_blocking(move || crypto::open_file(&f.key, f.size, &sealed, &dst)).await?
+            let export = self.store.blobs().export(f.hash, &sealed);
+            self.tasks.until_stop(export.finish()).await.context("stopping")??;
+            let (f, sealed, dst, tasks) = (f.clone(), sealed.clone(), dst.to_owned(), self.tasks.clone());
+            self.tasks.blocking(move || crypto::open_file(&f.key, f.size, &sealed, &dst, || tasks.stopping())).await?
         }
         .await;
         std::fs::remove_file(&sealed).ok();
@@ -637,7 +641,7 @@ impl Core {
     /// Files on disk whose latest contents are not what the pool shows, with their sizes.
     pub(super) async fn unsaved(&self) -> Result<HashMap<String, u64>> {
         let work = self.set.work.clone();
-        let found = tokio::task::spawn_blocking(move || scan(&work)).await??;
+        let found = self.tasks.blocking(move || scan(&work)).await??;
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
         let saved = |p: &str, meta: &Meta| {
@@ -654,30 +658,36 @@ impl Core {
     /// Files on disk that are not shared yet, as of right now.
     pub(super) async fn unshared(&self) -> Result<usize> {
         let work = self.set.work.clone();
-        let found = tokio::task::spawn_blocking(move || scan(&work)).await??;
+        let found = self.tasks.blocking(move || scan(&work)).await??;
         Ok(self.count_unindexed(&found))
     }
 
     pub(super) async fn scan_loop(self: Arc<Self>) {
         let mut previous = HashMap::new();
-        loop {
+        while !self.tasks.stopping() {
             // Only editors publish. A storage member has no key, and a reader's files
             // would be ignored by everyone.
             if self.edits() && self.pool_key().is_some() {
                 let work = self.set.work.clone();
-                match tokio::task::spawn_blocking(move || scan(&work)).await {
+                match self.tasks.blocking(move || scan(&work)).await {
                     Ok(Ok(found)) => {
                         self.import(&found, &previous).await;
                         self.unindexed.store(self.count_unindexed(&found), Ordering::Relaxed);
-                        self.settle(&found).await;
+                        self.settle(&found, false).await;
                         previous = found;
                     }
                     Ok(Err(e)) => tracing::warn!("cannot read the work folder: {e:#}"),
                     Err(e) => tracing::warn!("scan: {e}"),
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.tasks.until_stop(tokio::time::sleep(Duration::from_secs(2))).await;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn import_now(self: &Arc<Self>) {
+        let found = scan(&self.set.work).unwrap();
+        self.import(&found, &found).await;
     }
 
     async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>) {
@@ -700,12 +710,17 @@ impl Core {
             while running.len() >= 8 {
                 running.join_next().await;
             }
+            if self.tasks.stopping() {
+                break;
+            }
             let this = self.clone();
-            running.spawn(async move {
-                if let Err(e) = this.import_one(&path, meta).await {
+            running.spawn(self.tasks.track(async move {
+                if let Err(e) = this.import_one(&path, meta).await
+                    && !this.tasks.stopping()
+                {
                     tracing::warn!(path, "cannot share file: {e:#}");
                 }
-            });
+            }));
         }
         while running.join_next().await.is_some() {}
         let _gate = self.mount_gate.write().await;
@@ -767,10 +782,13 @@ impl Core {
         let secret = crypto::derive(&key, "files");
         let tmp = self.temp("import");
         let result = async {
-            let (src, dst) = (src.to_owned(), tmp.clone());
-            let sealed = tokio::task::spawn_blocking(move || crypto::seal_file(&src, &dst, &secret)).await??;
+            // Until the index is edited, the original is still dirty in work. A stop
+            // leaves it for the next scan instead of waiting for a large file.
+            let (src, dst, tasks) = (src.to_owned(), tmp.clone(), self.tasks.clone());
+            let sealed = self.tasks.blocking(move || crypto::seal_file(&src, &dst, &secret, || tasks.stopping())).await??;
             let opts = AddPathOptions { path: tmp.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
-            let tag = self.store.blobs().add_path_with_opts(opts).temp_tag().await?;
+            let tag = self.store.blobs().add_path_with_opts(opts).temp_tag();
+            let tag = self.tasks.until_stop(tag).await.context("stopping")??;
             let hash = tag.hash();
             self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
             let bytes = crypto::sealed_size(sealed.size);
@@ -783,8 +801,19 @@ impl Core {
         result
     }
 
+    pub(super) async fn settle_on_stop(&self) {
+        if self.state.read().unwrap().staged.is_empty() {
+            return;
+        }
+        // Use a fresh scan, never paths taken straight from work.json.
+        match scan(&self.set.work) {
+            Ok(found) => self.settle(&found, true).await,
+            Err(e) => tracing::warn!("checking readable copies: {e:#}"),
+        }
+    }
+
     /// Remove readable copies that are published and no longer in use.
-    async fn settle(&self, found: &HashMap<String, Meta>) {
+    async fn settle(&self, found: &HashMap<String, Meta>, stopping: bool) {
         // Files where another version is shown to everybody else: one from another device,
         // or the other side of a conflict. Those give way at once.
         let shown: Vec<Option<Key>> = found.keys().map(|p| self.shown(p).1).collect();
@@ -797,7 +826,8 @@ impl Core {
                     st.staged.get(*p).is_some_and(|s| {
                         s.clean == Some(**meta)
                             && s.generation <= st.published
-                            && (s.since.elapsed() > SETTLE || *shown != s.base)
+                            && s.pending.is_none()
+                            && (stopping || s.since.elapsed() > SETTLE || *shown != s.base)
                     })
                 })
                 .map(|((p, m), _)| (p.clone(), *m))
@@ -910,10 +940,10 @@ impl Core {
                 }
                 let flight = Flight::new(self.clone(), hash, size);
                 let this = self.clone();
-                running.spawn(async move {
+                running.spawn(self.tasks.until_stop(async move {
                     let _flight = flight;
                     this.copy(hash, size).await;
-                });
+                }));
             }
             tokio::select! {
                 _ = running.join_next(), if !running.is_empty() => {}
@@ -1125,7 +1155,7 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
                 store.blobs().export(f.hash, &sealed).finish().await?;
                 let (f, sealed, to) = (f.clone(), sealed.clone(), part.clone());
                 tokio::task::spawn_blocking(move || {
-                    crypto::open_file(&f.key, f.size, &sealed, &to)?;
+                    crypto::open_file(&f.key, f.size, &sealed, &to, || false)?;
                     let file = std::fs::File::options().write(true).open(&to)?;
                     use std::os::unix::fs::PermissionsExt;
                     file.set_permissions(std::fs::Permissions::from_mode(if f.exec { 0o755 } else { 0o644 }))?;

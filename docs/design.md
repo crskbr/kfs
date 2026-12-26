@@ -77,7 +77,8 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
 - The readable copy normally goes away about a minute after the last change. This spares
-  editors that save often from encrypting and decrypting each time. An edit stays until
+  editors that save often from encrypting and decrypting each time. When kfs stops,
+  it removes unused copies without waiting for that minute. An edit stays until
   its index is safely on disk. Failed publications are retried. After a restart the scan
   checks the files again if the list of edits in `work.json` was lost.
 

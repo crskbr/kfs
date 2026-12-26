@@ -103,8 +103,21 @@ pub struct SealedFile {
     pub size: u64,
 }
 
-pub fn seal_file(src: &Path, dst: &Path, secret: &Key) -> Result<SealedFile> {
-    seal_file_with(src, dst, secret, || {})
+/// Fails soon after `stop` turns true, leaving nothing at `dst`.
+pub fn seal_file(src: &Path, dst: &Path, secret: &Key, stop: impl Fn() -> bool) -> Result<SealedFile> {
+    seal_file_with(src, dst, secret, || {}, stop)
+}
+
+/// A large file takes minutes to read. This lets a pool stop without waiting for it.
+struct Until<R, F>(R, F);
+
+impl<R: Read, F: Fn() -> bool> Read for Until<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.1() {
+            return Err(io::Error::other("stopping"));
+        }
+        self.0.read(buf)
+    }
 }
 
 /// `between` runs after the first pass; tests use it to change the file mid-seal.
@@ -113,14 +126,14 @@ fn seal_file_with(
     dst: &Path,
     secret: &Key,
     between: impl FnOnce(),
+    stop: impl Fn() -> bool,
 ) -> Result<SealedFile> {
-    let (plain, size) = hash_file(src)?;
+    let open = || Ok(Until(File::open(src).with_context(|| format!("open {}", src.display()))?, &stop));
+    let (plain, size) = hash(&mut open()?).with_context(|| format!("read {}", src.display()))?;
     let key = file_key(secret, &plain, size);
     between();
     let mut out = create_private(dst)?;
-    let result = File::open(src)
-        .with_context(|| format!("open {}", src.display()))
-        .and_then(|mut input| seal_pass(&mut input, &mut out, &key, size, &plain));
+    let result = open().and_then(|mut input| seal_pass(&mut input, &mut out, &key, size, &plain));
     finish(dst, result)?;
     Ok(SealedFile { key, plain, size })
 }
@@ -128,7 +141,7 @@ fn seal_file_with(
 /// Decrypts a whole sealed file. `plain_size` comes from the index, so it is
 /// checked against the file length before anything is written.
 #[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
-pub fn open_file(key: &Key, plain_size: u64, src: &Path, dst: &Path) -> Result<()> {
+pub fn open_file(key: &Key, plain_size: u64, src: &Path, dst: &Path, stop: impl Fn() -> bool) -> Result<()> {
     let expected = sealed_size(plain_size);
     let found = fs::metadata(src)
         .with_context(|| format!("stat {}", src.display()))?
@@ -138,7 +151,7 @@ pub fn open_file(key: &Key, plain_size: u64, src: &Path, dst: &Path) -> Result<(
         "{} is {found} bytes, expected {expected}",
         src.display()
     );
-    let mut input = File::open(src).with_context(|| format!("open {}", src.display()))?;
+    let mut input = Until(File::open(src).with_context(|| format!("open {}", src.display()))?, stop);
     let mut out = create_private(dst)?;
     let result = open_pass(&mut input, &mut out, key, plain_size);
     finish(dst, result)
@@ -237,8 +250,13 @@ pub fn open_range(key: &Key, plain: u64, range: Range<u64>, sealed: &[u8]) -> Re
 }
 
 /// Hashes a file in one streaming pass.
+#[cfg(any(feature = "cli", test))]
 pub fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    hash(&mut file).with_context(|| format!("read {}", path.display()))
+}
+
+fn hash(file: &mut impl Read) -> io::Result<([u8; 32], u64)> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; SEGMENT as usize];
     let mut size = 0u64;
@@ -250,7 +268,7 @@ pub fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
                 size += n as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            Err(e) => return Err(e),
         }
     }
     Ok((*hasher.finalize().as_bytes(), size))
@@ -519,13 +537,13 @@ mod tests {
             let dst = dir.path(&format!("sealed-{size}"));
             let back = dir.path(&format!("back-{size}"));
             fs::write(&src, &data).unwrap();
-            let sealed = seal_file(&src, &dst, &[1; 32]).unwrap();
+            let sealed = seal_file(&src, &dst, &[1; 32], || false).unwrap();
             assert_eq!(sealed.size, size);
             assert_eq!(sealed.plain, *blake3::hash(&data).as_bytes());
             let meta = fs::metadata(&dst).unwrap();
             assert_eq!(meta.len(), sealed_size(size));
             assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-            open_file(&sealed.key, size, &dst, &back).unwrap();
+            open_file(&sealed.key, size, &dst, &back, || false).unwrap();
             assert_eq!(fs::read(&back).unwrap(), data, "size {size}");
         }
     }
@@ -538,7 +556,7 @@ mod tests {
             let src = dir.path("src");
             let dst = dir.path(&format!("ranges-{size}"));
             fs::write(&src, &data).unwrap();
-            let sealed = seal_file(&src, &dst, &[2; 32]).unwrap();
+            let sealed = seal_file(&src, &dst, &[2; 32], || false).unwrap();
             let bytes = fs::read(&dst).unwrap();
 
             let edge = SEGMENT.min(size);
@@ -577,7 +595,7 @@ mod tests {
         let tampered = dir.path("tampered");
         let back = dir.path("back");
         fs::write(&src, &data).unwrap();
-        let key = seal_file(&src, &dst, &[3; 32]).unwrap().key;
+        let key = seal_file(&src, &dst, &[3; 32], || false).unwrap().key;
         let bytes = fs::read(&dst).unwrap();
         let seg = SEALED_SEGMENT as usize;
 
@@ -594,7 +612,7 @@ mod tests {
             t[*pos] ^= 0x01;
             fs::write(&tampered, &t).unwrap();
             assert!(
-                open_file(&key, size, &tampered, &back).is_err(),
+                open_file(&key, size, &tampered, &back, || false).is_err(),
                 "byte {pos}"
             );
         }
@@ -602,13 +620,13 @@ mod tests {
             let src = dir.path(&format!("tiny-{size}"));
             let dst = dir.path(&format!("tiny-sealed-{size}"));
             fs::write(&src, noise(size as usize, 5)).unwrap();
-            let k = seal_file(&src, &dst, &[3; 32]).unwrap().key;
+            let k = seal_file(&src, &dst, &[3; 32], || false).unwrap().key;
             let b = fs::read(&dst).unwrap();
             for pos in 0..b.len() {
                 let mut t = b.clone();
                 t[pos] ^= 0x80;
                 fs::write(&tampered, &t).unwrap();
-                assert!(open_file(&k, size, &tampered, &back).is_err());
+                assert!(open_file(&k, size, &tampered, &back, || false).is_err());
             }
         }
 
@@ -617,17 +635,17 @@ mod tests {
         let (a, b) = swapped.split_at_mut(seg);
         a[..seg].swap_with_slice(&mut b[..seg]);
         fs::write(&tampered, &swapped).unwrap();
-        assert!(open_file(&key, size, &tampered, &back).is_err());
+        assert!(open_file(&key, size, &tampered, &back, || false).is_err());
 
         // Cutting after segment 1 and claiming 2 segments: segment 1 was not
         // sealed as the final one, so its flag does not verify.
         fs::write(&tampered, &bytes[..2 * seg]).unwrap();
-        assert!(open_file(&key, 2 * SEGMENT, &tampered, &back).is_err());
+        assert!(open_file(&key, 2 * SEGMENT, &tampered, &back, || false).is_err());
         // Claiming the true size of a truncated file fails on length.
-        assert!(open_file(&key, size, &tampered, &back).is_err());
+        assert!(open_file(&key, size, &tampered, &back, || false).is_err());
 
         // Wrong key, on both paths.
-        assert!(open_file(&[9; 32], size, &dst, &back).is_err());
+        assert!(open_file(&[9; 32], size, &dst, &back, || false).is_err());
         assert!(open_range(&[9; 32], size, 0..size, &bytes).is_err());
         assert!(!back.exists());
     }
@@ -637,14 +655,14 @@ mod tests {
         let dir = Scratch::new("determinism");
         let src = dir.path("src");
         fs::write(&src, noise(SEGMENT as usize + 5, 11)).unwrap();
-        let a = seal_file(&src, &dir.path("a"), &[4; 32]).unwrap();
-        let b = seal_file(&src, &dir.path("b"), &[4; 32]).unwrap();
+        let a = seal_file(&src, &dir.path("a"), &[4; 32], || false).unwrap();
+        let b = seal_file(&src, &dir.path("b"), &[4; 32], || false).unwrap();
         assert_eq!(a.key, b.key);
         assert_eq!(
             fs::read(dir.path("a")).unwrap(),
             fs::read(dir.path("b")).unwrap()
         );
-        let c = seal_file(&src, &dir.path("c"), &[5; 32]).unwrap();
+        let c = seal_file(&src, &dir.path("c"), &[5; 32], || false).unwrap();
         assert_ne!(a.key, c.key);
         assert_ne!(
             fs::read(dir.path("a")).unwrap(),
@@ -662,7 +680,7 @@ mod tests {
         // Same length, different content.
         let r = seal_file_with(&src, &dst, &[6; 32], || {
             fs::write(&src, noise(1000, 4)).unwrap()
-        });
+        }, || false);
         assert!(r.is_err());
         assert!(!dst.exists());
 
@@ -674,18 +692,18 @@ mod tests {
                 .unwrap()
                 .write_all(b"more")
                 .unwrap()
-        });
+        }, || false);
         assert!(r.is_err());
         assert!(!dst.exists());
 
         // Shrunk between the passes.
-        let r = seal_file_with(&src, &dst, &[6; 32], || fs::write(&src, b"short").unwrap());
+        let r = seal_file_with(&src, &dst, &[6; 32], || fs::write(&src, b"short").unwrap(), || false);
         assert!(r.is_err());
         assert!(!dst.exists());
 
         // An unchanged file seals fine.
         fs::write(&src, noise(1000, 6)).unwrap();
-        seal_file(&src, &dst, &[6; 32]).unwrap();
+        seal_file(&src, &dst, &[6; 32], || false).unwrap();
     }
 
     /// Pools mix kfs versions, and older ones seal segments with RustCrypto.
@@ -697,7 +715,7 @@ mod tests {
             let data = noise(size as usize, 21 + k as u64);
             let (src, dst) = (dir.path(&format!("src{k}")), dir.path(&format!("dst{k}")));
             fs::write(&src, &data).unwrap();
-            let key = seal_file(&src, &dst, &[6; 32]).unwrap().key;
+            let key = seal_file(&src, &dst, &[6; 32], || false).unwrap().key;
 
             let cipher = ChaCha20Poly1305::new(&chacha20poly1305::Key::from(key));
             let n = segments(size);
@@ -715,7 +733,7 @@ mod tests {
             }
             assert!(fs::read(&dst).unwrap() == expected, "size {size}");
             let back = dir.path(&format!("back{k}"));
-            open_file(&key, size, &dst, &back).unwrap();
+            open_file(&key, size, &dst, &back, || false).unwrap();
             assert!(fs::read(&back).unwrap() == data);
         }
     }
@@ -727,8 +745,31 @@ mod tests {
         let dst = dir.path("dst");
         fs::write(&src, b"new data").unwrap();
         fs::write(&dst, b"keep me").unwrap();
-        assert!(seal_file(&src, &dst, &[1; 32]).is_err());
+        assert!(seal_file(&src, &dst, &[1; 32], || false).is_err());
         assert_eq!(fs::read(&dst).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn a_stop_in_either_pass_leaves_no_output() {
+        use std::cell::Cell;
+        let dir = Scratch::new("stop");
+        let (src, dst) = (dir.path("src"), dir.path("dst"));
+        fs::write(&src, noise(3 * SEGMENT as usize, 1)).unwrap();
+        for after in [1, 6] {
+            let (reads, sealing) = (Cell::new(0), Cell::new(false));
+            let stop = || {
+                reads.set(reads.get() + 1);
+                sealing.set(dst.exists());
+                reads.get() > after
+            };
+            assert!(seal_file(&src, &dst, &[1; 32], stop).is_err());
+            assert_eq!(sealing.get(), after == 6);
+            assert!(!dst.exists());
+        }
+        let sealed = seal_file(&src, &dst, &[1; 32], || false).unwrap();
+        let back = dir.path("back");
+        assert!(open_file(&sealed.key, sealed.size, &dst, &back, || true).is_err());
+        assert!(!back.exists());
     }
 
     #[test]
@@ -825,8 +866,8 @@ mod tests {
         let dir = Scratch::new("hostile");
         let src = dir.path("src");
         fs::write(&src, b"abc").unwrap();
-        assert!(open_file(&key, u64::MAX, &src, &dir.path("out")).is_err());
-        assert!(open_file(&key, 3, &src, &dir.path("out2")).is_err());
+        assert!(open_file(&key, u64::MAX, &src, &dir.path("out"), || false).is_err());
+        assert!(open_file(&key, 3, &src, &dir.path("out2"), || false).is_err());
         assert!(!dir.path("out").exists());
 
         assert!(recovery_decode("").is_err());
