@@ -74,6 +74,8 @@ jobs:
         with:
           cache-on-failure: true
       - if: steps.changes.outputs.code == 'true'
+        run: python3 tests/release.py
+      - if: steps.changes.outputs.code == 'true'
         run: cargo test --locked
       - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
@@ -184,9 +186,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
+      - name: Read the commit time
+        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -218,9 +223,12 @@ jobs:
             type=sha
             type=raw,value=v${{ env.RELEASE_VERSION }}
             type=raw,value=latest
+      - name: Read the commit time
+        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

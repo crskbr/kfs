@@ -33,14 +33,14 @@ shown once, and the app asks for a part of it back to check that you saved it.
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
-The app looks for a newer build of `main` on GitHub when it starts and every six hours, and
+The app looks for a newer alpha release on GitHub when it starts and every six hours, and
 shows it in the window and the menu bar. It installs one only when you choose Update and
 Restart, because your pools close for a moment. Turn the checks off with Check for Updates
 Automatically in the menu. A copy from before this was added has to be replaced by hand once.
 A `kfs` you built for the command line is not updated.
 
 The app needs macOS 14 and runs on the kind of Mac that built it. The download
-from `main` is signed and notarized. One you build yourself is not, so other Macs block a
+from the release page is signed and notarized. One you build yourself is not, so other Macs block a
 downloaded copy until you allow it under System Settings > Privacy & Security.
 `macos/build.sh` explains how to sign and notarize it.
 

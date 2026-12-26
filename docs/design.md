@@ -193,13 +193,14 @@ long can fall off its end.
 
 ## Updating the Mac app
 
-Every push to `main` replaces one rolling release, so there are no version numbers to compare.
+A maintainer publishes a numbered alpha from `main` after choosing the package version.
+The updater keeps its original download URLs so installed copies can follow the releases.
 Builds are ordered by the time of their commit, which is in the app and in the `KFS.json`
 published beside it. An app never installs an older build. The new app is downloaded and
 checked while the pools run. They then stop as they do on Quit, and the two apps swap places in
 one step, so a failure leaves the old app whole.
 
-GitHub signs and notarizes the builds of `main`, with secrets only `main` can read. A signed
+GitHub signs and notarizes releases from `main`, with secrets only `main` can read. A signed
 app only accepts updates signed by the same developer, so a build that cannot be signed fails
 instead of being published unsigned.
 
