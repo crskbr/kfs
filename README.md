@@ -20,9 +20,11 @@ as your normal user, not root.
 ## Mac app
 
 Download [KFS.dmg](https://github.com/crskbr/kfs/releases/download/latest/KFS.dmg), the
-newest build of `main` for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
+newest numbered alpha for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
 
     macos/build.sh
+
+Maintainers can follow the [alpha release instructions](docs/releases.md).
 
 Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old

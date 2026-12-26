@@ -8,7 +8,7 @@ import Security
 final class Updater: ObservableObject {
     static let shared = Updater()
 
-    /// `KFS.json`, published beside `KFS.dmg` for each build of main.
+    /// `KFS.json`, published beside `KFS.dmg` for each numbered release.
     private struct Release: Decodable {
         /// The time of the commit it was built from, in seconds since 1970.
         let build: Int
