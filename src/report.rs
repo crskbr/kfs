@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{human, node::Status};
+use crate::node::{self, Status};
 
 /// Totals are logged at most this often while they change,
 const BUSY: Duration = Duration::from_secs(60);
@@ -82,6 +82,28 @@ fn totals(s: &Status) -> String {
     )
 }
 
+pub fn ago(ms: u64) -> String {
+    let s = node::now_ms().saturating_sub(ms) / 1000;
+    let (n, unit) = match s {
+        0..60 => return "just now".into(),
+        60..3600 => (s / 60, "minute"),
+        3600..86400 => (s / 3600, "hour"),
+        _ => (s / 86400, "day"),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+pub fn human(n: u64) -> String {
+    let mut v = n as f64;
+    for u in ["B", "KB", "MB", "GB"] {
+        if v < 1024.0 {
+            return if u == "B" { format!("{n} B") } else { format!("{v:.1} {u}") };
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1} TB")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,7 +111,7 @@ mod tests {
 
     #[test]
     fn logs_changes_once() {
-        let mut s = Status { pool: "p".into(), id: "me".into(), device: "server".into(), ..crate::tests::status(0, 0, 0, 0) };
+        let mut s = Status { pool: "p".into(), id: "me".into(), device: "server".into(), ..Status::default() };
         s.waiting = Some("waiting for somebody".into());
         let (mut r, t) = (Reporter::default(), Instant::now());
         assert_eq!(r.changes(&s, t), ["running as \"server\" (me), not a member yet", "waiting for somebody"]);

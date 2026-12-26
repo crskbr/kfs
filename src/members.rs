@@ -451,6 +451,7 @@ impl Log {
     }
 
     /// The operations by one author.
+    #[cfg(any(feature = "cli", test))]
     pub fn by(&self, author: &EndpointId) -> Vec<SignedOp> {
         self.ops.values().filter(|s| s.op.author == *author).map(|s| s.signed.clone()).collect()
     }
@@ -467,6 +468,7 @@ impl Log {
     }
 
     /// Admin only. Adds a device directly, as the recovery code does.
+    #[cfg(any(feature = "cli", test))]
     pub fn add(&mut self, me: &SecretKey, device: Device, role: Role, now: u64) -> Result<()> {
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can add a device");

@@ -7,8 +7,11 @@ use anyhow::bail;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    net::UnixListener,
 };
+
+#[cfg(feature = "cli")]
+use tokio::net::UnixStream;
 
 use super::*;
 use crate::{
@@ -65,6 +68,7 @@ fn socket_path(home: &Path) -> Result<PathBuf> {
     Ok(std::env::temp_dir().join(format!("kfs2-{}", &id.to_hex()[..24])))
 }
 
+#[cfg(feature = "cli")]
 pub async fn request(home: &Path, request: &Request) -> Result<Value> {
     let mut stream = UnixStream::connect(socket_path(home)?).await.context("kfs is not running; start it first")?;
     stream.write_all(&serde_json::to_vec(request)?).await?;

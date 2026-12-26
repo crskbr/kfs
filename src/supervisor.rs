@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::watch;
 
-use crate::{StartArgs, enroll, layout, leave, start_pool};
+use crate::{Event, StartOptions, enroll, layout, leave, start_pool};
 
 const SCAN: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(30);
@@ -27,7 +27,7 @@ struct Pool {
 }
 
 impl Pool {
-    fn reap(&mut self, home: &Path) {
+    fn reap(&mut self, home: &Path, report: impl Fn(Event<'_>)) {
         let Some(task) = self.task.take() else { return };
         match task.join().unwrap_or_else(|_| Err(anyhow!("the pool crashed"))) {
             // A clean stop was asked for (`kfs leave`), so it can start again at once.
@@ -37,7 +37,7 @@ impl Pool {
                 if !leave::is_leaving(home) {
                     let error = format!("{e:#}");
                     if error != self.error {
-                        eprintln!("Pool in {} failed: {error}", home.display());
+                        report(Event::PoolError { home, error: &error });
                         std::fs::write(error_path(home), &error).ok();
                         self.error = error;
                     }
@@ -67,7 +67,10 @@ pub fn running(base: &Path) -> bool {
     File::open(lock_path(base)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
-pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch::Receiver<bool>) -> Result<()> {
+pub async fn run(
+    base: PathBuf, options: StartOptions, tickets: Option<&str>, mut stop: watch::Receiver<bool>,
+    report: fn(Event<'_>),
+) -> Result<()> {
     std::fs::create_dir_all(&base)?;
     let lock = File::create(lock_path(&base))?;
     match lock.try_lock() {
@@ -76,8 +79,8 @@ pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch:
         Err(TryLockError::Error(e)) => return Err(e).context("locking the kfs home"),
     }
     // Only now that no other kfs can be running these pools.
-    if let Some(tickets) = &args.join {
-        enroll::join_all(&base, None, tickets);
+    if let Some(tickets) = tickets {
+        enroll::join_all(&base, None, tickets, report);
     }
     let mut pools = BTreeMap::<PathBuf, Pool>::new();
     let mut idle = false;
@@ -92,7 +95,7 @@ pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch:
         idle = homes.is_empty();
         for (home, pool) in &mut pools {
             if pool.task.as_ref().is_some_and(|t| t.is_finished()) {
-                pool.reap(home);
+                pool.reap(home, report);
             }
         }
         // Forget pools whose home is gone (left), so joining them again starts at once.
@@ -107,7 +110,7 @@ pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch:
                 Pool::default()
             });
             if pool.task.is_none() && pool.retry.is_none_or(|t| t <= Instant::now()) {
-                pool.task = Some(spawn(home.clone(), user.clone(), args.clone(), stop.clone())?);
+                pool.task = Some(spawn(home.clone(), options.clone(), stop.clone(), report)?);
             }
         }
         tokio::select! {
@@ -115,16 +118,18 @@ pub async fn run(base: PathBuf, user: PathBuf, args: StartArgs, mut stop: watch:
             _ = tokio::time::sleep(SCAN) => {}
         }
     }
-    tokio::task::spawn_blocking(move || pools.iter_mut().for_each(|(home, pool)| pool.reap(home))).await?;
+    tokio::task::spawn_blocking(move || pools.iter_mut().for_each(|(home, pool)| pool.reap(home, report))).await?;
     Ok(())
 }
 
 /// Each pool gets its own runtime: dropping it ends all of the pool's background
 /// tasks, so a failed pool leaves nothing behind and can be started again.
-fn spawn(home: PathBuf, user: PathBuf, args: StartArgs, stop: watch::Receiver<bool>) -> Result<JoinHandle<Result<()>>> {
+fn spawn(
+    home: PathBuf, options: StartOptions, stop: watch::Receiver<bool>, report: fn(Event<'_>),
+) -> Result<JoinHandle<Result<()>>> {
     Ok(std::thread::Builder::new().name("pool".into()).spawn(move || {
         let runtime = tokio::runtime::Runtime::new()?;
-        let result = runtime.block_on(start_pool(&home, &user, args, stop));
+        let result = runtime.block_on(start_pool(&home, options, stop, report));
         runtime.shutdown_timeout(Duration::from_secs(5));
         result
     })?)

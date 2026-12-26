@@ -12,9 +12,11 @@ use iroh::{
 use tokio::sync::Semaphore;
 
 use super::*;
+#[cfg(feature = "cli")]
+use crate::members::Device;
 use crate::{
     config::Invite,
-    members::{Device, SignedOp},
+    members::SignedOp,
 };
 
 /// Requests come from strangers, so they stay small.
@@ -222,6 +224,7 @@ async fn ask(ep: &Endpoint, pool: &EndpointId, to: EndpointAddr, request: &Reque
 }
 
 /// Add this device to a pool with the recovery code. One member must be online.
+#[cfg(feature = "cli")]
 pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, relay: RelayMode, discovery: Discovery) -> Result<()> {
     let pool = root.public();
     ensure!(pool == cfg.pool, "that recovery code belongs to another pool");

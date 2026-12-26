@@ -357,12 +357,14 @@ impl Core {
 
     /// Put a readable copy of a file into the work folder so that it can be changed.
     /// With `empty`, its contents are about to be replaced and are not fetched.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
         // In a task of its own: the caller may stop waiting and ask again later.
         let (this, path) = (self.clone(), path.to_string());
         tokio::spawn(async move { this.stage_now(&path, f, mtime, empty).await }).await?
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
         let lock = self.staging.lock().unwrap().entry(path.to_string()).or_default().clone();
         let _one = lock.lock().await;
@@ -433,6 +435,7 @@ impl Core {
     }
 
     /// Fetch a whole file and write it out decrypted.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
         self.keep(f.hash).await?;
         self.swarm.fetch_all(f.hash, crypto::sealed_size(f.size), || true).await?;
@@ -448,6 +451,7 @@ impl Core {
     }
 
     /// Note that a new file in the work folder replaces what is shown at that path.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn staged_new(&self, path: &str, base: Option<Key>) {
         let staged = Staged { base, clean: None, pending: None, since: Instant::now(), generation: 0 };
         self.state.write().unwrap().staged.insert(path.to_string(), staged);
@@ -459,6 +463,7 @@ impl Core {
     }
 
     /// Files being edited moved along with their folder.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn restage(&self, from: &str, to: &str) {
         let prefix = format!("{from}/");
         let mut st = self.state.write().unwrap();
@@ -480,6 +485,7 @@ impl Core {
 
     /// A folder that was private got a name that is shared. The scan finds its files;
     /// its folders are added here.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn adopt(&self, path: &str) -> Result<()> {
         let mut todo = vec![path.to_string()];
         while let Some(dir) = todo.pop() {
@@ -510,6 +516,7 @@ impl Core {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn make_dir(&self, path: &str) {
         self.edit(|index, me, now| {
             Self::put_dirs(index, path, me, now);
@@ -520,6 +527,7 @@ impl Core {
     }
 
     /// Delete the version the user saw at `path`. Other versions of the file stay.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn delete(&self, path: &str) {
         let (record, plain) = self.seen(path);
         self.unstage(path);
@@ -534,6 +542,7 @@ impl Core {
 
     /// The record behind a path, and the version the user sees there: for a file being
     /// edited that is the one it started from, even if a newer one has arrived since.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn seen(&self, path: &str) -> (String, Option<Key>) {
         let (record, plain) = self.shown(path);
         match self.state.read().unwrap().staged.get(path) {
@@ -543,6 +552,7 @@ impl Core {
     }
 
     /// Rename a published file or folder. No contents move.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rename(&self, from: &str, to: &str) {
         let files: Vec<(String, FileBody, u64)> = {
             let tree = self.tree.read().unwrap();
@@ -1085,6 +1095,7 @@ impl Core {
 /// there. For a pool that is not running. Returns how many files got another name because
 /// the disk takes theirs for the name of a different file, as macOS does when names
 /// differ only in capitals.
+#[cfg(feature = "cli")]
 pub async fn export(home: &Path, dest: &Path) -> Result<usize> {
     let cfg = Config::load(home)?;
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
@@ -1144,12 +1155,14 @@ pub async fn export(home: &Path, dest: &Path) -> Result<usize> {
 }
 
 /// Whether `path`, which exists below `dest`, goes by exactly that name there.
+#[cfg(any(feature = "cli", test))]
 fn same_name(dest: &Path, path: &Path) -> Result<bool> {
     Ok(dest.join(path).canonicalize()? == dest.canonicalize()?.join(path))
 }
 
 /// Create the folder `path` below `dest`. Where a file has the name of one of the folders
 /// on the way, that folder gets " (folder)" added to its name.
+#[cfg(any(feature = "cli", test))]
 fn real_folder(dest: &Path, path: &str) -> Result<PathBuf> {
     let mut at = dest.to_owned();
     for name in path.split('/').filter(|n| !n.is_empty()) {
@@ -1175,6 +1188,7 @@ fn real_folder(dest: &Path, path: &str) -> Result<PathBuf> {
 }
 
 /// Where to save the file `path`, or None if it is there already.
+#[cfg(any(feature = "cli", test))]
 fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> {
     for attempt in 0..1000 {
         let name = if attempt == 0 { path.to_owned() } else { crate::index::conflict_name(path, &f.plain, attempt - 1) };

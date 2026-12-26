@@ -3,26 +3,31 @@
 //! the pool's data from this device.
 //! Other members keep their copies, and learn that this device holds none any more.
 use std::{
-    ffi::OsStr,
     fs::{File, TryLockError},
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 
+#[cfg(any(feature = "cli", test))]
+use anyhow::{Context, bail};
+#[cfg(feature = "cli")]
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, time::{Duration, Instant}};
+#[cfg(feature = "cli")]
 use crate::{config::Config, layout, node::Status};
 
 /// Present while a pool is being left. A running pool stops when it sees this file,
 /// and no kfs starts a pool that has it.
 pub const MARKER: &str = "leaving";
+#[cfg(feature = "cli")]
 const WAIT: Duration = Duration::from_secs(30);
 /// What other members hold is only known once their listings are loaded.
+#[cfg(feature = "cli")]
 const SETTLED: u64 = 12;
 
 /// Names kfs creates inside a pool home: the only things `leave` deletes, besides the
 /// mount folder. `config.json` comes first on purpose.
+#[cfg(any(feature = "cli", test))]
 pub const OWN_FILES: &[&str] = &[
     "config.json",
     "settings.json",
@@ -51,6 +56,7 @@ pub const OWN_FILES: &[&str] = &[
     "status.tmp",
 ];
 /// By now `work` has been moved out, or was empty.
+#[cfg(any(feature = "cli", test))]
 pub const OWN_DIRS: &[&str] = &["blobs", "tmp"];
 
 pub fn marker(home: &Path) -> PathBuf {
@@ -78,6 +84,7 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
 /// Leave the pool in `home`. `base` is the kfs home, which may itself be this pool;
 /// `user` is the user's home folder, where the files go unless `files_to` says otherwise.
 /// Returns the one line to print.
+#[cfg(feature = "cli")]
 pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>) -> Result<String> {
     let name = Config::load(home)?.name;
     // Nothing changes until the checks pass.
@@ -167,6 +174,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
 }
 
 /// Why leaving now would lose files or strand them, one phrase each.
+#[cfg(feature = "cli")]
 fn risks(s: &Status, storage: bool) -> Vec<String> {
     let mut out = Vec::new();
     if s.last_copies > 0 {
@@ -186,11 +194,13 @@ fn risks(s: &Status, storage: bool) -> Vec<String> {
     out
 }
 
+#[cfg(feature = "cli")]
 fn plural(n: usize, word: &str) -> String {
     if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
 /// Wait for the pool's lock, which a running pool holds until it has fully stopped.
+#[cfg(feature = "cli")]
 fn acquire(home: &Path) -> Result<File> {
     let file = File::options().create(true).truncate(false).write(true).open(lock_path(home)).context("opening pool.lock")?;
     let end = Instant::now() + WAIT;
@@ -204,12 +214,14 @@ fn acquire(home: &Path) -> Result<File> {
     }
 }
 
+#[cfg(feature = "cli")]
 fn unmark(home: &Path) {
     let _ = std::fs::remove_file(marker(home));
 }
 
 /// Move the files being edited to `dest`, then decrypt everything stored here next to
 /// them. Can be repeated: files already there are left alone.
+#[cfg(feature = "cli")]
 fn save_files(home: &Path, dest: &Path) -> Result<usize> {
     let work = home.join("work");
     move_files(&work, dest)?;
@@ -218,6 +230,7 @@ fn save_files(home: &Path, dest: &Path) -> Result<usize> {
 }
 
 /// Files being edited are moved, not copied, so that none can be lost halfway.
+#[cfg(feature = "cli")]
 fn same_disk(home: &Path, dest: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let empty = std::fs::read_dir(home.join("work")).map_or(true, |mut d| d.next().is_none());
@@ -228,6 +241,7 @@ fn same_disk(home: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Move everything in `files` into `dest`, which is ours and has nothing in the way.
+#[cfg(any(feature = "cli", test))]
 fn move_files(files: &Path, dest: &Path) -> Result<()> {
     let list = match std::fs::read_dir(files) {
         Ok(list) => list,
@@ -247,6 +261,7 @@ fn move_files(files: &Path, dest: &Path) -> Result<()> {
 
 /// Create a new empty folder `<name> (left kfs)`, or the same with " 2", " 3"... after it.
 /// An existing entry is never reused.
+#[cfg(any(feature = "cli", test))]
 fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
     let base = format!("{name} (left kfs)");
     for n in 1..10_000 {
@@ -261,6 +276,7 @@ fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Delete what kfs created in the pool home, `config.json` first. Never the home itself.
+#[cfg(any(feature = "cli", test))]
 fn delete_own(home: &Path) -> Result<()> {
     for name in OWN_FILES {
         let path = home.join(name);

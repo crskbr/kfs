@@ -34,6 +34,7 @@ pub fn private_home(base: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Homes of every private pool created or joined under this base.
+#[cfg(feature = "cli")]
 pub fn private_homes(base: &Path) -> Result<Vec<PathBuf>> {
     let mut homes = vec![base.to_owned()];
     match std::fs::read_dir(base.join("pools")) {
@@ -85,11 +86,13 @@ pub fn work(home: &Path) -> Result<PathBuf> {
 
 /// Where pools are mounted. macOS shows each one as a volume, wherever it is, so there the
 /// folder is out of the way. Linux file managers do not, so there it is in plain sight.
+#[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn mount_root(user: &Path) -> PathBuf {
     if cfg!(target_os = "macos") { user.join("Library/KFS") } else { old_mount_root(user) }
 }
 
 /// Where every kfs mounted pools before macOS got its own place.
+#[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn old_mount_root(user: &Path) -> PathBuf {
     user.join("kfs")
 }

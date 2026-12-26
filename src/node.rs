@@ -51,8 +51,11 @@ use crate::{
     swarm::Swarm,
     wire::{self, Announcement, GossipMsg, Holds, MAX_BUCKET, MAX_ROOT, Peer, Root, Signed},
 };
+#[cfg(feature = "cli")]
 pub use join::recover;
+#[cfg(feature = "cli")]
 pub use share::get;
+#[cfg(feature = "cli")]
 pub use storage::export;
 
 /// What a device whose key is withheld tells its user.
@@ -69,15 +72,17 @@ const MAX_STRANGERS: usize = 8;
 /// Copies a storage member keeps unless told otherwise: of everything.
 const EVERYTHING: usize = 1000;
 
-#[derive(clap::Args, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(feature = "cli", derive(clap::Args))]
 pub struct Discovery {
     /// Advertise and find devices on the local network using mDNS
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub local_discovery: bool,
     /// Publish and look up addresses on the public BitTorrent DHT
-    #[arg(long)]
+    #[cfg_attr(feature = "cli", arg(long))]
     pub dht: bool,
     // Older scripts explicitly requested what is now the default.
+    #[cfg(feature = "cli")]
     #[arg(long, hide = true, conflicts_with_all = ["local_discovery", "dht"])]
     no_discovery: bool,
 }
@@ -207,6 +212,7 @@ pub struct Core {
     /// File writes share this gate. Namespace changes and publication take it exclusively.
     pub mount_gate: tokio::sync::RwLock<()>,
     /// One lock per file being fetched for editing.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Files in `work` that a program has open, by inode number.
     pub pins: Mutex<HashMap<u64, usize>>,
@@ -344,7 +350,11 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
     Ok((index, seen))
 }
 
-fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, discovery: Discovery) -> Result<iroh::endpoint::Builder> {
+fn endpoint(
+    key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode,
+    #[cfg_attr(target_os = "ios", allow(unused_variables))] discovery: Discovery,
+) -> Result<iroh::endpoint::Builder> {
+    #[cfg_attr(target_os = "ios", allow(unused_mut))]
     let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
         // Notice vanished peers in seconds rather than half a minute.
@@ -356,9 +366,11 @@ fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, discovery:
         )
         .relay_mode(relay)
         .address_lookup(lookup.clone());
+    #[cfg(not(target_os = "ios"))]
     if discovery.local_discovery {
         b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
     }
+    #[cfg(not(target_os = "ios"))]
     if discovery.dht {
         b = b.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
     }
@@ -440,6 +452,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         deletes: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         staging: Default::default(),
         pins: Default::default(),
         skip: Default::default(),
@@ -1245,6 +1258,7 @@ impl Core {
     }
 
     /// Whether there is anything this device could show in a folder.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn readable(&self) -> bool {
         self.role().is_some_and(Role::trusted) && self.pool_key().is_some()
     }
@@ -1363,7 +1377,7 @@ impl KfsStatus {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default)]
     pub kfs: Option<KfsStatus>,
