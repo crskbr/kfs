@@ -1179,7 +1179,16 @@ def every_pool(t):
         assert disk(mnt / "e2e") == disk(b.home), "the mount does not show the size of the disk"
         t.ok("a pool joined while kfs runs is mounted and synced, and shows the space on the disk")
         if sys.platform == "darwin":
-            subprocess.run(["/sbin/umount", str(mnt / "e2e")], check=True)
+            # Finder can briefly hold the new volume open. Retry only EBUSY,
+            # without forcing an eject or hiding any other mount failure.
+            def eject():
+                r = subprocess.run(["/sbin/umount", str(mnt / "e2e")], capture_output=True,
+                                   text=True, env={**b.env(), "LC_ALL": "C"})
+                if r.returncode and "Resource busy" in r.stderr:
+                    return False
+                assert r.returncode == 0, r.stderr
+                return True
+            until("Finder releases the volume for eject", eject, 10)
             until("ejected pool mounts again", lambda: (mnt / "e2e/note").read_text() == "from alice")
             t.ok("a pool ejected in Finder comes back")
         (mnt / "blocked").mkdir()
