@@ -216,12 +216,12 @@ final class Updater: ObservableObject {
         }
     }
 
-    private static func alert(_ title: String, _ detail: String) async {
+    static func alert(_ title: String, _ detail: String) async {
         let alert = makeAlert(title, detail)
         _ = await onRunLoop { alert.runModal() }
     }
 
-    private static func makeAlert(_ title: String, _ detail: String) -> NSAlert {
+    static func makeAlert(_ title: String, _ detail: String) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
@@ -231,7 +231,7 @@ final class Updater: ObservableObject {
 
     /// For calls that wait in a run loop of their own, as alerts and quitting do. Made straight from
     /// a task, they would block every other task, including the one that notices kfs has stopped.
-    private static func onRunLoop<T>(_ action: @escaping @MainActor () -> T) async -> T {
+    static func onRunLoop<T>(_ action: @escaping @MainActor () -> T) async -> T {
         await withCheckedContinuation { done in
             RunLoop.main.perform { done.resume(returning: MainActor.assumeIsolated(action)) }
         }

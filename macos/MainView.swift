@@ -174,6 +174,17 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            if let files = pool.status?.deletesPaused {
+                HStack {
+                    Label("Deleting is paused after \(count(files, "file"))", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Bring Them Back") { answerDeletes(undo: true) }
+                    Button("Allow Deleting") { answerDeletes(undo: false) }
+                }
+                .font(.callout)
+                .controlSize(.small)
+            }
             if let safety {
                 Label(safety.text, systemImage: safety.symbol)
                     .font(.callout)
@@ -231,6 +242,12 @@ struct PoolRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func answerDeletes(undo: Bool) {
+        Task {
+            do { note = try await engine.answerDeletes(pool, undo: undo) } catch { note = error.localizedDescription }
+        }
     }
 
     private var summary: String {

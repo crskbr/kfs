@@ -2,6 +2,7 @@
 //! `storage` holds the blobs and the files being edited, `join` lets devices in, and
 //! `control` answers the command line.
 pub mod control;
+pub mod deletes;
 mod info;
 mod join;
 mod share;
@@ -183,6 +184,8 @@ pub struct Core {
     state: RwLock<State>,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
+    /// Files deleted here lately. Taken before the tree, and let go of before the rest.
+    deletes: Mutex<deletes::Deletes>,
     /// Links made on this device. Holding it, take no other lock.
     shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
@@ -415,6 +418,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         cache_gate: Default::default(),
         tree: RwLock::new(Tree::empty()),
         checkout: Default::default(),
+        deletes: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
         staging: Default::default(),
@@ -1218,6 +1222,7 @@ impl Core {
         let down = self.swarm.downloaded();
         let now = now_ms();
         let waiting = self.waiting();
+        let deletes_paused = self.deletes.lock().unwrap().paused();
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
@@ -1267,6 +1272,7 @@ impl Core {
             cache_limit: self.set.cache_limit(),
             replicas: self.set.replicas(),
             history_days: m.view.keep().days(),
+            deletes_paused,
             peers,
         }
     }
@@ -1319,6 +1325,8 @@ pub struct Status {
     pub replicas: usize,
     /// Days the pool keeps old versions. None means forever.
     pub history_days: Option<u32>,
+    /// How many files were deleted here before kfs stopped to ask. None if it did not.
+    pub deletes_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
 }
 

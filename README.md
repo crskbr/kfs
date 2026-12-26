@@ -103,6 +103,17 @@ answer is online, and keeps retrying if the member has not heard of the invite y
 Any admin or editor can add, change, rename or delete any file in the pool, including
 files another member added. Readers can see changes but cannot make them.
 
+kfs stops a script, or a slip, that deletes a large part of the pool. Once a quarter of its
+files are deleted on one device within 10 minutes, but at least 100 and at most 1000, that
+device refuses to delete more until you answer. The Mac app asks. On the command line:
+
+    kfs deletes          # how many files were deleted on this device lately
+    kfs deletes undo     # bring them back
+    kfs deletes allow    # delete what you like for 10 minutes
+
+Files deleted before the pause are gone on every device until you bring them back. Files
+that are overwritten do not count, but their old versions are in the history.
+
 If two members change the same file before either sees the other's change, kfs keeps
 both. The version with the newest modification time keeps the name. The other appears
 next to it as `name (conflict 1a2b3c4d).ext`. The eight hex digits come from the
