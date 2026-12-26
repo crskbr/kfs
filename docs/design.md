@@ -71,6 +71,11 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   its index is safely on disk. Failed publications are retried. After a restart the scan
   checks the files again if the list of edits in `work.json` was lost.
 
+On a Mac, pools are mounted in `~/Library/KFS`, out of sight, because macOS shows each mount as
+a volume named after its folder. `/Volumes` would need root. A File Provider extension, as cloud
+drives use, was rejected: macOS would keep readable copies of files on disk. While kfs is
+stopped the mount folder is removed, so that nobody saves files in what only looks like the pool.
+
 macOS mounts a local NFS server and Linux uses FUSE, because only root may mount NFS on Linux.
 NFS believes whatever user a caller claims to be, so the server has no network port. It
 listens on a socket that only the user can open, and checks who connects.

@@ -26,7 +26,7 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
 
 - **Killing by name.** Never `pkill kfs` or `pkill -f e2e.py`. Other sessions run test suites
   on the same machine, and a real pool may be mounted. Kill only a process you started.
-- **Using real pools.** Never run a test build against `~/.kfs` or `~/kfs`. By hand, give it a
+- **Using real pools.** Never run a test build against `~/.kfs`, `~/Library/KFS` or `~/kfs`. By hand, give it a
   temporary `HOME` and `--home`, and `--relay none --no-discovery`. The e2e suite does this.
 - **Touching puddle's data.** See below. It holds a live pool.
 - **Formatting everything.** The code is not formatted with `cargo fmt`, which would rewrite

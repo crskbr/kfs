@@ -222,7 +222,7 @@ enum Cmd {
 
 #[derive(Args, Clone)]
 struct StartArgs {
-    /// Override the mount point of a single pool [default: ~/kfs/<pool>]
+    /// Override the mount point of a single pool [default: ~/Library/KFS/<pool> on macOS, ~/kfs/<pool> on Linux]
     #[arg(long)]
     mount: Option<PathBuf>,
     /// Take part without mounting anything
@@ -807,9 +807,13 @@ async fn start_pool(home: &Path, user: &Path, args: StartArgs, stop: watch::Rece
         bail!("leaving this pool was interrupted; run `kfs --pool {pool:?} leave --force` to finish");
     }
     let work = layout::work(home)?;
+    let own = args.mount.is_none();
     let mount = if args.no_mount {
         None
     } else {
+        if own && layout::old_mount_root(user) != layout::mount_root(user) {
+            mount::clear_old(&layout::old_mount_root(user).join(&cfg.name)).await;
+        }
         let path = args.mount.unwrap_or_else(|| layout::mount_root(user).join(&cfg.name));
         let dir = resolve(&path)?;
         if dir.starts_with(&work) || work.starts_with(&dir) || dir.is_symlink() {
@@ -819,7 +823,12 @@ async fn start_pool(home: &Path, user: &Path, args: StartArgs, stop: watch::Rece
     };
     let flags = settings::Saved { cache: args.cache, replicas: args.replicas };
     let set = node::Settings::new(home.to_owned(), work, args.relay, args.no_discovery, flags);
-    run(cfg, set, mount, &pool, stop).await
+    let result = run(cfg, set, mount.clone(), &pool, stop).await;
+    // Left there, it would look like the pool, and take files that nobody else gets.
+    if let Some(dir) = mount.filter(|_| own) {
+        std::fs::remove_dir(dir).ok(); // fails while mounted, or with files in it
+    }
+    result
 }
 
 /// Canonicalize a path that may not exist, or may be a dead mount.
@@ -833,7 +842,7 @@ fn resolve(p: &Path) -> Result<PathBuf> {
 async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &str, mut stop: watch::Receiver<bool>) -> Result<()> {
     let home = set.home.clone();
     let (core, router) = node::start(cfg, set).await?;
-    let mut mounted = None;
+    let mut mounted: Option<mount::Mounted> = None;
     let mut reporter = report::Reporter::default();
     let result = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -846,6 +855,13 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
                         tracing::info!("{pool:?} is being left; stopping");
                         core.farewell().await;
                         break;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(m) = &mounted
+                        && !m.is_live().await
+                    {
+                        tracing::warn!("{pool:?} was unmounted; mounting it again");
+                        mounted = None;
                     }
                     // Only once there is something to show: a device that is still joining
                     // cannot read the pool, and a storage device never will.

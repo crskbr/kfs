@@ -3,7 +3,7 @@
 <img src="assets/kfs-mascot.png" alt="Puddle the platypus holding a folder" width="240">
 
 A peer-to-peer filesystem for macOS and Linux. A pool is a folder that you and the
-people you invite share. It appears at `~/kfs/<pool>` on every device in the pool.
+people you invite share. On a Mac it is a volume in Finder; on Linux it is `~/kfs/<pool>`.
 Devices talk to each other directly, with no central server. Files are encrypted
 before they leave the device that made them.
 
@@ -11,7 +11,7 @@ before they leave the device that made them.
     cargo build --release
     alias kfs=$PWD/target/release/kfs
 
-Do not clone into `~/kfs`: that is where kfs mounts your pools.
+Do not clone into `~/kfs`: that is where kfs mounts your pools on Linux.
 
 macOS needs nothing else. Linux mounts through FUSE and needs `fusermount3`, from the
 fuse3 package (`sudo apt install fuse3`, or the same package on your distro). kfs runs
@@ -45,7 +45,12 @@ downloaded copy until you allow it under System Settings > Privacy & Security.
 
     kfs start
 
-This runs every pool you have created or joined, and mounts each at `~/kfs/<pool>`.
+This runs every pool you have created or joined, and mounts each at `~/Library/KFS/<pool>` on
+a Mac and `~/kfs/<pool>` on Linux. Finder shows a pool as a volume with its name. To keep one
+at hand, open it from the KFS app and drag its icon to the sidebar. For a shorter path in
+Terminal, run `ln -s ~/Library/KFS ~/kfs`; the examples here use `~/kfs`. A pool you eject
+comes back in a few seconds: quit kfs, or leave the pool, to remove it.
+
 Leave it running. Pools you create or join later are mounted within a few seconds.
 Stop everything with Ctrl-C. Only one `kfs start` can run for each kfs home. If one pool
 cannot start, the others keep running, and kfs retries it every 30 seconds. `kfs pools`

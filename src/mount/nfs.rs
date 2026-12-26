@@ -10,15 +10,38 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use nfs3_server::test_reexports::{RPCContext, TransactionTracker, process_socket};
-use tokio::{net::UnixListener, process::Command};
+use tokio::{net::UnixListener, process::Command, task::JoinHandle};
 
-use super::Kfs;
+use super::{Kfs, space::Space};
 
-pub struct Mounted(PathBuf);
+pub struct Mounted {
+    dir: PathBuf,
+    server: JoinHandle<()>,
+}
+
+/// Connections that are open stay until the system closes them.
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
 
 impl Mounted {
     pub async fn unmount(self) -> Result<()> {
-        unmount(&self.0).await
+        unmount(&self.dir).await
+    }
+
+    /// Whether the system still has it. It lets go when the user ejects the pool in Finder,
+    /// and when kfs has not answered for a minute.
+    pub async fn is_live(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let device = async |p: &Path| tokio::fs::symlink_metadata(p).await.map(|m| m.dev());
+        let Some(parent) = self.dir.parent() else { return true };
+        match (device(&self.dir).await, device(parent).await) {
+            (Ok(own), Ok(outer)) => own != outer,
+            (Err(e), _) => e.kind() != std::io::ErrorKind::NotFound,
+            _ => true,
+        }
     }
 }
 
@@ -41,7 +64,8 @@ fn socket_path(home: &Path) -> Result<PathBuf> {
 /// NFS lets a caller claim to be anybody, and a TCP port on this Mac is open to every
 /// user and program that runs here. So the server takes only connections made by this
 /// user, or by the system on their behalf.
-async fn serve(fs: Kfs, socket: &Path) -> Result<()> {
+async fn serve(fs: Kfs, socket: &Path) -> Result<JoinHandle<()>> {
+    let disk = fs.core.set.work.clone();
     if socket.symlink_metadata().is_ok() {
         std::fs::remove_file(socket)?;
     }
@@ -49,7 +73,7 @@ async fn serve(fs: Kfs, socket: &Path) -> Result<()> {
     std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
     let context = RPCContext::test_ctx("/", Arc::new(fs)).await?;
     let me = rustix::process::geteuid().as_raw();
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let mut count = 0u64;
         loop {
             let stream = match listener.accept().await {
@@ -72,15 +96,14 @@ async fn serve(fs: Kfs, socket: &Path) -> Result<()> {
             // Repeated calls are recognised within one connection only.
             context.client_addr = format!("local {count}");
             context.transaction_tracker = Arc::new(TransactionTracker::new(Duration::from_secs(60), 256, 1024));
-            tokio::spawn(process_socket(stream, context));
+            tokio::spawn(process_socket(Space::new(stream, disk.clone()), context));
         }
-    });
-    Ok(())
+    }))
 }
 
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     let socket = socket_path(&fs.core.set.home)?;
-    serve(fs, &socket).await?;
+    let server = serve(fs, &socket).await?;
     let socket = socket.display();
     let opts = format!(
         "rw,nosuid,nodev,noexec,vers=3,proto=ticotsord,port={socket},mountport={socket},soft,intr,locallocks,\
@@ -91,10 +114,11 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
         .arg(dir)
         .output()
         .await?;
+    let mounted = Mounted { dir: dir.to_owned(), server };
     if !out.status.success() {
         bail!("mount_nfs failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(Mounted(dir.to_owned()))
+    Ok(mounted)
 }
 
 pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {

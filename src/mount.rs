@@ -11,6 +11,8 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "mount/nfs.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+mod space;
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
@@ -461,6 +463,20 @@ pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
     }
     let meta = fs::metadata(dir)?;
     platform::attach(Kfs::new(core, meta.uid(), meta.gid()), dir).await
+}
+
+/// Clears away the folder an older kfs mounted a pool at. Files somebody put there while it
+/// was not mounted stay, and are pointed out.
+pub async fn clear_old(dir: &Path) {
+    if platform::is_mounted(dir).await.unwrap_or(false) && platform::unmount(dir).await.is_err() {
+        return;
+    }
+    if fs::remove_dir(dir).is_err() && fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+        eprintln!("{} holds files that are not in the pool. Move them into it", dir.display());
+    }
+    if let Some(root) = dir.parent() {
+        fs::remove_dir(root).ok(); // only once it is empty
+    }
 }
 
 #[cfg(test)]

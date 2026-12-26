@@ -82,7 +82,14 @@ pub fn work(home: &Path) -> Result<PathBuf> {
     Ok(dir.canonicalize()?)
 }
 
+/// Where pools are mounted. macOS shows each one as a volume, wherever it is, so there the
+/// folder is out of the way. Linux file managers do not, so there it is in plain sight.
 pub fn mount_root(user: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") { user.join("Library/KFS") } else { old_mount_root(user) }
+}
+
+/// Where every kfs mounted pools before macOS got its own place.
+pub fn old_mount_root(user: &Path) -> PathBuf {
     user.join("kfs")
 }
 
@@ -91,8 +98,8 @@ mod tests {
     use super::*;
     #[test]
     fn mounts_under_home() {
-        let root = mount_root(Path::new("/Users/example"));
-        assert_eq!(root.join("family"), Path::new("/Users/example/kfs/family"));
+        let root = if cfg!(target_os = "macos") { "/home/me/Library/KFS" } else { "/home/me/kfs" };
+        assert_eq!(mount_root(Path::new("/home/me")), Path::new(root));
     }
 
     #[test]
