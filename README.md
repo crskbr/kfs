@@ -31,6 +31,12 @@ shown once, and the app asks for a part of it back to check that you saved it.
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
+The pool window shows the recent receive speed for verified file pieces. Whole-file
+downloads show how much is already available locally, including previously downloaded
+pieces. A time estimate appears while a download is making measurable progress. Files
+opened on demand can fetch just the pieces they need, so they may show receive speed
+without a whole-file progress bar.
+
 The app looks for a newer build of `main` on GitHub when it starts and every six hours, and
 shows it in the window and the menu bar. It installs one only when you choose Update and
 Restart, because your pools close for a moment. Turn the checks off with Check for Updates

@@ -24,7 +24,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos14.0" \
     macos/App.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift \
-    macos/Updater.swift -o "$APP/Contents/MacOS/KFSApp"
+    macos/Updater.swift macos/TransferStatus.swift -o "$APP/Contents/MacOS/KFSApp"
 # The Finder extension: its entry point is in the system, not in our code.
 FINDER="$APP/Contents/PlugIns/KFSFinder.appex"
 mkdir -p "$FINDER/Contents/MacOS"

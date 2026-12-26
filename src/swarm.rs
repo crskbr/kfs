@@ -2,9 +2,9 @@
 //! from whichever peer currently looks fastest. BLAKE3 tree hashing lets each
 //! piece be verified on its own, so partially downloaded blobs are served too.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -68,6 +68,41 @@ struct ReadState {
     window: u64,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct DownloadProgress {
+    pub id: u64,
+    pub verified: u64,
+    pub total: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct TransferSample {
+    pub pid: u32,
+    /// Monotonic milliseconds since the pool started.
+    pub sample: u64,
+    pub downloaded: u64,
+    pub downloads: Vec<DownloadProgress>,
+}
+
+type Downloads = Mutex<BTreeMap<u64, (Hash, DownloadProgress)>>;
+
+struct Download<'a> {
+    active: &'a Downloads,
+    id: u64,
+}
+
+impl Download<'_> {
+    fn verified(&self, bytes: u64) {
+        self.active.lock().unwrap().get_mut(&self.id).unwrap().1.verified += bytes;
+    }
+}
+
+impl Drop for Download<'_> {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.id);
+    }
+}
+
 pub struct Swarm {
     store: Store,
     ep: Endpoint,
@@ -79,6 +114,8 @@ pub struct Swarm {
     inflight: Mutex<HashMap<(Hash, u64), watch::Receiver<Outcome>>>,
     remote_have: Mutex<HashMap<(Hash, EndpointId), RemoteHave>>,
     reads: Mutex<HashMap<Hash, ReadState>>,
+    downloads: Downloads,
+    next_download: AtomicU64,
 }
 
 pub fn piece_range(piece: u64, size: u64) -> Range<u64> {
@@ -108,6 +145,8 @@ impl Swarm {
             inflight: Default::default(),
             remote_have: Default::default(),
             reads: Default::default(),
+            downloads: Default::default(),
+            next_download: Default::default(),
         })
     }
 
@@ -118,6 +157,20 @@ impl Swarm {
     /// Bytes received from each peer so far.
     pub fn downloaded(&self) -> HashMap<EndpointId, u64> {
         self.stats.lock().unwrap().iter().map(|(k, v)| (*k, v.bytes)).collect()
+    }
+
+    pub fn downloaded_total(&self) -> u64 {
+        self.stats.lock().unwrap().values().map(|s| s.bytes).sum()
+    }
+
+    pub fn download_progress(&self) -> Vec<DownloadProgress> {
+        // Concurrent whole-blob callers share piece requests. Show the oldest
+        // caller for each blob so it only appears once.
+        let mut seen = HashSet::new();
+        self.downloads.lock().unwrap().values()
+            .filter(|(hash, _)| seen.insert(*hash))
+            .map(|(_, progress)| progress.clone())
+            .collect()
     }
 
     /// Reuse one connection per peer; concurrent callers share a single dial.
@@ -242,16 +295,29 @@ impl Swarm {
             return Ok(());
         }
         let mut pieces = missing(&have.ranges, 0..size, size);
+        let remaining: u64 = pieces.iter().map(|&piece| {
+            let range = piece_range(piece, size);
+            range.end - range.start
+        }).sum();
+        let id = self.next_download.fetch_add(1, Ordering::Relaxed);
+        let progress = DownloadProgress { id, verified: size - remaining, total: size };
+        self.downloads.lock().unwrap().insert(id, (hash, progress));
+        let download = Download { active: &self.downloads, id };
         pieces.shuffle(&mut rand::rng());
         let mut running = JoinSet::new();
         for p in pieces {
             if running.len() >= PARALLEL {
-                running.join_next().await.unwrap()??;
+                download.verified(running.join_next().await.unwrap()??);
             }
-            running.spawn(wait_piece(self.start_piece(hash, p, size)));
+            let rx = self.start_piece(hash, p, size);
+            let range = piece_range(p, size);
+            running.spawn(async move {
+                wait_piece(rx).await?;
+                anyhow::Ok(range.end - range.start)
+            });
         }
         while let Some(r) = running.join_next().await {
-            r??;
+            download.verified(r??);
         }
         if !self.store.blobs().has(hash).await? {
             bail!("blob incomplete after download");
@@ -466,6 +532,21 @@ async fn wait_piece(mut rx: watch::Receiver<Outcome>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_download_tracks_verified_bytes_and_removes_finished_work() {
+        let active = Downloads::default();
+        let hash = Hash::new(b"download");
+        let total = PIECE + 37;
+        active.lock().unwrap().insert(0, (hash, DownloadProgress { id: 0, verified: PIECE, total }));
+
+        let download = Download { active: &active, id: 0 };
+        download.verified(37);
+        assert_eq!(active.lock().unwrap()[&0].1.verified, total);
+
+        drop(download);
+        assert!(active.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn missing_pieces() {
