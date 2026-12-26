@@ -81,6 +81,13 @@ jobs:
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'
         run: python3 tests/e2e.py
+      - name: Check interoperability with main
+        if: steps.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref != 'refs/heads/main'
+        run: |
+          cp target/debug/kfs "$RUNNER_TEMP/candidate"
+          git worktree add --detach "$RUNNER_TEMP/baseline" origin/main
+          cargo build --locked --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --target-dir "$PWD/target"
+          KFS_BIN="$RUNNER_TEMP/candidate" KFS_PREVIOUS="$PWD/target/debug/kfs" python3 tests/e2e.py mixed_versions
 
   macos:
     needs: linux
@@ -97,11 +104,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - name: Test Mac notifications
+      - name: Test Mac notifications, transfer estimates and diagnostics privacy
         run: |
           mkdir -p target
-          swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift tests/AlertTests.swift -o target/alerts
-          target/alerts
+          for test in AlertTests TransferTests DiagnosticsTests; do
+            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift "tests/$test.swift" -o "target/$test"
+            "target/$test"
+          done
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.event_name == 'push'

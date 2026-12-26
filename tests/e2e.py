@@ -9,6 +9,7 @@ failed or something is still mounted, in which case its path is printed.
 
 Environment:
     KFS_BIN         the kfs binary [target/debug/kfs]
+    KFS_PREVIOUS    optional second kfs binary for mixed_versions
     KFS_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
     KFS_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
     KFS_LOG         the log level kfs runs with [error,kfs=debug]
@@ -120,6 +121,7 @@ class Node:
     """One kfs device: its own home, mount point and log, run as separate processes."""
 
     def __init__(self, pool, name, flags=DEFAULT_FLAGS, mount=False):
+        self.binary = BIN
         self.pool, self.name, self.flags, self.mount = pool, name, list(flags), mount
         self.dir = pool.dir / name
         self.home, self.mnt = self.dir / "home", self.dir / "mnt"
@@ -133,7 +135,7 @@ class Node:
         return {**os.environ, "HOME": str(self.dir), "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug")}
 
     def run(self, *args, input=None):
-        return subprocess.run([BIN, "--home", str(self.home), *args], capture_output=True, text=True,
+        return subprocess.run([self.binary, "--home", str(self.home), *args], capture_output=True, text=True,
                               input=input, timeout=120, env=self.env())
 
     def cli(self, *args, input=None):
@@ -152,7 +154,7 @@ class Node:
 
     def start(self):
         m = ["--mount", str(self.mnt)] if self.mount else ["--no-mount"]
-        cmd = [BIN, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
+        cmd = [self.binary, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
         self.proc = subprocess.Popen(cmd, stdout=open(self.log, "a"), stderr=subprocess.STDOUT, env=self.env())
         until(f"{self.name} is running", lambda: self.status() is not None)
         return self
@@ -204,15 +206,31 @@ class Node:
         time.sleep(5 * SLOW)
         until(f"{self.name} has shared its changes", lambda: (s := self.status()) and s["unindexed"] == 0)
 
+    def mount_paths(self):
+        return [self.mnt, *sorted((self.dir / ROOT_OF_POOLS).glob("*"))]
+
     def cleanup(self):
         try:
             self.stop()
         except Exception:
             if self.proc:
                 self.proc.kill()
-        for m in [self.mnt, *sorted((self.dir / ROOT_OF_POOLS).glob("*"))]:
-            if os.path.ismount(m):
-                subprocess.run([*FORCE_UNMOUNT, str(m)], capture_output=True)
+                self.proc.wait(30)
+        for m in self.mount_paths():
+            # A crashed daemon can leave a busy volume. Wait only on this
+            # node's temporary mounts, and keep the logs if cleanup fails.
+            for delay in (0.2, 0.5, 1, 2):
+                if not os.path.ismount(m):
+                    break
+                try:
+                    r = subprocess.run([*FORCE_UNMOUNT, str(m)], capture_output=True, text=True, timeout=10)
+                    detail = f"exit {r.returncode}: {r.stderr.strip()}"
+                except subprocess.TimeoutExpired:
+                    detail = "unmount timed out"
+                time.sleep(delay)
+            else:
+                if os.path.ismount(m):
+                    print(f"Still mounted: {m} ({detail})", flush=True)
 
 
 class Pool:
@@ -249,6 +267,31 @@ class Pool:
 
 
 # ---- sharing and editing ----
+
+def mixed_versions(t):
+    """The previous binary can host or join, edit both ways, then upgrade in place."""
+    for old_hosts in [True, False]:
+        name = "oldhost" if old_hosts else "newhost"
+        host = t.node(name, mount=True)
+        guest = t.node(name + "-guest", mount=True)
+        old = host if old_hosts else guest
+        old.binary = str(TMP / "bin/previous")
+        host.create().start().wait_mounted()
+        t.admit(host, guest).wait_mounted()
+        original = os.urandom(SEGMENT + 11)
+        (host.mnt / "shared.bin").write_bytes(original)
+        until("guest reads host file", lambda: (guest.mnt / "shared.bin").read_bytes() == original)
+        edited = os.urandom(SEGMENT + 31)
+        (guest.mnt / "shared.bin").write_bytes(edited)
+        until("host reads guest edit", lambda: (host.mnt / "shared.bin").read_bytes() == edited)
+        old.stop()
+        old.binary = BIN
+        old.start().wait_mounted()
+        until("upgraded device reads the edit", lambda: (old.mnt / "shared.bin").read_bytes() == edited)
+        host.stop()
+        guest.stop()
+        t.ok(f"{name} shares edits both ways and the old device upgrades in place")
+
 
 def sharing(t):
     """Writes on one mount reach every other mount, with everything a folder can hold."""
@@ -546,6 +589,8 @@ def storage(t):
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
+    until("storage verifies both encrypted copies", lambda: json.loads(box.cli("verify", "--json"))["verified"] == 2)
+    assert "2 verified" in a.cli("verify")
     box.refusal("tag", "x", contains="only stores encrypted data")
     box.refusal("keep", ".", contains="only stores encrypted data")
     box.refusal("history", contains="only stores encrypted data")
@@ -572,6 +617,18 @@ def storage(t):
     assert (carol.mnt / "zz-secret-folder/inner-kx9.bin").read_bytes() == inner
     assert box.status()["cached"] >= total
     t.ok("with the author offline again, the newcomer still reads every file from its own copies and the storage member's")
+
+    # Flip a byte without changing the length or the store's record of completeness.
+    blob = next(f for f in (box.home / "blobs/data").glob("*.data") if f.stat().st_size == sealed(len(inner)))
+    damaged = blob.read_bytes()
+    damaged = bytes([damaged[0] ^ 1]) + damaged[1:]
+    blob.write_bytes(damaged)
+    result = box.run("verify", "--json")
+    report = json.loads(result.stdout)
+    assert result.returncode and not report["ok"] and report["verified"] == report["corrupt"] == 1, report
+    assert report["issues"] == [{"hash": blob.stem, "status": "corrupt"}]
+    assert blob.read_bytes() == damaged
+    t.ok("verification detects a damaged storage copy and leaves it alone")
 
 
 def file_info(t):
@@ -804,6 +861,41 @@ def recovery(t):
     print("  " + carol.cli("remove", "alice", "--recovery", input=code + "\n"))
     until("carol lists alice as removed", lambda: not any(p["name"] == "alice" for p in carol.status()["peers"]), 30)
     t.ok("the recovered admin removes the lost creator with the code")
+
+
+def storage_recovery(t):
+    """Only a restarted storage device and the paper recovery code survive."""
+    # Import before starting. The lost laptop never comes back to unmount
+    # a dead NFS server, and the replacement still reads through its mount.
+    a = t.node("laptop")
+    files = {"notes.txt": b"private family notes for recovery", "photos/trip.bin": os.urandom(2 * MB + 17)}
+    (a.work / "photos").mkdir()
+    for path, data in files.items():
+        (a.work / path).write_bytes(data)
+    a.create().start()
+    box = t.node("box", flags=[])
+    box.join(a.invite("storage")).start().wait_role("storage")
+    total = sum(sealed(len(data)) for data in files.values())
+    until("storage holds both files", lambda: box.status()["cached"] >= total, 60)
+    a.stop(signal.SIGKILL)
+    box.stop()
+    box.start().wait_role("storage")
+    t.ok("the only surviving device restarts without a key")
+
+    new = t.node("replacement", flags=[], mount=True)
+    new.cli("recover", "--from", box.cli("address"), "--name", new.name,
+            "--relay", "none", "--no-discovery", input=a.recovery + "\n")
+    new.start().wait_role("admin").wait_mounted()
+    for path, data in files.items():
+        until("replacement reads " + path, lambda: (new.mnt / path).read_bytes() == data, 60)
+    until("replacement has complete copies", lambda: new.status()["cached"] >= total, 60)
+    assert not leaks(box.home, [b"notes.txt", b"trip.bin", files["notes.txt"], files["photos/trip.bin"][:512]])
+    box.stop()
+    new.stop()
+    new.start().wait_role("admin").wait_mounted()
+    for path, data in files.items():
+        assert (new.mnt / path).read_bytes() == data
+    t.ok("the replacement admin reads every byte after restarting offline")
 
 
 # ---- leaving ----
@@ -1107,7 +1199,9 @@ def tag_replication(t):
     until("live file gone", lambda: creator.status()["files"] == 0)
     until("the snapshot and the deletion reach the replica",
           lambda: "v1" in replica.cli("tag").split() and replica.status()["files"] == 0)
-    until("replica pins the tag", lambda: replica.status()["cached"] >= sealed(len(text)), 45)
+    # The two live files alone meet a byte threshold before the manifest arrives.
+    until("replica has both files and the snapshot manifest",
+          lambda: json.loads(replica.cli("verify", "--json"))["verified"] == 3, 45)
     creator.stop()
     replica.stop()
     replica.start()
@@ -1116,6 +1210,7 @@ def tag_replication(t):
     newcomer = t.node("newcomer", mount=True)
     newcomer.join(replica.invite()).start().wait_role().wait_mounted()
     until("tag is available from replica", lambda: "v1" in newcomer.cli("tag"), 45)
+    newcomer.hears("replica")
     newcomer.cli("checkout", "v1")
     until("historical content restored", lambda: (newcomer.mnt / "history.txt").read_bytes() == text, 45)
     assert (newcomer.mnt / "empty").read_bytes() == b""
@@ -1161,7 +1256,16 @@ def every_pool(t):
         assert disk(mnt / "e2e") == disk(b.home), "the mount does not show the size of the disk"
         t.ok("a pool joined while kfs runs is mounted and synced, and shows the space on the disk")
         if sys.platform == "darwin":
-            subprocess.run(["/sbin/umount", str(mnt / "e2e")], check=True)
+            # Finder can briefly hold the new volume open. Retry only EBUSY,
+            # without forcing an eject or hiding any other mount failure.
+            def eject():
+                r = subprocess.run(["/sbin/umount", str(mnt / "e2e")], capture_output=True,
+                                   text=True, env={**b.env(), "LC_ALL": "C"})
+                if r.returncode and "Resource busy" in r.stderr:
+                    return False
+                assert r.returncode == 0, r.stderr
+                return True
+            until("Finder releases the volume for eject", eject, 10)
             until("ejected pool mounts again", lambda: (mnt / "e2e/note").read_text() == "from alice")
             t.ok("a pool ejected in Finder comes back")
         (mnt / "blocked").mkdir()
@@ -1570,6 +1674,7 @@ def offline_partial(t):
     a.create().start()
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     until("big.bin listed", lambda: (b.mnt / "big.bin").exists(), 60)
+    until("verify sees the uncached file", lambda: json.loads(b.cli("verify", "--json"))["uncached"] == 1)
     with open(b.mnt / "big.bin", "rb") as f:
         assert f.read(MB) == big[:MB]
     time.sleep(2)  # read-ahead fetches a few more pieces after the first read
@@ -1588,6 +1693,8 @@ def offline_partial(t):
         else:
             raise AssertionError("read a part that was never copied")
         assert time.time() - start < 10
+    report = json.loads(b.cli("verify", "--json"))
+    assert report["partial"] == 1 and report["verified"] == report["missing"] == 0, report
     t.ok("the part copied before alice left still reads; the rest fails fast")
 
 
@@ -1639,6 +1746,9 @@ SCENARIOS = [keeping, sharing, editing, conflicts, history, storage, file_info, 
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
+SCENARIOS.append(storage_recovery)
+if os.environ.get("KFS_PREVIOUS"):
+    SCENARIOS.append(mixed_versions)
 
 
 if __name__ == "__main__":
@@ -1648,12 +1758,15 @@ if __name__ == "__main__":
         sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
     os.mkdir(TMP / "bin")
     shutil.copy2(BUILT, BIN)
+    if mixed_versions in chosen:
+        shutil.copy2(os.environ["KFS_PREVIOUS"], TMP / "bin/previous")
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))
     failed = [p.name for p, ok in zip(pools, results) if not ok]
-    leftover = [n.mnt for p in pools for n in p.nodes if os.path.ismount(n.mnt)]
+    leftover = [m for p in pools for n in p.nodes for m in n.mount_paths() if os.path.ismount(m)]
     if failed or leftover:
-        sys.exit(f"FAILED: {', '.join(failed) or 'unmounted leftovers'}; logs kept in {TMP}")
+        failed.extend(f"still mounted: {m}" for m in leftover)
+        sys.exit(f"FAILED: {', '.join(failed)}; logs kept in {TMP}")
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")

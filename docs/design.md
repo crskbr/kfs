@@ -142,7 +142,10 @@ one before it by the same author.
   can be moved or cut off. Seeking in a video fetches only the parts it needs. The cost is 16
   bytes for each segment.
 - **Blobs are named by the hash of their encrypted bytes,** so storage devices can check what
-  they hold.
+  they hold. `kfs verify` streams each complete file blob from the local store and hashes
+  it again. It bypasses the swarm so a check cannot fetch data or refresh cache use.
+  The daemon's inventory determines which copies to expect. A rename or restore can
+  make this device the latest author without it ever having read the file.
 - **Names, folders, dates and file keys** are in the index, encrypted with the pool key.
 - **The pool key** changes when a device that held it is removed. Only the index is encrypted
   again. Files keep their keys, because the removed device could already read them, so removal
@@ -195,6 +198,14 @@ and 256 MB for each of the others.
 
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.
+
+## Transfer status
+
+The Mac app samples local daemon status to measure the rate of verified piece downloads.
+A whole-blob fetch also reports its verified and total sealed bytes for a progress bar.
+The app estimates time remaining from that fetch's own progress over successive samples.
+Transfer counters live in memory and are exposed through local status JSON. Older status
+files can omit them, and the peer protocol and disk formats are independent of this data.
 
 ## Compatibility
 

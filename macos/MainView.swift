@@ -101,9 +101,9 @@ struct MainView: View {
     }
 
     private var welcome: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             if let mascot = NSImage(named: "Mascot") {
-                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 150).accessibilityHidden(true)
+                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 114).accessibilityHidden(true)
             }
             Text("Share a folder without the cloud").font(.title2.bold())
             Text("A pool is a folder shared directly between your devices and people you invite. Files open without downloading everything first.")
@@ -111,10 +111,19 @@ struct MainView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 360)
             HStack {
-                Button("Join with Invite…") { adding = .join }
                 Button("Create a Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+                Button("Join with Invite…") { adding = .join }
             }
             .controlSize(.large)
+            Button("Use Recovery Code…") { recovering = true }.buttonStyle(.link)
+            VStack(spacing: 6) {
+                Label("Save your recovery code offline when you create a pool.", systemImage: "key.horizontal")
+                Text("Keep a separate backup of important files.")
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 380)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -204,6 +213,24 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+            if let transfer = engine.transfers[pool.name] {
+                if let speed = transfer.bytesPerSecond {
+                    Label("Receiving \(transferBytes(speed))/s", systemImage: "arrow.down.circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(transfer.downloads) { download in
+                    ProgressView(value: download.fraction) {
+                        Text("Downloading \(transferBytes(Double(download.verified))) of \(transferBytes(Double(download.total)))")
+                    } currentValueLabel: {
+                        if let remaining = transfer.secondsRemaining[download.id],
+                           let estimate = transferETA(remaining) {
+                            Text("About \(estimate) left")
+                        }
+                    }
+                    .font(.callout)
+                }
+            }
             if let unavailable {
                 Label(unavailable, systemImage: "wifi.slash")
                     .font(.callout)
@@ -284,6 +311,19 @@ struct PoolRow: View {
         if onlyHere == 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
         let text = "\(count(onlyHere, "file")) \(onlyHere == 1 ? "exists" : "exist") only on this device"
         return (unindexed > 0 ? text + " · still indexing" : text, "exclamationmark.circle", .orange)
+    }
+
+    private func transferBytes(_ bytes: Double) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, Double(Int64.max).nextDown)), countStyle: .file)
+    }
+
+    private func transferETA(_ seconds: Double) -> String? {
+        guard seconds < 7 * 24 * 60 * 60 else { return nil }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 1
+        return formatter.string(from: seconds.rounded(.up))
     }
 
     private var unavailable: String? {

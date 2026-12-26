@@ -53,6 +53,17 @@ from the release page is signed and notarized. One you build yourself is not, so
 downloaded copy until you allow it under System Settings > Privacy & Security.
 `macos/build.sh` explains how to sign and notarize it.
 
+The pool window shows the recent receive speed for verified file pieces. Whole-file
+downloads show how much is already available locally, including previously downloaded
+pieces. A time estimate appears while a download is making measurable progress. Files
+opened on demand can fetch just the pieces they need, so they may show receive speed
+without a whole-file progress bar.
+
+For troubleshooting, choose **Save Diagnostics** in the menu bar. Review the
+text file before sharing it. It includes app and macOS versions, roles, file
+counts and connection counts. KFS leaves out names, paths and logs and sends
+nothing automatically.
+
 ## Start from the command line
 
     kfs start
@@ -265,10 +276,32 @@ Use the recovery code when every admin device is lost, or a new device needs to 
 an admin. One device of the pool must be online. On that device, run `kfs address` and
 copy the output. Then, on the new device:
 
-    kfs recover --from <address> --name laptop
+    kfs recover --from <address> --name replacement
+    kfs start
 
 kfs asks for the recovery code, or you can pipe it in. The new device becomes an admin.
 `kfs address` only says where to find the pool. It does not let anyone in.
+
+If only a storage device survives, use its address. Enter the recovery code on
+the replacement computer. The storage device never needs the code or a pool key.
+Open the recovered files and copy them to a separate backup while the storage
+device is online. The code cannot restore data that no surviving device holds.
+Once you have checked the backup, remove the lost devices as described above.
+
+## Check the copies on this device
+
+    kfs verify
+    kfs --pool family verify --json
+
+While kfs is running, any member, including a storage device, can check every encrypted
+file copy this device lists as complete. kfs reads each distinct copy once and compares
+its hash with its content ID. It prints the IDs of missing, corrupt or unreadable copies
+and exits with an error if it finds any. It never downloads, deletes or repairs a copy.
+
+Uncached files and partial downloads are normal and are counted separately. A copy evicted
+during the scan is skipped. The counts reflect what this device knows when the scan starts.
+A clean result says nothing about other devices, unpublished edits or copies that have
+already disappeared from the local inventory.
 
 ## Settings
 
@@ -386,3 +419,8 @@ has a matching version tag. Dependencies retain their own licenses.
 
     cargo test
     cargo build && python3 tests/e2e.py     # real processes and mounts, 1-3 min
+
+Linux CI also tests each branch against `main`. To check a particular older build,
+run `KFS_PREVIOUS=/path/to/older/kfs python3 tests/e2e.py mixed_versions` after
+building the current version. Each version takes a turn hosting the pool, both
+edit a file, then the older device upgrades in place.
