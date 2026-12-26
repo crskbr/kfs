@@ -44,6 +44,8 @@ struct KFSApp: App {
             MainView().environmentObject(engine).environmentObject(updater)
         }
         .defaultSize(width: 520, height: 460)
+        // Links only open file info. Without this, SwiftUI also opens this window for each one.
+        .handlesExternalEvents(matching: [])
         .commands {
             // Always here, because the menu bar icon can be hidden. Also turns it off.
             CommandGroup(after: .appSettings) {
