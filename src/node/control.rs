@@ -138,6 +138,7 @@ impl Core {
                 let _gate = self.mount_gate.write().await;
                 *self.checkout.write().unwrap() = None;
                 std::fs::remove_file(self.set.home.join("checkout.json")).ok();
+                self.changed();
                 Ok(json!("Showing the live pool"))
             }
             Request::Checkout { name } => {
@@ -236,6 +237,7 @@ impl Core {
         write_private(&self.set.home.join("checkout.json"), &serde_json::to_vec(&(&name, &body))?)?;
         *self.checkout.write().unwrap() = Some(Checkout { name, body, tree });
         self.dirty.notify_one();
+        self.changed();
         Ok(())
     }
 

@@ -93,14 +93,20 @@ reserve their missing bytes and leave 256 MiB plus room for overhead on disk. Th
 offered to peers is bounded by both the cache and the disk after reservations. A long
 copy checks the disk again before asking for each piece.
 
-On a Mac, pools are mounted in `~/Library/KFS`, out of sight, because macOS shows each mount as
-a volume named after its folder. `/Volumes` would need root. A File Provider extension, as cloud
-drives use, was rejected: macOS would keep readable copies of files on disk. While kfs is
-stopped the mount folder is removed, so that nobody saves files in what only looks like the pool.
+On a Mac, pools are mounted in `~/Library/KFS`, out of sight. Each pool is a file system
+extension (FSKit) volume with the pool's own name. Finder shows it as a local disk, and no
+server is involved. The earlier NFS mount always showed the socket path as the server's name.
+A File Provider extension, as cloud drives use, was still rejected: macOS would keep readable
+copies of files on disk. While kfs is stopped the mount folder is removed, so that nobody saves
+files in what only looks like the pool.
 
-macOS mounts a local NFS server and Linux uses FUSE, because only root may mount NFS on Linux.
-NFS believes whatever user a caller claims to be, so the server has no network port. It
-listens on a socket that only the user can open, and checks who connects.
+The extension is a thin client. It connects to kfs on a socket in the app group's folder.
+Only the user can open the socket: it is mode 0600, and kfs accepts only peers with the same
+user ID. The extension holds no keys and no pool logic, and
+its sandbox gives it no network access. It forwards each file operation,
+and kfs does the rest. A write is answered only once it is in the `work` folder. When a
+file or folder changes on another device, kfs tells the extension, which drops what it had
+cached. Linux uses FUSE.
 
 ## Members
 

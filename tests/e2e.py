@@ -13,6 +13,9 @@ Environment:
     KFS_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
     KFS_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
     KFS_LOG         the log level kfs runs with [error,kfs=debug]
+    KFS_E2E_VOLUME  on macOS, 1 to run the scenarios that mount a pool. They need the KFS file
+                    system extension, so KFS_BIN must be the kfs inside a signed KFS.app.
+                    Otherwise they are reported as skipped.
 
 Every kfs process gets its own HOME inside the temporary folder, and every command
 gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs. The binary is
@@ -22,7 +25,8 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, stat, subprocess, sys, tempfile, time, traceback
+import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time, traceback
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -46,6 +50,17 @@ DEFAULT_FLAGS = ["--replicas", "0"]
 # What a read-only mount answers to a write.
 READ_ONLY = {errno.EROFS, errno.EACCES, errno.EPERM}
 CONFLICT = re.compile(r"shared \(conflict [0-9a-f]{8}\)\.txt")
+# macOS mounts through the FSKit extension, which only a signed KFS.app can load.
+VOLUME = sys.platform != "darwin" or os.environ.get("KFS_E2E_VOLUME") == "1"
+
+
+class Skip(Exception):
+    """A scenario that cannot run here. Reported as skipped, never as passed."""
+
+
+def need_volume():
+    if not VOLUME:
+        raise Skip("needs the KFS file system extension")
 
 
 def sealed(n):
@@ -127,12 +142,13 @@ class Node:
         self.home, self.mnt = self.dir / "home", self.dir / "mnt"
         self.work, self.log = self.home / "work", self.dir / "log"
         self.proc, self.recovery = None, None
+        self.extra_env = {}
         # Files put here before the first start are imported when kfs starts.
         self.work.mkdir(parents=True, exist_ok=True)
         pool.nodes.append(self)
 
     def env(self):
-        return {**os.environ, "HOME": str(self.dir), "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug")}
+        return {**os.environ, "HOME": str(self.dir), "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug"), **self.extra_env}
 
     def run(self, *args, input=None):
         return subprocess.run([self.binary, "--home", str(self.home), *args], capture_output=True, text=True,
@@ -153,6 +169,9 @@ class Node:
         return msg
 
     def start(self):
+        # KFS_TEST_NO_ATTACH serves the volume's socket without the extension, so it needs no skip.
+        if self.mount and not self.extra_env.get("KFS_TEST_NO_ATTACH"):
+            need_volume()
         m = ["--mount", str(self.mnt)] if self.mount else ["--no-mount"]
         cmd = [self.binary, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
         self.proc = subprocess.Popen(cmd, stdout=open(self.log, "a"), stderr=subprocess.STDOUT, env=self.env())
@@ -257,6 +276,9 @@ class Pool:
         try:
             self.scenario(self)
             return True
+        except Skip as e:
+            print(f"  skipped {self.name}: {e}", flush=True)
+            return None
         except Exception:
             print(f"FAILED {self.name}", flush=True)
             traceback.print_exc()
@@ -367,15 +389,6 @@ def editing(t):
     (a.mnt / "keep/x.txt").write_text("untouched")
     reads(b, "docs/notes.txt", "v1 by alice")
     t.ok("bob reads what alice wrote")
-
-    if sys.platform == "darwin":
-        # NFS believes whatever user a caller claims to be, so no other user may reach it.
-        ports = subprocess.run(["lsof", "-nP", "-a", "-p", str(a.proc.pid), "-iTCP", "-sTCP:LISTEN"], capture_output=True, text=True)
-        assert ports.returncode == 1 and not ports.stdout, f"open to every program on this Mac: {ports.stdout}{ports.stderr}"
-        source = subprocess.run(["/sbin/mount", "-t", "nfs"], capture_output=True, text=True).stdout
-        server = re.search(rf"^<(.*)>:/ on {re.escape(str(a.mnt))} ", source, re.M)[1]
-        assert stat.S_IMODE(os.stat(server).st_mode) == 0o600
-        t.ok("only this user can reach the server behind the mount")
 
     (b.mnt / "docs/notes.txt").write_text("v2 by bob")
     reads(a, "docs/notes.txt", "v2 by bob")
@@ -865,8 +878,9 @@ def recovery(t):
 
 def storage_recovery(t):
     """Only a restarted storage device and the paper recovery code survive."""
+    need_volume()  # the replacement mounts at the end; skip before the first ok line
     # Import before starting. The lost laptop never comes back to unmount
-    # a dead NFS server, and the replacement still reads through its mount.
+    # its dead mount, and the replacement still reads through its mount.
     a = t.node("laptop")
     files = {"notes.txt": b"private family notes for recovery", "photos/trip.bin": os.urandom(2 * MB + 17)}
     (a.work / "photos").mkdir()
@@ -902,6 +916,7 @@ def storage_recovery(t):
 
 def leaving(t):
     """`kfs leave` refuses while files exist only here, then moves them out decrypted."""
+    need_volume()  # bob's plain start mounts every pool it knows
     a = t.node("alice")
     (a.work / "note.txt").write_text("from alice")
     a.create().start()
@@ -1221,6 +1236,7 @@ def tag_replication(t):
 
 def every_pool(t):
     """Plain `kfs start`, without discovery so tests never touch the DHT."""
+    need_volume()  # a plain start mounts every pool it knows
     a = t.node("alice").create().start()
     (a.work / "note").write_text("from alice")
     until("alice's note is shared", lambda: a.status()["files"] == 1)
@@ -1350,7 +1366,7 @@ def join_at_start(t):
 
 
 def linux_files(t):
-    """What FUSE has to get right by itself, where macOS relies on its NFS client. Linux only."""
+    """What FUSE has to get right by itself, where macOS relies on its own file system client. Linux only."""
     a = t.node("alice")
     (a.work / "remote.txt").write_text("from alice")
     a.create().start()
@@ -1741,12 +1757,204 @@ def settings(t):
     t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
 
 
+# ---- macOS volume ----
+
+Attr = namedtuple("Attr", "id parent dir mode uid gid size used secs nanos")
+
+
+def wire_str(s):
+    b = s.encode()
+    return struct.pack(">I", len(b)) + b
+
+
+class Reader:
+    """Decodes a reply: big endian, as macos/Volume/Wire.swift encodes it."""
+
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def get(self, fmt):
+        fmt = ">" + fmt
+        values = struct.unpack_from(fmt, self.data, self.at)
+        self.at += struct.calcsize(fmt)
+        return values
+
+    def bytes(self):
+        (n,) = self.get("I")
+        out = self.data[self.at:self.at + n]
+        assert len(out) == n, "short reply"
+        self.at += n
+        return out
+
+    def str(self):
+        return self.bytes().decode()
+
+    def attr(self):
+        a = Attr(*self.get("QQBIIIQQqI"))
+        return a._replace(dir=bool(a.dir))
+
+
+class Volume:
+    """A plain client of the volume protocol: what the FSKit extension asks of kfs, without the
+    extension. Pushes can arrive between replies, so they are kept for wait_push."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(60 * SLOW)
+        self.sock.connect(path)
+        self.tag, self.buf, self.pushes = 0, b"", []
+
+    def close(self):
+        self.sock.close()
+
+    def _take(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise AssertionError("kfs closed the volume connection")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _frame(self):
+        """The next frame: a reply's body, or None after a push, which is kept in self.pushes."""
+        body = self._take(struct.unpack(">I", self._take(4))[0])
+        if struct.unpack_from(">Q", body)[0] == 0:
+            self.pushes.append(struct.unpack_from(">BQ", body, 8))
+            return None
+        return body
+
+    def call(self, op, payload=b""):
+        """One request. Returns (errno, reply after the errno), which is empty unless errno is 0."""
+        self.tag += 1
+        body = struct.pack(">QB", self.tag, op) + payload
+        self.sock.sendall(struct.pack(">I", len(body)) + body)
+        while (frame := self._frame()) is None:
+            pass
+        tag, err = struct.unpack_from(">QI", frame)
+        assert tag == self.tag, f"reply {tag} to request {self.tag}"
+        return err, frame[12:]
+
+    def wait_push(self, kind, id):
+        """Read until a push of this kind for this id arrives. Clear self.pushes first to ignore older ones."""
+        while (kind, id) not in self.pushes:
+            assert self._frame() is None, "a reply arrived while waiting for a push"
+
+    def hello(self):
+        err, body = self.call(1, struct.pack(">I", 1))
+        assert err == 0, f"hello: errno {err}"
+        r = Reader(body)
+        version, = r.get("I")
+        return version, r.str(), r.attr()
+
+    def lookup(self, dir, name):
+        err, body = self.call(2, struct.pack(">Q", dir) + wire_str(name))
+        return err, (Reader(body).attr() if err == 0 else None)
+
+    def list(self, dir):
+        names, after = {}, 0
+        while True:
+            err, body = self.call(13, struct.pack(">QQ", dir, after))
+            assert err == 0, f"list: errno {err}"
+            r = Reader(body)
+            more, = r.get("B")
+            count, = r.get("I")
+            for _ in range(count):
+                name, attr = r.str(), r.attr()
+                names[name] = attr
+                after = attr.id
+            if not more:
+                return names
+
+    def read(self, id):
+        """(errno, contents), read in pieces the way the extension asks for them."""
+        out, at = b"", 0
+        while True:
+            err, body = self.call(10, struct.pack(">QQI", id, at, 1 << 20))
+            if err:
+                return err, None
+            data = Reader(body)
+            data.attr()
+            part = data.bytes()
+            if not part:
+                return 0, out
+            out += part
+            at += len(part)
+
+
+def mac_volume(t):
+    """A mounted pool's volume answers on a private socket, with no mount, and a change from another
+    device reaches a client of that socket. Only this user can connect, and nothing listens on TCP."""
+    check = t.dir / "check"
+    # The socket path must stay under 104 bytes, so keep this folder short.
+    sockdir = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp"))
+    try:
+        a = t.node("alice", mount=True)
+        a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
+        a.create().start()
+        socks = until("alice serves her volume", lambda: sorted(sockdir.glob("*.sock")), 60)
+        assert len(socks) == 1, socks
+        sock = socks[0]
+        assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600, oct(os.stat(sock).st_mode)
+        ports = subprocess.run(["lsof", "-nP", "-a", "-p", str(a.proc.pid), "-iTCP", "-sTCP:LISTEN"], capture_output=True, text=True)
+        assert ports.returncode == 1 and not ports.stdout, f"open to every program on this Mac: {ports.stdout}{ports.stderr}"
+        t.ok("the socket is private to this user, and nothing listens on TCP")
+
+        sources = [ROOT / p for p in ["macos/Volume/Wire.swift", "macos/Volume/Client.swift", "macos/Volume/check/main.swift"]]
+        r = subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-target", f"{os.uname().machine}-apple-macos27.0",
+                            *map(str, sources), "-o", str(check)], capture_output=True, text=True, timeout=600)
+        assert r.returncode == 0, f"building the check failed:\n{r.stdout}{r.stderr}"
+        for _ in range(2):
+            r = subprocess.run([str(check), str(sock)], capture_output=True, text=True, timeout=300 * SLOW)
+            assert r.returncode == 0, f"kfs-check failed (exit {r.returncode}):\n{r.stdout}{r.stderr}"
+        t.ok("kfs-check passes twice against the socket")
+
+        b = t.admit(a, t.node("bob"))  # no mount: bob's work folder is the only way in
+        v = Volume(str(sock))
+        try:
+            version, name, root = v.hello()
+            assert version == 1 and root.id == 1 and root.dir, (version, root)
+            assert "from-bob.txt" not in v.list(1), "the file was there before bob added it"
+            v.pushes.clear()  # the root has been looked in; only changes after this count
+
+            data = os.urandom(300_000)
+            (b.work / "from-bob.txt").write_bytes(data)
+            v.wait_push(1, 1)  # kind 1 (changed), for the root folder
+
+            def found():
+                err, attr = v.lookup(1, "from-bob.txt")
+                assert err in (0, errno.ENOENT), f"lookup: errno {err}"
+                return attr if err == 0 else None
+
+            attr = until("LOOKUP finds bob's file", found, 60)
+            assert not attr.dir and attr.size == len(data), attr
+
+            def read_back():
+                err, got = v.read(attr.id)
+                return None if err else (got,)
+
+            (got,) = until("the volume reads bob's file", read_back, 120)
+            assert got == data, "read: contents differ from what bob wrote"
+            t.ok("a file bob adds is found by LOOKUP, reads back, and changes the root for the client")
+        finally:
+            v.close()
+
+        a.stop()
+        assert a.proc.returncode == 0, "shutdown failed"
+        assert not sock.exists(), "the socket is left behind after kfs stops"
+        t.ok("a clean shutdown removes the socket")
+    finally:
+        shutil.rmtree(sockdir, ignore_errors=True)
+
+
 SCENARIOS = [keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
 SCENARIOS.append(storage_recovery)
+if sys.platform == "darwin":
+    SCENARIOS.append(mac_volume)
 if os.environ.get("KFS_PREVIOUS"):
     SCENARIOS.append(mixed_versions)
 
@@ -1763,10 +1971,17 @@ if __name__ == "__main__":
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))
-    failed = [p.name for p, ok in zip(pools, results) if not ok]
+    # Pool.run gives True for a pass, False for a failure and None for a skip.
+    failed = [p.name for p, r in zip(pools, results) if r is False]
+    skipped = [p.name for p, r in zip(pools, results) if r is None]
+    passed = sum(r is True for r in results)
     leftover = [m for p in pools for n in p.nodes for m in n.mount_paths() if os.path.ismount(m)]
     if failed or leftover:
         failed.extend(f"still mounted: {m}" for m in leftover)
         sys.exit(f"FAILED: {', '.join(failed)}; logs kept in {TMP}")
     shutil.rmtree(TMP, ignore_errors=True)
-    print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
+    if skipped:
+        print(f"no failures: {passed} passed, {len(skipped)} skipped (needs the KFS file system extension: "
+              f"{', '.join(skipped)}), 0 failed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
+    else:
+        print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")

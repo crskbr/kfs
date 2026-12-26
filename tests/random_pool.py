@@ -21,7 +21,7 @@ import sys
 import time
 import traceback
 
-from e2e import BIN, BUILT, MB, Pool, SLOW, TMP, listing, until
+from e2e import BIN, BUILT, MB, Pool, SLOW, TMP, VOLUME, listing, until
 
 
 def versions(node, path):
@@ -320,6 +320,10 @@ def random_pool():
     args = parser.parse_args()
     if args.steps < 1 or (args.minutes is not None and not 0 < args.minutes < math.inf):
         parser.error("steps and minutes must be positive")
+    if not VOLUME:
+        # Every trial mounts pools, and a skip is not a pass, so exit non-zero.
+        shutil.rmtree(TMP, ignore_errors=True)
+        sys.exit("skipped: needs the KFS file system extension")
     (TMP / "bin").mkdir()
     shutil.copy2(BUILT, BIN)
     end = time.monotonic() + 60 * (args.minutes or 0)

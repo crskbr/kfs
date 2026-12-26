@@ -469,7 +469,7 @@ pub fn ino(kind: &str, path: &str) -> u64 {
     let mut h = blake3::Hasher::new();
     h.update(kind.as_bytes());
     h.update(path.as_bytes());
-    // Avoid the reserved low ids (0 is a special NFS cookie, 1 is the root).
+    // Avoid the reserved low ids (0 starts a listing, 1 is the root).
     u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes")).max(16)
 }
 
@@ -603,8 +603,8 @@ impl Tree {
             }
         }
 
-        // A directory's mtime moves exactly when its children change: the NFS
-        // client uses it to decide when to drop its cached listing.
+        // A directory's mtime moves exactly when its children change: whoever
+        // caches a listing can tell by it when to drop it.
         for (id, node) in tree.nodes.iter_mut() {
             if let Kind::Dir(children) = &node.kind {
                 node.mtime = match prev.nodes.get(id) {

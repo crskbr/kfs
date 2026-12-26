@@ -13,11 +13,6 @@ use crate::node::{deletes::Deleted, storage::hidden};
 
 type Handle = FileHandleU64;
 
-/// Names the NFS client gives to files deleted while a program has them open.
-fn ghost(path: &str) -> bool {
-    path.rsplit('/').next().is_some_and(|n| n.starts_with(".nfs."))
-}
-
 /// Hand a file to the disk. `sync_all` would also empty the drive's own cache on macOS,
 /// which makes copying many small files several times slower than to a normal folder.
 fn sync(file: &fs::File) -> Res<()> {
@@ -36,7 +31,7 @@ impl Kfs {
 
     // Keep path checks, disk operations and handle updates together. In
     // particular, a writer must not open a replacement under an old handle.
-    async fn namespace_change(&self) -> Res<RwLockWriteGuard<'_, ()>> {
+    pub(super) async fn namespace_change(&self) -> Res<RwLockWriteGuard<'_, ()>> {
         let guard = self.core.mount_gate.write().await;
         if !self.writable() {
             return Err(NFS3ERR_ROFS);
@@ -44,7 +39,7 @@ impl Kfs {
         Ok(guard)
     }
 
-    fn child(&self, dir: &Handle, name: &filename3<'_>) -> Res<String> {
+    pub(super) fn child(&self, dir: &Handle, name: &filename3<'_>) -> Res<String> {
         let name = std::str::from_utf8(name.0.as_ref()).map_err(|_| NFS3ERR_INVAL)?;
         if name.contains('/') || !crate::index::path_ok(name) {
             return Err(NFS3ERR_INVAL);
@@ -120,12 +115,8 @@ impl Kfs {
         self.core.may_delete(path).map_err(|_| NFS3ERR_PERM)
     }
 
-    fn delete(&self, path: &str) -> Res<()> {
+    pub(super) fn delete(&self, path: &str) -> Res<()> {
         let item = self.look(path)?.ok_or(NFS3ERR_NOENT)?;
-        if self.ghosts.lock().unwrap().remove(path).is_some() {
-            self.ids.lock().unwrap().remove(path);
-            return Ok(());
-        }
         let counted = if item.is_dir() || hidden(path) { None } else { self.may_delete(path)? };
         let full = self.work(path);
         match &item {
@@ -154,13 +145,9 @@ impl Kfs {
     fn move_file(&self, from: &str, to: &str, item: Item) -> Res<Option<(FileBody, u64)>> {
         // Moving a file to a hidden folder, such as a trash, deletes it for everybody else.
         // A hidden name beside it is only a step in how some programs save.
-        let away = ghost(to) || to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
+        let away = to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
         let counted = if away && !hidden(from) { self.may_delete(from)? } else { None };
         match item {
-            Item::Remote { body, mtime } if ghost(to) => {
-                self.ghosts.lock().unwrap().insert(to.to_string(), (body, mtime));
-                self.core.delete(from);
-            }
             Item::Remote { body, mtime } if hidden(to) => return Ok(Some((body, mtime))),
             Item::Remote { .. } if hidden(from) => return Err(NFS3ERR_ACCES),
             Item::Remote { .. } => {

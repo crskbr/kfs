@@ -13,7 +13,10 @@
 
 Push CI builds the Docker image and a locally signed Mac artifact. Publishing uses the
 protected `release` environment, which must allow deployments only from the `main`
-branch. Keep the existing `latest` prerelease and its `KFS.json` asset. Older Mac apps
+branch. Its `VOLUME_PROFILE_B64` secret is the base64 of a Developer ID provisioning profile
+for `io.kmbr.kfs.fs` with the FSKit Module capability. It lets the file system extension
+mount pools. The release fails without it, so the app is never published unable to mount.
+Keep the existing `latest` prerelease and its `KFS.json` asset. Older Mac apps
 read that asset and compare its commit timestamp with their bundled build number. The
 release version comes from Cargo for both the app bundle and engine. Device build
 timestamps can coexist with the numbered version.

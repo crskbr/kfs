@@ -92,13 +92,13 @@ jobs:
   macos:
     needs: linux
     if: needs.linux.outputs.code == 'true'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     # Holds the signing secrets, and only lets main have them.
     environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
     env:
       # The same as in macos/build.sh, so that it reuses what the tests compiled.
-      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      MACOSX_DEPLOYMENT_TARGET: "27.0"
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -124,9 +124,10 @@ jobs:
           KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          VOLUME_PROFILE_B64: ${{ secrets.VOLUME_PROFILE_B64 }}
           SIGN_ID: Developer ID Application
         run: |
-          for name in CERT_P12 CERT_PASSWORD KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER; do
+          for name in CERT_P12 CERT_PASSWORD KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER VOLUME_PROFILE_B64; do
             [ -n "${!name}" ] || { echo "::error::The release environment has no secret for $name"; exit 1; }
           done
           keys=$(mktemp -d)
@@ -135,6 +136,8 @@ jobs:
           password=$(uuidgen)
           export NOTARY_KEY="$keys/notary.p8"
           printf '%s\n' "$KEY_P8" > "$NOTARY_KEY"
+          export VOLUME_PROFILE="$keys/volume.provisionprofile"
+          printf %s "$VOLUME_PROFILE_B64" | base64 -D > "$VOLUME_PROFILE"
           printf %s "$CERT_P12" | base64 -D > "$keys/cert.p12"
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
@@ -143,7 +146,7 @@ jobs:
           # Lets codesign use the key without a dialog.
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
-          unset CERT_P12 CERT_PASSWORD KEY_P8
+          unset CERT_P12 CERT_PASSWORD KEY_P8 VOLUME_PROFILE_B64
           macos/build.sh
       - run: python3 tests/e2e.py
         env:
@@ -184,7 +187,7 @@ jobs:
             jq -n --argjson build "$build" --arg sha256 "$sha256" \
               --arg version "$RELEASE_VERSION" '{$build, $sha256, $version}' > KFS.json
             gh release create "$tag" KFS.dmg KFS.json --prerelease --target "$GITHUB_SHA" \
-              --title "KFS $RELEASE_VERSION alpha" --notes "Built from $GITHUB_SHA. Requires Apple silicon and macOS 14 or later."
+              --title "KFS $RELEASE_VERSION alpha" --notes "Built from $GITHUB_SHA. Requires Apple silicon and macOS 27 or later."
           fi
           # Existing apps read these fixed URLs. Replace the feed after the DMG.
           gh release upload latest KFS.dmg --clobber

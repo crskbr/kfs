@@ -119,6 +119,8 @@ struct Pool: Decodable, Identifiable {
     let error: String?
     var id: String { name }
     var folder: URL? { status?.mount.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+    /// The KFS file system extension is off, so kfs cannot mount the pool yet. kfs retries by itself.
+    var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
 }
 
 /// What `kfs create --json` prints. The code is shown once and never kept.
@@ -203,6 +205,9 @@ final class Engine: ObservableObject {
     @Published private(set) var transfers: [String: TransferStatus] = [:]
     @Published private(set) var loaded = false
     @Published private(set) var problem: String?
+
+    /// True while a pool waits for the user to turn on the KFS file system extension.
+    var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) }
 
     private static let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kfs")
     static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KFS.log")
