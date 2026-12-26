@@ -77,6 +77,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Test Mac notifications
+        run: |
+          mkdir -p target
+          swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift tests/AlertTests.swift -o target/alerts
+          target/alerts
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.ref != 'refs/heads/main'

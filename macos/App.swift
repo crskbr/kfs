@@ -1,9 +1,16 @@
 import FinderSync
 import ServiceManagement
 import SwiftUI
+import UserNotifications
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
     func applicationDidFinishLaunching(_: Notification) {
+        UNUserNotificationCenter.current().delegate = self
         Engine.shared.start()
         Updater.shared.start()
     }
@@ -52,6 +59,7 @@ struct MenuContent: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var updater: Updater
     @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var alerts = PoolNotifications.shared
     @LocalState private var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
@@ -66,6 +74,9 @@ struct MenuContent: View {
             openWindow(id: "main")
             NSApp.activate()
         }
+        Toggle("Pool Notifications", isOn: Binding(get: { alerts.enabled }, set: { _ in
+            Task { await alerts.toggle() }
+        }))
         Toggle("Open at Login", isOn: $atLogin)
             .onChange(of: atLogin) { _, on in
                 do {

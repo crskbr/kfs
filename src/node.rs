@@ -1262,6 +1262,7 @@ impl Core {
             waiting,
             mount: None,
             files: if m.role == Some(Role::Storage) { st.wanted.len() } else { tree.file_count() },
+            conflicts: tree.conflicts.len(),
             shared: st.mine.len(),
             only_here: lonely.len(),
             only_here_bytes: lonely.iter().filter_map(|h| st.wanted.get(*h)).sum(),
@@ -1309,6 +1310,9 @@ pub struct Status {
     /// Where the pool is mounted, if it is.
     pub mount: Option<PathBuf>,
     pub files: usize,
+    /// Unresolved conflict copies in the mounted tree.
+    #[serde(default)]
+    pub conflicts: usize,
     pub shared: usize,
     /// Files added here that no other remembered member has a copy of.
     pub only_here: usize,

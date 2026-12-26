@@ -268,6 +268,8 @@ struct StartArgs {
 #[derive(serde::Serialize)]
 struct PoolInfo {
     name: String,
+    /// Query the pool volume even when a full disk prevents writing status.json.
+    low_disk: Option<bool>,
     /// Absent unless the pool is running.
     status: Option<node::Status>,
     /// Why the running kfs could not start this pool; it keeps retrying.
@@ -279,7 +281,9 @@ fn pool_info(base: &Path, home: &Path) -> Result<PoolInfo> {
     let status = read_status(home).ok();
     let failed = status.is_none() && supervisor::running(base);
     let error = failed.then(|| supervisor::last_error(home)).flatten();
-    Ok(PoolInfo { name, status, error })
+    let low_disk = rustix::fs::statvfs(home).ok()
+        .map(|disk| disk.f_bavail.saturating_mul(disk.f_frsize) < 512 * 1024 * 1024);
+    Ok(PoolInfo { name, low_disk, status, error })
 }
 
 fn parse_relay(s: &str) -> Result<RelayMode, String> {
@@ -942,6 +946,7 @@ mod tests {
             mount: None,
             files: 0,
             shared,
+            conflicts: 0,
             only_here,
             only_here_bytes,
             last_copies: 0,
