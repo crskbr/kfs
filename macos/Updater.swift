@@ -216,7 +216,7 @@ final class Updater: ObservableObject {
         }
     }
 
-    private static func alert(_ title: String, _ detail: String) async {
+    static func alert(_ title: String, _ detail: String) async {
         let alert = makeAlert(title, detail)
         _ = await onRunLoop { alert.runModal() }
     }
