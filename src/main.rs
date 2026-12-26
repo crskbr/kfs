@@ -399,23 +399,6 @@ async fn main() -> Result<()> {
             let reply = request(&first, &Request::History { path }).await?;
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_history(&reply) }
         }
-        Cmd::Verify { json } => {
-            let reply = request(&first, &Request::Verify).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&reply)?);
-            } else {
-                for issue in reply["issues"].as_array().into_iter().flatten() {
-                    println!("{}  {}", issue["status"].as_str().unwrap_or_default(), issue["hash"].as_str().unwrap_or_default());
-                }
-                println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
-                    reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
-                    reply["uncached"], reply["partial"], reply["evicted"]);
-                if reply["wanted_known"] == false {
-                    println!("The pool's file list is incomplete. More uncached files may exist.");
-                }
-            }
-            ensure!(reply["ok"] == true, "local verification failed");
-        }
         Cmd::Info { path, json } => {
             let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };
             let mut reply = request(&home, &Request::Info { path }).await?;
@@ -451,6 +434,23 @@ async fn main() -> Result<()> {
             // Tell "no pool" apart from "not running".
             Config::load(&first)?;
             say(request(&first, &Request::Invite { role, uses, days }).await?)
+        }
+        Cmd::Verify { json } => {
+            let reply = request(&first, &Request::Verify).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+            } else {
+                for issue in reply["issues"].as_array().into_iter().flatten() {
+                    println!("{}  {}", issue["status"].as_str().unwrap_or_default(), issue["hash"].as_str().unwrap_or_default());
+                }
+                println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
+                    reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
+                    reply["uncached"], reply["partial"], reply["evicted"]);
+                if reply["wanted_known"] == false {
+                    println!("The pool's file list is incomplete. More uncached files may exist.");
+                }
+            }
+            ensure!(reply["ok"] == true, "local verification failed");
         }
         Cmd::Address => say(request(&first, &Request::Address).await?),
         Cmd::Members { json } => {
@@ -917,9 +917,9 @@ async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &st
 mod tests {
     pub fn status(only_here: usize, only_here_bytes: u64, unindexed: usize, shared: usize) -> crate::node::Status {
         crate::node::Status {
-            transfer: None,
             pid: 0,
             updated: 0,
+            transfer: None,
             uptime: 0,
             pool: String::new(),
             id: String::new(),

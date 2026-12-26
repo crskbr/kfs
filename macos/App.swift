@@ -87,6 +87,20 @@ struct MenuContent: View {
             .disabled(updater.busy)
             Toggle("Check for Updates Automatically", isOn: $updater.automatic)
         }
+        Button("Save Diagnostics…") {
+            NSApp.activate()
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "KFS Diagnostics.txt"
+            panel.message = "Save version information, pool roles, file counts and connection counts. Names, paths and logs are excluded."
+            panel.begin { response in
+                guard response == .OK, let url = panel.url else { return }
+                do {
+                    try diagnostics(engine.pools).write(to: url, atomically: true, encoding: .utf8)
+                } catch {
+                    NSAlert(error: error).runModal()
+                }
+            }
+        }
         Button("Show Log") { NSWorkspace.shared.open(Engine.log) }
         Divider()
         Button("Quit KFS") { NSApp.terminate(nil) }

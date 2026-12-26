@@ -178,6 +178,21 @@ struct PoolRow: View {
                 .fixedSize()
                 .accessibilityLabel("More actions for \(pool.name)")
             }
+            if let waiting = pool.status?.waiting {
+                Label(waiting, systemImage: "hourglass")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let safety {
+                Label(safety.text, systemImage: safety.symbol)
+                    .font(.callout)
+                    .foregroundStyle(safety.color)
+            }
+            if let last = pool.status?.lastCopies, last > 0 {
+                Label("Last copy of \(count(last, "file")) from other members", systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if let transfer = engine.transfers[pool.name] {
                 if let speed = transfer.bytesPerSecond {
                     Label("Receiving \(transferBytes(speed))/s", systemImage: "arrow.down.circle")
@@ -195,21 +210,6 @@ struct PoolRow: View {
                     }
                     .font(.callout)
                 }
-            }
-            if let waiting = pool.status?.waiting {
-                Label(waiting, systemImage: "hourglass")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            if let safety {
-                Label(safety.text, systemImage: safety.symbol)
-                    .font(.callout)
-                    .foregroundStyle(safety.color)
-            }
-            if let last = pool.status?.lastCopies, last > 0 {
-                Label("Last copy of \(count(last, "file")) from other members", systemImage: "exclamationmark.circle")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
             }
             if let unavailable {
                 Label(unavailable, systemImage: "wifi.slash")
@@ -260,19 +260,6 @@ struct PoolRow: View {
         .padding(.vertical, 2)
     }
 
-    private func transferBytes(_ bytes: Double) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, Double(Int64.max).nextDown)), countStyle: .file)
-    }
-
-    private func transferETA(_ seconds: Double) -> String? {
-        guard seconds < 7 * 24 * 60 * 60 else { return nil }
-        let formatter = DateComponentsFormatter()
-        formatter.allowedUnits = [.day, .hour, .minute, .second]
-        formatter.unitsStyle = .abbreviated
-        formatter.maximumUnitCount = 1
-        return formatter.string(from: seconds.rounded(.up))
-    }
-
     private var summary: String {
         if let error = pool.error { return error }
         guard let status = pool.status else { return "Starting…" }
@@ -293,6 +280,19 @@ struct PoolRow: View {
         if onlyHere == 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
         let text = "\(count(onlyHere, "file")) \(onlyHere == 1 ? "exists" : "exist") only on this device"
         return (unindexed > 0 ? text + " · still indexing" : text, "exclamationmark.circle", .orange)
+    }
+
+    private func transferBytes(_ bytes: Double) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(min(bytes, Double(Int64.max).nextDown)), countStyle: .file)
+    }
+
+    private func transferETA(_ seconds: Double) -> String? {
+        guard seconds < 7 * 24 * 60 * 60 else { return nil }
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 1
+        return formatter.string(from: seconds.rounded(.up))
     }
 
     private var unavailable: String? {

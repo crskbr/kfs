@@ -559,11 +559,11 @@ def storage(t):
     box.join(a.invite("storage")).start().wait_role("storage")
     until("the storage member holds everything", lambda: box.status()["cached"] >= total, 60)
     assert box.status()["files"] == 2
-    until("storage verifies both encrypted copies", lambda: json.loads(box.cli("verify", "--json"))["verified"] == 2)
-    assert "2 verified" in a.cli("verify")
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
+    until("storage verifies both encrypted copies", lambda: json.loads(box.cli("verify", "--json"))["verified"] == 2)
+    assert "2 verified" in a.cli("verify")
     box.refusal("tag", "x", contains="only stores encrypted data")
     box.refusal("history", contains="only stores encrypted data")
     t.ok("storage member refuses to list history or make snapshots")
@@ -1596,10 +1596,11 @@ def settings(t):
 
 
 SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
-             every_pool, join_at_start, storage_recovery, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
+             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
+SCENARIOS.append(storage_recovery)
 if os.environ.get("KFS_PREVIOUS"):
     SCENARIOS.append(mixed_versions)
 

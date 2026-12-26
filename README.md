@@ -31,12 +31,6 @@ shown once, and the app asks for a part of it back to check that you saved it.
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 
-The pool window shows the recent receive speed for verified file pieces. Whole-file
-downloads show how much is already available locally, including previously downloaded
-pieces. A time estimate appears while a download is making measurable progress. Files
-opened on demand can fetch just the pieces they need, so they may show receive speed
-without a whole-file progress bar.
-
 The app looks for a newer build of `main` on GitHub when it starts and every six hours, and
 shows it in the window and the menu bar. It installs one only when you choose Update and
 Restart, because your pools close for a moment. Turn the checks off with Check for Updates
@@ -47,6 +41,17 @@ The app needs macOS 14 and runs on the kind of Mac that built it. The download
 from `main` is signed and notarized. One you build yourself is not, so other Macs block a
 downloaded copy until you allow it under System Settings > Privacy & Security.
 `macos/build.sh` explains how to sign and notarize it.
+
+The pool window shows the recent receive speed for verified file pieces. Whole-file
+downloads show how much is already available locally, including previously downloaded
+pieces. A time estimate appears while a download is making measurable progress. Files
+opened on demand can fetch just the pieces they need, so they may show receive speed
+without a whole-file progress bar.
+
+For troubleshooting, choose **Save Diagnostics** in the menu bar. Review the
+text file before sharing it. It includes app and macOS versions, roles, file
+counts and connection counts. KFS leaves out names, paths and logs and sends
+nothing automatically.
 
 ## Start from the command line
 
@@ -152,21 +157,6 @@ right-click a file in Finder and choose KFS Info and History, first click Turn O
 window and switch on KFS in System Settings. Finder Menu Settings in the KFS menu opens the
 same place, to turn it on or off later.
 
-## Check the copies on this device
-
-    kfs verify
-    kfs --pool family verify --json
-
-While kfs is running, any member, including a storage device, can check every encrypted
-file copy this device lists as complete. kfs reads each distinct copy once and compares
-its hash with its content ID. It prints the IDs of missing, corrupt or unreadable copies
-and exits with an error if it finds any. It never downloads, deletes or repairs a copy.
-
-Uncached files and partial downloads are normal and are counted separately. A copy evicted
-during the scan is skipped. The counts reflect what this device knows when the scan starts.
-A clean result says nothing about other devices, unpublished edits or copies that have
-already disappeared from the local inventory.
-
 ## Share a file with somebody outside the pool
 
     kfs share docs/cat.jpg            # prints a link that works for 7 days
@@ -242,6 +232,21 @@ the replacement computer. The storage device never needs the code or a pool key.
 Open the recovered files and copy them to a separate backup while the storage
 device is online. The code cannot restore data that no surviving device holds.
 Once you have checked the backup, remove the lost devices as described above.
+
+## Check the copies on this device
+
+    kfs verify
+    kfs --pool family verify --json
+
+While kfs is running, any member, including a storage device, can check every encrypted
+file copy this device lists as complete. kfs reads each distinct copy once and compares
+its hash with its content ID. It prints the IDs of missing, corrupt or unreadable copies
+and exits with an error if it finds any. It never downloads, deletes or repairs a copy.
+
+Uncached files and partial downloads are normal and are counted separately. A copy evicted
+during the scan is skipped. The counts reflect what this device knows when the scan starts.
+A clean result says nothing about other devices, unpublished edits or copies that have
+already disappeared from the local inventory.
 
 ## Settings
 

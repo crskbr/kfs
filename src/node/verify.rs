@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Audit only the local file store. Going through the swarm could fetch missing
 //! data, hide damage, and change what this device advertises.
 use super::*;

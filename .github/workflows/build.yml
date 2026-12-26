@@ -84,6 +84,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Test transfer estimates and diagnostics privacy
+        run: |
+          mkdir -p target
+          sources=(macos/{Engine,MainView,InfoWindow,Updater}.swift)
+          if [[ -f macos/Alerts.swift ]]; then sources+=(macos/Alerts.swift); fi
+          for test in TransferTests DiagnosticsTests; do
+            swiftc "${sources[@]}" "tests/$test.swift" -o "target/$test"
+            "target/$test"
+          done
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.ref != 'refs/heads/main'
