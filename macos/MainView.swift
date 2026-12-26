@@ -110,10 +110,18 @@ struct MainView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 360)
             HStack {
-                Button("Join with Invite…") { adding = .join }
                 Button("Create a Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+                Button("Join with Invite…") { adding = .join }
             }
             .controlSize(.large)
+            VStack(spacing: 6) {
+                Label("Creating a pool gives you a recovery code. Save it somewhere offline; it is shown once.", systemImage: "key.horizontal")
+                Text("Keep another copy of important files outside KFS too.")
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 380)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
