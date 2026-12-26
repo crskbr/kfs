@@ -1,5 +1,9 @@
 //! On-disk identity and pool membership, plus the invite ticket format.
-use std::path::{Path, PathBuf};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use iroh::{EndpointAddr, EndpointId, SecretKey};
@@ -104,13 +108,13 @@ impl Config {
         if path(home).exists() {
             bail!("you already have a pool named {:?}", self.name);
         }
-        std::fs::create_dir_all(home)?;
-        write_private(&home.join("members.bin"), &log.encode())?;
+        create_home(&std::path::absolute(home)?)?;
+        write_durable(&home.join("members.bin"), &log.encode())?;
         self.save(home)
     }
 
     pub fn save(&self, home: &Path) -> Result<()> {
-        write_private(&path(home), &serde_json::to_vec_pretty(self)?)
+        write_durable(&path(home), &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn load(home: &Path) -> Result<Self> {
@@ -121,32 +125,56 @@ impl Config {
     }
 }
 
-/// Atomically write a file only the current user can read.
+// A sync inside a new directory does not persist its name in its parent.
+fn create_home(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        let parent = dir.parent().context("no parent for the pool home")?;
+        create_home(parent)?;
+        fs::create_dir(dir)?;
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Atomic replacement for scratch files and caches, including work.json. A missing
+/// work list just makes the scanner check the files again.
 pub fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    write_private_with(path, |file| file.write_all(data))
+    write_private_with(path, |file| file.write_all(data), None)
+}
+
+/// For the keys, member log and saved index. Callers serialize updates to each file.
+pub fn write_durable(path: &Path, data: &[u8]) -> Result<()> {
+    write_private_with(path, |file| file.write_all(data), Some(File::sync_all))
 }
 
 fn write_private_with(
     path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    sync_dir: Option<fn(&File) -> io::Result<()>>,
 ) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     // A concurrent writer must never unlink or publish our partially written file.
     let tmp = path.with_file_name(format!(".kfs-{:032x}.tmp", rand::random::<u128>()));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-    let result = write(&mut f).and_then(|_| std::fs::rename(&tmp, path));
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = (|| {
+        write(&mut f)?;
+        let Some(sync_dir) = sync_dir else { return Ok(fs::rename(&tmp, path)?) };
+        // Unlike an individual mount write, this commit must flush the drive cache on macOS.
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        // If this fails, either version may be found after a power cut. Both are complete,
+        // so report the failure and let the caller write again.
+        Ok(sync_dir(&File::open(path.parent().context("no parent directory")?)?)?)
+    })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = fs::remove_file(&tmp);
     }
-    Ok(result?)
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::io::{self, Write};
 
     // Accept a short first write, fail the next call, then behave normally.
     struct Fault<'a> {
@@ -171,7 +199,8 @@ mod tests {
     }
 
     fn inject(path: &Path, error: io::ErrorKind) -> Result<()> {
-        write_private_with(path, |file| Fault { file, error, calls: 0 }.write_all(b"complete payload"))
+        let write = |file: &mut File| Fault { file, error, calls: 0 }.write_all(b"complete payload");
+        write_private_with(path, write, Some(File::sync_all))
     }
 
     #[test]
@@ -185,8 +214,24 @@ mod tests {
         assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read(&path).unwrap(), b"old contents");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        write_private(&path, b"retry").unwrap();
+        write_durable(&path, b"retry").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"retry");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_directory_sync_is_reported_and_can_be_retried() {
+        let dir = std::env::temp_dir().join(format!("kfs-sync-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("index.json");
+        write_durable(&path, b"first").unwrap();
+        let fail = |_: &File| Err(io::ErrorKind::StorageFull.into());
+        let err = write_private_with(&path, |f| f.write_all(b"second"), Some(fail)).unwrap_err();
+        assert_eq!(err.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        write_durable(&path, b"third").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

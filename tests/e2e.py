@@ -1094,6 +1094,7 @@ def publication_crash(t):
     until("both imports recorded", lambda: "new.txt" in json.loads((a.home / "work.json").read_bytes())
           and len(json.loads(a.cli("history", path.name, "--json"))["versions"]) == 2)
     until("index publication failed", lambda: b"announcing:" in a.log.read_bytes()[log_start:])
+    a.refusal("restore", path.name, contains="being edited")
     a.stop(signal.SIGKILL)
     index.rmdir()
     backup.rename(index)

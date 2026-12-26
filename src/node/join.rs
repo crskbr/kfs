@@ -145,6 +145,7 @@ impl Core {
             {
                 tracing::info!("{reason}");
                 // Changes made here would go nowhere. What is here stays readable.
+                let _writer = self.member_writer.lock().unwrap();
                 self.members.write().unwrap().role = None;
                 *self.waiting.write().unwrap() = Some(reason);
                 return;

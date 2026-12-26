@@ -567,7 +567,11 @@ impl Core {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        let shared = self.state.read().unwrap().staged.get(path).is_some_and(|s| s.clean == Some(stat(&meta)));
+        // Restoring history must not discard the only durable copy of a pending edit.
+        let shared = {
+            let st = self.state.read().unwrap();
+            st.staged.get(path).is_some_and(|s| s.clean == Some(stat(&meta)) && s.generation <= st.published)
+        };
         ensure!(shared && !self.pins.lock().unwrap().contains_key(&meta.ino()), "{path:?} is being edited; try again in a moment");
         std::fs::remove_file(&full)?;
         self.unstage(path);
@@ -1043,6 +1047,60 @@ pub async fn export(home: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn published_index_survives_abrupt_exit() -> Result<()> {
+        use std::{fs, process};
+        const CHILD: &str = "KFS_TEST_INDEX_CHILD";
+        let (id, key) = ([1; 16], [2; 32]);
+        if let Some(home) = std::env::var_os(CHILD) {
+            let home = PathBuf::from(home);
+            let dir = home.join("blobs");
+            fs::create_dir(&dir)?;
+            let mut opts = Options::new(&dir);
+            // Keep the transaction open until publication explicitly commits it.
+            opts.batch.max_write_duration = Duration::from_secs(60);
+            opts.crash_consistency = CrashConsistency::PowerLoss;
+            let store: Store = FsStore::load_with_opts(dir.join("blobs.db"), opts).await?.into();
+            let file = store.blobs().add_bytes(b"contents".to_vec()).with_named_tag("file").await?;
+            let mut index = Index::default();
+            let body = FileBody { hash: file.hash, size: 8, key, plain: key, exec: false };
+            index.write("draft", SecretKey::generate().public(), Body::File(body), 1, 1);
+            let mut parts = index.encode(16);
+            let slot = parts.iter().position(Option::is_some).unwrap();
+            let bucket = parts[slot].take().unwrap();
+            let bytes = crypto::seal_bytes(&listing_key(&key), b"index", &bucket);
+            let bucket = store.blobs().add_bytes(bytes).with_named_tag("bucket").await?;
+            let mut root = Root { buckets: vec![None; 16] };
+            root.buckets[slot] = Some(bucket.hash);
+            let root = store.blobs().add_bytes(postcard::to_stdvec(&root)?).with_named_tag("root").await?;
+            save_index(&store, &home, id, root.hash).await?;
+            process::exit(0); // No shutdown or destructors.
+        }
+
+        let home = std::env::temp_dir().join(format!("kfs-exit-{}", rand::random::<u64>()));
+        fs::create_dir(&home)?;
+        let status = process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "node::storage::tests::published_index_survives_abrupt_exit"])
+            .env(CHILD, &home).env("HOME", &home).status()?;
+        assert!(status.success());
+        let store = open_store(&home).await?;
+        let (index, _) = load_index(&store, &home, &Ring::from([(id, key)])).await
+            .context("reopening the published index")?;
+        assert!(index.records.contains_key("draft"));
+        for tag in ["file", "bucket", "root"] {
+            let hash = store.tags().get(tag).await?.unwrap().hash;
+            let data = store.blobs().get_bytes(hash).await?;
+            assert_eq!(Hash::new(&data), hash);
+        }
+        store.shutdown().await?;
+        // A failed database sync must leave the readable index in place.
+        let saved = saved_index(&home)?;
+        assert!(save_index(&store, &home, id, Hash::new(b"other")).await.is_err());
+        assert_eq!(saved_index(&home)?, saved);
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
 
     #[test]
     fn damaged_publication_is_never_loaded_as_an_empty_index() {
