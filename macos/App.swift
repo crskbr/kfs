@@ -36,6 +36,12 @@ struct KFSApp: App {
             MainView().environmentObject(engine).environmentObject(updater)
         }
         .defaultSize(width: 520, height: 460)
+        .commands {
+            // Always here, because the menu bar icon can be hidden. Also turns it off.
+            CommandGroup(after: .appSettings) {
+                Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }
+            }
+        }
         MenuBarExtra("KFS", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below") {
             MenuContent().environmentObject(engine).environmentObject(updater)
         }
