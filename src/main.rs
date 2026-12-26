@@ -845,7 +845,6 @@ fn stop_signal(stdin: bool) -> Result<watch::Receiver<bool>> {
     Ok(rx)
 }
 
-/// Run one pool until told to stop.
 #[cfg(test)]
 mod tests {
     #[test]
