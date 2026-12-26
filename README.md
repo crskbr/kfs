@@ -32,7 +32,8 @@ versions, shows where a file's copies are, changes settings and leaves pools. A 
 shown once, and the app asks for a part of it back to check that you saved it.
 
 Pools mount through a file system extension, which macOS 27 starts turned off. Turn it
-on once in System Settings > General > Login Items & Extensions. Until you do, no pool mounts.
+on once in System Settings > General > Login Items & Extensions: choose By Category, then the ⓘ next
+to File System Extensions. The KFS switch under By App does not work. Until it is on, no pool mounts.
 
 Turn on **Pool Notifications** in the menu bar and allow notifications when macOS asks.
 KFS warns you about conflicting edits and less than 512 MiB free on the pool disk.

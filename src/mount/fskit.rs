@@ -952,7 +952,7 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
             let said = [out.stdout, out.stderr].concat();
             let said = String::from_utf8_lossy(&said);
             if said.contains("is disabled") {
-                bail!("turn on the KFS file system extension in System Settings > General > Login Items & Extensions");
+                bail!("turn on the KFS file system extension in System Settings > General > Login Items & Extensions > By Category > File System Extensions");
             }
             bail!("mount failed: {}", said.trim());
         }
@@ -979,13 +979,22 @@ fn listed(mounts: &str, dir: &Path) -> bool {
 }
 
 pub(super) async fn unmount(dir: &Path) -> Result<()> {
-    for args in [&[][..], &["-f"][..]] {
-        let out = Command::new("/sbin/umount").args(args).arg(dir).output().await?;
-        if out.status.success() {
+    // When kfs was killed, macOS can wait forever for a request that nobody will answer.
+    // Nothing is lost by force: a write is in the work folder before it is answered.
+    for (args, patience) in [(&[][..], 5), (&["-f"][..], 40)] {
+        let mut umount = Command::new("/sbin/umount");
+        umount.args(args).arg(dir).kill_on_drop(true);
+        if let Ok(out) = tokio::time::timeout(Duration::from_secs(patience), umount.output()).await
+            && out?.status.success()
+        {
             return Ok(());
         }
     }
-    bail!("could not unmount {}", dir.display())
+    // The first attempt may have finished during the second, which then fails.
+    if is_mounted(dir).await? {
+        bail!("could not unmount {}", dir.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

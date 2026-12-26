@@ -39,7 +39,7 @@ struct MainView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Turn on the KFS file system").font(.headline)
-                        Text("macOS asks for this once: turn on KFS under Login Items & Extensions > File System Extensions, and your pools open by themselves after that.")
+                        Text("macOS asks for this once: under Login Items & Extensions, choose By Category, click the ⓘ next to File System Extensions and turn on KFS. The switch under By App does not work. Your pools then open by themselves.")
                     }
                     Spacer()
                     Button("Open System Settings") {
