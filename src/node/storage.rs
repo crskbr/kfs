@@ -1096,8 +1096,7 @@ impl Core {
 /// the disk takes theirs for the name of a different file, as macOS does when names
 /// differ only in capitals.
 #[cfg(feature = "cli")]
-pub async fn export(home: &Path, dest: &Path) -> Result<usize> {
-    let cfg = Config::load(home)?;
+pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
     let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
     let store = open_store(home).await?;

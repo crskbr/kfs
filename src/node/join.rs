@@ -170,11 +170,12 @@ impl Core {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(15));
         }
-        cfg.joining = None;
-        if let Err(e) = cfg.save(&self.set.home) {
-            tracing::warn!("saving the pool: {e:#}");
-        }
+        drop(invite);
         tracing::info!("joined {:?}", self.name);
+        while let Err(e) = cfg.finish_join(&self.set.home) {
+            tracing::warn!("saving the pool: {e:#}");
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
     }
 
     async fn join_once(&self, cfg: &Config, invite: &Invite) -> Result<()> {

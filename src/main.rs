@@ -7,7 +7,7 @@ use iroh::{RelayMode, SecretKey};
 use kfs::{
     Event, MountOptions, StartOptions, device_name, join, read_status, start_pool,
     cli::{
-        ago, crypto, human, layout, node, settings, supervisor, join_all, leave,
+        ago, crypto, human, layout, node, settings, supervisor, join_all,
         config::{Config, Ticket},
         index::Keep,
         members::{Log, Role},
@@ -288,7 +288,7 @@ struct PoolInfo {
 }
 
 fn pool_info(base: &Path, home: &Path) -> Result<PoolInfo> {
-    let name = Config::load(home)?.name;
+    let name = kfs::pool_name(home)?;
     let status = read_status(home).ok();
     let failed = status.is_none() && supervisor::running(base);
     let error = failed.then(|| supervisor::last_error(home)).flatten();
@@ -345,7 +345,7 @@ async fn main() -> Result<()> {
     };
     match cli.cmd {
         Cmd::Create { name, device, json } => {
-            let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device)?;
+            let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device, None)?;
             if json {
                 println!("{}", serde_json::json!({ "name": name, "recovery": code }));
                 return Ok(());
@@ -358,7 +358,7 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Join { ticket, device } => {
-            let (name, role) = join(&home, cli.pool.as_deref(), &ticket, device)?;
+            let (name, role) = join(&home, cli.pool.as_deref(), &ticket, device, None)?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Recover { from, device, relay, discovery } => {
@@ -414,7 +414,7 @@ async fn main() -> Result<()> {
         Cmd::Info { path, json } => {
             let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };
             let mut reply = request(&home, &Request::Info { path }).await?;
-            reply["pool"] = Config::load(&home)?.name.into();
+            reply["pool"] = kfs::pool_name(&home)?.into();
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_info(&reply) }
         }
         Cmd::Share { cancel: Some(id), .. } => say(request(&first, &Request::CancelShare { id }).await?),
@@ -557,7 +557,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Leave { force, files_to } => {
             let home = if all { only_pool(&base)? } else { home };
-            println!("{}", leave(&base, &home, &user, force, files_to.as_deref())?);
+            println!("{}", kfs::leave(&base, &home, &user, force, files_to.as_deref(), None)?);
         }
         Cmd::Start(args) => {
             if all && args.mount.is_some() {
@@ -578,7 +578,7 @@ async fn main() -> Result<()> {
                 if let Some(tickets) = &args.join {
                     join_all(&home, cli.pool.as_deref(), tickets, print_event);
                 }
-                start_pool(&home, options, stop, print_event).await?;
+                start_pool(&home, options, stop, print_event, None).await?;
             }
         }
     }

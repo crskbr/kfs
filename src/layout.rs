@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Pool names from tickets are untrusted filesystem components.
-use crate::config::Config;
+use crate::pool_name;
 use anyhow::{Result, bail};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -27,14 +27,13 @@ pub fn validate(name: &str) -> Result<()> {
 
 // Keep the original private pool in place. Additional pools have independent identities.
 pub fn private_home(base: &Path, name: &str) -> Result<PathBuf> {
-    if base.join("config.json").try_exists()? && nfc(&Config::load(base)?.name) == nfc(name) {
+    if base.join("config.json").try_exists()? && nfc(&pool_name(base)?) == nfc(name) {
         return Ok(base.to_owned());
     }
     Ok(base.join("pools").join(name))
 }
 
 /// Homes of every private pool created or joined under this base.
-#[cfg(feature = "cli")]
 pub fn private_homes(base: &Path) -> Result<Vec<PathBuf>> {
     let mut homes = vec![base.to_owned()];
     match std::fs::read_dir(base.join("pools")) {

@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Joining pools with invites, by `kfs join` or from the settings of `kfs start`.
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cli")]
 use anyhow::bail;
 
 #[cfg(feature = "cli")]
-use crate::{Event, config::write_durable, leave};
+use crate::{Event, config::{metadata, write_durable}, leave};
 
 use crate::{
-    config::{Config, Invite, Ticket},
+    config::{Config, Invite, KeyStore, Ticket},
     device_name, layout,
     members::{Log, Role},
     node::now_ms,
 };
 
 /// Prepares a home for the pool that `ticket` invites to. A running kfs then asks to be let in.
-pub fn join(home: &Path, selected: Option<&str>, ticket: &str, device: Option<String>) -> Result<(String, Role)> {
+pub fn join(home: &Path, selected: Option<&str>, ticket: &str, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, Role)> {
     let (ticket, invite) = open(ticket)?;
-    create(home, selected, ticket, invite, device)
+    create(home, selected, ticket, invite, device, store)
 }
 
 /// Joins the pools in `tickets`, separated by spaces. The same invites are given at every
@@ -48,11 +48,11 @@ fn unexpired(invite: &Invite) -> Result<()> {
     Ok(())
 }
 
-fn create(home: &Path, selected: Option<&str>, t: Ticket, invite: Invite, device: Option<String>) -> Result<(String, Role)> {
+fn create(home: &Path, selected: Option<&str>, t: Ticket, invite: Invite, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, Role)> {
     unexpired(&invite)?;
     let home = layout::new_home(home, &t.name, selected)?;
     let role = invite.role;
-    let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
+    let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?).with_store(store);
     (cfg.peers, cfg.joining) = (t.peers, Some(invite));
     cfg.init(&home, &Log::new(t.pool))?;
     Ok((t.name, role))
@@ -64,10 +64,10 @@ fn ensure_joined(home: &Path, selected: Option<&str>, ticket: &str) -> Result<Op
     let (t, invite) = open(ticket)?;
     let known = layout::private_homes(home)?
         .into_iter()
-        .find_map(|h| Config::load(&h).ok().filter(|c| c.pool == t.pool).map(|c| (h, c)));
+        .find(|h| metadata(h).is_ok_and(|c| c.pool == t.pool));
     match known {
-        Some((home, cfg)) => replace_invite(&home, cfg, t, invite),
-        None => create(home, selected, t, invite, None).map(Some),
+        Some(home) => replace_invite(&home, Config::load(&home)?, t, invite),
+        None => create(home, selected, t, invite, None, None).map(Some),
     }
 }
 

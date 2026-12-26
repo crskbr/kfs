@@ -14,7 +14,7 @@ use anyhow::{Context, bail};
 #[cfg(feature = "cli")]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, time::{Duration, Instant}};
 #[cfg(feature = "cli")]
-use crate::{config::Config, layout, node::Status};
+use crate::{config::{self, Config, KeyStore}, layout, node::Status};
 
 /// Present while a pool is being left. A running pool stops when it sees this file,
 /// and no kfs starts a pool that has it.
@@ -83,10 +83,14 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
 
 /// Leave the pool in `home`. `base` is the kfs home, which may itself be this pool;
 /// `user` is the user's home folder, where the files go unless `files_to` says otherwise.
-/// Returns the one line to print.
+/// Returns the one line to print. Call from a multithreaded Tokio runtime.
 #[cfg(feature = "cli")]
-pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>) -> Result<String> {
-    let name = Config::load(home)?.name;
+pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<String> {
+    let name = if store.is_none() {
+        Config::load(home)?.name
+    } else {
+        config::leaving_metadata(home, store.as_deref())?.name
+    };
     // Nothing changes until the checks pass.
     let mut running = crate::read_status(home).ok();
     while !force && running.as_ref().is_some_and(|s| s.uptime < SETTLED) {
@@ -146,15 +150,25 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
-    let renamed = save_files(home, &dest).with_context(|| {
-        format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
-    })?;
+    let retired = config::retired_path(home);
+    let renamed = if store.is_some() && retired.try_exists()? {
+        0 // The files were already saved before the config was retired.
+    } else {
+        let cfg = Config::load_with(home, store.clone())?;
+        save_files(home, &dest, &cfg).with_context(|| {
+            format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
+        })?
+    };
+    config::delete_external_config(home, store.as_deref())?;
     // Fails unless it is empty.
     let dest = std::fs::remove_dir(&dest).is_err().then_some(dest);
     delete_own(home)?;
     let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
     // Empty once unmounted. Anything else in it makes this fail, which is fine.
     let _ = std::fs::remove_dir(&mount);
+    if store.is_some() {
+        std::fs::remove_file(retired)?;
+    }
     std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
     if home != base {
         let _ = std::fs::remove_dir(home);
@@ -222,10 +236,10 @@ fn unmark(home: &Path) {
 /// Move the files being edited to `dest`, then decrypt everything stored here next to
 /// them. Can be repeated: files already there are left alone.
 #[cfg(feature = "cli")]
-fn save_files(home: &Path, dest: &Path) -> Result<usize> {
+fn save_files(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let work = home.join("work");
     move_files(&work, dest)?;
-    let export = crate::node::export(home, dest);
+    let export = crate::node::export(home, dest, cfg);
     tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(export))
 }
 
