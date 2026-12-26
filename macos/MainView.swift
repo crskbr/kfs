@@ -1,3 +1,4 @@
+import FinderSync
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -20,6 +21,8 @@ struct MainView: View {
     /// Filled by the Create sheet; its code is shown once that sheet has closed.
     @LocalState private var created: NewPool?
     @LocalState private var shownCode: NewPool?
+    @LocalState private var finderMenuOn = FIFinderSyncController.isExtensionEnabled
+    @AppStorage("hideFinderMenuHint") private var hideFinderMenuHint = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,6 +45,19 @@ struct MainView: View {
                 .padding(12)
                 .background(.teal.opacity(0.15))
             }
+            if !finderMenuOn && !hideFinderMenuHint && !engine.pools.isEmpty {
+                HStack {
+                    Label("Right-click files in Finder to see their history.", systemImage: "contextualmenu.and.cursorarrow")
+                    Spacer()
+                    Button("Not Now") { hideFinderMenuHint = true }
+                        .help("You can turn it on later with Finder Menu Settings in the KFS menu.")
+                    Button("Turn On…") { FIFinderSyncController.showExtensionManagementInterface() }
+                        .help("Opens System Settings, where you switch on KFS.")
+                }
+                .font(.callout)
+                .padding(12)
+                .background(.teal.opacity(0.15))
+            }
             if !engine.loaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if engine.pools.isEmpty {
@@ -59,6 +75,10 @@ struct MainView: View {
             }
         }
         .frame(minWidth: 440, minHeight: 400)
+        // The switch is in System Settings, so look again when the user comes back.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            finderMenuOn = FIFinderSyncController.isExtensionEnabled
+        }
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL).prefix(10)
             files.forEach { InfoWindow.show(path: $0.path) }

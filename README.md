@@ -141,8 +141,9 @@ see. A storage device that is offline still counts, for 30 days after it was las
 from; kfs says when that was. An edit you just made does not count until it is copied too.
 
 In the Mac app, drop a file on the window or choose File Info from the pool's menu. To
-right-click a file in Finder and choose KFS Info and History, first choose Turn On Finder
-Menu from the KFS icon in the menu bar.
+right-click a file in Finder and choose KFS Info and History, first click Turn On in the KFS
+window and switch on KFS in System Settings. Finder Menu Settings in the KFS menu opens the
+same place, to turn it on or off later.
 
 ## Share a file with somebody outside the pool
 
