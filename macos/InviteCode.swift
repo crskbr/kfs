@@ -2,17 +2,24 @@
 import AppKit
 import CoreImage
 
-struct InviteCode {
-    static let maxModules = 85
+/// An invite as a QR code. It is in capitals, which QR codes store more compactly than small
+/// letters, so whoever scans it has to turn it back.
+enum InviteCode {
+    /// Fits the invite sheet.
+    private static let width: CGFloat = 380
+    /// More would make the squares smaller than 3 points, too small for a phone to read
+    /// from a screen. This is enough for three devices with several addresses each.
+    private static let maxModules = 115
 
     static func image(_ invite: String, scale: CGFloat) -> NSImage? {
-        guard scale > 0, invite.utf8.count <= 656, let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        guard scale > 0, let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(invite.uppercased().utf8), forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
+        // A screen is neither dirty nor torn, so larger squares help more than redundancy.
+        filter.setValue("L", forKey: "inputCorrectionLevel")
         guard let code = filter.outputImage else { return nil }
         let modules = Int(code.extent.width)
         guard modules > 0, modules <= maxModules else { return nil }
-        let pixelsPerModule = Int(300 * scale) / (modules + 8)
+        let pixelsPerModule = Int(width * scale) / (modules + 8)
         guard pixelsPerModule >= 1 else { return nil }
         let side = (modules + 8) * pixelsPerModule
         guard let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8,

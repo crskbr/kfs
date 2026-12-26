@@ -7,7 +7,9 @@ struct InviteCodeTests {
     static func main() {
         let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                   options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])!
-        for length in [100, 300, 656] {
+        // 363 to 1044 are lengths of real invites, for one device without a relay up to three with one.
+        // 1700 is close to the most that fits.
+        for length in [100, 363, 1044, 1700] {
             let invite = "kfs2" + String(String(repeating: "a2bcde34", count: length).prefix(length - 4))
             guard let image = InviteCode.image(invite, scale: 2),
                   let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
@@ -17,6 +19,6 @@ struct InviteCodeTests {
             guard let qr = features.first as? CIQRCodeFeature else { fatalError("QR not detected: \(invite.count)") }
             precondition(qr.messageString?.lowercased() == invite)
         }
-        precondition(InviteCode.image("kfs2" + String(repeating: "a", count: 653), scale: 2) == nil)
+        precondition(InviteCode.image("kfs2" + String(repeating: "a", count: 1750), scale: 2) == nil)
     }
 }
