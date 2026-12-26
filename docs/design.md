@@ -18,6 +18,12 @@ should then hold for families, small teams and, later, companies.
 4. **Editors can delete other people's files.** History makes that safe, so it is not optional.
 5. **Only admins invite.** There is no pool setting for it.
 6. **No upgrade from version 1.** Copy files by hand into a new pool.
+7. **Discovery is opt-in.** Local mDNS and the public BitTorrent Mainline DHT are independent
+   (`--local-discovery` and `--dht`) and off by default for `start`, `get` and `recover`.
+   The DHT library can answer unrelated directory requests. Only create each service when
+   requested, even for a short-lived download. Relays work independently of discovery.
+   Devices rely on invites, links, saved addresses and other members by default. If all
+   those addresses go stale, they may lose contact.
 
 ## Files and history
 

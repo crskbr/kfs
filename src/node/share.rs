@@ -370,12 +370,12 @@ async fn download(ep: &Endpoint, link: &Link, peer: &EndpointAddr, part: &mut Pa
 }
 
 /// Download the file a link is for to `dest`, which must not exist.
-pub async fn get(link: &Link, dest: &Path, relay: RelayMode, no_discovery: bool, progress: impl Fn(u64)) -> Result<()> {
+pub async fn get(link: &Link, dest: &Path, relay: RelayMode, discovery: Discovery, progress: impl Fn(u64)) -> Result<()> {
     ensure!(dest.symlink_metadata().is_err(), "{} already exists", dest.display());
     let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut part = Part::new(dir)?;
     // A new identity for each download, so that they cannot be tied to each other.
-    let ep = endpoint(&SecretKey::generate(), &MemoryLookup::new(), relay, no_discovery)?
+    let ep = endpoint(&SecretKey::generate(), &MemoryLookup::new(), relay, discovery)?
         .bind()
         .await
         .map_err(|e| anyhow::anyhow!("binding: {e}"))?;

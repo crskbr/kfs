@@ -62,6 +62,17 @@ it. On Linux, if kfs stops, the mount shows an error until you restart it or run
 `fusermount3 -u <mount>`. Before you turn a device off, run `kfs status`. If it says "All
 your files have a copy on another device", they stay available without this one.
 
+By default, kfs uses addresses from invites, links, other members and previous connections.
+Relays stay enabled. The Mac app and Docker use the same defaults. If all known addresses
+stop working, devices may be unable to reconnect until a member becomes reachable again.
+
+For `kfs start`, `kfs get` and `kfs recover`, you can enable either or both kinds of discovery
+for that run. Both are off by default. Older commands with `--no-discovery` still work.
+
+- `--local-discovery` advertises this device and finds others on the local network using mDNS.
+- `--dht` publishes and looks up addresses on the public BitTorrent Mainline DHT. Other DHT
+  nodes can see your IP address. Your device may also answer unrelated directory requests.
+
 ## Create a pool
 
     kfs create family
@@ -287,7 +298,7 @@ In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 | Index | One merged index with version vectors. Editors publish it as encrypted buckets: 16, 256 or 4096, by file count. Devices fetch only the buckets that changed (`src/index.rs`) |
 | Encryption | Files are cut into 64 KiB segments, each encrypted with ChaCha20-Poly1305. A file's key comes from its contents and the pool secret. Listings use XChaCha20-Poly1305. Keys reach each device through HPKE with X25519. BLAKE3 derives keys. Device identities are Ed25519 (`src/crypto.rs`) |
 | Transfer | 1 MiB pieces, each from the peer expected to be fastest. Blobs are named by the BLAKE3 hash of their encrypted bytes and checked on arrival (`src/swarm.rs`) |
-| Networking | [iroh](https://iroh.computer): encrypted QUIC with hole punching. Peers are found through the ticket, other members, the local network and the BitTorrent DHT |
+| Networking | [iroh](https://iroh.computer): encrypted QUIC with hole punching. Peers use known addresses by default. Local mDNS and public BitTorrent DHT discovery are optional |
 
 Only members can connect, except to ask to join or to download a file with a link. Every
 other connection is checked against the member list in both directions. Removing a device

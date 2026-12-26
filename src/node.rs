@@ -65,13 +65,25 @@ const MAX_STRANGERS: usize = 8;
 /// Copies a storage member keeps unless told otherwise: of everything.
 const EVERYTHING: usize = 1000;
 
+#[derive(clap::Args, Clone, Copy)]
+pub struct Discovery {
+    /// Advertise and find devices on the local network using mDNS
+    #[arg(long)]
+    pub local_discovery: bool,
+    /// Publish and look up addresses on the public BitTorrent DHT
+    #[arg(long)]
+    pub dht: bool,
+    // Older scripts explicitly requested what is now the default.
+    #[arg(long, hide = true, conflicts_with_all = ["local_discovery", "dht"])]
+    no_discovery: bool,
+}
+
 pub struct Settings {
     pub home: PathBuf,
     /// Files being written or edited, and names that are never shared.
     pub work: PathBuf,
     pub relay: RelayMode,
-    /// Only use addresses from the invite and from other members.
-    pub no_discovery: bool,
+    pub discovery: Discovery,
     /// Given as flags to `kfs start`. They win over settings.json until restart.
     flags: settings::Saved,
     saved: RwLock<settings::Saved>,
@@ -81,12 +93,12 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, no_discovery: bool, flags: settings::Saved) -> Self {
+    pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, discovery: Discovery, flags: settings::Saved) -> Self {
         let set = Self {
             home,
             work,
             relay,
-            no_discovery,
+            discovery,
             flags,
             saved: Default::default(),
             storage: AtomicBool::new(false),
@@ -323,8 +335,8 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
     Ok((index, seen))
 }
 
-fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, no_discovery: bool) -> Result<iroh::endpoint::Builder> {
-    let b = Endpoint::builder(presets::Minimal)
+fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, discovery: Discovery) -> Result<iroh::endpoint::Builder> {
+    let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
         // Notice vanished peers in seconds rather than half a minute.
         .transport_config(
@@ -335,13 +347,13 @@ fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, no_discove
         )
         .relay_mode(relay)
         .address_lookup(lookup.clone());
-    if no_discovery {
-        return Ok(b);
+    if discovery.local_discovery {
+        b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
     }
-    // No central directory: addresses come from the invite, from other members, from
-    // the local network, and from the BitTorrent mainline DHT.
-    Ok(b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder())
-        .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder()))
+    if discovery.dht {
+        b = b.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
+    }
+    Ok(b)
 }
 
 pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
@@ -358,7 +370,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     let join_alpn = alpn(&pool, "join");
     let share_alpn = alpn(&pool, "share");
     let gate = Gate::new(join_alpn.clone(), share_alpn.clone());
-    let ep = endpoint(&key, &lookup, set.relay.clone(), set.no_discovery)?
+    let ep = endpoint(&key, &lookup, set.relay.clone(), set.discovery)?
         .hooks(gate.clone())
         .bind()
         .await
