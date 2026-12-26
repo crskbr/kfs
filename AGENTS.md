@@ -19,8 +19,8 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
   signature and the limits before using it. Join requests come from strangers.
 - **Pools mix kfs versions.** For any change to what devices send or store, work out what an
   older kfs does with it, and say so in the pull request. Fields can be added at the end of
-  an `Announcement`. A new kind of member operation makes older versions reject the whole
-  member log.
+  an `Announcement`. A new kind of member operation must be safe to ignore: older versions
+  keep it without acting on it. Builds from before that rule reject the whole member log.
 
 ## Ways to do damage
 
