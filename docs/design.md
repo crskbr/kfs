@@ -230,8 +230,10 @@ files can omit them, and the peer protocol and disk formats are independent of t
 - A kfs from before unknown kinds were accepted still rejects the log. After
   `kfs set --history`, devices with a kfs from before that setting stop syncing with those that
   have it.
-- After the cancelled links comes the device's kfs version and build. Older readers stop
-  after the links or before them. A missing or malformed report leaves the rest usable.
+- After the cancelled links come the device's kfs version and build, then one byte saying
+  whether the device is transient. Only 1 after a valid version and build means yes. Older
+  readers stop at the build, after the links or before them. A missing or malformed version
+  leaves earlier fields usable and the device counts as an ordinary member.
   Devices compare the builds in the latest announcements they have from members with
   their own. These are claims by members, used only for display.
 

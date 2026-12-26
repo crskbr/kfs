@@ -820,7 +820,7 @@ mod tests {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let (ready, mut started) = tokio::sync::mpsc::unbounded_channel();
         let options = crate::StartOptions {
-            control: false, mount: None, relay: RelayMode::Disabled, discovery: Discovery::default(), settings: Saved::default(),
+            transient: false, control: false, mount: None, relay: RelayMode::Disabled, discovery: Discovery::default(), settings: Saved::default(),
         };
         let running = crate::start_pool(&path, options, stopped, |event| {
             if let crate::Event::FilesReady(files) = event {

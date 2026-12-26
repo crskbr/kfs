@@ -92,6 +92,7 @@ pub struct Discovery {
 }
 
 pub struct Settings {
+    pub transient: bool,
     pub control: bool,
     pub home: PathBuf,
     /// Files being written or edited, and names that are never shared.
@@ -109,6 +110,7 @@ pub struct Settings {
 impl Settings {
     pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, discovery: Discovery, flags: settings::Saved) -> Self {
         let set = Self {
+            transient: false,
             control: false,
             home,
             work,
@@ -1168,6 +1170,7 @@ impl Core {
             ann.index = last.index.filter(|i| Some(i.1) == current).map(|(_, id, hash)| (id, hash));
             ann.wanted = last.wanted.as_ref().map(|w| w.1);
         }
+        ann.transient = self.set.transient;
         ann.free = self.free();
         ann.cancelled = Some(self.cancelled());
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
