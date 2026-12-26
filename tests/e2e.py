@@ -1191,7 +1191,14 @@ def snapshots(t):
     assert (b.mnt / "local").read_text() == "mine"
     b.cli("checkout", "HEAD")
     until("live again", lambda: (b.mnt / "local").read_text() == "changed")
-    (b.mnt / "new").mkdir()
+    # macOS keeps the folder's permissions for a moment, and refuses by itself until it hears.
+    def writable():
+        try:
+            (b.mnt / "new").mkdir()
+        except PermissionError:
+            return False
+        return True
+    until("the folder is writable again", writable, 5)
     t.ok("the snapshot survives a restart; HEAD brings back the live, writable pool")
 
     b.cli("tag", "-d", "v1")

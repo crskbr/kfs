@@ -47,11 +47,13 @@ swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name
     -target "$ARCH-apple-macos27.0" -Xlinker -e -Xlinker _NSExtensionMain \
     macos/Finder/FinderMenu.swift -o "$FINDER/Contents/MacOS/KFSFinder"
 sed "s/@VERSION@/$VERSION/" macos/Finder/Info.plist > "$FINDER/Contents/Info.plist"
-# The FSKit extension that mounts pools. Its entry point is an @main type, so no linker flag.
+# The FSKit extension that mounts pools. Like every app extension it has to start in
+# NSExtensionMain, which then runs the @main type. Xcode adds this flag by itself.
 VOLUME="$APP/Contents/Extensions/KFSVolume.appex"
 mkdir -p "$VOLUME/Contents/MacOS"
 swiftc -O -swift-version 5 -parse-as-library -application-extension -module-name KFSVolume \
-    -target "$ARCH-apple-macos27.0" macos/Volume/*.swift -o "$VOLUME/Contents/MacOS/KFSVolume"
+    -target "$ARCH-apple-macos27.0" -Xlinker -e -Xlinker _NSExtensionMain \
+    macos/Volume/*.swift -o "$VOLUME/Contents/MacOS/KFSVolume"
 sed "s/@VERSION@/$VERSION/; s/@APP_GROUP@/$APP_GROUP/" macos/Volume/Info.plist > "$VOLUME/Contents/Info.plist"
 sed "s/@APP_GROUP@/$APP_GROUP/" macos/kfs.entitlements > "$WORK/kfs.entitlements"
 sed "s/@APP_GROUP@/$APP_GROUP/" macos/Volume/Volume.entitlements > "$WORK/Volume.entitlements"

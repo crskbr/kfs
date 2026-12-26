@@ -13,12 +13,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use iroh_blobs::{
     Hash,
-    api::{Store, remote::GetProgressItem},
+    api::{Store, blobs::Bitfield, remote::GetProgressItem},
+    get::GetError,
     protocol::{ChunkRanges, ChunkRangesExt, GetRequest, ObserveRequest},
 };
 use n0_future::StreamExt;
 use rand::seq::SliceRandom;
-use tokio::{sync::watch, task::JoinSet, time::timeout};
+use tokio::{sync::{Semaphore, watch}, task::JoinSet, time::timeout};
 
 use crate::gate::Gate;
 
@@ -33,6 +34,15 @@ const HEDGE_AFTER: Duration = Duration::from_secs(2);
 /// Give up on a request when no data arrives for this long. Slow is fine.
 const STALL: Duration = Duration::from_secs(10);
 const MAX_READAHEAD: u64 = 32;
+/// Calls to the store at once. It queues only ten per blob and fails the rest, while a
+/// kernel reads a file with far more. This leaves room for the pieces being stored.
+const STORE_CALLS: usize = 4;
+/// Attempts at something in our own store, which can be busy for a moment.
+const STORE_TRIES: u32 = 6;
+
+fn store_pause(attempt: u32) -> Duration {
+    Duration::from_millis(10 << attempt)
+}
 
 type Outcome = Option<Result<(), String>>;
 
@@ -115,6 +125,7 @@ pub struct Swarm {
     inflight: Mutex<HashMap<(Hash, u64), watch::Receiver<Outcome>>>,
     remote_have: Mutex<HashMap<(Hash, EndpointId), RemoteHave>>,
     reads: Mutex<HashMap<Hash, ReadState>>,
+    store_calls: Semaphore,
     downloads: Downloads,
     next_download: AtomicU64,
 }
@@ -146,6 +157,7 @@ impl Swarm {
             inflight: Default::default(),
             remote_have: Default::default(),
             reads: Default::default(),
+            store_calls: Semaphore::new(STORE_CALLS),
             downloads: Default::default(),
             next_download: Default::default(),
         })
@@ -235,12 +247,34 @@ impl Swarm {
         Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
     }
 
+    /// Call our own store, waiting for a turn and trying again while it is busy.
+    async fn local<T, F: Future<Output = Result<T>>>(&self, call: impl Fn() -> F) -> Result<T> {
+        let mut attempt = 0;
+        loop {
+            let turn = self.store_calls.acquire().await?;
+            let res = call().await;
+            drop(turn);
+            attempt += 1;
+            if res.is_ok() || attempt == STORE_TRIES {
+                return res;
+            }
+            tokio::time::sleep(store_pause(attempt)).await;
+        }
+    }
+
+    /// Which parts of a blob are stored here.
+    async fn have(&self, hash: Hash) -> Result<Bitfield> {
+        self.local(|| async move { Ok(self.store.blobs().observe(hash).await?) }).await
+    }
+
     /// Read bytes for the mounted volume, fetching what is missing and reading
     /// ahead while access looks sequential.
     pub async fn read(self: &Arc<Self>, hash: Hash, size: u64, range: Range<u64>) -> Result<Vec<u8>> {
         self.read_ahead(hash, size, &range);
         self.ensure(hash, size, range.clone()).await?;
-        let data = self.store.blobs().export_ranges(hash, range.clone()).concatenate().await?;
+        let data = self.local(|| async {
+            Ok(self.store.blobs().export_ranges(hash, range.clone()).concatenate().await?)
+        }).await?;
         if data.len() as u64 != range.end - range.start {
             bail!("short read: the listing advertised the wrong size");
         }
@@ -269,7 +303,7 @@ impl Swarm {
 
     /// Make sure `range` is stored locally.
     pub async fn ensure(self: &Arc<Self>, hash: Hash, size: u64, range: Range<u64>) -> Result<()> {
-        let have = self.store.blobs().observe(hash).await?;
+        let have = self.have(hash).await?;
         if have.is_complete() {
             return Ok(());
         }
@@ -286,7 +320,7 @@ impl Swarm {
     /// Copy a whole blob. Pieces go in random order so that peers downloading at
     /// the same time end up with different parts to trade.
     pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64, space: impl Fn() -> bool) -> Result<()> {
-        let have = self.store.blobs().observe(hash).await?;
+        let have = self.have(hash).await?;
         if size == 0 && !have.is_complete() {
             // Empty files have no pieces to request. Verify their content ID.
             let empty = self.store.blobs().add_bytes(Vec::<u8>::new()).temp_tag().await?;
@@ -472,7 +506,7 @@ impl Swarm {
         let range = piece_range(piece, size);
         let want = ChunkRanges::bytes(range.clone());
         let start = Instant::now();
-        let attempt = async {
+        let attempt = || async {
             let conn = self.connect(peer).await?;
             let req = GetRequest::blob_ranges(hash, want.clone());
             let mut progress = self.store.remote().execute_get(conn, req).stream();
@@ -484,12 +518,23 @@ impl Swarm {
                     None => bail!("transfer ended early"),
                 }
             }
-            if !want.is_subset(&self.store.blobs().observe(hash).await?.ranges) {
+            if !want.is_subset(&self.have(hash).await?.ranges) {
                 bail!("peer did not have the piece");
             }
             anyhow::Ok(())
         };
-        let res = attempt.await;
+        // A failure of our own store says nothing about the peer.
+        let ours = |e: &anyhow::Error| matches!(e.downcast_ref(), Some(GetError::LocalFailure { .. }));
+        let mut attempts = 1;
+        let res = loop {
+            match attempt().await {
+                Err(e) if ours(&e) && attempts < STORE_TRIES => {
+                    tokio::time::sleep(store_pause(attempts)).await;
+                    attempts += 1;
+                }
+                r => break r,
+            }
+        };
         match &res {
             Ok(()) => {
                 let mut stats = self.stats.lock().unwrap();
@@ -502,7 +547,9 @@ impl Swarm {
             }
             Err(e) => {
                 tracing::debug!(peer = %peer.fmt_short(), piece, "piece failed: {e:#}");
-                self.punish(peer);
+                if !ours(e) {
+                    self.punish(peer);
+                }
             }
         }
         res
@@ -549,6 +596,28 @@ mod tests {
 
         drop(download);
         assert!(active.lock().unwrap().is_empty());
+    }
+
+    /// The store fails calls beyond ten waiting for one blob, and a kernel reads ahead with more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn many_reads_of_one_file_at_once() {
+        let dir = std::env::temp_dir().join(format!("kfs-reads-{:016x}", rand::random::<u64>()));
+        let store: Store = iroh_blobs::store::fs::FsStore::load(&dir).await.unwrap().into();
+        let data = vec![7; 4 * PIECE as usize];
+        let hash = store.blobs().add_bytes(data).await.unwrap().hash;
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let swarm = Swarm::new(store.clone(), ep, Gate::default(), vec![]);
+        let mut reads = JoinSet::new();
+        for i in 0..400 {
+            let swarm = swarm.clone();
+            let at = i % 4 * PIECE;
+            reads.spawn(async move { swarm.read(hash, 4 * PIECE, at..at + 16384).await });
+        }
+        while let Some(read) = reads.join_next().await {
+            assert_eq!(read.unwrap().unwrap().len(), 16384);
+        }
+        store.shutdown().await.ok();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
