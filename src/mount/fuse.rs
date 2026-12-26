@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Linux: a FUSE filesystem, which an ordinary user can mount with `fusermount3`.
 //! Every request is passed on to the same `Kfs` that macOS reaches through NFS.
 //! Unlike NFS, FUSE tells us which files are open, so they keep working after they are

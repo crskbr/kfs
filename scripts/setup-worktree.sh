@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
 # Copies the main checkout's debug build into this worktree, so that the first build here
 # does not compile every dependency. On APFS and Btrfs the copy takes no extra space.
 set -eu

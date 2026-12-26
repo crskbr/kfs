@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Blobs and files on this device. File contents are stored encrypted. A file being
 //! written or edited lives in the `work` folder in readable form until it has settled
 //! and its encrypted copy has been published.

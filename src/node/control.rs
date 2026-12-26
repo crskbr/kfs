@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Commands from the command line to a running pool, over a local socket. Only the
 //! daemon touches the member list, the index and the blob store.
 use std::path::Path;

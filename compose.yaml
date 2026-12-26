@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # An always-on storage member: keeps an encrypted copy of every file in its pools, so
 # they stay available while other devices are off. It cannot read any of them.
 #

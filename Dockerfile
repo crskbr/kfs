@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 FROM rust:1-trixie AS build
 WORKDIR /src
 # Set to a small number on machines with little memory.
@@ -10,6 +11,8 @@ COPY src src
 RUN touch src/main.rs && cargo build --release --locked
 
 FROM debian:trixie-slim
+LABEL org.opencontainers.image.licenses="MPL-2.0" org.opencontainers.image.source="https://github.com/crskbr/kfs"
+COPY LICENSE SOURCE.txt /usr/share/doc/kfs/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates fuse3 \
     && rm -rf /var/lib/apt/lists/*

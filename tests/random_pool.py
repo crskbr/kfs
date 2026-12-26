@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Exercise one real pool at a time. Run after cargo build.
 
     python3 tests/random_pool.py --seed 1 --steps 12

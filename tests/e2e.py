@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """End-to-end tests for pool format v2: real kfs processes on this machine, with real mounts.
 
     cargo build && python3 tests/e2e.py [scenario ...]

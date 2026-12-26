@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Links that let somebody outside the pool download one version of one file. A link holds
 //! that file's key and a grant, signed by the member that made it, which any member can
 //! check without being able to read the file.

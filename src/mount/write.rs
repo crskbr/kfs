@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Changes made through the mount. New and edited files live in the work folder until
 //! they are shared. Folders, deletions and renames of shared files go straight into
 //! the index. Names starting with a dot never leave the work folder.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Torrent-style transfer: blobs are cut into pieces, and every piece is fetched
 //! from whichever peer currently looks fastest. BLAKE3 tree hashing lets each
 //! piece be verified on its own, so partially downloaded blobs are served too.

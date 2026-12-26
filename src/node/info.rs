@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! What is known about one file or folder: whether a storage device has it, who else
 //! does, and its versions. All of it comes from what members announce about themselves.
 use serde_json::{Value, json};

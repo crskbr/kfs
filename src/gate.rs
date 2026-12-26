@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Lets only members connect. The transport proves which device is at the other end;
 //! this checks it against the member list, in both directions, and cuts connections
 //! that are already open when a device is removed.

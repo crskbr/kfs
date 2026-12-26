@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Letting devices in. This is the only protocol open to devices that are not members.
 //! A device sends its signed request to join, any member checks the invite and answers
 //! with the member list. The recovery code lets a device in without an invite.
