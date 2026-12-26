@@ -18,6 +18,12 @@ should then hold for families, small teams and, later, companies.
 4. **Editors can delete other people's files.** History makes that safe, so it is not optional.
 5. **Only admins invite.** There is no pool setting for it.
 6. **No upgrade from version 1.** Copy files by hand into a new pool.
+7. **Discovery is opt-in.** Local mDNS and the public BitTorrent Mainline DHT are independent
+   (`--local-discovery` and `--dht`) and off by default for `start`, `get` and `recover`.
+   The DHT library can answer unrelated directory requests. Only create each service when
+   requested, even for a short-lived download. Relays work independently of discovery.
+   Devices rely on invites, links, saved addresses and other members by default. If all
+   those addresses go stale, they may lose contact.
 
 ## Files and history
 
@@ -64,6 +70,10 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 - Opening a file to write copies it into `work` first, which may download it. Opening it to
   replace all of it skips the download.
 - Folder changes, deletes and renames are recorded at once. A rename moves no data.
+- Deletions are counted, and past a limit refused until the user answers. Holding them back from
+  other devices instead would also hold back the edits made after them. The count is kept in
+  memory: starting kfs again ends a pause. Moving a file to a hidden folder counts, since others
+  lose it. Moving one out of the pool does too, because programs copy it and then delete it.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
 - The readable copy normally goes away about a minute after the last change. This spares
@@ -246,7 +256,7 @@ Installing without asking was rejected: it would unmount pools while files in th
 | Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
-| Pausing after a mass deletion | A bad script on one device can delete everything. History is the way back |
+| Pausing after many files are overwritten | Only deletions are counted. History is the way back |
 | Sharing dotfiles, or an ignore file | Needed for project folders. Dot names stay on the device |
 | Symlinks | Skipped |
 | Sending only the changed parts of a file | Matters for disk images and databases |

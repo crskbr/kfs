@@ -2,6 +2,7 @@
 //! `storage` holds the blobs and the files being edited, `join` lets devices in, and
 //! `control` answers the command line.
 pub mod control;
+pub mod deletes;
 mod info;
 mod join;
 mod offline;
@@ -66,13 +67,25 @@ const MAX_STRANGERS: usize = 8;
 /// Copies a storage member keeps unless told otherwise: of everything.
 const EVERYTHING: usize = 1000;
 
+#[derive(clap::Args, Clone, Copy)]
+pub struct Discovery {
+    /// Advertise and find devices on the local network using mDNS
+    #[arg(long)]
+    pub local_discovery: bool,
+    /// Publish and look up addresses on the public BitTorrent DHT
+    #[arg(long)]
+    pub dht: bool,
+    // Older scripts explicitly requested what is now the default.
+    #[arg(long, hide = true, conflicts_with_all = ["local_discovery", "dht"])]
+    no_discovery: bool,
+}
+
 pub struct Settings {
     pub home: PathBuf,
     /// Files being written or edited, and names that are never shared.
     pub work: PathBuf,
     pub relay: RelayMode,
-    /// Only use addresses from the invite and from other members.
-    pub no_discovery: bool,
+    pub discovery: Discovery,
     /// Given as flags to `kfs start`. They win over settings.json until restart.
     flags: settings::Saved,
     saved: RwLock<settings::Saved>,
@@ -82,12 +95,12 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, no_discovery: bool, flags: settings::Saved) -> Self {
+    pub fn new(home: PathBuf, work: PathBuf, relay: RelayMode, discovery: Discovery, flags: settings::Saved) -> Self {
         let set = Self {
             home,
             work,
             relay,
-            no_discovery,
+            discovery,
             flags,
             saved: Default::default(),
             storage: AtomicBool::new(false),
@@ -185,6 +198,8 @@ pub struct Core {
     state: RwLock<State>,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
+    /// Files deleted here lately. Taken before the tree, and let go of before the rest.
+    deletes: Mutex<deletes::Deletes>,
     /// Links made on this device. Holding it, take no other lock.
     shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
@@ -325,8 +340,8 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
     Ok((index, seen))
 }
 
-fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, no_discovery: bool) -> Result<iroh::endpoint::Builder> {
-    let b = Endpoint::builder(presets::Minimal)
+fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, discovery: Discovery) -> Result<iroh::endpoint::Builder> {
+    let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
         // Notice vanished peers in seconds rather than half a minute.
         .transport_config(
@@ -337,13 +352,13 @@ fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, no_discove
         )
         .relay_mode(relay)
         .address_lookup(lookup.clone());
-    if no_discovery {
-        return Ok(b);
+    if discovery.local_discovery {
+        b = b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder());
     }
-    // No central directory: addresses come from the invite, from other members, from
-    // the local network, and from the BitTorrent mainline DHT.
-    Ok(b.address_lookup(iroh_mdns_address_lookup::MdnsAddressLookup::builder())
-        .address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder()))
+    if discovery.dht {
+        b = b.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder());
+    }
+    Ok(b)
 }
 
 pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
@@ -360,7 +375,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     let join_alpn = alpn(&pool, "join");
     let share_alpn = alpn(&pool, "share");
     let gate = Gate::new(join_alpn.clone(), share_alpn.clone());
-    let ep = endpoint(&key, &lookup, set.relay.clone(), set.no_discovery)?
+    let ep = endpoint(&key, &lookup, set.relay.clone(), set.discovery)?
         .hooks(gate.clone())
         .bind()
         .await
@@ -418,6 +433,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         marks: Default::default(),
         tree: RwLock::new(Tree::empty()),
         checkout: Default::default(),
+        deletes: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
         staging: Default::default(),
@@ -1223,6 +1239,7 @@ impl Core {
         let down = self.swarm.downloaded();
         let now = now_ms();
         let waiting = self.waiting();
+        let deletes_paused = self.deletes.lock().unwrap().paused();
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
@@ -1279,6 +1296,7 @@ impl Core {
             cache_limit: self.set.cache_limit(),
             replicas: self.set.replicas(),
             history_days: m.view.keep().days(),
+            deletes_paused,
             peers,
         }
     }
@@ -1356,6 +1374,8 @@ pub struct Status {
     pub replicas: usize,
     /// Days the pool keeps old versions. None means forever.
     pub history_days: Option<u32>,
+    /// How many files were deleted here before kfs stopped to ask. None if it did not.
+    pub deletes_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
 }
 

@@ -58,6 +58,8 @@ struct PoolStatus: Decodable {
     let cacheLimit: Int?
     /// Days old versions are kept in this pool. Nil means forever.
     let historyDays: Int?
+    /// Files deleted on this Mac before kfs stopped to ask. Nil while it has not.
+    let deletesPaused: Int?
 }
 
 /// One entry of `kfs pools --json`.
@@ -161,6 +163,8 @@ final class Engine: ObservableObject {
     private var lifeline: Pipe?
     private var onExit: (() -> Void)?
     private var quitting = false
+    /// Pools whose pause in deleting the user has been asked about.
+    private var asked: Set<String> = []
 
     func start() {
         launch()
@@ -236,6 +240,38 @@ final class Engine: ObservableObject {
         if checkAlerts { await PoolNotifications.shared.refresh(list) }
         pools = list
         loaded = true
+        for pool in list {
+            if pool.status?.deletesPaused == nil {
+                asked.remove(pool.name)
+            } else if asked.insert(pool.name).inserted {
+                Task { await askAboutDeletes(pool) }
+            }
+        }
+    }
+
+    private func askAboutDeletes(_ pool: Pool) async {
+        guard let files = pool.status?.deletesPaused else { return }
+        let alert = Updater.makeAlert("Delete more files from \(pool.name)?",
+                                      "\(files) files were deleted on this Mac in a short time, so KFS stopped there. Every device in the pool loses them. You can bring them back.")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Bring Them Back")
+        alert.addButton(withTitle: "Allow Deleting")
+        alert.addButton(withTitle: "Decide Later")
+        let answer = await Updater.onRunLoop { alert.runModal() }
+        guard answer != .alertThirdButtonReturn else { return }
+        do {
+            let text = try await answerDeletes(pool, undo: answer == .alertFirstButtonReturn)
+            await Updater.alert(pool.name, text)
+        } catch {
+            await Updater.alert("KFS could not do that", error.localizedDescription)
+        }
+    }
+
+    /// Brings back the files deleted on this Mac, or allows more to be deleted for a while.
+    func answerDeletes(_ pool: Pool, undo: Bool) async throws -> String {
+        let text = try await run("--pool=\(pool.name)", "deletes", undo ? "undo" : "allow")
+        await refresh()
+        return text
     }
 
     /// kfs writes its JSON with snake_case keys.
