@@ -101,6 +101,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Check complete encrypted copies on this device without fetching or repairing files
+    Verify {
+        #[arg(long)]
+        json: bool,
+    },
     /// Show which devices hold a file, whether a storage device has it, and its versions
     ///
     /// For a folder, counts the files in it that are on a storage device and lists the rest.
@@ -393,6 +398,23 @@ async fn main() -> Result<()> {
         Cmd::History { path, json } => {
             let reply = request(&first, &Request::History { path }).await?;
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_history(&reply) }
+        }
+        Cmd::Verify { json } => {
+            let reply = request(&first, &Request::Verify).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+            } else {
+                for issue in reply["issues"].as_array().into_iter().flatten() {
+                    println!("{}  {}", issue["status"].as_str().unwrap_or_default(), issue["hash"].as_str().unwrap_or_default());
+                }
+                println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
+                    reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
+                    reply["uncached"], reply["partial"], reply["evicted"]);
+                if reply["wanted_known"] == false {
+                    println!("The pool's file list is incomplete. More uncached files may exist.");
+                }
+            }
+            ensure!(reply["ok"] == true, "local verification failed");
         }
         Cmd::Info { path, json } => {
             let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };

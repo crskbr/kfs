@@ -6,6 +6,7 @@ mod info;
 mod join;
 mod share;
 pub mod storage;
+mod verify;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
