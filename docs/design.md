@@ -199,7 +199,8 @@ Installing without asking was rejected: it would unmount pools while files in th
 | Missing | Notes |
 | --- | --- |
 | Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
-| A passphrase on the recovery code, or asking for part of it back | |
+| A passphrase on the recovery code | |
+| Asking for part of the recovery code back on the command line | The Mac app does |
 | Pausing after a mass deletion | A bad script on one device can delete everything. History is the way back |
 | Sharing dotfiles, or an ignore file | Needed for project folders. Dot names stay on the device |
 | Symlinks | Skipped |

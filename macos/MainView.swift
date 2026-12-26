@@ -527,14 +527,57 @@ struct AddSheet: View {
     }
 }
 
-/// Shows a new pool's recovery code once. Nothing keeps it after this sheet closes.
+/// Shows a new pool's recovery code once, then asks for a part of it back, with the code out
+/// of sight. Nothing keeps it after this sheet closes.
 struct RecoveryCodeSheet: View {
     @Environment(\.dismiss) private var dismiss
     let pool: NewPool
-    @LocalState private var saved = false
+    @LocalState private var checking = false
+    @LocalState private var answer = ""
+    /// Which group to ask for: any of the 14 but the first.
+    @LocalState private var asked = Int.random(in: 1..<14)
     @LocalState private var error: String?
 
+    private var groups: [String] { pool.recovery.split(separator: "-").map(String.init) }
+
+    private var matches: Bool {
+        let typed = answer.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return groups.indices.contains(asked) && typed == groups[asked]
+    }
+
     var body: some View {
+        Group {
+            if checking { check } else { code }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .interactiveDismissDisabled()
+    }
+
+    private var check: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Check your copy").font(.title3.bold())
+            Text("Look at the code you saved. Which four characters come after \(groups[asked - 1])?")
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Next four characters", text: $answer)
+                .font(.system(.title3, design: .monospaced))
+                .autocorrectionDisabled()
+            if answer.trimmingCharacters(in: .whitespacesAndNewlines).count >= 4 && !matches {
+                Text("That is not what the code says. Go back and compare it with your copy.")
+                    .font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Button("Show Code Again") {
+                    answer = ""
+                    checking = false
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(!matches)
+            }
+        }
+    }
+
+    private var code: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Recovery code for \(pool.name)").font(.title3.bold())
             Text("Write this code down and keep it offline. It is the only way back into the pool if you lose every admin device. Anyone who has it controls the pool. It is shown only once.")
@@ -551,18 +594,14 @@ struct RecoveryCodeSheet: View {
                 Button("Copy") { copyToClipboard(pool.recovery) }
                 Button("Save…", action: save)
             }
-            Toggle("I have saved it", isOn: $saved)
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(!saved)
+                Button("I Have Saved It…") { checking = true }.keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 440)
-        .interactiveDismissDisabled(!saved)
     }
 
     private func save() {
