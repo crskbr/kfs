@@ -1178,7 +1178,9 @@ def swarming(t):
     dt = time.time() - start
     time.sleep(1.5)
     got = {p["name"]: p["downloaded"] for p in d.status()["peers"]}
-    assert got["alice"] > 15 * MB and got["bob"] > 15 * MB, got
+    # Both take part in the first burst, of about 32 pieces. After it, a reader slower than the
+    # network needs one piece at a time, and the faster device may well send all of those.
+    assert got["alice"] > 4 * MB and got["bob"] > 4 * MB, got
     t.ok(f"one read swarmed {got['alice'] / MB:.0f} MB from alice + {got['bob'] / MB:.0f} MB from bob, {300 / dt:.0f} MB/s")
 
 
