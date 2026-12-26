@@ -5,6 +5,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_: Notification) {
         Engine.shared.start()
+        Updater.shared.start()
     }
 
     /// Links from the Finder extension.
@@ -16,7 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        Engine.shared.stop { NSApp.reply(toApplicationShouldTerminate: true) }
+        Engine.shared.stop {
+            Updater.shared.finish()
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
         return .terminateLater
     }
 }
@@ -25,20 +29,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct KFSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var engine = Engine.shared
+    @ObservedObject private var updater = Updater.shared
 
     var body: some Scene {
         Window("KFS", id: "main") {
-            MainView().environmentObject(engine)
+            MainView().environmentObject(engine).environmentObject(updater)
         }
         .defaultSize(width: 520, height: 460)
-        MenuBarExtra("KFS", systemImage: "externaldrive.connected.to.line.below") {
-            MenuContent().environmentObject(engine)
+        MenuBarExtra("KFS", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below") {
+            MenuContent().environmentObject(engine).environmentObject(updater)
         }
     }
 }
 
 struct MenuContent: View {
     @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var updater: Updater
     @Environment(\.openWindow) private var openWindow
     @LocalState private var atLogin = SMAppService.mainApp.status == .enabled
 
@@ -67,6 +73,13 @@ struct MenuContent: View {
         // macOS leaves a new Finder extension off until the user turns it on.
         if !FIFinderSyncController.isExtensionEnabled {
             Button("Turn On Finder Menu…") { FIFinderSyncController.showExtensionManagementInterface() }
+        }
+        if updater.supported {
+            Button(updater.busy ? "Updating…" : updater.available ? "Update KFS…" : "Check for Updates…") {
+                Task { await updater.check() }
+            }
+            .disabled(updater.busy)
+            Toggle("Check for Updates Automatically", isOn: $updater.automatic)
         }
         Button("Show Log") { NSWorkspace.shared.open(Engine.log) }
         Divider()

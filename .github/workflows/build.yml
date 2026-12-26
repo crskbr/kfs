@@ -106,7 +106,12 @@ jobs:
           name: KFS.dmg
       # The release is updated in place, so the link is only missing for a moment
       # while the new file replaces the old one.
+      # KFS.json tells installed apps about the build (macos/Updater.swift). Its build number
+      # is the commit's time, as in macos/build.sh. It goes last, once its KFS.dmg is there.
       - run: |
+          build=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.committer.date | fromdate')
+          sha256=$(sha256sum KFS.dmg | cut -d ' ' -f 1)
+          jq -n --argjson build "$build" --arg sha256 "$sha256" '{$build, $sha256}' > KFS.json
           cat > notes.md <<EOF
           The Mac app built from the newest commit on main that passed its tests: $GITHUB_SHA
 
@@ -116,9 +121,10 @@ jobs:
           if gh release view latest > /dev/null 2>&1; then
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=true
             gh release upload latest KFS.dmg --clobber
+            gh release upload latest KFS.json --clobber
             gh release edit latest --notes-file notes.md
           else
-            gh release create latest KFS.dmg --prerelease --target "$GITHUB_SHA" \
+            gh release create latest KFS.dmg KFS.json --prerelease --target "$GITHUB_SHA" \
               --title "Latest build" --notes-file notes.md
           fi
 
