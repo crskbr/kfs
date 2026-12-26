@@ -7,6 +7,8 @@ COPY Cargo.toml Cargo.lock ./
 # Build the dependencies in a layer of their own, which is reused until they change.
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked && rm -r src
 COPY src src
+COPY build.rs ./
+ARG KFS_BUILD=0
 # The copied file can be older than the placeholder, and cargo compares times.
 RUN touch src/main.rs && cargo build --release --locked
 

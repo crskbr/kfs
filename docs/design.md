@@ -212,6 +212,10 @@ long can fall off its end.
 - A kfs from before unknown kinds were accepted still rejects the log. After
   `kfs set --history`, devices with a kfs from before that setting stop syncing with those that
   have it.
+- After the cancelled links comes the device's kfs version and build. Older readers stop
+  after the links or before them. A missing or malformed report leaves the rest usable.
+  Devices compare the builds in the latest announcements they have from members with
+  their own. These are claims by members, used only for display.
 
 ## Mac notifications
 
@@ -231,9 +235,12 @@ share one notification. No notification data is exchanged between devices.
 
 A maintainer publishes a numbered alpha from `main` after choosing the package version.
 The updater keeps its original download URLs so installed copies can follow the releases.
-Builds are ordered by the time of their commit, which is in the app and in the `KFS.json`
-published beside it. An app never installs an older build. The new app is downloaded and
-checked while the pools run. They then stop as they do on Quit, and the two apps swap places in
+Builds are ordered by the time of their commit in seconds. The same number goes in the
+app, the `KFS.json` published beside it and the kfs binary. Docker builds get it from
+the workflow. A build without a known commit time uses zero and cannot be compared.
+
+An app never installs an older build. The new app is downloaded and checked while the
+pools run. They then stop as they do on Quit, and the two apps swap places in
 one step, so a failure leaves the old app whole.
 
 GitHub signs and notarizes releases from `main`, with secrets only `main` can read. A signed

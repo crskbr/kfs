@@ -5,3 +5,4 @@
 !Cargo.lock
 !src
 !docker/kfs
+!build.rs

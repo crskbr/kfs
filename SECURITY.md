@@ -15,7 +15,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
 | Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
-| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, when they change, device names, roles and which device holds what | Read file names, folders or contents, or hold a key |
+| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, when they change, device names, roles, kfs versions and builds, and which device holds what | Read file names, folders or contents, or hold a key |
 | Reader | Read everything in the pool | Change files |
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |

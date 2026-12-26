@@ -97,6 +97,7 @@ mod tests {
 
         (s.role, s.waiting) = (Some("storage".into()), None);
         s.peers = vec![PeerStatus {
+            kfs: None,
             id: "a1".into(),
             name: "alice".into(),
             role: "admin".into(),
