@@ -81,18 +81,16 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: actions/checkout@v7
-      - name: Test transfer estimates and diagnostics privacy
-        run: |
-          mkdir -p target
-          sources=(macos/{Engine,MainView,InfoWindow,Updater}.swift)
-          if [[ -f macos/Alerts.swift ]]; then sources+=(macos/Alerts.swift); fi
-          for test in TransferTests DiagnosticsTests; do
-            swiftc "${sources[@]}" "tests/$test.swift" -o "target/$test"
-            "target/$test"
-          done
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Test Mac notifications, transfer estimates and diagnostics privacy
+        run: |
+          mkdir -p target
+          for test in AlertTests TransferTests DiagnosticsTests; do
+            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift "tests/$test.swift" -o "target/$test"
+            "target/$test"
+          done
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.ref != 'refs/heads/main'

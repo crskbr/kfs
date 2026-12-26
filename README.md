@@ -28,6 +28,15 @@ Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old
 versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is
 shown once, and the app asks for a part of it back to check that you saved it.
+
+Turn on **Pool Notifications** in the menu bar and allow notifications when macOS asks.
+KFS warns you about conflicting edits and less than 512 MiB free on the pool disk.
+It waits an hour before warning that this Mac appears to have the only copy of some
+files, and a day before warning that a storage device is offline. Open the KFS window
+to see which pool needs attention and expand Devices to check connections.
+Alerts leave out pool, file and device names. Each warning appears once until the
+problem clears. Turn the same switch off to stop notifications and forget the timers.
+
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
 

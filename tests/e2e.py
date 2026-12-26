@@ -434,6 +434,8 @@ def conflicts(t):
 
     until("alice sees a conflict copy", lambda: copies(a))
     until("bob sees a conflict copy", lambda: copies(b))
+    until("status reports the conflict", lambda: a.status()["conflicts"] == 1)
+    assert isinstance(json.loads(a.cli("pools", "--json"))[0]["low_disk"], bool)
     copy = copies(a)[0]
     assert copies(b) == [copy], (copies(a), copies(b))
     versions = {"alice's version", "bob's version"}
@@ -455,6 +457,7 @@ def conflicts(t):
     until("the conflict copy is gone everywhere", lambda: not copies(a) and not copies(b))
     until("the plain name stays on both", lambda: (a.mnt / "shared.txt").read_text() == kept
           and (b.mnt / "shared.txt").read_text() == kept)
+    until("status clears the conflict", lambda: a.status()["conflicts"] == 0)
     t.ok("deleting the conflict copy resolves it on every device")
 
     # Round two: alice deletes a file while bob is apart; bob's edit of it, made in his work folder, survives.

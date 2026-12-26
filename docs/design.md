@@ -214,6 +214,20 @@ files can omit them, and the peer protocol and disk formats are independent of t
   `kfs set --history`, devices with a kfs from before that setting stop syncing with those that
   have it.
 
+## Mac notifications
+
+The app uses its usual local pool status poll. The conflict count comes from the tree,
+so a file with a name that happens to look like a conflict does not trigger an alert.
+The pools command checks free space even when the daemon cannot write its status file.
+Only the Mac holding the last known copy can warn about that copy. Its evidence is
+the same remembered peer inventory used in the window.
+
+The app saves incident times and delivery state under short device IDs in local
+preferences. Time away counts toward the grace periods. After a pool starts, the app
+allows a minute for devices to reconnect before checking copies or offline storage.
+Missing status does not resolve an incident. Alerts of one kind due in the same poll
+share one notification. No notification data is exchanged between devices.
+
 ## Updating the Mac app
 
 Every push to `main` replaces one rolling release, so there are no version numbers to compare.
