@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The shared index, format v2. Each path has a record: its concurrent versions
 //! ("heads") and a short history of replaced ones ("past"). Records merge as a
 //! join (union, then drop what is covered), so every device ends up with the

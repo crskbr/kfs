@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Encryption for pool data: file segments, small blobs, recovery codes and
 //! HPKE for sending a secret to one device. A thin layer over ring, RustCrypto
 //! and hpke; BLAKE3 only derives keys. Nothing here is hand-rolled.

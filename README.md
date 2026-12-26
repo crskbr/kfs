@@ -370,6 +370,12 @@ closes its open connections.
   traffic passes through a relay run by n0. Use `kfs start --relay URL` for your own, or
   `--relay none` to turn relays off.
 
+## License
+
+The kfs source code is licensed under the [Mozilla Public License 2.0](LICENSE).
+For a numbered release, the [source repository](https://github.com/crskbr/kfs/tags)
+has a matching version tag. Dependencies retain their own licenses.
+
 ## Tests
 
     cargo test

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! On-disk identity and pool membership, plus the invite ticket format.
 use std::{
     fs::{self, File},

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! What devices send each other. Listings are split into buckets, each a blob of its
 //! own, so a change only resends the buckets it touches. Messages carry a version and
 //! readers ignore trailing bytes, so fields can be added at the end.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 mod config;
 mod crypto;
 mod enroll;
@@ -29,7 +30,7 @@ use tokio::sync::watch;
 
 /// A peer-to-peer pool of files, encrypted and mounted as one folder.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, after_help = "Mozilla Public License 2.0. Source code: https://github.com/crskbr/kfs")]
 struct Cli {
     /// Where this device keeps its identity and encrypted data [default: ~/.kfs]
     #[arg(long, global = true)]

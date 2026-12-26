@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Pool membership: a grow-only set of signed operations. Every device evaluates
 //! the same set to the same view, whatever order the operations arrived in.
 //! Operations come from other devices, so nothing here trusts their size or shape.

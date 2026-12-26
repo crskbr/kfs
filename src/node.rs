@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! The daemon: keeps the member list and the file index in step with other devices.
 //! `storage` holds the blobs and the files being edited, `join` lets devices in, and
 //! `control` answers the command line.

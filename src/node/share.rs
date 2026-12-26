@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! Serving links to people outside the pool, and downloading from one. The protocol is open
 //! to strangers, but hands out nothing except the encrypted file a valid grant names.
 use std::{

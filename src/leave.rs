@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 //! `kfs leave`: stop a pool, save the files stored here in a normal folder, and delete
 //! the pool's data from this device.
 //! Other members keep their copies, and learn that this device holds none any more.
