@@ -9,6 +9,9 @@ struct Peer: Decodable, Identifiable {
     let online: Bool
     /// Whether this device may remove it.
     let removable: Bool
+    /// Its invite was no longer valid when it joined, so it cannot read the files.
+    /// Missing from older versions of kfs.
+    let withheld: Bool?
     let files: Int
 }
 

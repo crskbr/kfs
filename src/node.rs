@@ -48,7 +48,17 @@ use crate::{
 pub use join::recover;
 pub use storage::export;
 
+/// What a device whose key is withheld tells its user.
+const WITHHELD: &str = "the invite this device used had expired, was cancelled, or was used by others too, so it gets no \
+    access to the files; leave this pool and join again with a new invite";
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How much one member may make others fetch and keep, for its list of files and for each
+/// list of blobs. Enough for several million files.
+const MAX_INDEX: u64 = 4 << 30;
+const MAX_LIST: u64 = 256 << 20;
+/// Announcements being loaded at once, per device and for all that are not members (yet).
+const MAX_LOADS: usize = 3;
+const MAX_STRANGERS: usize = 8;
 /// Copies a storage member keeps unless told otherwise: of everything.
 const EVERYTHING: usize = 1000;
 
@@ -137,10 +147,15 @@ struct State {
     peers: HashMap<EndpointId, Peer>,
     /// Newest sequence number being processed per peer.
     pending: HashMap<EndpointId, u64>,
+    /// How many of its announcements are being loaded.
+    loads: HashMap<EndpointId, usize>,
     /// Index buckets already merged. Merging again would change nothing.
     merged: HashSet<Hash>,
     /// Listing blobs kept on behalf of each peer, so others can get them from here.
     kept: HashMap<EndpointId, HashSet<Hash>>,
+    /// The same for the last announcement that could not be fetched in full, so that the
+    /// next attempt does not start from nothing.
+    tried: HashMap<EndpointId, HashSet<Hash>>,
 }
 
 pub struct Core {
@@ -184,11 +199,66 @@ pub struct Core {
     /// Why this device is not (yet) taking part, in words for the user.
     waiting: RwLock<Option<String>>,
     clock: AtomicU64,
+    /// See `Index::slot`.
+    slot: u64,
     started: Instant,
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    // Lets tests run a device whose clock is wrong.
+    #[cfg(debug_assertions)]
+    if let Some(ahead) = std::env::var("KFS_TEST_CLOCK_AHEAD_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return now + ahead;
+    }
+    now
+}
+
+/// The name under which this installation counts its writes: see `Index::slot`. It is kept
+/// next to the inode number and creation time of its own file, which a copy or a restored
+/// backup does not have in common with the original, so each gets a name of its own.
+fn write_slot(home: &std::path::Path) -> Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let path = home.join("life.json");
+    let mark = |m: std::fs::Metadata| {
+        let born = m.created().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+        (m.ino(), born.unwrap_or_default().as_nanos() as u64)
+    };
+    let known = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<(u64, (u64, u64))>(&b).ok());
+    if let Some((slot, was)) = known
+        && std::fs::metadata(&path).is_ok_and(|m| mark(m) == was)
+    {
+        return Ok(slot);
+    }
+    let slot = rand::random();
+    let tmp = home.join("life.tmp");
+    // Not overwritten in place: a restored file would keep its creation time.
+    std::fs::remove_file(&tmp).ok();
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let mark = mark(file.metadata()?);
+    std::io::Write::write_all(&mut file, &serde_json::to_vec(&(slot, mark))?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, &path)?;
+    std::fs::File::open(home)?.sync_all()?;
+    Ok(slot)
+}
+
+/// What the clocks of other members say about the time, for a device whose own may be
+/// wrong. `heard` holds the time in each one's last announcement. It cannot be earlier
+/// than what most of them said, but one that is wrong must not decide.
+fn at_least(now: u64, mut heard: Vec<u64>) -> u64 {
+    heard.sort_by_key(|t| std::cmp::Reverse(*t));
+    now.max(heard.get(1).or(heard.first()).copied().unwrap_or(0))
+}
+
+/// The time by which old versions expire, or None while nobody can confirm it. `online`
+/// holds the time in the announcements of members that are online now.
+fn agreed(now: u64, mut online: Vec<u64>, alone: bool) -> Option<u64> {
+    online.sort();
+    match online.len() {
+        0 => alone.then_some(now),
+        n => Some(now.min(online[(n - 1) / 2] + 2 * HEARTBEAT.as_millis() as u64)),
+    }
 }
 
 fn raw(hash: Hash) -> HashAndFormat {
@@ -271,6 +341,7 @@ fn endpoint(key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode, no_discove
 
 pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
     let store = open_store(&set.home).await?;
+    let slot = write_slot(&set.home).context("reading the write counter's name")?;
     let (key, seal, pool) = (cfg.key(), cfg.seal(), cfg.pool);
     let log = Log::decode(pool, &std::fs::read(set.home.join("members.bin")).context("reading the member list")?)
         .context("the member list is damaged")?;
@@ -295,7 +366,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         .accept(&gossip_alpn, gossip.clone())
         .accept(&join_alpn, joins.clone())
         .spawn();
-    let swarm = Swarm::new(store.clone(), ep.clone(), blob_alpn);
+    let swarm = Swarm::new(store.clone(), ep.clone(), gate.clone(), blob_alpn);
 
     let known: Vec<Signed> = std::fs::read(set.home.join("peers.bin"))
         .ok()
@@ -347,6 +418,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         leaving: AtomicBool::new(false),
         waiting: Default::default(),
         clock: AtomicU64::new(0),
+        slot,
         started: Instant::now(),
     });
     core.role_changed();
@@ -435,6 +507,23 @@ impl Core {
         self.clock.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(now.max(c + 1))).unwrap().max(now - 1) + 1
     }
 
+    /// The time to put on a change made here.
+    fn edit_time(&self) -> u64 {
+        let heard = self.state.read().unwrap().peers.values().map(|p| p.ann.seq).collect();
+        at_least(self.tick(), heard)
+    }
+
+    /// The time to judge the age of old versions by. A clock that is ahead would have this
+    /// device delete history that the pool still keeps.
+    fn expiry_time(&self) -> Option<u64> {
+        let alone = {
+            let m = self.members.read().unwrap();
+            m.view.members.keys().all(|id| *id == self.ep.id() || *id == self.pool)
+        };
+        let st = self.state.read().unwrap();
+        agreed(now_ms(), st.peers.values().filter(|p| p.online()).map(|p| p.ann.seq).collect(), alone)
+    }
+
     // ---- members ----
 
     /// Change the member list, then act on the result.
@@ -478,8 +567,10 @@ impl Core {
             *self.waiting.write().unwrap() = Some("this device was removed from the pool".into());
         } else if role.is_some() {
             let locked = role.is_some_and(Role::trusted) && self.pool_key().is_none();
-            *self.waiting.write().unwrap() =
-                locked.then(|| "waiting for a device that can hand over the pool's key".into());
+            let withheld = self.members.read().unwrap().view.withheld(&self.ep.id(), now_ms());
+            *self.waiting.write().unwrap() = locked.then(|| {
+                if withheld { WITHHELD } else { "waiting for a device that can hand over the pool's key" }.into()
+            });
         }
         self.dirty.notify_one();
         self.publish.notify_one();
@@ -497,7 +588,7 @@ impl Core {
             }
             let (rotate, lacking) = {
                 let m = self.members.read().unwrap();
-                (m.view.needs_rotation() && m.role == Some(Role::Admin), m.view.without_key())
+                (m.view.needs_rotation() && m.role == Some(Role::Admin), m.view.without_key(now_ms()))
             };
             let result = if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
@@ -541,7 +632,15 @@ impl Core {
             Err(e) => return tracing::debug!("announcement rejected: {e:#}"),
         };
         let id = a.addr.id;
-        if id == self.ep.id() || self.role().is_none() {
+        if id == self.ep.id() {
+            // One of its own, from a time when the clock was ahead. Others take only
+            // newer ones, so go on from there.
+            if a.seq > self.clock.fetch_max(a.seq, Ordering::Relaxed) && a.seq > now_ms() {
+                self.publish.notify_one();
+            }
+            return;
+        }
+        if self.role().is_none() {
             return;
         }
         // Fetching the listings can take a while, so note the time now.
@@ -574,6 +673,14 @@ impl Core {
                 self.lookup.add_endpoint_info(a.addr);
                 return;
             }
+            // Members may pass on what any number of strangers signed, and that must not
+            // keep out other members. The next heartbeat gives another chance.
+            let loads = st.loads.get(&id).copied().unwrap_or(0);
+            let strangers = || st.loads.iter().filter(|(id, _)| !self.gate.allows(id)).map(|(_, n)| n).sum::<usize>();
+            if loads >= MAX_LOADS || !self.gate.allows(&id) && strangers() >= MAX_STRANGERS {
+                return;
+            }
+            st.loads.insert(id, loads + 1);
             st.pending.insert(id, a.seq);
         }
         let this = self.clone();
@@ -583,6 +690,10 @@ impl Core {
             let mut relay = None;
             {
                 let mut st = this.state.write().unwrap();
+                match st.loads.get_mut(&id) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => drop(st.loads.remove(&id)),
+                }
                 if st.pending.get(&id) == Some(&seq) {
                     st.pending.remove(&id);
                 }
@@ -628,6 +739,36 @@ impl Core {
         via: Vec<EndpointId>,
     ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
         let id = a.addr.id;
+        let mut keep = HashSet::new();
+        let result = self.load_listings(a, via, &mut keep).await;
+        // Let go of listings this peer has replaced.
+        let old = {
+            let mut st = self.state.write().unwrap();
+            let mut old = st.tried.remove(&id).unwrap_or_default();
+            if result.is_ok() {
+                old.extend(st.kept.insert(id, keep.clone()).unwrap_or_default());
+            } else {
+                st.tried.insert(id, keep.clone());
+                if let Some(kept) = st.kept.get(&id) {
+                    old.retain(|h| !kept.contains(h));
+                }
+            }
+            old
+        };
+        for h in old.difference(&keep) {
+            self.store.tags().delete(format!("peer/{id}/{}", h.to_hex())).await.ok();
+        }
+        result
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn load_listings(
+        self: &Arc<Self>,
+        a: &Announcement,
+        via: Vec<EndpointId>,
+        keep: &mut HashSet<Hash>,
+    ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
+        let id = a.addr.id;
         let mut from: Vec<EndpointId> = Vec::new();
         // The author may be a member this device has not heard of yet. Whoever passed
         // the message on can then supply the member list that says so.
@@ -636,10 +777,11 @@ impl Core {
             from.push(id);
         }
         from.extend(via.into_iter().filter(|v| *v != id));
-        let mut keep = HashSet::new();
 
         let have = self.state.read().unwrap().kept.get(&id).is_some_and(|k| k.contains(&a.log));
-        let bytes = self.fetch(a.log, &from, MAX_BUCKET, &id, &mut keep).await?;
+        // Kept only once it turns out to be from a member.
+        let _guard = self.store.tags().temp_tag(raw(a.log)).await?;
+        let bytes = self.swarm.fetch_small(a.log, &from, MAX_BUCKET).await?;
         if !have {
             let theirs = Log::decode(self.pool, &bytes)?;
             let ours = self.members.read().unwrap().log.clone();
@@ -655,32 +797,36 @@ impl Core {
             let m = self.members.read().unwrap();
             (m.view.role(&id).context("not a member")?, m.role.context("this device is not a member")?)
         };
+        self.keep_listing(a.log, &id, keep).await?;
         self.lookup.add_endpoint_info(a.addr.clone());
         if !from.contains(&id) {
             from.insert(0, id);
         }
 
-        let holds: Holds = wire::read(&self.fetch(a.holds, &from, MAX_ROOT, &id, &mut keep).await?)?;
+        let holds: Holds = wire::read(&self.fetch(a.holds, &from, MAX_ROOT, &id, keep).await?)?;
         let mut complete = HashSet::new();
-        for part in self.buckets(&holds.complete, &from, &id, &mut keep, |_| true).await? {
-            complete.extend(wire::read::<Vec<(Hash, ())>>(&part.1)?.into_iter().map(|(h, ())| h));
-        }
+        self.buckets(&holds.complete, &from, &id, keep, MAX_LIST, |_| true, |_, part| {
+            complete.extend(wire::read::<Vec<(Hash, ())>>(&part)?.into_iter().map(|(h, ())| h));
+            Ok(())
+        })
+        .await?;
 
         if let Some((key, root)) = a.index
             && author.edits()
         {
-            let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, &mut keep).await?)?;
+            let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, keep).await?)?;
             if role.trusted() {
                 let key = self.members.read().unwrap().ring.get(&key).copied();
                 let key = listing_key(&key.context("this device does not have the key of that listing yet")?);
                 let seen = self.state.read().unwrap().merged.clone();
-                for (hash, part) in self.buckets(&root, &from, &id, &mut keep, |h| !seen.contains(h)).await? {
-                    let records = Index::decode(&crypto::open_bytes(&key, b"index", &part)?)?;
-                    self.merge_index(hash, records);
-                }
+                self.buckets(&root, &from, &id, keep, MAX_INDEX, |h| !seen.contains(h), |hash, part| {
+                    self.merge_index(hash, Index::decode(&crypto::open_bytes(&key, b"index", &part)?)?);
+                    Ok(())
+                })
+                .await?;
             } else {
                 // Unreadable here, but a new device may need it while its author is away.
-                self.buckets(&root, &from, &id, &mut keep, |_| true).await?;
+                self.buckets(&root, &from, &id, keep, MAX_INDEX, |_| true, |_, _| Ok(())).await?;
             }
         }
         let mut wanted = None;
@@ -688,25 +834,24 @@ impl Core {
             && author.edits()
             && role == Role::Storage
         {
-            let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, &mut keep).await?)?;
+            let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, keep).await?)?;
             let mut all = HashMap::new();
-            for part in self.buckets(&root, &from, &id, &mut keep, |_| true).await? {
-                all.extend(wire::read::<Vec<(Hash, u64)>>(&part.1)?);
-            }
+            self.buckets(&root, &from, &id, keep, MAX_LIST, |_| true, |_, part| {
+                all.extend(wire::read::<Vec<(Hash, u64)>>(&part)?);
+                Ok(())
+            })
+            .await?;
             wanted = Some(all);
-        }
-        // Let go of listings this peer has replaced.
-        let old = self.state.write().unwrap().kept.insert(id, keep.clone()).unwrap_or_default();
-        for h in old.difference(&keep) {
-            self.store.tags().delete(format!("peer/{id}/{}", h.to_hex())).await.ok();
         }
         Ok(((complete, holds.partial.into_iter().collect()), wanted))
     }
 
     fn merge_index(&self, bucket: Hash, mut records: Vec<(String, Record)>) {
         // History this device already let go of must not come back from slower ones.
-        let (keep, now) = (self.keep_history(), now_ms());
-        records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
+        if let Some(now) = self.expiry_time() {
+            let keep = self.keep_history();
+            records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
+        }
         let mut st = self.state.write().unwrap();
         let mut changed = false;
         for (path, record) in &records {
@@ -733,42 +878,67 @@ impl Core {
     ) -> Result<Vec<u8>> {
         let _guard = self.store.tags().temp_tag(raw(hash)).await?;
         let bytes = self.swarm.fetch_small(hash, from, max).await?;
-        self.store.tags().set(format!("peer/{owner}/{}", hash.to_hex()), raw(hash)).await?;
-        keep.insert(hash);
+        self.keep_listing(hash, owner, keep).await?;
         Ok(bytes)
     }
 
-    /// Fetch the buckets of a listing that `want` selects, several at a time.
+    async fn keep_listing(&self, hash: Hash, owner: &EndpointId, keep: &mut HashSet<Hash>) -> Result<()> {
+        self.store.tags().set(format!("peer/{owner}/{}", hash.to_hex()), raw(hash)).await?;
+        keep.insert(hash);
+        Ok(())
+    }
+
+    /// Fetch the buckets of a listing that `want` selects, several at a time, and hand each
+    /// to `read` as it arrives: all of them together may be larger than memory. Together
+    /// they may take up at most `max` bytes.
+    #[allow(clippy::too_many_arguments)]
     async fn buckets(
         self: &Arc<Self>,
         root: &Root,
         from: &[EndpointId],
         owner: &EndpointId,
         keep: &mut HashSet<Hash>,
+        max: u64,
         want: impl Fn(&Hash) -> bool,
-    ) -> Result<Vec<(Hash, Vec<u8>)>> {
+        mut read: impl FnMut(Hash, Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
         ensure!(root.valid(), "malformed listing");
-        let hashes: Vec<Hash> = root.buckets.iter().flatten().filter(|h| want(h)).copied().collect();
+        let hashes: HashSet<Hash> = root.buckets.iter().flatten().filter(|h| want(h)).copied().collect();
         let (from, owner) = (from.to_vec(), *owner);
-        let parts: Vec<Result<(Hash, Vec<u8>)>> = n0_future::stream::iter(hashes)
+        let full = Arc::new(AtomicBool::new(false));
+        let mut parts = n0_future::stream::iter(hashes)
             .map(|h| {
-                let (this, from) = (self.clone(), from.clone());
+                let (this, from, full) = (self.clone(), from.clone(), full.clone());
                 async move {
+                    ensure!(!full.load(Ordering::Relaxed), "listing too large");
                     let mut keep = HashSet::new();
-                    this.fetch(h, &from, MAX_BUCKET, &owner, &mut keep).await.map(|b| (h, b))
+                    this.fetch(h, &from, MAX_BUCKET.min(max), &owner, &mut keep).await.map(|b| (h, b))
                 }
             })
-            .buffered_unordered(16)
-            .collect()
-            .await;
-        let parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
-        keep.extend(parts.iter().map(|p| p.0));
+            .buffered_unordered(16);
+        let (mut total, mut result) = (0, Ok(()));
+        // Go on after an error: what arrives need not be fetched again next time, and what
+        // was kept has to be known, so that it can be let go of.
+        while let Some(part) = parts.next().await {
+            let done = part.and_then(|(hash, bytes)| {
+                keep.insert(hash);
+                total += bytes.len() as u64;
+                if total > max {
+                    full.store(true, Ordering::Relaxed);
+                    anyhow::bail!("listing too large");
+                }
+                read(hash, bytes)
+            });
+            result = result.and(done);
+        }
+        drop(parts);
+        result?;
         // Buckets left out are still part of what this peer announces.
         let st = self.state.read().unwrap();
         if let Some(had) = st.kept.get(&owner) {
             keep.extend(root.buckets.iter().flatten().filter(|h| had.contains(*h)).copied());
         }
-        Ok(parts)
+        Ok(())
     }
 
     // ---- announcing ----
@@ -930,8 +1100,9 @@ impl Core {
 
     /// Change the index because of something the user did here.
     fn edit(&self, f: impl FnOnce(&mut Index, EndpointId, u64)) {
-        let now = self.tick();
+        let now = self.edit_time();
         let mut st = self.state.write().unwrap();
+        st.index.slot = Some(self.slot);
         f(&mut st.index, self.ep.id(), now);
         st.generation += 1;
         drop(st);
@@ -964,10 +1135,12 @@ impl Core {
             }
             // At the start, every hour, and at once when the setting changes.
             let keep = self.keep_history();
-            if pruned.is_none_or(|(k, at)| k != keep || at.elapsed() > Duration::from_secs(3600)) {
+            if pruned.is_none_or(|(k, at)| k != keep || at.elapsed() > Duration::from_secs(3600))
+                && let Some(now) = self.expiry_time()
+            {
                 pruned = Some((keep, Instant::now()));
                 let mut st = self.state.write().unwrap();
-                if st.index.prune(keep, now_ms()) {
+                if st.index.prune(keep, now) {
                     st.generation += 1;
                     self.publish.notify_one();
                 }
@@ -1048,6 +1221,7 @@ impl Core {
                 role: member.role.to_string(),
                 online: st.peers.get(id).is_some_and(Peer::online),
                 removable: m.view.may_remove(&self.ep.id(), id),
+                withheld: m.view.withheld(id, now),
                 files: st.peers.get(id).map_or(0, |p| p.complete.len()),
                 downloaded: down.get(id).copied().unwrap_or(0),
             })
@@ -1145,6 +1319,51 @@ pub struct PeerStatus {
     pub online: bool,
     /// Whether this device may remove it.
     pub removable: bool,
+    /// Let in against the limits of its invite, so nobody hands it the key.
+    #[serde(default)]
+    pub withheld: bool,
     pub files: usize,
     pub downloaded: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_wrong_clock_decides_nothing() {
+        let (now, year) = (1_790_000_000_000, 365 * 24 * 3600 * 1000);
+        // Edits: a clock that is behind follows the others, unless only one is ahead.
+        assert_eq!(at_least(5_000, vec![now, now - 1]), now - 1);
+        assert_eq!(at_least(now, vec![now + year, now - 1, now - 2]), now);
+        assert_eq!(at_least(5_000, vec![now]), now);
+        assert_eq!(at_least(now, vec![]), now);
+        // Expiry: only when others agree that it is this late.
+        assert!(agreed(now + year, vec![now, now - 1], false).unwrap() < now + year);
+        assert!(agreed(now, vec![now + year, now], false).unwrap() <= now);
+        assert_eq!(agreed(now, vec![], false), None);
+        assert_eq!(agreed(now, vec![], true), Some(now));
+    }
+
+    #[test]
+    fn a_restored_copy_counts_its_writes_under_a_new_name() {
+        let dir = std::env::temp_dir().join(format!("kfs-test-life-{:016x}", rand::random::<u64>()));
+        let (home, backup) = (dir.join("home"), dir.join("backup"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let slot = write_slot(&home).unwrap();
+        assert_eq!(write_slot(&home).unwrap(), slot);
+        // `cp -p` keeps the times, as Time Machine and rsync do.
+        let copy = |from: &std::path::Path, to: &std::path::Path| {
+            std::fs::remove_file(to.join("life.json")).ok();
+            let done = std::process::Command::new("cp").arg("-p").arg(from.join("life.json")).arg(to).status().unwrap();
+            assert!(done.success());
+        };
+        copy(&home, &backup);
+        copy(&backup, &home);
+        let new = write_slot(&home).unwrap();
+        assert_ne!(new, slot);
+        assert_eq!(write_slot(&home).unwrap(), new);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

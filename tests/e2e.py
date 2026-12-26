@@ -20,7 +20,7 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import errno, hashlib, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, time, traceback
+import errno, hashlib, json, os, pathlib, re, shutil, signal, stat, subprocess, sys, tempfile, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -321,6 +321,15 @@ def editing(t):
     (a.mnt / "keep/x.txt").write_text("untouched")
     reads(b, "docs/notes.txt", "v1 by alice")
     t.ok("bob reads what alice wrote")
+
+    if sys.platform == "darwin":
+        # NFS believes whatever user a caller claims to be, so no other user may reach it.
+        ports = subprocess.run(["lsof", "-nP", "-a", "-p", str(a.proc.pid), "-iTCP", "-sTCP:LISTEN"], capture_output=True, text=True)
+        assert ports.returncode == 1 and not ports.stdout, f"open to every program on this Mac: {ports.stdout}{ports.stderr}"
+        source = subprocess.run(["/sbin/mount", "-t", "nfs"], capture_output=True, text=True).stdout
+        server = re.search(rf"^<(.*)>:/ on {re.escape(str(a.mnt))} ", source, re.M)[1]
+        assert stat.S_IMODE(os.stat(server).st_mode) == 0o600
+        t.ok("only this user can reach the server behind the mount")
 
     (b.mnt / "docs/notes.txt").write_text("v2 by bob")
     reads(a, "docs/notes.txt", "v2 by bob")
@@ -798,6 +807,102 @@ def leaving(t):
         t.ok("a failed move leaves the pool running; --force keeps files that existed only here")
     finally:
         b.stop()
+
+
+def leaving_interrupted(t):
+    """A leave that is killed halfway loses nothing, nor do names a disk cannot tell apart."""
+    a = t.node("alice").create().start()
+    data = os.urandom(MB) * 300
+    (a.work / "big.bin").write_bytes(data)
+    (a.work / "Readme.txt").write_text("from alice")
+    b = t.admit(a, t.node("bob", flags=["--replicas", "2"]))
+    until("bob copies both", lambda: b.status()["files"] == 2 and b.status()["cached"] >= len(data) and a.status()["only_here"] == 0, 90)
+    a.stop()
+    (b.work / "README.txt").write_text("from bob")
+    until("bob's file is shared", lambda: b.status()["files"] == 3 and b.status()["unindexed"] == 0)
+    dest = b.dir / "e2e (left kfs)"
+    args = [BIN, "--home", str(b.home), "--pool", "e2e", "leave", "--force", "--files-to", str(b.dir)]
+    p = subprocess.Popen(args, env=b.env(), stdout=subprocess.DEVNULL)
+
+    def written():
+        return max(f.stat().st_size for f in [*dest.glob(".kfs-unfinished-*"), *dest.glob("big.bin")])
+    until("a file is half written", lambda: written() > MB, 60)
+    p.kill()
+    p.wait()
+    assert written() < len(data), "too late to interrupt it"
+    b.proc = None
+    r = subprocess.run(args, env=b.env(), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (dest / "big.bin").read_bytes() == data, "cut short"
+    t.ok("trying again after a kill saves the interrupted file in full")
+    found = sorted(p.read_text() for p in dest.iterdir() if p.name != "big.bin")
+    assert found == ["from alice", "from bob"], (found, r.stdout)
+    print("  " + r.stdout.strip())
+    t.ok("Readme.txt and README.txt are both saved")
+
+
+def coming_back(t):
+    """Killed twice, back from a wrong clock, back from a backup: a device is always heard again."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"))
+
+    # Twice, because the first restart left a dead address behind that the second ran into.
+    # No third device yet: it would pass bob's changes on.
+    for n in range(2):
+        a.hears("bob")
+        b.hears("alice")
+        time.sleep(3)  # until the connections between them have settled
+        b.stop(signal.SIGKILL)
+        b.start()
+        (b.work / f"after-{n}.txt").write_text(f"restart {n}")
+        until(f"alice hears bob after restart {n}", lambda: a.status()["files"] == n + 1, 60)
+    t.ok("a device that is killed and restarted is heard again, more than once")
+
+    c = t.admit(a, t.node("carol"))
+    env = c.env
+    c.stop()
+    c.env = lambda: {**env(), "KFS_TEST_CLOCK_AHEAD_MS": str(400 * 86400 * 1000)}
+    c.start()
+    until("carol is on", lambda: c.peer("alice")["online"])
+    if c.status()["updated"] > (time.time() + 86400) * 1000:  # not in a release build
+        (c.work / "ahead.txt").write_text("x")
+        until("alice hears carol", lambda: a.status()["files"] == 3)
+        c.stop()
+        c.env = env
+        c.start()
+        (c.work / "corrected.txt").write_text("y")
+        until("alice hears carol with the right time", lambda: a.status()["files"] == 4, 60)
+        t.ok("a device is heard again after its clock was a year ahead")
+    c.env = env
+
+    (b.work / "doc.txt").write_text("v1")
+    files = a.status()["files"] + 1
+    until("alice has doc.txt", lambda: a.status()["files"] == files)
+    until("nothing left to publish", lambda: b.status()["unindexed"] == 0)
+    b.stop()
+    backup = b.dir / "backup"
+    shutil.copytree(b.home, backup, symlinks=True, copy_function=shutil.copy2, ignore=shutil.ignore_patterns("*.sock"))
+    b.start().hears("alice")
+    for text in ["v2", "v3"]:
+        (b.work / "doc.txt").write_text(text)
+        until(f"alice has {text}", lambda: len(json.loads(a.cli("history", "doc.txt", "--json"))["versions"]) == int(text[1]))
+    b.stop()
+    shutil.rmtree(b.home)
+    backup.rename(b.home)
+    # Published before hearing from anybody, so not knowing of v2 and v3.
+    # Paused rather than stopped: they keep the addresses that bob knows.
+    for node in [a, c]:
+        node.proc.send_signal(signal.SIGSTOP)
+    try:
+        (b.work / "doc.txt").write_text("written after restoring")
+        b.start()
+        until("the edit is in bob's list", lambda: b.status()["unindexed"] == 0
+              and len(json.loads(b.cli("history", "doc.txt", "--json"))["versions"]) == 2)
+    finally:
+        for node in [a, c]:
+            node.proc.send_signal(signal.SIGCONT)
+    until("both versions are shown", lambda: a.status()["files"] == files + 1, 60)
+    t.ok("an edit made on a restored backup survives next to the newer version")
 
 
 # ---- snapshots ----
@@ -1312,8 +1417,8 @@ def settings(t):
     t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
 
 
-SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, invites, removing, recovery, leaving,
-             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, publication_crash, replicating, replicating_many,
+SCENARIOS = [sharing, editing, conflicts, history, storage, file_info, invites, removing, recovery, leaving, leaving_interrupted,
+             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)

@@ -31,6 +31,8 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | A device that left on its own keeps the pool key | No. Remove a device that held the key, which changes it, if this matters |
 | Malware running as the user | No. It can open the mounted folder too |
 | Someone with the pool key checks whether the pool has a known file | No. The same contents always encrypt to the same bytes |
+| Another user of the same computer reads the mounted folder's server | Yes. It has no network port, and its socket is open only to the user |
+| A member with an invite that was used up, expired or cancelled lets in another device | Partly. The device appears in the member list and can fetch encrypted files, but honest members give it no key. A member that has the key can always pass it on. When a storage device accepted it, the expiry is only enforced a week later |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
 
 ## What counts as a vulnerability

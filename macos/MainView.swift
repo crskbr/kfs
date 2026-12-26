@@ -163,7 +163,7 @@ struct PoolRow: View {
                 DisclosureGroup("Devices", isExpanded: $showPeers) {
                     deviceLine("\(status.device) (this device)", role: status.role, online: true, files: nil, remove: nil)
                     ForEach(status.peers) { peer in
-                        deviceLine(peer.name, role: peer.role, online: peer.online, files: peer.files,
+                        deviceLine(peer.withheld == true ? "\(peer.name) (no access: remove it and invite it again)" : peer.name, role: peer.role, online: peer.online, files: peer.files,
                                    remove: peer.removable ? { removing = peer } : nil)
                     }
                 }
