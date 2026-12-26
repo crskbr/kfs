@@ -2,7 +2,9 @@
 //! Links that let somebody outside the pool download one version of one file. A link holds
 //! that file's key and a grant, signed by the member that made it, which any member can
 //! check without being able to read the file.
-use anyhow::{Context, Result, ensure};
+#[cfg(any(feature = "cli", test))]
+use anyhow::{Context, ensure};
+use anyhow::Result;
 use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,7 @@ pub const MAX_ADDRS: usize = 8;
 const PREFIX: &str = "kfs://share/";
 const VERSION: u8 = 1;
 /// Far beyond any real file, and small enough for sums with it not to overflow.
+#[cfg(any(feature = "cli", test))]
 const MAX_SIZE: u64 = 1 << 50;
 
 pub type LinkId = [u8; 8];
@@ -81,6 +84,7 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    #[cfg(any(feature = "cli", test))]
     pub fn from_byte(b: u8) -> Self {
         [Self::Expired, Self::Cancelled, Self::Unsure, Self::NoCopy].into_iter().find(|r| *r as u8 == b).unwrap_or(Self::Invalid)
     }
@@ -116,6 +120,7 @@ impl Link {
     }
 
     /// Whoever made the link may be anybody, so what it says is checked here.
+    #[cfg(any(feature = "cli", test))]
     pub fn decode(s: &str) -> Result<Self> {
         let body = s.trim().strip_prefix(PREFIX).context("not a link to a file (it should start with \"kfs://share/\")")?;
         let bytes = data_encoding::BASE64URL_NOPAD.decode(body.as_bytes()).ok().context("the link is damaged or incomplete")?;

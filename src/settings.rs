@@ -3,10 +3,15 @@
 //! re-reads them every second. A value given to `kfs start` as a flag wins over them.
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+#[cfg(any(feature = "cli", test))]
+use anyhow::bail;
+#[cfg(any(feature = "cli", test))]
 use serde_json::{Map, Value};
 
+#[cfg(any(feature = "cli", test))]
 use crate::config::write_private;
 
 pub const DEFAULT_CACHE: u64 = 5 << 30;
@@ -35,6 +40,7 @@ pub fn load(home: &Path) -> Result<Saved> {
 }
 
 /// Update only the given fields. Anything else already in the file is kept.
+#[cfg(any(feature = "cli", test))]
 pub fn save(home: &Path, cache: Option<u64>, replicas: Option<usize>) -> Result<()> {
     let mut map: Map<String, Value> = match std::fs::read(path(home)) {
         Ok(raw) => match serde_json::from_slice(&raw) {

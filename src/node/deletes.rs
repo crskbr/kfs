@@ -13,6 +13,7 @@ const WINDOW: Duration = Duration::from_secs(600);
 
 /// A quarter of the pool. In a small pool that is soon reached by tidying up, and in a
 /// large one it is too much to lose.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn limit(files: usize) -> usize {
     (files / 4).clamp(100, 1000)
 }
@@ -24,11 +25,13 @@ pub type Deleted = (String, Key);
 pub struct Deletes {
     recent: VecDeque<(Instant, Deleted)>,
     paused: bool,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux", test)), allow(dead_code))]
     allowed: Option<Instant>,
 }
 
 impl Deletes {
     /// Whether one more file may be deleted. `files` counts those in the pool now.
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn admit(&mut self, files: impl FnOnce() -> usize, now: Instant) -> bool {
         if self.allowed.is_some_and(|until| now < until) {
             return true;
@@ -39,6 +42,7 @@ impl Deletes {
         !self.paused
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     fn record(&mut self, file: Deleted, now: Instant) {
         // What was allowed is not up for being taken back.
         if self.allowed.is_none_or(|until| now >= until) {
@@ -66,6 +70,7 @@ impl Deletes {
 impl Core {
     /// Asks to delete the file shown at `path`. If it is in the pool, the result goes to
     /// `deleted` once it is gone. The caller holds the mount gate.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn may_delete(&self, path: &str) -> Result<Option<Deleted>> {
         let (record, plain) = self.seen(path);
         let Some(plain) = plain else { return Ok(None) };
@@ -83,6 +88,7 @@ impl Core {
         Ok(Some((record, plain)))
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn deleted(&self, file: Option<Deleted>) {
         if let Some(file) = file {
             self.deletes.lock().unwrap().record(file, Instant::now());

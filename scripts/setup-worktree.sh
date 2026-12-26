@@ -32,5 +32,8 @@ fi
 # The main checkout may have built other code after this worktree was made. Cargo compares
 # times, so without this it would take that build for one of the code here.
 touch src/main.rs
+if [ -f src/lib.rs ]; then
+    touch src/lib.rs
+fi
 mv "$part" target/debug
 echo "Copied the debug build from $main."

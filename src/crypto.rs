@@ -127,6 +127,7 @@ fn seal_file_with(
 
 /// Decrypts a whole sealed file. `plain_size` comes from the index, so it is
 /// checked against the file length before anything is written.
+#[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn open_file(key: &Key, plain_size: u64, src: &Path, dst: &Path) -> Result<()> {
     let expected = sealed_size(plain_size);
     let found = fs::metadata(src)
@@ -178,6 +179,7 @@ fn seal_pass(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 fn open_pass(input: &mut impl Read, out: &mut impl Write, key: &Key, plain: u64) -> Result<()> {
     let cipher = segment_cipher(key);
     let n = segments(plain);

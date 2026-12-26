@@ -2,11 +2,16 @@
 //! Joining pools with invites, by `kfs join` or from the settings of `kfs start`.
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
+#[cfg(feature = "cli")]
+use anyhow::bail;
+
+#[cfg(feature = "cli")]
+use crate::{Event, config::write_durable, leave};
 
 use crate::{
-    config::{Config, Invite, Ticket, write_durable},
-    device_name, layout, leave,
+    config::{Config, Invite, Ticket},
+    device_name, layout,
     members::{Log, Role},
     node::now_ms,
 };
@@ -20,12 +25,13 @@ pub fn join(home: &Path, selected: Option<&str>, ticket: &str, device: Option<St
 /// Joins the pools in `tickets`, separated by spaces. The same invites are given at every
 /// start, so pools this device is already in are left alone. A bad invite is reported and
 /// does not keep the other pools from running.
-pub fn join_all(home: &Path, selected: Option<&str>, tickets: &str) {
+#[cfg(feature = "cli")]
+pub fn join_all(home: &Path, selected: Option<&str>, tickets: &str, report: impl Fn(Event<'_>)) {
     for ticket in tickets.split_whitespace() {
         match ensure_joined(home, selected, ticket) {
-            Ok(Some((name, role))) => println!("Joining {name:?} as {role}."),
+            Ok(Some((name, role))) => report(Event::Joining { name: &name, role }),
             Ok(None) => {}
-            Err(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
+            Err(e) => report(Event::InviteError(&e)),
         }
     }
 }
@@ -53,6 +59,7 @@ fn create(home: &Path, selected: Option<&str>, t: Ticket, invite: Invite, device
 }
 
 /// None if there is nothing to do.
+#[cfg(feature = "cli")]
 fn ensure_joined(home: &Path, selected: Option<&str>, ticket: &str) -> Result<Option<(String, Role)>> {
     let (t, invite) = open(ticket)?;
     let known = layout::private_homes(home)?
@@ -66,6 +73,7 @@ fn ensure_joined(home: &Path, selected: Option<&str>, ticket: &str) -> Result<Op
 
 /// An invite that was used up or expired before this device was let in would be tried
 /// forever. A different one for the same pool takes its place.
+#[cfg(feature = "cli")]
 fn replace_invite(home: &Path, old: Config, t: Ticket, invite: Invite) -> Result<Option<(String, Role)>> {
     if old.joining.as_ref().is_none_or(|i| i.seed == invite.seed) || leave::is_leaving(home) {
         return Ok(None);

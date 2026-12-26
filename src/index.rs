@@ -706,6 +706,7 @@ impl Tree {
     // The next three patch the tree right after a change made here. The next rebuild
     // comes to the same result from the index.
 
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub fn put_dir(&mut self, path: &str, now: u64) {
         if self.find(path).is_none() {
             self.place(path, None);
@@ -724,6 +725,7 @@ impl Tree {
         }
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", test))]
     pub fn remove(&mut self, path: &str, now: u64) {
         let Some((id, parent, name)) = self.find(path).filter(|n| n.ino != ROOT).map(|n| (n.ino, n.parent, n.name.clone()))
         else {
@@ -780,6 +782,7 @@ impl Tree {
     }
 
     /// Folders at or below `path`, parents first, without the root.
+    #[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
     pub fn dirs_under(&self, path: &str) -> Vec<String> {
         let dirs = self.under(path).into_iter().filter(|n| n.ino != ROOT && matches!(n.kind, Kind::Dir(_)));
         let mut out: Vec<String> = dirs.map(|n| n.path.clone()).collect();

@@ -111,6 +111,10 @@ jobs:
             swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
+      - name: Check the engine for iOS Simulator
+        run: |
+          rustup target add aarch64-apple-ios-sim
+          cargo check --lib --no-default-features --target aarch64-apple-ios-sim --locked
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.event_name == 'push'

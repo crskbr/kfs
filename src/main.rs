@@ -1,30 +1,20 @@
 // SPDX-License-Identifier: MPL-2.0
-mod config;
-mod crypto;
-mod enroll;
-mod gate;
-mod index;
-mod layout;
-mod leave;
-mod members;
-mod mount;
-mod node;
-mod report;
-mod settings;
-mod share;
-mod supervisor;
-mod swarm;
-mod wire;
-
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use config::{Config, Ticket, write_private};
-use index::Keep;
 use iroh::{RelayMode, SecretKey};
-use members::{Log, Role};
-use node::control::{Request, request};
+use kfs::{
+    Event, MountOptions, StartOptions, device_name, join, read_status, start_pool,
+    cli::{
+        ago, crypto, human, layout, node, settings, supervisor, join_all, leave,
+        config::{Config, Ticket},
+        index::Keep,
+        members::{Log, Role},
+        node::control::{Request, request},
+        share::Link,
+    },
+};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -251,7 +241,7 @@ enum Answer {
     Allow,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args)]
 struct StartArgs {
     /// Override the mount point of a single pool [default: ~/Library/KFS/<pool> on macOS, ~/kfs/<pool> on Linux]
     #[arg(long)]
@@ -330,26 +320,6 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{s:?} is not a size like 500M or 20G"))
 }
 
-fn human(n: u64) -> String {
-    let mut v = n as f64;
-    for u in ["B", "KB", "MB", "GB"] {
-        if v < 1024.0 {
-            return if u == "B" { format!("{n} B") } else { format!("{v:.1} {u}") };
-        }
-        v /= 1024.0;
-    }
-    format!("{v:.1} TB")
-}
-
-fn read_status(home: &Path) -> Result<node::Status> {
-    let raw = std::fs::read(home.join("status.json")).context("kfs is not running")?;
-    let s: node::Status = serde_json::from_slice(&raw)?;
-    if node::now_ms().saturating_sub(s.updated) > 10_000 {
-        bail!("kfs is not running");
-    }
-    Ok(s)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
@@ -375,14 +345,7 @@ async fn main() -> Result<()> {
     };
     match cli.cmd {
         Cmd::Create { name, device, json } => {
-            let name = layout::nfc(&name);
-            layout::validate(&name)?;
-            let home = layout::new_home(&home, &name, cli.pool.as_deref())?;
-            let root = SecretKey::generate();
-            let cfg = Config::new(root.public(), name.clone(), device_name(device)?);
-            let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms())?;
-            cfg.init(&home, &log)?;
-            let code = crypto::recovery_encode(&root.to_bytes());
+            let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device)?;
             if json {
                 println!("{}", serde_json::json!({ "name": name, "recovery": code }));
                 return Ok(());
@@ -395,7 +358,7 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Join { ticket, device } => {
-            let (name, role) = enroll::join(&home, cli.pool.as_deref(), &ticket, device)?;
+            let (name, role) = join(&home, cli.pool.as_deref(), &ticket, device)?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Recover { from, device, relay, discovery } => {
@@ -594,7 +557,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Leave { force, files_to } => {
             let home = if all { only_pool(&base)? } else { home };
-            println!("{}", leave::leave(&base, &home, &user, force, files_to.as_deref())?);
+            println!("{}", leave(&base, &home, &user, force, files_to.as_deref())?);
         }
         Cmd::Start(args) => {
             if all && args.mount.is_some() {
@@ -603,17 +566,34 @@ async fn main() -> Result<()> {
             let stop = stop_signal(args.exit_with_stdin)?;
             println!("Press Ctrl-C to stop.");
             tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
+            let options = StartOptions {
+                mount: (!args.no_mount).then_some(MountOptions { user, path: args.mount }),
+                relay: args.relay,
+                discovery: args.discovery,
+                settings: settings::Saved { cache: args.cache, replicas: args.replicas },
+            };
             if all {
-                supervisor::run(base, user, args, stop).await?;
+                supervisor::run(base, options, args.join.as_deref(), stop, print_event).await?;
             } else {
                 if let Some(tickets) = &args.join {
-                    enroll::join_all(&home, cli.pool.as_deref(), tickets);
+                    join_all(&home, cli.pool.as_deref(), tickets, print_event);
                 }
-                start_pool(&home, &user, args, stop).await?;
+                start_pool(&home, options, stop, print_event).await?;
             }
         }
     }
     Ok(())
+}
+
+fn print_event(event: Event<'_>) {
+    match event {
+        Event::Joining { name, role } => println!("Joining {name:?} as {role}."),
+        Event::InviteError(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
+        Event::PoolError { home, error } => eprintln!("Pool in {} failed: {error}", home.display()),
+        Event::OldMountHasFiles(dir) => eprintln!("{} holds files that are not in the pool. Move them into it", dir.display()),
+        Event::Mounted { pool, dir } => println!("Pool {pool:?} is mounted at {}", dir.display()),
+        Event::UnmountError(e) => eprintln!("{e:#}"),
+    }
 }
 
 fn say(reply: Value) {
@@ -629,38 +609,6 @@ fn read_code() -> Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     Ok(line)
-}
-
-/// The name given, or the one in KFS_NAME, or what this computer is called.
-fn device_name(given: Option<String>) -> Result<String> {
-    let set = || std::env::var("KFS_NAME").ok().filter(|n| !n.trim().is_empty());
-    let name = given.or_else(set).unwrap_or_else(|| {
-        let ask = |program: &str, args: &[&str]| {
-            let out = std::process::Command::new(program).args(args).output().ok().filter(|o| o.status.success())?;
-            let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
-            (!name.is_empty()).then_some(name)
-        };
-        ask("/usr/sbin/scutil", &["--get", "ComputerName"])
-            .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
-            .or_else(|| ask("hostname", &[]))
-            .unwrap_or_else(|| "device".into())
-    });
-    ensure!(
-        !name.trim().is_empty() && name.len() <= 64 && !name.chars().any(char::is_control),
-        "a device name is 1–64 bytes without line breaks"
-    );
-    Ok(name.trim().to_string())
-}
-
-fn ago(ms: u64) -> String {
-    let s = node::now_ms().saturating_sub(ms) / 1000;
-    let (n, unit) = match s {
-        0..60 => return "just now".into(),
-        60..3600 => (s / 60, "minute"),
-        3600..86400 => (s / 3600, "hour"),
-        _ => (s / 86400, "day"),
-    };
-    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
 fn print_history(reply: &Value) {
@@ -707,7 +655,7 @@ fn print_shares(reply: &Value) {
 
 async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, discovery: node::Discovery) -> Result<()> {
     use std::io::IsTerminal;
-    let link = share::Link::decode(link)?;
+    let link = Link::decode(link)?;
     let to = to.unwrap_or_else(|| ".".into());
     let dest = if to.is_dir() { to.join(&link.name) } else { to };
     let shown = std::io::stderr().is_terminal();
@@ -898,116 +846,8 @@ fn stop_signal(stdin: bool) -> Result<watch::Receiver<bool>> {
 }
 
 /// Run one pool until told to stop.
-async fn start_pool(home: &Path, user: &Path, args: StartArgs, stop: watch::Receiver<bool>) -> Result<()> {
-    let cfg = Config::load(home)?;
-    layout::validate(&cfg.name)?;
-    let pool = cfg.name.clone();
-    // Held until this pool has fully stopped, so that `kfs leave` can wait for it.
-    let Some(_lock) = leave::try_lock(home)? else {
-        bail!("{pool:?} is already running");
-    };
-    if leave::is_leaving(home) {
-        bail!("leaving this pool was interrupted; run `kfs --pool {pool:?} leave --force` to finish");
-    }
-    let work = layout::work(home)?;
-    let own = args.mount.is_none();
-    let mount = if args.no_mount {
-        None
-    } else {
-        if own && layout::old_mount_root(user) != layout::mount_root(user) {
-            mount::clear_old(&layout::old_mount_root(user).join(&cfg.name)).await;
-        }
-        let path = args.mount.unwrap_or_else(|| layout::mount_root(user).join(&cfg.name));
-        let dir = resolve(&path)?;
-        if dir.starts_with(&work) || work.starts_with(&dir) || dir.is_symlink() {
-            bail!("invalid mount point {}", path.display());
-        }
-        Some(dir)
-    };
-    let flags = settings::Saved { cache: args.cache, replicas: args.replicas };
-    let set = node::Settings::new(home.to_owned(), work, args.relay, args.discovery, flags);
-    let result = run(cfg, set, mount.clone(), &pool, stop).await;
-    // Left there, it would look like the pool, and take files that nobody else gets.
-    if let Some(dir) = mount.filter(|_| own) {
-        std::fs::remove_dir(dir).ok(); // fails while mounted, or with files in it
-    }
-    result
-}
-
-/// Canonicalize a path that may not exist, or may be a dead mount.
-fn resolve(p: &Path) -> Result<PathBuf> {
-    let p = std::path::absolute(p)?;
-    let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { bail!("bad mount point") };
-    std::fs::create_dir_all(parent)?;
-    Ok(parent.canonicalize()?.join(name))
-}
-
-async fn run(cfg: Config, set: node::Settings, mount: Option<PathBuf>, pool: &str, mut stop: watch::Receiver<bool>) -> Result<()> {
-    let home = set.home.clone();
-    let (core, router) = node::start(cfg, set).await?;
-    let mut mounted: Option<mount::Mounted> = None;
-    let mut reporter = report::Reporter::default();
-    let result = async {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-        loop {
-            tokio::select! {
-                _ = stop.wait_for(|s| *s) => break,
-                _ = tick.tick() => {
-                    // Stop the same way as on Ctrl-C, so `kfs leave` can finish.
-                    if leave::is_leaving(&home) {
-                        tracing::info!("{pool:?} is being left; stopping");
-                        core.farewell().await;
-                        break;
-                    }
-                    #[cfg(target_os = "macos")]
-                    if let Some(m) = &mounted
-                        && !m.is_live().await
-                    {
-                        tracing::warn!("{pool:?} was unmounted; mounting it again");
-                        mounted = None;
-                    }
-                    // Only once there is something to show: a device that is still joining
-                    // cannot read the pool, and a storage device never will.
-                    if let Some(dir) = mount.as_ref().filter(|_| mounted.is_none() && core.readable()) {
-                        mounted = Some(mount::mount(core.clone(), dir).await?);
-                        println!("Pool {pool:?} is mounted at {}", dir.display());
-                    }
-                    core.set.reload();
-                    let status = node::Status { mount: mount.clone().filter(|_| mounted.is_some()), ..core.status() };
-                    reporter.update(&status);
-                    write_private(&home.join("status.json"), &serde_json::to_vec(&status)?)?;
-                }
-            }
-        }
-        anyhow::Ok(())
-    }
-    .await;
-    // Unmount while the server still answers, or the kernel would hang on it.
-    if let Some(m) = mounted
-        && let Err(e) = m.unmount().await
-    {
-        eprintln!("{e:#}");
-    }
-    core.save_peers();
-    std::fs::remove_file(home.join("status.json")).ok();
-    router.shutdown().await.ok();
-    result
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn status_before_devices_reported_versions() {
-        let mut old = serde_json::to_value(status(0, 0, 0, 0)).unwrap();
-        old.as_object_mut().unwrap().remove("kfs");
-        old["peers"] = serde_json::json!([{
-            "id": "ab", "name": "box", "role": "storage", "online": false,
-            "removable": false, "files": 0, "downloaded": 0
-        }]);
-        let s: crate::node::Status = serde_json::from_value(old).unwrap();
-        assert!(s.kfs.is_none() && s.peers[0].kfs.is_none());
-    }
-
     #[test]
     fn discovery_is_opt_in_for_every_network_command() {
         use super::{Cli, Cmd, Parser};
@@ -1035,39 +875,13 @@ mod tests {
         }
     }
 
-    pub fn status(only_here: usize, only_here_bytes: u64, unindexed: usize, shared: usize) -> crate::node::Status {
-        crate::node::Status {
-            kfs: None,
-            pid: 0,
-            updated: 0,
-            transfer: None,
-            uptime: 0,
-            pool: String::new(),
-            id: String::new(),
-            device: String::new(),
-            role: None,
-            waiting: None,
-            mount: None,
-            files: 0,
-            shared,
-            conflicts: 0,
-            only_here,
-            only_here_bytes,
-            last_copies: 0,
-            unindexed,
-            unavailable: 0,
-            cached: 0,
-            cache_limit: 0,
-            replicas: 0,
-            history_days: Some(90),
-            deletes_paused: None,
-            peers: vec![],
-        }
-    }
-
     #[test]
     fn copies_lines() {
-        use super::copies_line;
+        use super::{copies_line, node::Status};
+
+        let status = |only_here, only_here_bytes, unindexed, shared| Status {
+            only_here, only_here_bytes, unindexed, shared, history_days: Some(90), ..Status::default()
+        };
         assert_eq!(copies_line(&status(0, 0, 0, 3)).unwrap(), "All your files have a copy on another device");
         assert_eq!(copies_line(&status(0, 0, 0, 0)), None);
         assert_eq!(copies_line(&status(1, 2048, 0, 1)).unwrap(), "1 file (2.0 KB) exists only on this device");

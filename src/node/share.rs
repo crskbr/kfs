@@ -2,13 +2,17 @@
 //! Serving links to people outside the pool, and downloading from one. The protocol is open
 //! to strangers, but hands out nothing except the encrypted file a valid grant names.
 use std::{
-    io::Write,
     path::Path,
     sync::{OnceLock, Weak},
 };
 
+#[cfg(feature = "cli")]
+use std::io::Write;
+#[cfg(feature = "cli")]
+use iroh::endpoint::RecvStream;
+
 use iroh::{
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{Connection, SendStream},
     protocol::{AcceptError, ProtocolHandler},
 };
 use iroh_blobs::api::blobs::BlobStatus;
@@ -31,7 +35,9 @@ const ASKING: Duration = Duration::from_secs(10);
 const TAKING: Duration = Duration::from_secs(30);
 const CLOSING: Duration = Duration::from_secs(300);
 /// How long a download waits for a device to answer, and for each 64 KiB.
+#[cfg(feature = "cli")]
 const ANSWER: Duration = Duration::from_secs(15);
+#[cfg(feature = "cli")]
 const STALLED: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
@@ -280,6 +286,7 @@ impl Core {
 // ---- downloading ----
 
 /// A file being downloaded, removed unless it is completed.
+#[cfg(feature = "cli")]
 struct Part {
     path: PathBuf,
     file: std::fs::File,
@@ -288,12 +295,14 @@ struct Part {
     segments: u64,
 }
 
+#[cfg(feature = "cli")]
 impl Drop for Part {
     fn drop(&mut self) {
         std::fs::remove_file(&self.path).ok();
     }
 }
 
+#[cfg(feature = "cli")]
 impl Part {
     fn new(dir: &Path) -> Result<Self> {
         let path = dir.join(format!(".kfs-{:032x}.part", rand::random::<u128>()));
@@ -317,6 +326,7 @@ impl Part {
 
 /// Where a segment of the encrypted file lies, and the readable bytes in it. An empty file
 /// has one segment without any.
+#[cfg(any(feature = "cli", test))]
 fn segment(i: u64, size: u64) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
     let start = (i * crypto::SEGMENT).min(size);
     let plain = start..(start + crypto::SEGMENT).min(size);
@@ -324,6 +334,7 @@ fn segment(i: u64, size: u64) -> (std::ops::Range<u64>, std::ops::Range<u64>) {
     (at..at + plain.end - plain.start + crypto::TAG, plain)
 }
 
+#[cfg(feature = "cli")]
 enum Failed {
     No(Refusal),
     /// The file cannot be written here, whoever sends it.
@@ -331,12 +342,14 @@ enum Failed {
     Other(anyhow::Error),
 }
 
+#[cfg(feature = "cli")]
 impl<E: Into<anyhow::Error>> From<E> for Failed {
     fn from(e: E) -> Self {
         Self::Other(e.into())
     }
 }
 
+#[cfg(feature = "cli")]
 async fn download(ep: &Endpoint, link: &Link, peer: &EndpointAddr, part: &mut Part, progress: &impl Fn(u64)) -> Result<(), Failed> {
     let total = link.size.div_ceil(crypto::SEGMENT).max(1);
     let from = segment(part.segments, link.size).0.start;
@@ -371,6 +384,7 @@ async fn download(ep: &Endpoint, link: &Link, peer: &EndpointAddr, part: &mut Pa
 }
 
 /// Download the file a link is for to `dest`, which must not exist.
+#[cfg(feature = "cli")]
 pub async fn get(link: &Link, dest: &Path, relay: RelayMode, discovery: Discovery, progress: impl Fn(u64)) -> Result<()> {
     ensure!(dest.symlink_metadata().is_err(), "{} already exists", dest.display());
     let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -387,6 +401,7 @@ pub async fn get(link: &Link, dest: &Path, relay: RelayMode, discovery: Discover
 }
 
 /// Try each device, going on where the last one stopped, for as long as that gets anywhere.
+#[cfg(feature = "cli")]
 async fn from_any(ep: &Endpoint, link: &Link, part: &mut Part, progress: &impl Fn(u64)) -> Result<()> {
     let mut refused = None;
     loop {
