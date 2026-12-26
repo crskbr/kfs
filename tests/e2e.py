@@ -206,15 +206,31 @@ class Node:
         time.sleep(5 * SLOW)
         until(f"{self.name} has shared its changes", lambda: (s := self.status()) and s["unindexed"] == 0)
 
+    def mount_paths(self):
+        return [self.mnt, *sorted((self.dir / ROOT_OF_POOLS).glob("*"))]
+
     def cleanup(self):
         try:
             self.stop()
         except Exception:
             if self.proc:
                 self.proc.kill()
-        for m in [self.mnt, *sorted((self.dir / ROOT_OF_POOLS).glob("*"))]:
-            if os.path.ismount(m):
-                subprocess.run([*FORCE_UNMOUNT, str(m)], capture_output=True)
+                self.proc.wait(30)
+        for m in self.mount_paths():
+            # A crashed daemon can leave a busy volume. Wait only on this
+            # node's temporary mounts, and keep the logs if cleanup fails.
+            for delay in (0.2, 0.5, 1, 2):
+                if not os.path.ismount(m):
+                    break
+                try:
+                    r = subprocess.run([*FORCE_UNMOUNT, str(m)], capture_output=True, text=True, timeout=10)
+                    detail = f"exit {r.returncode}: {r.stderr.strip()}"
+                except subprocess.TimeoutExpired:
+                    detail = "unmount timed out"
+                time.sleep(delay)
+            else:
+                if os.path.ismount(m):
+                    print(f"Still mounted: {m} ({detail})", flush=True)
 
 
 class Pool:
@@ -849,11 +865,14 @@ def recovery(t):
 
 def storage_recovery(t):
     """Only a restarted storage device and the paper recovery code survive."""
-    a = t.node("laptop", mount=True).create().start().wait_mounted()
+    # Import before starting. The lost laptop never comes back to unmount
+    # a dead NFS server, and the replacement still reads through its mount.
+    a = t.node("laptop")
     files = {"notes.txt": b"private family notes for recovery", "photos/trip.bin": os.urandom(2 * MB + 17)}
-    (a.mnt / "photos").mkdir()
+    (a.work / "photos").mkdir()
     for path, data in files.items():
-        (a.mnt / path).write_bytes(data)
+        (a.work / path).write_bytes(data)
+    a.create().start()
     box = t.node("box", flags=[])
     box.join(a.invite("storage")).start().wait_role("storage")
     total = sum(sealed(len(data)) for data in files.values())
@@ -1745,8 +1764,9 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))
     failed = [p.name for p, ok in zip(pools, results) if not ok]
-    leftover = [n.mnt for p in pools for n in p.nodes if os.path.ismount(n.mnt)]
+    leftover = [m for p in pools for n in p.nodes for m in n.mount_paths() if os.path.ismount(m)]
     if failed or leftover:
-        sys.exit(f"FAILED: {', '.join(failed) or 'unmounted leftovers'}; logs kept in {TMP}")
+        failed.extend(f"still mounted: {m}" for m in leftover)
+        sys.exit(f"FAILED: {', '.join(failed)}; logs kept in {TMP}")
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
