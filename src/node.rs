@@ -222,6 +222,8 @@ pub struct Core {
     shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
     pub mount_gate: tokio::sync::RwLock<()>,
+    /// Imports asked for through `Files` that may copy and encrypt at once.
+    pub(crate) imports: tokio::sync::Semaphore,
     /// One lock per file being fetched for editing.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -233,6 +235,8 @@ pub struct Core {
     inflight: Mutex<HashMap<Hash, u64>>,
     dirty: Notify,
     publish: Notify,
+    /// Index generations whose pointer and blobs are durable.
+    published: watch::Sender<u64>,
     /// Counts changes to what the mount shows, for a mount that has to tell the system.
     pub changes: watch::Sender<u64>,
     /// Files on disk that are not published yet, as of the last scan.
@@ -491,6 +495,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         deletes: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
+        imports: tokio::sync::Semaphore::new(4),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         staging: Default::default(),
         pins: Default::default(),
@@ -498,6 +503,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         inflight: Default::default(),
         dirty: Notify::new(),
         publish: Notify::new(),
+        published: Default::default(),
         changes: Default::default(),
         unindexed: AtomicUsize::new(0),
         leaving: AtomicBool::new(false),
@@ -1127,6 +1133,12 @@ impl Core {
         if let Some((generation, id, key, parts)) = index {
             let parts = parts.into_iter().map(|p| p.map(|b| crypto::seal_bytes(&key, b"index", &b))).collect();
             let (root, hash) = self.store_root(parts, &mut used).await?;
+            #[cfg(test)]
+            if std::env::var_os("KFS_TEST_IMPORT_CRASH").as_deref() == Some(self.set.home.as_os_str())
+                && self.set.home.join("crash-before-index").is_file()
+            {
+                std::process::exit(79);
+            }
             save_index(&self.store, &self.set.home, id, hash).await?;
             last.index_blobs = root.buckets.iter().flatten().copied().collect();
             last.index = Some((generation, id, hash));
@@ -1332,7 +1344,6 @@ impl Core {
     }
 
     /// Whether there is anything this device could show in a folder.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn readable(&self) -> bool {
         self.role().is_some_and(Role::trusted) && self.pool_key().is_some()
     }

@@ -109,7 +109,7 @@ pub fn seal_file(src: &Path, dst: &Path, secret: &Key, stop: impl Fn() -> bool) 
 }
 
 /// A large file takes minutes to read. This lets a pool stop without waiting for it.
-struct Until<R, F>(R, F);
+pub(crate) struct Until<R, F>(pub R, pub F);
 
 impl<R: Read, F: Fn() -> bool> Read for Until<R, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

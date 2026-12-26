@@ -37,7 +37,8 @@ use nfs3_server::{
 use nfsstat3::*;
 
 use crate::{
-    index::{FileBody, Kind, ROOT, Tree, ino},
+    files::{Error as FileError, Files, Item, mtime_ms},
+    index::{FileBody, ROOT, ino},
     node::Core,
 };
 
@@ -47,20 +48,6 @@ const WAIT: Duration = Duration::from_secs(8);
 const MAX_TRANSFER: u32 = 1 << 20;
 
 type Res<T> = Result<T, nfsstat3>;
-
-/// What is at a path.
-enum Item {
-    Dir { mtime: u64 },
-    /// A file in the work folder.
-    Local { path: PathBuf, meta: fs::Metadata },
-    Remote { body: FileBody, mtime: u64 },
-}
-
-impl Item {
-    fn is_dir(&self) -> bool {
-        matches!(self, Self::Dir { .. })
-    }
-}
 
 /// Which path each file id stands for. An id normally follows from the path, so it
 /// stays the same when the contents change. It moves along when the file is renamed,
@@ -147,6 +134,7 @@ impl Ids {
 
 struct Kfs {
     core: Arc<Core>,
+    files: Files,
     ids: Mutex<Ids>,
     uid: u32,
     gid: u32,
@@ -163,8 +151,23 @@ fn error(e: io::Error) -> nfsstat3 {
     }
 }
 
-fn mtime_ms(meta: &fs::Metadata) -> u64 {
-    (meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000).max(0) as u64
+impl From<FileError> for nfsstat3 {
+    fn from(e: FileError) -> Self {
+        match e {
+            FileError::NotFound => NFS3ERR_NOENT,
+            FileError::Exists => NFS3ERR_EXIST,
+            FileError::IsFolder => NFS3ERR_ISDIR,
+            FileError::NotFolder => NFS3ERR_NOTDIR,
+            FileError::NotEmpty => NFS3ERR_NOTEMPTY,
+            FileError::ReadOnly => NFS3ERR_ROFS,
+            FileError::DeletesPaused => NFS3ERR_PERM,
+            FileError::Unavailable => NFS3ERR_JUKEBOX,
+            FileError::NoSpace => NFS3ERR_NOSPC,
+            FileError::BadName => NFS3ERR_INVAL,
+            FileError::Io(e) => error(e),
+            FileError::CrossDevice => NFS3ERR_XDEV,
+        }
+    }
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -173,49 +176,11 @@ fn join(dir: &str, name: &str) -> String {
 
 impl Kfs {
     fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
-        Self { core, ids: Mutex::new(Ids::new()), uid, gid }
-    }
-
-    fn work(&self, path: &str) -> PathBuf {
-        self.core.set.work.join(path)
-    }
-
-    /// The file or folder with exactly this name in the work folder. The disk may
-    /// ignore case where the pool does not. Links are never followed or shown.
-    fn local(&self, path: &str) -> Res<Option<(PathBuf, fs::Metadata)>> {
-        let full = self.work(path);
-        let meta = match fs::symlink_metadata(&full) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(error(e)),
-        };
-        if !(meta.is_file() || meta.is_dir()) {
-            return Ok(None);
-        }
-        if cfg!(target_os = "macos") && !path.is_empty() && !full.canonicalize().map_err(error)?.ends_with(path) {
-            return Ok(None);
-        }
-        Ok(Some((full, meta)))
+        Self { files: Files::new(core.clone()), core, ids: Mutex::new(Ids::new()), uid, gid }
     }
 
     fn look(&self, path: &str) -> Res<Option<Item>> {
-        let shown = |tree: &Tree| {
-            tree.find(path).map(|n| match &n.kind {
-                Kind::Dir(_) => Item::Dir { mtime: n.mtime },
-                Kind::File(f) => Item::Remote { body: f.clone(), mtime: n.mtime },
-            })
-        };
-        if let Some(tree) = self.core.checkout() {
-            return Ok(shown(&tree));
-        }
-        let remote = self.core.with_tree(shown);
-        Ok(match (self.local(path)?, remote) {
-            (Some((path, meta)), _) if meta.is_file() => Some(Item::Local { path, meta }),
-            (Some((_, meta)), Some(Item::Dir { mtime })) => Some(Item::Dir { mtime: mtime.max(mtime_ms(&meta)) }),
-            (Some((_, meta)), _) => Some(Item::Dir { mtime: mtime_ms(&meta) }),
-            (None, Some(item)) => Some(item),
-            (None, None) => None,
-        })
+        Ok(self.files.look(path)?)
     }
 
     /// The path behind a handle, and what is there now.
@@ -240,35 +205,12 @@ impl Kfs {
         self.ids.lock().unwrap().id(true, path.rsplit_once('/').map_or("", |(dir, _)| dir))
     }
 
-    /// Names in a folder, and whether each is a folder.
     fn children(&self, path: &str) -> Res<BTreeMap<String, bool>> {
-        let shown = |tree: &Tree| match tree.find(path).map(|n| &n.kind) {
-            Some(Kind::Dir(children)) => children
-                .iter()
-                .map(|(name, id)| (name.clone(), matches!(tree.nodes.get(id).map(|n| &n.kind), Some(Kind::Dir(_)))))
-                .collect(),
-            _ => BTreeMap::new(),
-        };
-        if let Some(tree) = self.core.checkout() {
-            return Ok(shown(&tree));
-        }
-        let mut out = self.core.with_tree(shown);
-        if let Some((dir, _)) = self.local(path)? {
-            for entry in fs::read_dir(dir).map_err(error)? {
-                let entry = entry.map_err(error)?;
-                let Ok(name) = entry.file_name().into_string() else { continue };
-                let ty = entry.file_type().map_err(error)?;
-                if (ty.is_file() || ty.is_dir()) && crate::index::path_ok(&name) {
-                    out.insert(name, ty.is_dir());
-                }
-            }
-        }
-        Ok(out)
+        Ok(self.files.children(path)?)
     }
 
-    /// Whether changes are possible at all here.
     fn writable(&self) -> bool {
-        self.core.edits() && self.core.checkout().is_none()
+        self.files.writable()
     }
 
     fn attr(&self, id: u64, item: &Item) -> fattr3 {

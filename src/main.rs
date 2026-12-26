@@ -588,6 +588,7 @@ async fn main() -> Result<()> {
 
 fn print_event(event: Event<'_>) {
     match event {
+        Event::FilesReady(_) => {}
         Event::Joining { name, role } => println!("Joining {name:?} as {role}."),
         Event::InviteError(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
         Event::PoolError { home, error } => eprintln!("Pool in {} failed: {error}", home.display()),
