@@ -271,6 +271,10 @@ final class Engine: ObservableObject {
             transferSamples = [:]
             return
         }
+        if checkAlerts {
+            await PoolNotifications.shared.refresh(list)
+            guard sequence == appliedRefresh else { return }
+        }
         var samples: [String: PoolStatus] = [:]
         var transferStatus: [String: TransferStatus] = [:]
         let now = Date().timeIntervalSince1970
@@ -292,7 +296,6 @@ final class Engine: ObservableObject {
         transfers = transferStatus
         pools = list
         loaded = true
-        if checkAlerts { await PoolNotifications.shared.refresh(list) }
     }
 
     /// kfs writes its JSON with snake_case keys.
