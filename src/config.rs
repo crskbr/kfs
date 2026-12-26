@@ -109,9 +109,9 @@ impl Metadata {
 
 const BAD_KEYS: &str = "this copy of the pool cannot be used on this device because its keys are missing or damaged; join again";
 
-fn config_json<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T> {
-    // Deserialization errors may include the offending value.
-    serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!(BAD_KEYS))
+fn config_json<T: serde::de::DeserializeOwned>(home: &Path, raw: &[u8]) -> Result<T> {
+    // Without the cause, which may include the offending value.
+    serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("{} is damaged", path(home).display()))
 }
 
 impl Ticket {
@@ -248,7 +248,7 @@ impl Config {
             self.joining = None;
             return self.save(home);
         };
-        let mut config: ExternalConfig = config_json(&read_config(home)?)?;
+        let mut config: ExternalConfig = config_json(home, &read_config(home)?)?;
         config.joining = None;
         write_durable(&path(home), &serde_json::to_vec_pretty(&config)?)?;
         self.joining = None;
@@ -264,10 +264,10 @@ impl Config {
     /// finish erasing a seed after an interrupted join.
     pub(crate) fn load_with(home: &Path, store: Option<Arc<dyn KeyStore>>) -> Result<Self> {
         let raw = read_config(home)?;
-        let meta: Metadata = config_json(&raw)?;
+        let meta: Metadata = config_json(home, &raw)?;
         meta.check_store(store.as_deref())?;
-        let Some(store) = store else { return config_json(&raw) };
-        let ExternalConfig { name, device, peers, joining, key_store_id: id, node_id, seal_public, .. } = config_json(&raw)?;
+        let Some(store) = store else { return config_json(home, &raw) };
+        let ExternalConfig { name, device, peers, joining, key_store_id: id, node_id, seal_public, .. } = config_json(home, &raw)?;
         let record = store.load(&id).map_err(|_| anyhow::anyhow!("could not read this pool's keys from its key store"))?;
         let record = Zeroizing::new(record.ok_or_else(|| anyhow::anyhow!(BAD_KEYS))?);
         let valid_length = match joining {
@@ -310,7 +310,7 @@ fn read_config(home: &Path) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub(crate) fn metadata(home: &Path) -> Result<Metadata> {
-    config_json(&read_config(home)?)
+    config_json(home, &read_config(home)?)
 }
 
 #[cfg(feature = "cli")]
@@ -323,7 +323,7 @@ pub(crate) fn leaving_metadata(home: &Path, store: Option<&dyn KeyStore>) -> Res
     let backup = retired_path(home);
     let meta: Metadata = if backup.try_exists()? {
         anyhow::ensure!(!path(home).try_exists()?, "this pool has both an active and a retired config");
-        config_json(&fs::read(backup)?)?
+        config_json(home, &fs::read(backup)?)?
     } else {
         metadata(home)?
     };
@@ -564,7 +564,7 @@ mod tests {
         let bad = String::from_utf8(LEGACY_CONFIG.to_vec())?.replace("    17,", "    \"private value\",");
         fs::write(path(&home.0), &bad)?;
         let error = Config::load_with(&home.0, None).err().unwrap();
-        assert_eq!(error.to_string(), BAD_KEYS);
+        assert_eq!(format!("{error:#}"), format!("{} is damaged", path(&home.0).display()));
         assert!(fs::read(path(&home.0))? == bad.as_bytes());
         Ok(())
     }
