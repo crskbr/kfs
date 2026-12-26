@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Presents the pool as a writable volume. `Kfs` implements the volume once, in NFS
-//! terms; `platform` connects it to the kernel. On macOS that is an NFS server on
-//! localhost, on Linux an adapter for FUSE, because only root may mount NFS there.
+//! terms; `platform` connects it to the kernel. On macOS that is a server for the FSKit
+//! extension in KFS.app, on Linux an adapter for FUSE.
 //!
 //! What is shown is the pool's tree with the work folder on top: a file being written
 //! or edited is a plain file there, anything else is read and decrypted on demand.
+mod open;
 mod write;
 #[cfg(target_os = "linux")]
 #[path = "mount/fuse.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
-#[path = "mount/nfs.rs"]
+#[path = "mount/fskit.rs"]
 mod platform;
-#[cfg(target_os = "macos")]
-mod space;
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
@@ -42,8 +41,8 @@ use crate::{
     node::Core,
 };
 
-/// How long one NFS call may wait. Afterwards the kernel is told to retry, which
-/// frees the request slot while the pieces keep downloading.
+/// How long one call may wait for a download. Afterwards it is asked again, while the
+/// pieces keep downloading.
 const WAIT: Duration = Duration::from_secs(8);
 const MAX_TRANSFER: u32 = 1 << 20;
 
@@ -70,7 +69,7 @@ struct Ids {
     paths: HashMap<u64, Option<Place>>,
     /// Sorted, so that everything below a folder is found without a full search.
     ids: BTreeMap<Place, u64>,
-    /// Last content and submillisecond timestamp reported to the NFS client.
+    /// Last content and submillisecond timestamp reported to the system.
     versions: HashMap<u64, (crate::crypto::Key, u32)>,
 }
 
@@ -101,7 +100,7 @@ impl Ids {
         id
     }
 
-    // NFS reuses cached bytes when size and mtime match. The pool stores
+    // Size and mtime are how a change to a file is noticed. The pool stores
     // milliseconds, so use the remaining nanoseconds to distinguish successive
     // contents of the same handle. Zero is reserved for local files.
     fn sub_ms(&mut self, id: u64, plain: &crate::crypto::Key) -> u32 {
@@ -149,8 +148,6 @@ impl Ids {
 struct Kfs {
     core: Arc<Core>,
     ids: Mutex<Ids>,
-    /// Open files the NFS client keeps under a `.nfs` name while deleting them.
-    ghosts: Mutex<HashMap<String, (FileBody, u64)>>,
     uid: u32,
     gid: u32,
 }
@@ -176,7 +173,7 @@ fn join(dir: &str, name: &str) -> String {
 
 impl Kfs {
     fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
-        Self { core, ids: Mutex::new(Ids::new()), ghosts: Default::default(), uid, gid }
+        Self { core, ids: Mutex::new(Ids::new()), uid, gid }
     }
 
     fn work(&self, path: &str) -> PathBuf {
@@ -217,9 +214,7 @@ impl Kfs {
             (Some((_, meta)), Some(Item::Dir { mtime })) => Some(Item::Dir { mtime: mtime.max(mtime_ms(&meta)) }),
             (Some((_, meta)), _) => Some(Item::Dir { mtime: mtime_ms(&meta) }),
             (None, Some(item)) => Some(item),
-            (None, None) => {
-                self.ghosts.lock().unwrap().get(path).map(|(body, mtime)| Item::Remote { body: body.clone(), mtime: *mtime })
-            }
+            (None, None) => None,
         })
     }
 
@@ -502,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn nfs_version_wrap_never_uses_the_local_timestamp() {
+    fn version_wrap_never_uses_the_local_timestamp() {
         let mut ids = Ids::new();
         let id = ids.id(false, "file");
         ids.versions.insert(id, ([1; 32], 999_999));
@@ -512,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn nfs_distinguishes_successive_versions_with_the_same_mtime() {
+    fn distinguishes_successive_versions_with_the_same_mtime() {
         let mut ids = Ids::new();
         let id = ids.id(false, "a");
         let first = ids.sub_ms(id, &[1; 32]);

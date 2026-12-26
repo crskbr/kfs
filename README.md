@@ -13,7 +13,7 @@ before they leave the device that made them.
 
 Do not clone into `~/kfs`: that is where kfs mounts your pools on Linux.
 
-macOS needs nothing else. Linux mounts through FUSE and needs `fusermount3`, from the
+macOS 27 needs one setting turned on, once, described under Mac app. Linux mounts through FUSE and needs `fusermount3`, from the
 fuse3 package (`sudo apt install fuse3`, or the same package on your distro). kfs runs
 as your normal user, not root.
 
@@ -30,6 +30,10 @@ Open it, then drag KFS to Applications and launch it. The app creates
 and joins pools, opens them in Finder, invites and removes devices, brings back old
 versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is
 shown once, and the app asks for a part of it back to check that you saved it.
+
+Pools mount through a file system extension, which macOS 27 starts turned off. Turn it
+on once in System Settings > General > Login Items & Extensions: choose By Category, then the ⓘ next
+to File System Extensions. The KFS switch under By App does not work. Until it is on, no pool mounts.
 
 Turn on **Pool Notifications** in the menu bar and allow notifications when macOS asks.
 KFS warns you about conflicting edits and less than 512 MiB free on the pool disk.
@@ -48,10 +52,11 @@ Restart, because your pools close for a moment. Turn the checks off with Check f
 Automatically in the menu. A copy from before this was added has to be replaced by hand once.
 A `kfs` you built for the command line is not updated.
 
-The app needs macOS 14 and runs on the kind of Mac that built it. The download
+The app needs macOS 27 and runs on the kind of Mac that built it. The download
 from the release page is signed and notarized. One you build yourself is not, so other Macs block a
 downloaded copy until you allow it under System Settings > Privacy & Security.
-`macos/build.sh` explains how to sign and notarize it.
+`macos/build.sh` explains how to sign and notarize it. Without the extension's
+provisioning profile, a build cannot mount pools.
 
 The pool window shows the recent receive speed for verified file pieces. Whole-file
 downloads show how much is already available locally, including previously downloaded
@@ -372,7 +377,7 @@ In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 
 | Part | Approach |
 | --- | --- |
-| Volume | macOS: a writable NFSv3 server on a private socket, mounted by the built-in client (`src/mount/nfs.rs`). Linux: FUSE (`src/mount/fuse.rs`) |
+| Volume | macOS: an FSKit extension (`macos/Volume`) that forwards each file operation to kfs over a private socket (`src/mount/fskit.rs`). Linux: FUSE (`src/mount/fuse.rs`) |
 | Membership | A signed log of operations: adds, invites, joins, removals, key changes. Every device computes the same member list from it (`src/members.rs`) |
 | Index | One merged index with version vectors. Editors publish it as encrypted buckets: 16, 256 or 4096, by file count. Devices fetch only the buckets that changed (`src/index.rs`) |
 | Encryption | Files are cut into 64 KiB segments, each encrypted with ChaCha20-Poly1305. A file's key comes from its contents and the pool secret. Listings use XChaCha20-Poly1305. Keys reach each device through HPKE with X25519. BLAKE3 derives keys. Device identities are Ed25519 (`src/crypto.rs`) |

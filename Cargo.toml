@@ -19,8 +19,7 @@ iroh-gossip = "0.103"
 iroh-mainline-address-lookup = "0.6"
 iroh-mdns-address-lookup = "0.6"
 n0-future = "0.3.2"
-# Exact, because serving a socket other than TCP needs a feature with no promises.
-nfs3_server = { version = "=0.12.1", features = ["__test_reexports"] }
+nfs3_server = "=0.12.1"
 postcard = { version = "1.2.0", features = ["use-std"] }
 rand = "0.10.5"
 ring = "0.17.14"
@@ -35,6 +34,9 @@ zeroize = "1.9.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "0.23"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSString", "NSURL"] }
 
 [profile.release]
 lto = "thin"

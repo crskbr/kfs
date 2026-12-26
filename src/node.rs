@@ -38,7 +38,7 @@ use iroh_gossip::{Event, Gossip, GossipSender, TopicId};
 use n0_future::{BufferedStreamExt, StreamExt};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::{
     config::{Config, alpn, write_durable, write_private},
@@ -69,7 +69,7 @@ const MAX_STRANGERS: usize = 8;
 /// Copies a storage member keeps unless told otherwise: of everything.
 const EVERYTHING: usize = 1000;
 
-#[derive(clap::Args, Clone, Copy)]
+#[derive(clap::Args, Clone, Copy, Default)]
 pub struct Discovery {
     /// Advertise and find devices on the local network using mDNS
     #[arg(long)]
@@ -216,6 +216,8 @@ pub struct Core {
     inflight: Mutex<HashMap<Hash, u64>>,
     dirty: Notify,
     publish: Notify,
+    /// Counts changes to what the mount shows, for a mount that has to tell the system.
+    pub changes: watch::Sender<u64>,
     /// Files on disk that are not published yet, as of the last scan.
     unindexed: AtomicUsize,
     /// This pool is being left: announce that nothing is held here any more.
@@ -444,6 +446,7 @@ pub async fn start(cfg: Config, set: Settings) -> Result<(Arc<Core>, Router)> {
         inflight: Default::default(),
         dirty: Notify::new(),
         publish: Notify::new(),
+        changes: Default::default(),
         unindexed: AtomicUsize::new(0),
         leaving: AtomicBool::new(false),
         waiting: Default::default(),
@@ -606,6 +609,7 @@ impl Core {
         }
         self.dirty.notify_one();
         self.publish.notify_one();
+        self.changed();
     }
 
     /// Hand the pool key to members that lack it, and replace it once somebody who had
@@ -1227,6 +1231,13 @@ impl Core {
         let next = Tree::build(records, &missing, &tree, now_ms());
         self.marks.write().unwrap().refresh(&next, st.generation);
         *tree = next;
+        drop((st, tree));
+        self.changed();
+    }
+
+    /// Call after a change to what the mount shows, holding none of the locks above.
+    fn changed(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn with_tree<T>(&self, f: impl FnOnce(&Tree) -> T) -> T {

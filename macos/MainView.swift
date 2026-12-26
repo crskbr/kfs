@@ -34,6 +34,23 @@ struct MainView: View {
                     .padding(12)
                     .background(.yellow.opacity(0.2))
             }
+            if engine.needsFileSystemExtension {
+                // Cannot be dismissed: no pool works until the switch is on.
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Turn on the KFS file system").font(.headline)
+                        Text("macOS asks for this once: under Login Items & Extensions, choose By Category, click the ⓘ next to File System Extensions and turn on KFS. The switch under By App does not work. Your pools then open by themselves.")
+                    }
+                    Spacer()
+                    Button("Open System Settings") {
+                        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!)
+                    }
+                    .help("Opens System Settings, where you switch on KFS.")
+                }
+                .font(.callout)
+                .padding(12)
+                .background(.yellow.opacity(0.2))
+            }
             if updater.available {
                 HStack {
                     Label("A new version of KFS is available.", systemImage: "arrow.down.circle.fill")
@@ -150,7 +167,7 @@ struct PoolRow: View {
                 Image(systemName: "folder.fill").font(.title).foregroundStyle(.teal)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pool.name).font(.headline)
-                    Text(summary).font(.callout).foregroundStyle(pool.error == nil ? Color.secondary : Color.red)
+                    Text(summary).font(.callout).foregroundStyle(pool.error == nil || pool.waitsForExtension ? Color.secondary : Color.red)
                 }
                 Spacer()
                 if role == "admin" {
@@ -292,6 +309,7 @@ struct PoolRow: View {
     }
 
     private var summary: String {
+        if pool.waitsForExtension { return "Waiting for the file system extension" }
         if let error = pool.error { return error }
         guard let status = pool.status else { return "Starting…" }
         if status.role == nil { return "Joining" }

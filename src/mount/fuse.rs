@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Linux: a FUSE filesystem, which an ordinary user can mount with `fusermount3`.
-//! Every request is passed on to the same `Kfs` that macOS reaches through NFS.
-//! Unlike NFS, FUSE tells us which files are open, so they keep working after they are
-//! renamed, replaced or deleted, and readers keep seeing the version they opened.
+//! Every request is passed on to the same `Kfs` that macOS reaches through FSKit.
+//! Which files are open is tracked in `open`.
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    fs::File,
     io,
-    os::unix::{ffi::OsStrExt, fs::{FileExt, MetadataExt, PermissionsExt}},
+    os::unix::ffi::OsStrExt,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -18,7 +16,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
 use fuser::{
     BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
     InitFlags, KernelConfig, LockOwner, Mode, MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr,
@@ -26,16 +23,16 @@ use fuser::{
     RequestId, SecurityContext, SetAttr, TimeOrNow, WriteFlags,
 };
 use nfs3_server::{
-    nfs3_types::nfs3::{
-        fattr3, filename3, ftype3, nfsstat3, nfstime3, sattr3, set_mode3, set_mtime, set_size3,
-    },
-    vfs::{FileHandleU64, NfsFileSystem, NfsReadFileSystem},
+    nfs3_types::nfs3::{fattr3, filename3, ftype3, nfsstat3, sattr3, set_mode3},
+    vfs::{NfsFileSystem, NfsReadFileSystem},
 };
 use nfsstat3::*;
-use crate::index::FileBody;
 use tokio::{process::Command, runtime::Handle, sync::oneshot};
 
-use super::{Item, Kfs, error, read_at};
+use super::{
+    Kfs, Res, error,
+    open::{Changes, Files, Opened, id},
+};
 
 /// How long the kernel may reuse names and attributes before asking again.
 const TTL: Duration = Duration::from_secs(1);
@@ -43,26 +40,10 @@ const FS_TYPE: &str = "kfs";
 /// Handle of every open file. Directory handles count up from here.
 const FILE: FileHandle = FileHandle(0);
 
-type Res<T> = Result<T, nfsstat3>;
 type Listing = Arc<Vec<(String, u64)>>;
 
-struct Open {
-    what: Opened,
-    count: usize,
-}
-
-#[derive(Clone)]
-enum Opened {
-    /// In the work folder, which keeps it for as long as it is open.
-    Local(Arc<File>),
-    /// The version that was there when it was opened, until it is written to.
-    Remote(FileBody, u64),
-}
-
 struct State {
-    fs: Kfs,
-    /// Open files by inode.
-    open: Mutex<HashMap<u64, Open>>,
+    files: Files,
     dirs: Mutex<HashMap<u64, Listing>>,
     /// Reads in progress, which a signal to the reader cancels.
     reads: Mutex<HashMap<RequestId, oneshot::Sender<()>>>,
@@ -94,10 +75,6 @@ fn errno(e: nfsstat3) -> Errno {
     }
 }
 
-fn id(ino: INodeNo) -> FileHandleU64 {
-    FileHandleU64::new(ino.0)
-}
-
 fn name3(name: &OsStr) -> filename3<'static> {
     filename3::from(name.as_bytes().to_vec())
 }
@@ -124,167 +101,29 @@ fn attr(a: &fattr3) -> FileAttr {
 }
 
 impl State {
-    fn opened(&self, ino: INodeNo) -> Option<Opened> {
-        self.open.lock().unwrap().get(&ino.0).map(|o| o.what.clone())
-    }
-
-    async fn getattr(&self, ino: INodeNo) -> Res<FileAttr> {
-        // The path of an open file may be gone or name another file by now.
-        let item = match self.opened(ino) {
-            None => return Ok(attr(&self.fs.getattr(&id(ino)).await?)),
-            Some(Opened::Local(file)) => Item::Local { path: Default::default(), meta: file.metadata().map_err(error)? },
-            Some(Opened::Remote(body, mtime)) => Item::Remote { body, mtime },
-        };
-        Ok(attr(&self.fs.attr(ino.0, &item)))
+    fn getattr(&self, ino: INodeNo) -> Res<FileAttr> {
+        Ok(attr(&self.files.getattr(ino.0)?))
     }
 
     async fn lookup(&self, parent: INodeNo, name: &filename3<'_>) -> Res<FileAttr> {
-        let found = self.fs.lookup(&id(parent), name).await?;
-        self.getattr(INodeNo(found.as_u64())).await
-    }
-
-    fn pin(&self, file: &File, more: bool) {
-        let Ok(meta) = file.metadata() else { return };
-        let mut pins = self.fs.core.pins.lock().unwrap();
-        let count = pins.entry(meta.ino()).or_default();
-        *count = if more { *count + 1 } else { count.saturating_sub(1) };
-        if *count == 0 {
-            pins.remove(&meta.ino());
-        }
-    }
-
-    fn open_local(&self, path: &Path) -> Res<Opened> {
-        let file = File::options().read(true).write(true).open(path).map_err(error)?;
-        self.pin(&file, true);
-        Ok(Opened::Local(Arc::new(file)))
-    }
-
-    async fn open(&self, ino: INodeNo) -> Res<FileHandle> {
-        // Keeps the file from being cleared away between looking and opening.
-        let _gate = self.fs.core.mount_gate.read().await;
-        let mut open = self.open.lock().unwrap();
-        if let Some(o) = open.get_mut(&ino.0) {
-            o.count += 1;
-            return Ok(FILE);
-        }
-        let what = match self.fs.node(ino.0)?.1 {
-            Item::Dir { .. } => return Err(NFS3ERR_ISDIR),
-            Item::Local { path, .. } => self.open_local(&path)?,
-            Item::Remote { body, mtime } => Opened::Remote(body, mtime),
-        };
-        open.insert(ino.0, Open { what, count: 1 });
-        Ok(FILE)
-    }
-
-    fn release(&self, ino: INodeNo) {
-        let mut open = self.open.lock().unwrap();
-        if let Some(o) = open.get_mut(&ino.0) {
-            o.count -= 1;
-            if o.count == 0
-                && let Some(Open { what: Opened::Local(file), .. }) = open.remove(&ino.0)
-            {
-                self.pin(&file, false);
-            }
-        }
-    }
-
-    async fn read(&self, ino: INodeNo, offset: u64, size: u32) -> Res<Bytes> {
-        loop {
-            let result = match self.opened(ino) {
-                Some(Opened::Local(file)) => return read_at(&file, offset, size),
-                Some(Opened::Remote(body, _)) => {
-                    let start = offset.min(body.size);
-                    let end = offset.saturating_add(size.into()).min(body.size);
-                    if start == end {
-                        return Ok(Bytes::new());
-                    }
-                    self.fs.fetch(&body, start..end).await
-                }
-                None => self.fs.read(&id(ino), offset, size).await.map(|(data, _)| data),
-            };
-            match result {
-                // Still downloading. An NFS client would ask again; here we do.
-                Err(NFS3ERR_JUKEBOX) => {}
-                r => return r,
-            }
-        }
-    }
-
-    /// The file to change, fetched into the work folder on the first change.
-    async fn editable(&self, ino: INodeNo, empty: bool) -> Res<Arc<File>> {
-        loop {
-            if let Some(Opened::Local(file)) = self.opened(ino) {
-                return Ok(file);
-            }
-            let (path, _guard) = match self.fs.edit(ino.0, empty).await {
-                Err(NFS3ERR_JUKEBOX) => continue,
-                r => r?,
-            };
-            let mut open = self.open.lock().unwrap();
-            match open.get_mut(&ino.0) {
-                Some(Open { what: Opened::Local(file), .. }) => return Ok(file.clone()),
-                Some(o) => o.what = self.open_local(&path)?,
-                None => return File::options().write(true).open(path).map(Arc::new).map_err(error),
-            }
-        }
-    }
-
-    async fn write(&self, ino: INodeNo, offset: u64, data: &[u8]) -> Res<()> {
-        let file = self.editable(ino, false).await?;
-        let _guard = self.fs.mutation().await?;
-        file.write_all_at(data, offset).map_err(error)
+        let found = self.files.fs.lookup(&id(parent.0), name).await?;
+        self.getattr(INodeNo(found.as_u64()))
     }
 
     async fn setattr(&self, ino: INodeNo, set: SetAttr) -> Res<FileAttr> {
+        // Before reading the clock for "now".
         if let Some(size) = set.size {
-            let file = self.editable(ino, size == 0).await?;
-            let _guard = self.fs.mutation().await?;
-            file.set_len(size).map_err(error)?;
+            self.files.resize(ino.0, size).await?;
         }
-        let mtime = set.mtime.map(|t| match t {
-            TimeOrNow::SpecificTime(t) => t,
-            TimeOrNow::Now => SystemTime::now(),
-        });
-        if let Some(Opened::Local(file)) = self.opened(ino) {
-            // It may have been deleted, so use the open file rather than its path.
-            if let Some(mode) = set.mode {
-                let mode = if mode.bits() & 0o100 != 0 { 0o755 } else { 0o644 };
-                file.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(error)?;
-            }
-            if let Some(t) = mtime {
-                file.set_modified(t).map_err(error)?;
-            }
-        } else if set.mode.is_some() || mtime.is_some() {
-            let since = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap_or_default();
-            let change = sattr3 {
-                mode: set.mode.map_or(set_mode3::None, |m| set_mode3::Some(u32::from(m.bits()))),
-                mtime: mtime.map_or(set_mtime::DONT_CHANGE, |t| {
-                    let (seconds, nseconds) = (since(t).as_secs() as u32, since(t).subsec_nanos());
-                    set_mtime::SET_TO_CLIENT_TIME(nfstime3 { seconds, nseconds })
-                }),
-                size: set_size3::None,
-                ..Default::default()
-            };
-            while let Err(e) = self.fs.setattr(&id(ino), change.clone()).await {
-                if !matches!(e, NFS3ERR_JUKEBOX) {
-                    return Err(e);
-                }
-            }
-        }
-        self.getattr(ino).await
-    }
-
-    async fn rename(&self, from: INodeNo, name: &OsStr, to: INodeNo, new: &OsStr, keep: bool) -> Res<()> {
-        let (name, new) = (name3(name), name3(new));
-        if keep && self.fs.lookup(&id(to), &new).await.is_ok() {
-            return Err(NFS3ERR_EXIST);
-        }
-        loop {
-            match self.fs.rename(&id(from), &name, &id(to), &new).await {
-                Err(NFS3ERR_JUKEBOX) => {}
-                r => return r,
-            }
-        }
+        let changes = Changes {
+            mode: set.mode.map(|m| u32::from(m.bits())),
+            size: None,
+            mtime: set.mtime.map(|t| match t {
+                TimeOrNow::SpecificTime(t) => t,
+                TimeOrNow::Now => SystemTime::now(),
+            }),
+        };
+        Ok(attr(&self.files.setattr(ino.0, changes).await?))
     }
 
     /// Names are listed once per pass, so entries cannot move between pages.
@@ -294,10 +133,11 @@ impl State {
         {
             return Ok(list.clone());
         }
-        let folder = self.fs.folder(ino.0)?;
-        let dots = [(".".to_string(), ino.0), ("..".to_string(), self.fs.parent_id(&folder))];
-        let children = self.fs.children(&folder)?;
-        let mut ids = self.fs.ids.lock().unwrap();
+        let fs = &self.files.fs;
+        let folder = fs.folder(ino.0)?;
+        let dots = [(".".to_string(), ino.0), ("..".to_string(), fs.parent_id(&folder))];
+        let children = fs.children(&folder)?;
+        let mut ids = fs.ids.lock().unwrap();
         let entries = children.into_iter().map(|(name, is_dir)| {
             let id = ids.id(is_dir, &super::join(&folder, &name));
             (name, id)
@@ -316,7 +156,7 @@ impl State {
             } else {
                 // Read attributes now, not with the names: the kernel trusts them
                 // to be newer than any write it made before asking.
-                let Ok(a) = self.getattr(INodeNo(*child)).await else { continue };
+                let Ok(a) = self.getattr(INodeNo(*child)) else { continue };
                 reply.add(next, name, &TTL, &a, Generation(0))
             };
             if full {
@@ -348,7 +188,7 @@ impl Fuse {
 
     fn remove(&self, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let (s, name) = (self.state.clone(), name3(name));
-        self.empty(reply, async move { s.fs.remove(&id(parent), &name).await });
+        self.empty(reply, async move { s.files.fs.remove(&id(parent.0), &name).await });
     }
 }
 
@@ -379,7 +219,7 @@ impl Filesystem for Fuse {
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         let s = self.state.clone();
         self.rt.spawn(async move {
-            match s.getattr(ino).await {
+            match s.getattr(ino) {
                 Ok(a) => reply.attr(&TTL, &a),
                 Err(e) => reply.error(errno(e)),
             }
@@ -411,7 +251,7 @@ impl Filesystem for Fuse {
     ) {
         let (s, name) = (self.state.clone(), name3(name));
         self.entry(reply, async move {
-            s.fs.mkdir(&id(parent), &name, sattr3::default()).await.map(|(_, a)| attr(&a))
+            s.files.fs.mkdir(&id(parent.0), &name, sattr3::default()).await.map(|(_, a)| attr(&a))
         });
     }
 
@@ -438,14 +278,16 @@ impl Filesystem for Fuse {
             return reply.error(Errno::EINVAL);
         }
         let (s, name, newname) = (self.state.clone(), name.to_owned(), newname.to_owned());
-        self.empty(reply, async move { s.rename(parent, &name, newparent, &newname, !flags.is_empty()).await });
+        self.empty(reply, async move {
+            s.files.rename(parent.0, &name3(&name), newparent.0, &name3(&newname), !flags.is_empty()).await
+        });
     }
 
     fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
         let s = self.state.clone();
         self.rt.spawn(async move {
-            match s.open(ino).await {
-                Ok(fh) => reply.opened(fh, FopenFlags::empty()),
+            match s.files.open(ino.0).await {
+                Ok(()) => reply.opened(FILE, FopenFlags::empty()),
                 Err(e) => reply.error(errno(e)),
             }
         });
@@ -468,11 +310,12 @@ impl Filesystem for Fuse {
         self.rt.spawn(async move {
             let result = async {
                 let set = sattr3 { mode: set_mode3::Some(mode.bits().into()), ..Default::default() };
-                let (_, a) = s.fs.create(&id(parent), &name, set).await?;
-                Ok((s.open(INodeNo(a.fileid)).await?, attr(&a)))
+                let (_, a) = s.files.fs.create(&id(parent.0), &name, set).await?;
+                s.files.open(a.fileid).await?;
+                Ok(attr(&a))
             };
             match result.await {
-                Ok((fh, a)) => reply.created(&TTL, &a, Generation(0), fh, FopenFlags::empty()),
+                Ok(a) => reply.created(&TTL, &a, Generation(0), FILE, FopenFlags::empty()),
                 Err(e) => reply.error(errno(e)),
             }
         });
@@ -494,7 +337,7 @@ impl Filesystem for Fuse {
         s.reads.lock().unwrap().insert(request, cancel);
         self.rt.spawn(async move {
             let result = tokio::select! {
-                r = s.read(ino, offset, size) => r.map_err(errno),
+                r = s.files.read(ino.0, offset, size) => r.map_err(errno),
                 Ok(()) = cancelled => Err(Errno::EINTR),
             };
             s.reads.lock().unwrap().remove(&request);
@@ -519,7 +362,7 @@ impl Filesystem for Fuse {
     ) {
         let (s, data) = (self.state.clone(), data.to_vec());
         self.rt.spawn(async move {
-            match s.write(ino, offset, &data).await {
+            match s.files.write(ino.0, offset, &data).await {
                 Ok(()) => reply.written(data.len() as u32),
                 Err(e) => reply.error(errno(e)),
             }
@@ -537,14 +380,14 @@ impl Filesystem for Fuse {
         reply: ReplyEmpty,
     ) {
         if fh == FILE {
-            self.state.release(ino);
+            self.state.files.release(ino.0);
         }
         reply.ok();
     }
 
     fn fsync(&self, _: &Request, ino: INodeNo, _: FileHandle, _: bool, reply: ReplyEmpty) {
         let s = self.state.clone();
-        self.empty(reply, async move { match s.opened(ino) {
+        self.empty(reply, async move { match s.files.opened(ino.0) {
             Some(Opened::Local(f)) => f.sync_all().map_err(error),
             _ => Ok(()),
         } });
@@ -571,7 +414,7 @@ impl Filesystem for Fuse {
 
     /// File managers refuse to copy to a volume that reports no free space.
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        match rustix::fs::statvfs(&self.state.fs.core.set.work) {
+        match rustix::fs::statvfs(&self.state.files.fs.core.set.work) {
             Ok(v) => reply.statfs(
                 v.f_blocks,
                 v.f_bfree,
@@ -602,8 +445,7 @@ impl Mounted {
 
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     let state = State {
-        fs,
-        open: Default::default(),
+        files: Files::new(fs),
         dirs: Default::default(),
         reads: Default::default(),
         next_dir: AtomicU64::new(FILE.0 + 1),

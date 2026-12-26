@@ -516,6 +516,7 @@ impl Core {
             index.write_over(path, None, me, Body::Dir, now, now);
         });
         self.tree.write().unwrap().put_dir(path, now_ms());
+        self.changed();
     }
 
     /// Delete the version the user saw at `path`. Other versions of the file stay.
@@ -528,6 +529,7 @@ impl Core {
             index.write_over(&record, plain, me, Body::Deleted, now, now);
         });
         self.tree.write().unwrap().remove(path, now_ms());
+        self.changed();
     }
 
     /// The record behind a path, and the version the user sees there: for a file being
@@ -601,6 +603,7 @@ impl Core {
         std::fs::remove_file(&full)?;
         self.unstage(path);
         self.prune_work(&full);
+        self.changed();
         Ok(())
     }
 
@@ -744,6 +747,7 @@ impl Core {
         st.staged.insert(path.to_string(), staged);
         drop(st);
         self.tree.write().unwrap().put_file(path, f, mtime, now_ms());
+        self.changed();
         Ok(())
     }
 
@@ -818,6 +822,8 @@ impl Core {
             if std::fs::remove_file(&full).is_ok() {
                 self.state.write().unwrap().staged.remove(&path);
                 self.prune_work(&full);
+                // What the pool holds is shown now, which may be another version.
+                self.changed();
             }
         }
         self.save_staged();

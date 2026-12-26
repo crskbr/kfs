@@ -42,13 +42,13 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
 | Members, invites, removal: `src/members.rs`, `src/node/join.rs`, `src/gate.rs` | [design.md](docs/design.md), Members; [SECURITY.md](SECURITY.md) |
 | Encryption and keys: `src/crypto.rs`, `src/config.rs` | [design.md](docs/design.md), Encryption; [SECURITY.md](SECURITY.md) |
 | What devices send: `src/wire.rs`, `src/node.rs`, `src/swarm.rs` | [design.md](docs/design.md), Large pools and Compatibility |
-| The mounted folder: `src/mount.rs`, `src/mount/`, `src/node/storage.rs` | [design.md](docs/design.md), The mounted folder |
+| The mounted folder: `src/mount.rs`, `src/mount/`, `macos/Volume/`, `src/node/storage.rs` | [design.md](docs/design.md), The mounted folder |
 
 ## Where a change must reach
 
 A change often works in one place and is missing in another. Check each of these:
 
-- **Both mounts.** NFS on macOS (`src/mount/nfs.rs`) and FUSE on Linux (`src/mount/fuse.rs`).
+- **Both mounts.** FSKit on macOS (`macos/Volume/` and `src/mount/fskit.rs`) and FUSE on Linux (`src/mount/fuse.rs`).
 - **The command line and the Mac app.** The app runs `kfs` and reads its `--json` output
   (`macos/Engine.swift`), so changing that output can break it.
 - **Every role.** Decide what admins, editors, readers and storage devices each get.

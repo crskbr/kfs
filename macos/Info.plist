@@ -12,7 +12,7 @@
     <!-- The time of the commit it was built from. The app compares it with the one in KFSUpdates. -->
     <key>KFSBuild</key><integer>@BUILD@</integer>
     <key>KFSUpdates</key><string>https://github.com/crskbr/kfs/releases/download/latest/KFS.json</string>
-    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSMinimumSystemVersion</key><string>27.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>CFBundleURLTypes</key>
     <array>
