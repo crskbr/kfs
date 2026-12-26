@@ -100,9 +100,9 @@ struct MainView: View {
     }
 
     private var welcome: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             if let mascot = NSImage(named: "Mascot") {
-                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 150).accessibilityHidden(true)
+                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 114).accessibilityHidden(true)
             }
             Text("Share a folder without the cloud").font(.title2.bold())
             Text("A pool is a folder shared directly between your devices and people you invite. Files open without downloading everything first.")
@@ -110,10 +110,19 @@ struct MainView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 360)
             HStack {
-                Button("Join with Invite…") { adding = .join }
                 Button("Create a Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+                Button("Join with Invite…") { adding = .join }
             }
             .controlSize(.large)
+            Button("Use Recovery Code…") { recovering = true }.buttonStyle(.link)
+            VStack(spacing: 6) {
+                Label("Save your recovery code offline when you create a pool.", systemImage: "key.horizontal")
+                Text("Keep a separate backup of important files.")
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 380)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
