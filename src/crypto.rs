@@ -227,7 +227,7 @@ pub fn open_range(key: &Key, plain: u64, range: Range<u64>, sealed: &[u8]) -> Re
 }
 
 /// Hashes a file in one streaming pass.
-fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
+pub fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; SEGMENT as usize];

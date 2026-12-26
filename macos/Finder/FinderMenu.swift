@@ -26,7 +26,7 @@ final class FinderMenu: FIFinderSync {
         var mounts = [Mount](repeating: Mount(), count: Int(count) + 8)
         let found = getfsstat(&mounts, Int32(mounts.count * MemoryLayout<Mount>.stride), MNT_NOWAIT)
         guard found >= 0 else { return }
-        let pools = mounts.prefix(Int(found)).filter { text($0.f_fstypename) == "nfs" && text($0.f_mntfromname) == "127.0.0.1:/" }
+        let pools = mounts.prefix(Int(found)).filter { text($0.f_fstypename) == "nfs" && text($0.f_mntfromname).hasSuffix("nfs.sock>:/") }
         let folders = Set(pools.map { URL(fileURLWithPath: text($0.f_mntonname), isDirectory: true) })
         let controller = FIFinderSyncController.default()
         if controller.directoryURLs != folders { controller.directoryURLs = folders }

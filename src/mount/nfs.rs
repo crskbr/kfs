@@ -1,10 +1,16 @@
-//! macOS: an NFSv3 server on localhost, mounted by the client built into the
+//! macOS: an NFSv3 server on a private socket, mounted by the client built into the
 //! system, so nothing has to be installed.
-use std::path::{Path, PathBuf};
+use std::{
+    fs::Permissions,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
-use anyhow::{Context, Result, bail};
-use nfs3_server::tcp::{Builder, NFSTcp};
-use tokio::process::Command;
+use anyhow::{Context, Result, bail, ensure};
+use nfs3_server::test_reexports::{RPCContext, TransactionTracker, process_socket};
+use tokio::{net::UnixListener, process::Command};
 
 use super::Kfs;
 
@@ -16,20 +22,72 @@ impl Mounted {
     }
 }
 
+/// Where the server listens. The path becomes a mount option, so it cannot hold a comma,
+/// and macOS limits its length. A home it does not suit gets one in the user's own
+/// temporary folder.
+fn socket_path(home: &Path) -> Result<PathBuf> {
+    let home = home.canonicalize()?;
+    let private = home.join("nfs.sock");
+    let suits = |p: &Path| p.to_str().is_some_and(|p| p.len() <= 103 && !p.contains([',', '<', '>']));
+    if suits(&private) {
+        return Ok(private);
+    }
+    let id = blake3::hash(home.as_os_str().as_encoded_bytes());
+    let path = std::env::temp_dir().canonicalize()?.join(format!("kfs2-{}-nfs.sock", &id.to_hex()[..24]));
+    ensure!(suits(&path), "no usable place for a socket: {}", path.display());
+    Ok(path)
+}
+
+/// NFS lets a caller claim to be anybody, and a TCP port on this Mac is open to every
+/// user and program that runs here. So the server takes only connections made by this
+/// user, or by the system on their behalf.
+async fn serve(fs: Kfs, socket: &Path) -> Result<()> {
+    if socket.symlink_metadata().is_ok() {
+        std::fs::remove_file(socket)?;
+    }
+    let listener = UnixListener::bind(socket).context("starting the local NFS server")?;
+    std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    let context = RPCContext::test_ctx("/", Arc::new(fs)).await?;
+    let me = rustix::process::geteuid().as_raw();
+    tokio::spawn(async move {
+        let mut count = 0u64;
+        loop {
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    tracing::warn!("NFS server: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            match stream.peer_cred().map(|c| c.uid()) {
+                Ok(uid) if uid == me || uid == 0 => {}
+                other => {
+                    tracing::warn!("refused an NFS connection from {other:?}");
+                    continue;
+                }
+            }
+            count += 1;
+            let mut context = context.clone();
+            // Repeated calls are recognised within one connection only.
+            context.client_addr = format!("local {count}");
+            context.transaction_tracker = Arc::new(TransactionTracker::new(Duration::from_secs(60), 256, 1024));
+            tokio::spawn(process_socket(stream, context));
+        }
+    });
+    Ok(())
+}
+
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
-    let server = Builder::new()
-        .filesystem(fs)
-        .bind("127.0.0.1:0".parse()?)
-        .await
-        .context("starting the local NFS server")?;
-    let port = server.get_listen_port();
-    tokio::spawn(async move { server.handle_forever().await });
+    let socket = socket_path(&fs.core.set.home)?;
+    serve(fs, &socket).await?;
+    let socket = socket.display();
     let opts = format!(
-        "rw,nosuid,nodev,noexec,vers=3,tcp,port={port},mountport={port},soft,intr,locallocks,\
+        "rw,nosuid,nodev,noexec,vers=3,proto=ticotsord,port={socket},mountport={socket},soft,intr,locallocks,\
          timeo=100,retrans=3,deadtimeout=60,rsize=1048576,readahead=8,rdirplus,actimeo=2,nonegnamecache"
     );
     let out = Command::new("/sbin/mount_nfs")
-        .args(["-o", &opts, "127.0.0.1:/"])
+        .args(["-o", &opts, &format!("<{socket}>:/")])
         .arg(dir)
         .output()
         .await?;
@@ -43,8 +101,10 @@ pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {
     let out = Command::new("/sbin/mount").args(["-t", "nfs"]).output().await?;
     let resolved = dir.parent().and_then(|p| p.canonicalize().ok())
         .and_then(|p| dir.file_name().map(|name| p.join(name)));
-    let needle = format!("127.0.0.1:/ on {} (", resolved.as_deref().unwrap_or(dir).display());
-    Ok(String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with(&needle)))
+    let needle = format!(":/ on {} (", resolved.as_deref().unwrap_or(dir).display());
+    // An older kfs that was killed leaves a mount from 127.0.0.1 behind.
+    let ours = |l: &str| l.split_once(&needle).is_some_and(|(from, _)| from == "127.0.0.1" || from.ends_with("nfs.sock>"));
+    Ok(String::from_utf8_lossy(&out.stdout).lines().any(ours))
 }
 
 pub(super) async fn unmount(dir: &Path) -> Result<()> {

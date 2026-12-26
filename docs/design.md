@@ -32,11 +32,23 @@ modified time, an author, and a file, a folder or a deletion. When records merge
 
 Clocks never decide which edit survives. They only choose which conflicting version keeps the
 plain name: the newest, except that a version some online device can serve goes before one
-that none can.
+that none can. A conflict name that would be too long, or that a file already has, is changed
+until the version can be shown.
+
+A device counts its own edits in version vectors under a random name. The name belongs to one
+copy of the pool's data: a copy restored from a backup gets a new one, or it would reuse old
+numbers and others would take its edits for ones they have already replaced. It is recognised
+by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed.
 
 Replaced and deleted versions are kept for 90 days, up to 30 per file. The number of days is
 an operation in the member log, so that every device applies the same one. The record of a
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
+
+A wrong clock must not cost history. An edit is never dated before what it replaces or before
+the time that other members' announcements show. A device drops old versions only while
+members that are online agree on the time, unless it is the only member. The newest
+announcement of a device wins, so one whose clock was ahead continues from its own last
+announcement, which other members send back to it.
 
 Each device saves its index as blobs. Before replacing `index.json`, it commits the local
 file blobs, index buckets, root and their tags to the store in its power-loss mode. The
@@ -59,8 +71,9 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   its index is safely on disk. Failed publications are retried. After a restart the scan
   checks the files again if the list of edits in `work.json` was lost.
 
-macOS mounts an NFS server on localhost and Linux uses FUSE, because only root may mount NFS
-on Linux.
+macOS mounts a local NFS server and Linux uses FUSE, because only root may mount NFS on Linux.
+NFS believes whatever user a caller claims to be, so the server has no network port. It
+listens on a socket that only the user can open, and checks who connects.
 
 ## Members
 
@@ -74,6 +87,13 @@ one before it by the same author.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
+  The member that accepts a device checks these limits. The list itself cannot: it has no
+  clock, and cannot tell which of two joins came first. So a dishonest member can still add
+  a device to the list. The others then do not hand it the pool key.
+- **Size.** The log holds 20,000 operations and 32 MB. Anybody can sign operations and any
+  member can pass them on, so beyond that a fixed order decides what stays: the root's, then
+  admins' and joins, then other members', then strangers'. Within a group every author gets
+  the same share.
 - **Removal.** It names the last operation of the removed device that still counts, so the
   device cannot rewrite its past. If it held the pool key, a new key is sealed to the
   remaining devices. A member that has not heard of the removal keeps serving the device
@@ -101,7 +121,8 @@ one before it by the same author.
   again. Files keep their keys, because the removed device could already read them, so removal
   is quick however large the pool is.
 - **Only the encrypted copy is kept on disk.** A readable copy exists only while a file is
-  being edited. `kfs leave` therefore needs free space to decrypt into.
+  being edited. `kfs leave` therefore needs free space to decrypt into. It writes each file
+  under a temporary name first, so one cut short is never taken for a saved one.
 
 | Alternative | Why not |
 | --- | --- |
@@ -116,7 +137,9 @@ Sending the whole index after every change would cost megabytes in a pool of 100
 The index is split into 16, 256 or 4,096 buckets by a hash of the path, depending on the
 number of paths. A device fetches a small root that names each bucket's hash, then only the
 buckets that changed. The list of blobs a device holds works the same way. Storage devices
-cannot read the index, so they get a separate list of the blobs the pool needs.
+cannot read the index, so they get a separate list of the blobs the pool needs. Buckets are
+handled one by one as they arrive, and a member's lists are refused beyond 4 GB for the index
+and 256 MB for each of the others.
 
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.

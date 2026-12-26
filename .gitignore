@@ -2,3 +2,5 @@
 /dist
 # Holds invites; see compose.yaml.
 .env
+
+/tests/__pycache__/

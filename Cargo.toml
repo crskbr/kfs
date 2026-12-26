@@ -17,10 +17,11 @@ iroh-gossip = "0.103"
 iroh-mainline-address-lookup = "0.6"
 iroh-mdns-address-lookup = "0.6"
 n0-future = "0.3.2"
-nfs3_server = "0.12"
+# Exact, because serving a socket other than TCP needs a feature with no promises.
+nfs3_server = { version = "=0.12.1", features = ["__test_reexports"] }
 postcard = { version = "1.2.0", features = ["use-std"] }
 rand = "0.10.5"
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1", features = ["full"] }

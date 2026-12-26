@@ -1003,8 +1003,10 @@ impl Core {
 }
 
 /// Decrypt every file stored in full on this device into `dest`, except those already
-/// there. For a pool that is not running.
-pub async fn export(home: &Path, dest: &Path) -> Result<()> {
+/// there. For a pool that is not running. Returns how many files got another name because
+/// the disk takes theirs for the name of a different file, as macOS does when names
+/// differ only in capitals.
+pub async fn export(home: &Path, dest: &Path) -> Result<usize> {
     let cfg = Config::load(home)?;
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
     let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
@@ -1014,34 +1016,102 @@ pub async fn export(home: &Path, dest: &Path) -> Result<()> {
         let records = index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
         let tree = Tree::build(records, &HashSet::new(), &Tree::empty(), now_ms());
         for dir in tree.dirs_under("") {
-            std::fs::create_dir_all(dest.join(dir))?;
+            real_folder(dest, &dir)?;
         }
         std::fs::create_dir_all(home.join("tmp"))?;
+        // A file appears under its own name only once it is complete: trying again after an
+        // interruption takes what is there for finished, and then deletes the pool's copy.
+        let id = blake3::hash(home.as_os_str().as_encoded_bytes()).to_hex();
+        let part = dest.join(format!(".kfs-unfinished-{}", &id[..16]));
+        let mut renamed = 0;
         for (path, f, mtime) in tree.files_under("") {
-            let target = dest.join(&path);
-            if target.symlink_metadata().is_ok() || !store.blobs().has(f.hash).await? {
+            if !store.blobs().has(f.hash).await? {
                 continue;
             }
-            std::fs::create_dir_all(target.parent().context("no parent folder")?)?;
+            let Some(target) = free_place(dest, &path, f)? else { continue };
+            renamed += usize::from(target != dest.join(&path));
             let sealed = home.join("tmp").join(format!("export-{:016x}", rand::random::<u64>()));
+            std::fs::remove_file(&part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
             let written = async {
                 store.blobs().export(f.hash, &sealed).finish().await?;
-                let (f, sealed, target) = (f.clone(), sealed.clone(), target.clone());
-                tokio::task::spawn_blocking(move || crypto::open_file(&f.key, f.size, &sealed, &target)).await?
+                let (f, sealed, to) = (f.clone(), sealed.clone(), part.clone());
+                tokio::task::spawn_blocking(move || {
+                    crypto::open_file(&f.key, f.size, &sealed, &to)?;
+                    let file = std::fs::File::options().write(true).open(&to)?;
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(if f.exec { 0o755 } else { 0o644 }))?;
+                    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
+                    rustix::fs::fsync(&file)?;
+                    anyhow::Ok(())
+                })
+                .await??;
+                std::fs::rename(&part, &target)?;
+                std::fs::File::open(target.parent().context("no parent folder")?)?.sync_all()?;
+                anyhow::Ok(())
             }
             .await;
             std::fs::remove_file(&sealed).ok();
+            if written.is_err() {
+                std::fs::remove_file(&part).ok();
+            }
             written.with_context(|| format!("writing {}", target.display()))?;
-            let file = std::fs::File::options().write(true).open(&target)?;
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(if f.exec { 0o755 } else { 0o644 }))?;
-            file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
         }
-        anyhow::Ok(())
+        std::fs::remove_file(&part).ok();
+        anyhow::Ok(renamed)
     }
     .await;
     store.shutdown().await.ok();
     result.context("saving your files")
+}
+
+/// Whether `path`, which exists below `dest`, goes by exactly that name there.
+fn same_name(dest: &Path, path: &Path) -> Result<bool> {
+    Ok(dest.join(path).canonicalize()? == dest.canonicalize()?.join(path))
+}
+
+/// Create the folder `path` below `dest`. Where a file has the name of one of the folders
+/// on the way, that folder gets " (folder)" added to its name.
+fn real_folder(dest: &Path, path: &str) -> Result<PathBuf> {
+    let mut at = dest.to_owned();
+    for name in path.split('/').filter(|n| !n.is_empty()) {
+        let mut next = at.join(name);
+        for n in 1.. {
+            match std::fs::create_dir(&next) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if next.symlink_metadata()?.is_dir() {
+                        break;
+                    }
+                    let short = &name[..name.floor_char_boundary(230)];
+                    next = at.join(if n == 1 { format!("{short} (folder)") } else { format!("{short} (folder {n})") });
+                }
+                done => {
+                    done.with_context(|| format!("creating {}", next.display()))?;
+                    break;
+                }
+            }
+        }
+        at = next;
+    }
+    Ok(at)
+}
+
+/// Where to save the file `path`, or None if it is there already.
+fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> {
+    for attempt in 0..1000 {
+        let name = if attempt == 0 { path.to_owned() } else { crate::index::conflict_name(path, &f.plain, attempt - 1) };
+        let (dir, file) = name.rsplit_once('/').unwrap_or(("", &name));
+        let target = real_folder(dest, dir)?.join(file);
+        let Ok(found) = target.symlink_metadata() else { return Ok(Some(target)) };
+        // The same name in full: saved by an earlier attempt, or being edited, and then
+        // it is newer than what is stored.
+        let done = found.is_file()
+            && (target == dest.join(&name) && same_name(dest, Path::new(&name))?
+                || found.len() == f.size && crypto::hash_file(&target)?.0 == f.plain);
+        if done {
+            return Ok(None);
+        }
+    }
+    anyhow::bail!("no free name for {path}")
 }
 
 #[cfg(test)]
@@ -1224,5 +1294,47 @@ mod tests {
     fn dot_names_are_hidden_at_any_depth() {
         assert!(hidden(".git/config") && hidden("a/.DS_Store"));
         assert!(!hidden("a/b.txt"));
+    }
+
+    #[test]
+    fn every_file_finds_a_place_when_leaving() -> Result<()> {
+        let dest = std::env::temp_dir().join(format!("kfs-test-place-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dest)?;
+        // Different names to the pool, some of them the same to a Mac.
+        let paths = ["Readme.txt", "README.txt", "docs/x", "Docs/x", "caf\u{e9}", "cafe\u{301}", "a", "A/b", "A/c/d", "same", "SAME"];
+        let body = |path: &str| {
+            let text = if path.eq_ignore_ascii_case("same") { "same" } else { path };
+            FileBody { hash: Hash::new(path), size: text.len() as u64, key: [0; 32], plain: *blake3::hash(text.as_bytes()).as_bytes(), exec: false }
+        };
+        let texts = |dir: &Path| {
+            let (mut out, mut todo) = (Vec::new(), vec![dir.to_owned()]);
+            while let Some(dir) = todo.pop() {
+                for e in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+                    if e.is_dir() { todo.push(e) } else { out.push(std::fs::read_to_string(e).unwrap()) }
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+        for path in paths {
+            let place = free_place(&dest, path, &body(path))?;
+            if let Some(place) = place {
+                ensure!(place.symlink_metadata().is_err(), "{path} would overwrite {}", place.display());
+                std::fs::write(place, if body(path).size == 4 && path.len() == 4 { "same" } else { path })?;
+            }
+        }
+        let mut all: Vec<String> = paths.iter().filter(|p| **p != "SAME").map(|p| p.to_string()).collect();
+        all.sort();
+        assert_eq!(texts(&dest), all);
+        // Trying again finds them all.
+        for path in paths {
+            assert_eq!(free_place(&dest, path, &body(path))?, None, "{path}");
+        }
+        // A file being edited, newer than what is stored, is not joined by the older one.
+        std::fs::write(dest.join("docs/x"), "newer")?;
+        assert_eq!(free_place(&dest, "docs/x", &body("docs/x"))?, None);
+        std::fs::remove_dir_all(&dest)?;
+        Ok(())
     }
 }

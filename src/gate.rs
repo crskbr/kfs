@@ -13,6 +13,8 @@ use iroh::{
 
 /// Close code for devices that are not members (any more).
 pub const NOT_A_MEMBER: u32 = 403;
+/// Close code for connections given up on because the device could not be dialled.
+const STALE: u32 = 408;
 
 #[derive(Debug, Clone, Default)]
 pub struct Gate(Arc<Inner>);
@@ -47,6 +49,17 @@ impl Gate {
             }
             false
         });
+    }
+
+    /// Close every connection to a device, and say whether there were any.
+    pub fn reset(&self, id: &EndpointId) -> bool {
+        let conns = self.0.open.lock().unwrap().remove(id).unwrap_or_default();
+        let mut any = false;
+        for c in conns.iter().filter_map(WeakConnectionHandle::upgrade).filter(|c| c.close_reason().is_none()) {
+            c.close(STALE.into(), b"unreachable");
+            any = true;
+        }
+        any
     }
 }
 
