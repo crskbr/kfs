@@ -109,7 +109,8 @@ files in `/var/tmp`. Tests that have to run there run alone, with `KFS_E2E_JOBS`
 ## CI
 
 Every push to any branch runs Linux tests, then the Docker image and the Mac tests and app
-side by side. The image is published even if the Mac job fails. A new push cancels
+side by side. Only a numbered release dispatched from `main` publishes the app and image
+(see [docs/releases.md](docs/releases.md)). A new push cancels
 the same branch's older run. A branch that changes only Markdown files skips the tests and
 builds, and GitHub counts the skipped jobs as passed. `main` always runs everything.
 Mac runners are scarce: GitHub cancels a job that has queued for 15 minutes. If that is why a

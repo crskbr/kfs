@@ -1,0 +1,31 @@
+# Publishing an alpha
+
+1. Choose a three-part number such as `0.1.0`. For a new package version, update
+   `Cargo.toml` and the kfs entry in `Cargo.lock` in a PR. Wait for the PR to merge.
+2. In GitHub Actions, open **Build**, select **Run workflow**, choose the `main` branch,
+   and enter the exact package version. The workflow checks that the version increases
+   and that the commit is newer than the build currently offered to installed apps.
+3. After the tests and notarization pass, the workflow publishes the GitHub prerelease
+   as `vVERSION` and updates the Mac download and updater at `releases/download/latest/`.
+   It then publishes the Docker image as `ghcr.io/crskbr/kfs:vVERSION`,
+   `:sha-<short-commit>`, and `:latest`. Share the numbered prerelease link to point
+   someone at that specific version.
+
+Push CI builds the Docker image and a locally signed Mac artifact. Publishing uses the
+protected `release` environment, which must allow deployments only from the `main`
+branch. Keep the existing `latest` prerelease and its `KFS.json` asset. Older Mac apps
+read that asset and compare its commit timestamp with their bundled build number. The
+release version comes from Cargo for both the app bundle and engine. Device build
+timestamps can coexist with the numbered version.
+
+If publication fails, rerun the failed release workflow for the same commit and version.
+If the numbered prerelease already exists for that commit, the workflow copies its
+original assets to the updater. GitHub replaces assets individually, so a Mac update
+check or download may need a retry during publication. If the updater manifest was
+removed during a failed upload, recover it from the numbered prerelease whose DMG is
+served at the updater URL before dispatching again.
+
+To check the version gate locally without publishing, create a temporary JSON file
+containing `{"build":0}` and pass its path to
+`RELEASE_VERSION=0.1.0 python3 scripts/check-release.py`. Use the package version from your
+checkout. Pushes to a PR branch exercise the CI build without release credentials.
