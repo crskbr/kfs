@@ -11,7 +11,7 @@ use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::members::KeyId;
+use crate::{members::KeyId, share::LinkId};
 
 const VERSION: u8 = 2;
 pub const OFFLINE_AFTER: Duration = Duration::from_secs(35);
@@ -36,11 +36,15 @@ pub struct Announcement {
     pub wanted: Option<Hash>,
     /// Bytes this device still offers for copies.
     pub free: u64,
+    /// Ids of links the author has cancelled. It follows the other fields and is missing
+    /// (None) in what an older kfs sends, which cannot serve links either.
+    #[serde(skip)]
+    pub cancelled: Option<Vec<LinkId>>,
 }
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0 }
+        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None }
     }
 }
 
@@ -56,14 +60,20 @@ impl Signed {
     }
 
     pub fn new(a: &Announcement, key: &SecretKey, pool: &EndpointId) -> Self {
-        let body = postcard::to_stdvec(a).expect("announcement serializes");
+        let mut body = postcard::to_stdvec(a).expect("announcement serializes");
+        if let Some(cancelled) = &a.cancelled {
+            body.extend(postcard::to_stdvec(cancelled).expect("announcement serializes"));
+        }
         let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
         Self { body, sig }
     }
 
     /// Returns the announcement only if its claimed author signed it for this pool.
     pub fn open(&self, pool: &EndpointId) -> Result<Announcement> {
-        let (a, _): (Announcement, _) = postcard::take_from_bytes(&self.body)?;
+        let (mut a, rest): (Announcement, _) = postcard::take_from_bytes(&self.body)?;
+        if !rest.is_empty() {
+            a.cancelled = Some(read(rest)?);
+        }
         let sig: [u8; 64] = self.sig.as_slice().try_into()?;
         ensure!(a.version >= VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
         a.addr
@@ -153,6 +163,21 @@ mod tests {
         assert!(Signed::new(&ann, &alice, &pool).open(&pool).is_ok());
         assert!(Signed::new(&ann, &mallory, &pool).open(&pool).is_err());
         assert!(Signed::new(&ann, &alice, &pool).open(&other).is_err(), "replay in another pool");
+    }
+
+    #[test]
+    fn announcements_work_with_and_without_cancelled_links() {
+        let (alice, pool) = (SecretKey::generate(), SecretKey::generate().public());
+        let mut ann = Announcement::new(EndpointAddr::new(alice.public()), 1, Hash::new("l"), Hash::new("h"));
+        assert_eq!(Signed::new(&ann, &alice, &pool).open(&pool).unwrap().cancelled, None, "from an older kfs");
+        ann.cancelled = Some(vec![]);
+        assert_eq!(Signed::new(&ann, &alice, &pool).open(&pool).unwrap().cancelled, Some(vec![]));
+        ann.free = 7;
+        ann.cancelled = Some(vec![[9; 8]; crate::share::MAX_LINKS]);
+        let signed = Signed::new(&ann, &alice, &pool);
+        assert_eq!(signed.open(&pool).unwrap().cancelled, ann.cancelled);
+        assert_eq!(read::<Announcement>(&signed.body).unwrap().free, 7, "an older kfs reads the rest");
+        assert!(signed.body.len() < 6000, "gossip messages are limited to 8192 bytes");
     }
 
     #[test]

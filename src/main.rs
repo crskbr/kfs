@@ -10,6 +10,7 @@ mod mount;
 mod node;
 mod report;
 mod settings;
+mod share;
 mod supervisor;
 mod swarm;
 mod wire;
@@ -108,6 +109,36 @@ enum Cmd {
         path: String,
         #[arg(long)]
         json: bool,
+    },
+    /// Make a link to one file, for somebody outside the pool to download with `kfs get`
+    ///
+    /// The link is for the version shown now. Later edits are not shared. Send it over
+    /// something private: whoever has it can download the file until it expires. With no
+    /// path, lists the links made on this device that still work.
+    Share {
+        /// A path inside the pool, or the full path of something in a mounted pool
+        path: Option<String>,
+        /// Days until it expires, 1 to 30
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Stop a link made on this device, by the id `kfs share` lists
+        #[arg(long, value_name = "ID", conflicts_with = "path")]
+        cancel: Option<String>,
+        #[arg(long, conflicts_with = "cancel")]
+        json: bool,
+    },
+    /// Download the file a link is for
+    ///
+    /// Needs no pool. A file that is there already is never replaced.
+    Get {
+        link: String,
+        /// The folder to put it in, or a name for it [default: the current folder]
+        #[arg(long)]
+        to: Option<PathBuf>,
+        #[arg(long, default_value = "default", value_parser = parse_relay)]
+        relay: RelayMode,
+        #[arg(long, hide = true)]
+        no_discovery: bool,
     },
     /// Bring back an older version of a file, or every deleted file in a folder
     Restore {
@@ -369,6 +400,30 @@ async fn main() -> Result<()> {
             reply["pool"] = Config::load(&home)?.name.into();
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_info(&reply) }
         }
+        Cmd::Share { cancel: Some(id), .. } => say(request(&first, &Request::CancelShare { id }).await?),
+        Cmd::Share { path: None, json, .. } => {
+            let reply = request(&first, &Request::Shares).await?;
+            if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_shares(&reply) }
+        }
+        Cmd::Share { path: Some(path), days, json, .. } => {
+            let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };
+            let reply = request(&home, &Request::Share { path, days }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reply)?);
+                return Ok(());
+            }
+            println!("{}", reply["link"].as_str().unwrap_or_default());
+            // Apart from the link, so that the output can be passed on as it is.
+            eprintln!(
+                "\nAnyone with this link can download the file with `kfs get` for {days} day{}. To stop it: kfs share --cancel {}",
+                if days == 1 { "" } else { "s" },
+                reply["id"].as_str().unwrap_or_default()
+            );
+            if reply["stored"] != true {
+                eprintln!("No storage device that can serve links has the file, so the link only works while a device with a copy is online.");
+            }
+        }
+        Cmd::Get { link, to, relay, no_discovery } => get(&link, to, relay, no_discovery).await?,
         Cmd::Restore { path, version } => say(request(&first, &Request::Restore { path, version }).await?),
         Cmd::Invite { role, uses, days } => {
             // Tell "no pool" apart from "not running".
@@ -548,6 +603,49 @@ fn print_history(reply: &Value) {
         let what = if f["deleted"] == true { "deleted" } else { "changed" };
         println!("{what} {} by {}: {} ({})", when(f, "replaced"), text(f, "replaced_by"), text(f, "path"), size(f));
     }
+}
+
+fn print_shares(reply: &Value) {
+    let links = reply.as_array().map_or(&[][..], |l| l);
+    if links.is_empty() {
+        println!("No links made on this device work now");
+    }
+    for l in links {
+        let hours = l["expires"].as_u64().unwrap_or(0).saturating_sub(node::now_ms()) / 3_600_000;
+        let left = match hours {
+            0 => "less than an hour".into(),
+            1 => "1 hour".into(),
+            2..48 => format!("{hours} hours"),
+            _ => format!("{} days", hours / 24),
+        };
+        println!("{}  {}, {left} left", l["id"].as_str().unwrap_or_default(), l["path"].as_str().unwrap_or_default());
+    }
+}
+
+async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, no_discovery: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let link = share::Link::decode(link)?;
+    let to = to.unwrap_or_else(|| ".".into());
+    let dest = if to.is_dir() { to.join(&link.name) } else { to };
+    let shown = std::io::stderr().is_terminal();
+    let last = std::cell::Cell::new(None);
+    let progress = |done: u64| {
+        let percent = done * 100 / link.size.max(1);
+        if shown && last.replace(Some(percent)) != Some(percent) {
+            eprint!("\r{percent}% of {}", human(link.size));
+        }
+    };
+    let result = tokio::select! {
+        r = node::get(&link, &dest, relay, no_discovery, progress) => r,
+        // Returning, rather than being killed, removes the unfinished file.
+        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("stopped")),
+    };
+    if last.get().is_some() {
+        eprintln!();
+    }
+    result?;
+    println!("Saved {}", dest.display());
+    Ok(())
 }
 
 fn print_info(reply: &Value) {
