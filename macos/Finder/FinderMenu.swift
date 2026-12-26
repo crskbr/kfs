@@ -18,7 +18,7 @@ final class FinderMenu: FIFinderSync {
     }
 
     /// Finder does not look below a folder into what is mounted there, so each pool has to
-    /// be named. The sandbox hides ~/kfs, but not the list of mounts.
+    /// be named. The sandbox hides ~/Library/KFS, but not the list of mounts.
     private func watchPools() {
         let count = getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0 else { return }

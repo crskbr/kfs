@@ -36,6 +36,8 @@ MEMORY = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 # Scenarios mostly wait, so a machine with room for more finishes much sooner.
 JOBS = int(os.environ.get("KFS_E2E_JOBS") or max(4, min(os.cpu_count() or 4, MEMORY // (2 << 30))))
 SLOW = float(os.environ.get("KFS_E2E_SLOW", "3" if os.environ.get("CI") else "1"))
+# Where `kfs start` mounts pools, below the home folder.
+ROOT_OF_POOLS = "Library/KFS" if sys.platform == "darwin" else "kfs"
 FORCE_UNMOUNT = ["/sbin/umount", "-f"] if sys.platform == "darwin" else ["fusermount3", "-u", "-z"]
 # Copies off by default, so that a file lives only where it was written.
 DEFAULT_FLAGS = ["--replicas", "0"]
@@ -207,7 +209,7 @@ class Node:
         except Exception:
             if self.proc:
                 self.proc.kill()
-        for m in [self.mnt, *sorted((self.dir / "kfs").glob("*"))]:
+        for m in [self.mnt, *sorted((self.dir / ROOT_OF_POOLS).glob("*"))]:
             if os.path.ismount(m):
                 subprocess.run([*FORCE_UNMOUNT, str(m)], capture_output=True)
 
@@ -801,7 +803,7 @@ def leaving(t):
     a.create().start()
     c = t.node("carol", flags=["--replicas", "1000"], mount=True)
     b = t.node("bob", flags=[])  # bob runs a plain `kfs start`, which is what this tests
-    mnt, log = b.dir / "kfs", b.dir / "log"
+    mnt, log = b.dir / ROOT_OF_POOLS, b.dir / "log"
     (b.work / "docs/deep").mkdir(parents=True)
     (b.work / "docs/deep/nested.txt").write_text("nested")
     (b.work / ".dotfile").write_text("dot")
@@ -1063,7 +1065,7 @@ def every_pool(t):
     (a.work / "note").write_text("from alice")
     until("alice's note is shared", lambda: a.status()["files"] == 1)
     b = t.node("bob", flags=[])
-    log, mnt = b.dir / "log", b.dir / "kfs"
+    log, mnt = b.dir / "log", b.dir / ROOT_OF_POOLS
 
     def start():
         b.proc = subprocess.Popen([BIN, "--home", str(b.home), "start", "--relay", "none", "--no-discovery"],
@@ -1076,12 +1078,27 @@ def every_pool(t):
         except RuntimeError:
             return []
 
+    def disk(path):
+        v = os.statvfs(path)
+        return v.f_blocks * v.f_frsize
+
+    old = b.dir / "kfs"
+    if sys.platform == "darwin":
+        # What an older kfs leaves behind, one with a file saved while it was not mounted.
+        (old / "e2e").mkdir(parents=True)
+        (old / "second").mkdir()
+        (old / "second/stray").touch()
     try:
         start()
         time.sleep(1)
         assert "running kfs" in b.cli("join", a.invite(), "--name", "bob")
         until("joined pool mounts itself", lambda: (mnt / "e2e/note").read_text() == "from alice")
-        t.ok("a pool joined while kfs runs is mounted and synced")
+        assert disk(mnt / "e2e") == disk(b.home), "the mount does not show the size of the disk"
+        t.ok("a pool joined while kfs runs is mounted and synced, and shows the space on the disk")
+        if sys.platform == "darwin":
+            subprocess.run(["/sbin/umount", str(mnt / "e2e")], check=True)
+            until("ejected pool mounts again", lambda: (mnt / "e2e/note").read_text() == "from alice")
+            t.ok("a pool ejected in Finder comes back")
         (mnt / "blocked").mkdir()
         (mnt / "blocked/file").touch()
         b.cli("create", "blocked", "--name", "bob")
@@ -1095,6 +1112,9 @@ def every_pool(t):
         (mnt / "blocked/file").unlink()
         until("failed pool is retried", lambda: os.path.ismount(mnt / "blocked"), 45)
         until("all pools in status", lambda: pools() == ["blocked", "e2e", "second"])
+        if sys.platform == "darwin":
+            assert not (old / "e2e").exists() and (old / "second/stray").exists()
+            assert "holds files that are not in the pool" in log.read_text()
         t.ok("a failing pool leaves the others alone and recovers")
         try:
             b.cli("start", "--no-discovery", "--no-mount")
@@ -1103,7 +1123,7 @@ def every_pool(t):
         else:
             raise AssertionError("second supervisor started")
         b.stop()
-        assert b.proc.returncode == 0 and not any(os.path.ismount(p) for p in mnt.iterdir())
+        assert b.proc.returncode == 0 and not list(mnt.iterdir()), "folders that look like pools are left"
         assert "kfs start" in b.cli("create", "third", "--name", "bob")
         start()
         until("known pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
@@ -1115,7 +1135,7 @@ def every_pool(t):
         b.proc = app
         until("app pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
         app.stdin.close()
-        assert app.wait(30) == 0 and not any(os.path.ismount(p) for p in mnt.iterdir())
+        assert app.wait(30) == 0 and not list(mnt.iterdir())
         t.ok("kfs unmounts and stops when the app that runs it disappears")
     finally:
         b.stop()
