@@ -2024,26 +2024,10 @@ impl Core {
                             && (st.wanted.contains_key(h) || uncounted && st.mine.contains(h))
                             && !elsewhere(h)
                     };
-                    // Each file once, however many versions and blobs it has. Counts are of files
-                    // on every device, a chunked file being one of them.
-                    let mut distinct = HashMap::<Hash, &FileBody>::new();
-                    for (path, rec) in &st.index.records {
-                        if path.starts_with(TAG_PREFIX) { continue }
-                        for f in rec.heads.iter().filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
-                            .chain(rec.past.iter().map(|p| &p.body))
-                        {
-                            distinct.entry(f.hash).or_insert(f);
-                        }
-                    }
-                    let peer_files: HashMap<_, _> = st.peers.iter()
-                        .map(|(&id, peer)| (id, distinct.values().filter(|f| st.all_blobs(f, |h| peer.complete.contains(h))).count()))
-                        .collect();
                     let (shared, only_here, only_here_bytes, last_copies, peer_files) = if storage {
-                        let last_copies = distinct.values().filter(|f| {
-                            let mut last = false;
-                            st.for_file_blobs(f, |bh, _| last |= !st.mine.contains(&bh) && alone(&bh));
-                            last
-                        }).count();
+                        // A storage device cannot read chunk lists, so it counts blobs.
+                        let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
+                        let peer_files = st.peers.iter().map(|(id, p)| (*id, p.complete.len())).collect();
                         (0, 0, 0, last_copies, peer_files)
                     } else {
                         let me = self.ep.id();
@@ -2120,14 +2104,27 @@ impl Core {
                             }
                         }
 
+                        // Count complete files per peer across live and historical index files.
+                        let mut distinct = HashMap::<Hash, &FileBody>::new();
+                        for (path, rec) in &st.index.records {
+                            if path.starts_with(TAG_PREFIX) { continue }
+                            for f in rec.heads.iter().filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
+                                .chain(rec.past.iter().map(|p| &p.body))
+                            {
+                                distinct.entry(f.hash).or_insert(f);
+                            }
+                        }
+                        let mut peer_files = HashMap::with_capacity(st.peers.len());
+                        for (&id, peer) in &st.peers {
+                            let n = distinct.values()
+                                .filter(|f| st.all_blobs(f, |h| peer.complete.contains(h)))
+                                .count();
+                            peer_files.insert(id, n);
+                        }
+
                         (shared, only_here, only_here_bytes, last_copies, peer_files)
                     };
-                    // A storage device keeps the files whose every blob it wants.
-                    let files = if storage {
-                        distinct.values().filter(|f| st.all_blobs(f, |h| st.wanted.contains_key(h))).count()
-                    } else {
-                        tree.file_count()
-                    };
+                    let files = if storage { st.wanted.len() } else { tree.file_count() };
                     let counts = Arc::new(StatusCounts {
                         files,
                         shared,
@@ -2514,9 +2511,10 @@ mod tests {
         Ok(())
     }
 
-    /// A storage device counts files like any device. A chunked file is one file, not its blobs.
+    /// A storage device cannot read chunk lists, so its counts are of blobs, as they always were.
+    /// The Mac app reads these numbers, so their meaning must not change silently.
     #[tokio::test(flavor = "multi_thread")]
-    async fn storage_status_counts_files_not_blobs() -> Result<()> {
+    async fn storage_status_counts_blobs() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("kfs-status-storage-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let root = SecretKey::generate();
@@ -2563,10 +2561,10 @@ mod tests {
         core.refresh_wanted().await;
 
         let s = core.fresh_status();
-        assert_eq!(s.files, 2, "two files, not their blobs");
+        assert_eq!(s.files, 4, "every blob wanted here: the list, two chunks and the note");
         assert_eq!(s.last_copies, 1, "only the note has no other copy");
         let alice_status = s.peers.iter().find(|p| p.name == "alice").unwrap();
-        assert_eq!(alice_status.files, 1, "alice has the movie in full, which is one file");
+        assert_eq!(alice_status.files, 3, "alice holds three blobs");
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
