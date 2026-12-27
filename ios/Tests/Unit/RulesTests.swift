@@ -106,7 +106,7 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(try copyName("A.tar.gz", number: 2), "A.tar (2).gz")
         XCTAssertEqual(try copyName("A", number: 3), "A (3)")
         XCTAssertLessThanOrEqual(try copyName(String(repeating: "é", count: 127), number: 12).utf8.count, 255)
-        for name in ["", "..", "file/next", ".hidden"] { XCTAssertThrowsError(try childPath("", name)) }
+        for name in ["", ".", "..", "file/next"] { XCTAssertThrowsError(try childPath("", name)) }
     }
 
     func testImportDoesNotReplace() throws {

@@ -294,8 +294,7 @@ impl Files {
 
     /// Rename one file. Returns a version that has to be fetched first, if any.
     fn move_file(&self, from: &str, to: &str, item: Item) -> Result<Option<(FileBody, u64)>> {
-        // Moving a file to a hidden folder, such as a trash, deletes it for everybody else.
-        // A hidden name beside it is only a step in how some programs save.
+        // Moving a file to a private folder, such as a trash, deletes it for everybody else.
         let away = to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
         // A move into the trash can first request staging, then retry the
         // move. Count just the attempt which can actually change the index.
@@ -1033,12 +1032,12 @@ mod tests {
         assert!(matches!(files.delete("dir", None).await, Err(Error::NotEmpty)));
         assert!(matches!(files.read("dir", 0..1).await, Err(Error::IsFolder)));
         assert!(matches!(files.stat("missing").await, Err(Error::NotFound)));
-        for name in ["../escape", "dir/.private", "dir//child", "/"] {
+        for name in ["../escape", "dir/.DS_Store", "dir//child", "/"] {
             assert!(matches!(files.make_dir(name).await, Err(Error::BadName)));
         }
         {
             let _gate = files.core.mount_gate.write().await;
-            assert!(matches!(files.move_item("dir", ".private"), Err(Error::CrossDevice)));
+            assert!(matches!(files.move_item("dir", ".Trash"), Err(Error::CrossDevice)));
         }
         import_bytes(&files, &home, "file", b"test", None).await;
         assert!(matches!(files.list("file", None, 1).await, Err(Error::NotFolder)));

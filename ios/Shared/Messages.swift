@@ -22,7 +22,7 @@ func message(_ error: Error) -> String {
     case .DeletesPaused: return "Many files were deleted recently. Review the deletions before deleting more."
     case .Unavailable: return "Not available right now: no device that has this file is online"
     case .NoSpace: return "There isn’t enough free space on this device."
-    case .BadName: return "Choose a shorter name without slashes or a leading dot."
+    case .BadName: return "Choose another name: a shorter one, without slashes, that no system file has."
     case .AlreadyRunning: return "This pool is already open. Try again in a moment."
     case .NotRunning: return "This pool is reconnecting."
     case .BadInvite: return "That invite isn’t valid. Scan it again or paste the whole invite."

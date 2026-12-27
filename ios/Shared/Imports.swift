@@ -11,7 +11,7 @@ extension PoolStatus {
 }
 
 func childPath(_ folder: String, _ name: String) throws -> String {
-    guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"),
+    guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
           !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
           name.utf8.count <= 255 else { throw EngineError.BadName }
     let path = folder.isEmpty ? name : folder + "/" + name

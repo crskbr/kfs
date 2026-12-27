@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Changes made through the mount. New and edited files live in the work folder until
 //! they are shared. Folders, deletions and renames of shared files go straight into
-//! the index. Names starting with a dot never leave the work folder.
+//! the index. Names that systems make for themselves never leave the work folder.
 use nfs3_server::{
     nfs3_types::nfs3::{createverf3, sattr3, set_mode3, set_mtime, set_size3, stable_how},
     vfs::NfsFileSystem,

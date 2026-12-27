@@ -85,8 +85,11 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   the pause and up to 1,000 recent deletions in a private, checksummed `deletes.bin` before
   changing the index. A failed operation can count once too. A missing file means a fresh
   start, a damaged file pauses deletions, and future times count as recent. An answer allowing
-  more deletions expires on restart. Moving a file to a hidden folder counts, since others
+  more deletions expires on restart. Moving a file to a trash counts, since others
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
+- Dot names are shared like others, without a setting: people who keep a project here expect
+  all of it on the other device. Versions before that kept them on one device. At the first
+  start after the update they are added as new files, so different ones become conflicts.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
 - A file that keeps changing is shared every five minutes anyway, or it would be on one
@@ -380,7 +383,7 @@ Installing without asking was rejected: it would unmount pools while files in th
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
 | Pausing after many files are overwritten | Only deletions are counted. History is the way back |
-| Sharing dotfiles, or an ignore file | Needed for project folders. Dot names stay on the device |
+| An ignore file | Only names that systems make for themselves stay on the device |
 | Symlinks | Skipped |
 | Sending only the changed parts of a file | Matters for disk images and databases |
 | Forgetting old deletions | Their records stay in the index |

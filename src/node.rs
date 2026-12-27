@@ -304,8 +304,6 @@ pub struct Core {
     pub changes: watch::Sender<u64>,
     /// Files on disk that are not published yet, as of the last scan.
     unindexed: AtomicUsize,
-    /// Files with a dot name, which are only here. Counted about once a minute.
-    private: AtomicUsize,
     /// This pool is being left: announce that nothing is held here any more.
     leaving: AtomicBool,
     /// Why this device is not (yet) taking part, in words for the user.
@@ -614,7 +612,6 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         published: Default::default(),
         changes: Default::default(),
         unindexed: AtomicUsize::new(0),
-        private: AtomicUsize::new(0),
         suspect: Notify::new(),
         mending: Default::default(),
         leaving: AtomicBool::new(false),
@@ -1636,7 +1633,6 @@ impl Core {
             only_here_bytes: lonely.iter().map(|h| st.wanted.get(*h).copied().unwrap_or(st.blobs[*h].bytes)).sum(),
             last_copies,
             unindexed: self.unindexed.load(Ordering::Relaxed),
-            private: self.private.load(Ordering::Relaxed),
             unavailable: tree.unavailable,
             damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
             cached: self.cache_used(&st),
@@ -1719,9 +1715,6 @@ pub struct Status {
     pub last_copies: usize,
     /// Files on disk not yet published, or changed since they were published.
     pub unindexed: usize,
-    /// Files whose names start with a dot, or in such a folder. They are never shared.
-    #[serde(default)]
-    pub private: usize,
     /// Files in the folder that no online member can serve right now.
     pub unavailable: usize,
     /// Copies here that are damaged and wait for a good one from another device.
