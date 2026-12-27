@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+import Synchronization
+
+struct Summary: Identifiable, Equatable, Sendable {
+    let id: String
+    var status: PoolStatus?
+    var problem: String?
+    var missingKeys = false
+    var leaving = false
+    var pending: [Pending] = []
+
+    var canEdit: Bool { status?.role == .editor || status?.role == .admin }
+    var waiting: Bool { status?.role == nil || status?.waiting == true }
+}
+
+final class Observer: Changes, Sendable {
+    let notify: @Sendable () -> Void
+    init(_ notify: @escaping @Sendable () -> Void) { self.notify = notify }
+    func changed() { notify() }
+}
+
+extension DispatchQueue {
+    func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { result in
+            async { result.resume(with: Result { try work() }) }
+        }
+    }
+}
+
+/// All engine lifetime and pool handle changes are confined to queue. Only
+/// transfers run separately, so stop can interrupt a download or publication.
+final class EngineOwner: @unchecked Sendable {
+    let imports = ImportQueue()
+    private let queue = DispatchQueue(label: "io.kmbr.kfs.engine", qos: .userInitiated)
+    private let enabled = Mutex(false)
+    private var engine: Engine?
+    private var storage: Storage?
+    private var handles: [String: Pool] = [:]
+    private var observer: Observer?
+    private var shutdownFailed = false
+    private let prepare: @Sendable () throws -> (Storage, any KeyStore, String)
+
+    init(prepare: @escaping @Sendable () throws -> (Storage, any KeyStore, String)) {
+        self.prepare = prepare
+    }
+
+    func setForeground(_ value: Bool) { enabled.withLock { $0 = value } }
+
+    private func check() throws {
+        guard enabled.withLock({ $0 }) else { throw CancellationError() }
+        guard !shutdownFailed else { throw EngineError.Failed }
+    }
+
+    func open(observer: Observer) async throws {
+        try await queue.perform { [self] in
+            try check()
+            if engine == nil {
+                let (storage, keys, relay) = try prepare()
+                self.storage = storage
+                engine = try Engine(base: storage.pools.path, keys: keys, relay: relay)
+            }
+            self.observer = observer
+        }
+    }
+
+    func stop() async throws {
+        try await queue.perform { [self] in
+            guard let engine else { return }
+            var failed = false
+            for name in Array(handles.keys) {
+                do {
+                    try engine.stop(name: name, deadlineMs: 100)
+                    handles[name] = nil
+                } catch { failed = true }
+            }
+            observer = nil
+            shutdownFailed = failed
+            if failed { throw EngineError.Failed }
+        }
+    }
+
+    private func run<T: Sendable>(_ work: @escaping @Sendable (Engine, Storage) throws -> T) async throws -> T {
+        try await queue.perform { [self] in
+            try check()
+            guard let engine, let storage else { throw CancellationError() }
+            return try work(engine, storage)
+        }
+    }
+
+    func refresh() async throws -> [Summary] {
+        try await run { [self] engine, storage in
+            // A damaged request must not hide the pools. Leaving still refuses.
+            let pending = (try? imports.pending(storage)) ?? []
+            return try engine.pools().map { info in
+                try check()
+                var row = Summary(id: info.name)
+                if info.state == .leaving {
+                    row.leaving = true
+                    return row
+                }
+                do {
+                    if info.state == .failed { throw EngineError.Failed }
+                    if handles[info.name] == nil {
+                        handles[info.name] = try engine.start(name: info.name, changes: observer)
+                    }
+                    let status = try handles[info.name]?.status()
+                    row.status = status
+                    row.pending = pending.filter { $0.device == status?.importID }
+                } catch {
+                    row.missingKeys = (error as? EngineError) == .KeysMissing
+                    row.problem = message(error)
+                }
+                return row
+            }
+        }
+    }
+
+    func create(_ name: String, device: String) async throws -> String {
+        try await run { engine, _ in try engine.create(name: name, device: device) }
+    }
+
+    func join(_ invite: String, device: String) async throws {
+        _ = try await run { engine, _ in try engine.join(invite: invite, device: device) }
+    }
+
+    func leave(_ name: String, force: Bool) async throws -> Bool {
+        try await run { [self] engine, storage in
+            var uploads: Uploads?
+            if let pool = handles[name], let status = try? pool.status() {
+                guard try !imports.pending(storage).contains(where: { $0.device == status.importID })
+                else { throw StorageError.pending }
+                uploads = try Uploads(storage, device: status.importID)
+            }
+            let saved = try engine.leave(name: name, destination: URL.documentsDirectory.path, force: force)
+            handles[name] = nil
+            if let uploads { try? FileManager.default.removeItem(at: uploads.file) }
+            return saved != nil
+        }
+    }
+
+    /// Only for a pool whose keys are gone. The engine refuses otherwise.
+    func forget(_ name: String) async throws -> Bool {
+        try await run { [self] engine, _ in
+            let saved = try engine.forget(name: name, destination: URL.documentsDirectory.path)
+            handles[name] = nil
+            return saved != nil
+        }
+    }
+
+    /// Drop the private copy of a file that is not being added right now.
+    func discard(_ item: Pending) async throws {
+        try await run { [self] _, storage in try imports.discard(item, storage) }
+    }
+
+    func withPool<T: Sendable>(_ name: String,
+                                _ work: @escaping @Sendable (Pool, Storage) throws -> T) async throws -> T {
+        try await run { [self] _, storage in
+            guard let pool = handles[name] else { throw CancellationError() }
+            return try work(pool, storage)
+        }
+    }
+
+    func transfer<T: Sendable>(_ name: String,
+                               _ work: @escaping @Sendable (Pool, Storage) throws -> T) async throws -> T {
+        let (pool, storage) = try await withPool(name) { ($0, $1) }
+        return try await Self.files.perform { try work(pool, storage) }
+    }
+
+    static let files = DispatchQueue(label: "io.kmbr.kfs.files", qos: .userInitiated)
+}
+
+final class TransferControl: Sendable {
+    private struct State {
+        var active: [UUID: Transfer] = [:]
+        var completed = 0
+        var cancelled = false
+    }
+    private let state = Mutex(State())
+    private let monitor = DispatchQueue(label: "io.kmbr.kfs.progress")
+    let total: Int
+
+    init(total: Int = 1) { self.total = total }
+
+    func begin(_ id: UUID = UUID()) throws -> Transfer {
+        try state.withLock { value in
+            if value.cancelled { throw CancellationError() }
+            let transfer = Transfer()
+            value.active[id] = transfer
+            return transfer
+        }
+    }
+
+    func finish(_ id: UUID) {
+        state.withLock {
+            $0.active[id] = nil
+            $0.completed += 1
+        }
+    }
+
+    var completed: Int { state.withLock { $0.completed } }
+    var cancelled: Bool { state.withLock { $0.cancelled } }
+
+    func cancel() {
+        let transfers = state.withLock { $0.cancelled = true; return Array($0.active.values) }
+        monitor.async { for transfer in transfers { transfer.cancel() } }
+    }
+
+    func fraction() async throws -> Double? {
+        try await monitor.perform { [self] in
+            let snapshot = state.withLock { ($0.completed, Array($0.active.values)) }
+            var progress = Double(snapshot.0)
+            for transfer in snapshot.1 {
+                let p = transfer.progress()
+                if p.total == 0 && total == 1 { return nil }
+                if p.total > 0 { progress += min(1, Double(p.bytes) / Double(p.total)) }
+            }
+            return min(1, progress / Double(total))
+        }
+    }
+}
