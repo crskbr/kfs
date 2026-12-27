@@ -2019,9 +2019,26 @@ impl Core {
                             && (st.wanted.contains_key(h) || uncounted && st.mine.contains(h))
                             && !elsewhere(h)
                     };
+                    // Each file once, however many versions and blobs it has. Counts are of files
+                    // on every device, a chunked file being one of them.
+                    let mut distinct = HashMap::<Hash, &FileBody>::new();
+                    for (path, rec) in &st.index.records {
+                        if path.starts_with(TAG_PREFIX) { continue }
+                        for f in rec.heads.iter().filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
+                            .chain(rec.past.iter().map(|p| &p.body))
+                        {
+                            distinct.entry(f.hash).or_insert(f);
+                        }
+                    }
+                    let peer_files: HashMap<_, _> = st.peers.iter()
+                        .map(|(&id, peer)| (id, distinct.values().filter(|f| st.all_blobs(f, |h| peer.complete.contains(h))).count()))
+                        .collect();
                     let (shared, only_here, only_here_bytes, last_copies, peer_files) = if storage {
-                        let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
-                        let peer_files = st.peers.iter().map(|(id, p)| (*id, p.complete.len())).collect();
+                        let last_copies = distinct.values().filter(|f| {
+                            let mut last = false;
+                            st.for_file_blobs(f, |bh, _| last |= !st.mine.contains(&bh) && alone(&bh));
+                            last
+                        }).count();
                         (0, 0, 0, last_copies, peer_files)
                     } else {
                         let me = self.ep.id();
@@ -2098,27 +2115,16 @@ impl Core {
                             }
                         }
 
-                        // Count complete files per peer across live and historical index files.
-                        let mut distinct = HashMap::<Hash, &FileBody>::new();
-                        for (path, rec) in &st.index.records {
-                            if path.starts_with(TAG_PREFIX) { continue }
-                            for f in rec.heads.iter().filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
-                                .chain(rec.past.iter().map(|p| &p.body))
-                            {
-                                distinct.entry(f.hash).or_insert(f);
-                            }
-                        }
-                        let mut peer_files = HashMap::with_capacity(st.peers.len());
-                        for (&id, peer) in &st.peers {
-                            let n = distinct.values()
-                                .filter(|f| st.all_blobs(f, |h| peer.complete.contains(h)))
-                                .count();
-                            peer_files.insert(id, n);
-                        }
                         (shared, only_here, only_here_bytes, last_copies, peer_files)
                     };
+                    // A storage device keeps the files whose every blob it wants.
+                    let files = if storage {
+                        distinct.values().filter(|f| st.all_blobs(f, |h| st.wanted.contains_key(h))).count()
+                    } else {
+                        tree.file_count()
+                    };
                     let counts = Arc::new(StatusCounts {
-                        files: if storage { st.wanted.len() } else { tree.file_count() },
+                        files,
                         shared,
                         only_here,
                         only_here_bytes,
@@ -2500,6 +2506,65 @@ mod tests {
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// A storage device counts files like any device. A chunked file is one file, not its blobs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_status_counts_files_not_blobs() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("kfs-status-storage-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let root = SecretKey::generate();
+        let alice_cfg = Config::new(root.public(), "test".into(), "alice".into());
+        let box_cfg = Config::new(root.public(), "test".into(), "box".into());
+        let now = now_ms();
+        let (mut log, _) = Log::create(&root, alice_cfg.as_device(), now)?;
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 1)?;
+        box_cfg.init(&dir, &log)?;
+
+        let work = crate::layout::work(&dir)?;
+        let set = Settings::new(dir.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&dir, None)?, set, &mut stop).await?.context("stopped")?;
+
+        // A movie of 12 MiB (a list and two chunks) and a note of 5 bytes, all made by alice.
+        let (list_h, c1, c2, note_h) = (Hash::new("movie-list"), Hash::new("movie-1"), Hash::new("movie-2"), Hash::new("note"));
+        let list_key = crypto::chunk_list_key(&[4; 32], &[8; 32], 256, &[7; 32], 12 << 20);
+        let movie = FileBody::new(list_h, 256, list_key, [7; 32], false);
+        let note = FileBody::new(note_h, 5, [5; 32], [9; 32], false);
+        let alice = alice_cfg.key().public();
+        {
+            let mut st = core.state.write().unwrap();
+            st.index.write("movie.bin", alice, Body::File(movie), now, now);
+            st.index.write("note.txt", alice, Body::File(note), now, now);
+            st.chunks.insert(list_h, vec![(c1, 6 << 20), (c2, 6 << 20)]);
+            for (h, bytes) in [(list_h, 256), (c1, 6 << 20), (c2, 6 << 20), (note_h, 5)] {
+                st.blobs.insert(h, storage::Item { bytes, complete: true, used: Instant::now() });
+            }
+            // Alice wants all of it, and has the whole movie and not the note.
+            let mut ann = Announcement::new(EndpointAddr::new(alice), now_ms(), Hash::new("l"), Hash::new("h"));
+            ann.free = 0;
+            let wanted = HashMap::from([(list_h, 256), (c1, 6 << 20), (c2, 6 << 20), (note_h, 5)]);
+            let alice_key = alice_cfg.key();
+            st.peers.insert(alice, Peer {
+                signed: Signed::new(&ann, &alice_key, &root.public()),
+                ann,
+                complete: HashSet::from([list_h, c1, c2]),
+                partial: HashSet::new(),
+                wanted,
+                last_seen: Some(Instant::now()),
+            });
+        }
+        core.refresh_wanted().await;
+
+        let s = core.fresh_status();
+        assert_eq!(s.files, 2, "two files, not their blobs");
+        assert_eq!(s.last_copies, 1, "only the note has no other copy");
+        let alice_status = s.peers.iter().find(|p| p.name == "alice").unwrap();
+        assert_eq!(alice_status.files, 1, "alice has the movie in full, which is one file");
+
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
 

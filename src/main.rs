@@ -873,8 +873,7 @@ fn kfs_note(kfs: &Option<node::KfsStatus>) -> String {
 
 fn print_status(s: &node::Status) {
     let storage = s.role.as_deref() == Some("storage");
-    let items = if storage { "blobs" } else { "files" };
-    println!("Pool {:?}: {} {items}, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), kfs_note(&s.kfs));
+    println!("Pool {:?}: {} files, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), kfs_note(&s.kfs));
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
@@ -889,9 +888,7 @@ fn print_status(s: &node::Status) {
     }
     match s.last_copies {
         0 => {}
-        1 if storage => println!("1 blob from another member has its last copy on this device"),
         1 => println!("1 file from another member has its last copy on this device"),
-        n if storage => println!("{n} blobs from other members have their last copy on this device"),
         n => println!("{n} files from other members have their last copy on this device"),
     }
     match s.damaged {
@@ -919,7 +916,7 @@ fn print_status(s: &node::Status) {
     }
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}, {}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));
+        println!("  {state} {} ({}, {}): holds {} files, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));
     }
 }
 
