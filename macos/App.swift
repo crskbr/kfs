@@ -47,6 +47,9 @@ struct KFSApp: App {
         // Links only open file info. Without this, SwiftUI also opens this window for each one.
         .handlesExternalEvents(matching: [])
         .commands {
+            CommandGroup(after: .appInfo) {
+                if updater.supported { UpdateButton() }
+            }
             // Always here, because the menu bar icon can be hidden. Also turns it off.
             CommandGroup(after: .appSettings) {
                 Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }
@@ -95,10 +98,7 @@ struct MenuContent: View {
             Button("Turn On Finder Menu…") { FIFinderSyncController.showExtensionManagementInterface() }
         }
         if updater.supported {
-            Button(updater.busy ? "Updating…" : updater.available ? "Update KFS…" : "Check for Updates…") {
-                Task { await updater.check() }
-            }
-            .disabled(updater.busy)
+            UpdateButton()
             Toggle("Check for Updates Automatically", isOn: $updater.automatic)
         }
         Button("Save Diagnostics…") {

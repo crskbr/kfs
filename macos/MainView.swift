@@ -103,6 +103,8 @@ struct MainView: View {
             return !files.isEmpty
         }
         .toolbar {
+            // Once there is an update, the banner above has the button for it.
+            if updater.supported && !updater.available { UpdateButton() }
             Menu {
                 Button("New Pool…") { adding = .create }
                 Button("Join with Invite…") { adding = .join }
