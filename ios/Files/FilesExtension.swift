@@ -67,28 +67,29 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
         }
     }
 
-    // Reading only, so far. An edit is refused with an error, so that iOS keeps it.
+    // Changes are saved on this device when these answer. The app makes them in the pool
+    // when it runs, so a repeated request must do no more than the first one.
 
     func createItem(basedOn template: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
                     options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Foundation.Progress {
-        completionHandler(nil, [], false, CocoaError(.fileWriteNoPermission))
+        let (done, template) = (Unchecked(completionHandler), Unchecked(template))
+        Pools.edits.async { [pool] in
+            do { done.value(try pool.create(template.value, contents: url, options: options), [], false, nil) }
+            catch { done.value(nil, [], false, report(error, template.value.parentItemIdentifier)) }
+        }
         return Foundation.Progress()
     }
 
     func modifyItem(_ item: NSFileProviderItem, baseVersion: NSFileProviderItemVersion, changedFields: NSFileProviderItemFields,
                     contents: URL?, options: NSFileProviderModifyItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Foundation.Progress {
-        let ours: NSFileProviderItemFields = [.contents, .filename, .parentItemIdentifier]
-        guard changedFields.isDisjoint(with: ours) else {
-            completionHandler(nil, [], false, CocoaError(.fileWriteNoPermission))
-            return Foundation.Progress()
-        }
-        // Tags and dates that only matter on this device.
-        let (done, identifier) = (Unchecked(completionHandler), item.itemIdentifier)
-        Pools.work.async { [pool] in
-            do { done.value(try pool.item(identifier), [], false, nil) }
-            catch { done.value(nil, [], false, report(error, identifier)) }
+        let (done, item) = (Unchecked(completionHandler), Unchecked(item))
+        Pools.edits.async { [pool] in
+            do {
+                let new = try pool.change(item.value, base: baseVersion.contentVersion, fields: changedFields, contents: contents)
+                done.value(new, [], false, nil)
+            } catch { done.value(nil, [], false, report(error, item.value.itemIdentifier)) }
         }
         return Foundation.Progress()
     }
@@ -96,7 +97,13 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion: NSFileProviderItemVersion,
                     options: NSFileProviderDeleteItemOptions, request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Foundation.Progress {
-        completionHandler(CocoaError(.fileWriteNoPermission))
+        let done = Unchecked(completionHandler)
+        Pools.edits.async { [pool] in
+            do {
+                try pool.delete(identifier, base: baseVersion.contentVersion, recursive: options.contains(.recursive))
+                done.value(nil)
+            } catch { done.value(report(error, identifier)) }
+        }
         return Foundation.Progress()
     }
 }
@@ -111,7 +118,8 @@ struct Unchecked<T>: @unchecked Sendable {
 
 final class Item: NSObject, NSFileProviderItem {
     private let item: FilesItem
-    init(_ item: FilesItem) { self.item = item }
+    private let canEdit: Bool
+    init(_ item: FilesItem, canEdit: Bool) { (self.item, self.canEdit) = (item, canEdit) }
 
     static func identifier(_ id: String) -> NSFileProviderItemIdentifier {
         id == "root" ? .rootContainer : NSFileProviderItemIdentifier(id)
@@ -125,7 +133,13 @@ final class Item: NSObject, NSFileProviderItem {
         return UTType(filenameExtension: (item.name as NSString).pathExtension, conformingTo: .data) ?? .data
     }
     var capabilities: NSFileProviderItemCapabilities {
-        if item.folder { return [.allowsReading, .allowsContentEnumerating] }
+        if item.folder {
+            let read: NSFileProviderItemCapabilities = [.allowsReading, .allowsContentEnumerating]
+            return canEdit ? read.union([.allowsAddingSubItems, .allowsRenaming, .allowsReparenting, .allowsDeleting]) : read
+        }
+        if canEdit {
+            return [.allowsReading, .allowsEvicting, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsDeleting]
+        }
         #if targetEnvironment(simulator)
         // iOS fails to make a locked file on the Mac's file system. Edits are still refused.
         return [.allowsReading, .allowsEvicting, .allowsWriting]
@@ -143,14 +157,17 @@ final class Item: NSObject, NSFileProviderItem {
 
 private final class Root: NSObject, NSFileProviderItem {
     private let name: String
-    init(name: String) { self.name = name }
+    private let canEdit: Bool
+    init(_ about: FilesAbout) { (name, canEdit) = (about.name, about.canEdit) }
     var itemIdentifier: NSFileProviderItemIdentifier { .rootContainer }
     var parentItemIdentifier: NSFileProviderItemIdentifier { .rootContainer }
     var filename: String { name }
     var contentType: UTType { .folder }
-    var capabilities: NSFileProviderItemCapabilities { [.allowsReading, .allowsContentEnumerating] }
+    var capabilities: NSFileProviderItemCapabilities {
+        canEdit ? [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems] : [.allowsReading, .allowsContentEnumerating]
+    }
     var itemVersion: NSFileProviderItemVersion {
-        NSFileProviderItemVersion(contentVersion: Data([0]), metadataVersion: Data(name.utf8.prefix(100)))
+        NSFileProviderItemVersion(contentVersion: Data([0]), metadataVersion: Data([canEdit ? 1 : 0]) + Data(name.utf8.prefix(100)))
     }
 }
 
@@ -164,6 +181,10 @@ func report(_ error: Error, _ identifier: NSFileProviderItemIdentifier) -> Error
     case .NotFound: return NSError.fileProviderErrorForNonExistentItem(withIdentifier: identifier)
     case .NotMember, .KeysMissing: return NSFileProviderError(.notAuthenticated)
     case .NoSpace: return CocoaError(.fileWriteOutOfSpace)
+    case .ReadOnly: return CocoaError(.fileWriteNoPermission)
+    case .NotEmpty: return NSFileProviderError(.directoryNotEmpty)
+    // A hidden file, or a name other devices cannot have. It stays on this device only.
+    case .BadName: return NSFileProviderError(.excludedFromSync)
     case .Damaged: return CocoaError(.fileReadCorruptFile)
     default: return NSFileProviderError(.serverUnreachable)
     }
@@ -188,10 +209,10 @@ private final class Folder: NSObject, NSFileProviderEnumerator {
         Pools.work.async {
             do {
                 let parent = container == .rootContainer ? "root" : container.rawValue
-                let items = try pool.catalog().children(parent: parent, after: after, limit: UInt32(limit))
-                seen.value.didEnumerate(items.map(Item.init))
-                let next = items.count == limit ? items.last.map { NSFileProviderPage(Data($0.id.utf8)) } : nil
-                seen.value.finishEnumerating(upTo: next)
+                let canEdit = try pool.catalog().about().canEdit
+                let page = try pool.catalog().children(parent: parent, after: after, limit: UInt32(limit))
+                seen.value.didEnumerate(page.items.map { Item($0, canEdit: canEdit) })
+                seen.value.finishEnumerating(upTo: page.next.map { NSFileProviderPage(Data($0.utf8)) })
             } catch { seen.value.finishEnumeratingWithError(report(error, container)) }
         }
     }
@@ -221,7 +242,9 @@ private final class Updates: NSObject, NSFileProviderEnumerator {
             do {
                 guard let new = try pool.catalog().changes(since: anchor.rawValue, limit: UInt32(limit))
                 else { throw NSFileProviderError(.syncAnchorExpired) }
-                if !new.updated.isEmpty { seen.value.didUpdate(new.updated.map(Item.init)) }
+                let about = try pool.catalog().about()
+                // What may be done in the top folder is not in the list of changes.
+                seen.value.didUpdate(new.updated.map { Item($0, canEdit: about.canEdit) } + [Root(about)])
                 if !new.deleted.isEmpty { seen.value.didDeleteItems(withIdentifiers: new.deleted.map(Item.identifier)) }
                 seen.value.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(new.anchor), moreComing: new.more)
             } catch { seen.value.finishEnumeratingWithError(report(error, .workingSet)) }
@@ -234,10 +257,11 @@ private final class Updates: NSObject, NSFileProviderEnumerator {
 /// One pool, shared by all extension objects in this process.
 final class Pools: Sendable {
     static let work = DispatchQueue(label: "io.kmbr.kfs.files", qos: .userInitiated, attributes: .concurrent)
+    /// One at a time, so that two new items cannot both take a free name.
+    static let edits = DispatchQueue(label: "io.kmbr.kfs.files.edits", qos: .userInitiated)
     private static let all = Mutex<[String: Pools]>([:])
 
     private struct State {
-        var catalog: Catalog?
         var used = false
         var light: LightPool?
         var transfers: [ObjectIdentifier: Transfer] = [:]
@@ -277,23 +301,98 @@ final class Pools: Sendable {
     }
 
     func catalog() throws -> Catalog {
-        try state.withLock {
-            if let catalog = $0.catalog { return catalog }
-            let catalog = try Catalog.open(base: Self.base(), pool: id, keys: keys)
-            $0.catalog = catalog
-            return catalog
-        }
+        // Not kept: turning the pool off and on again gives it new keys.
+        try Catalog.open(base: Self.base(), pool: id, keys: keys)
     }
 
     func item(_ identifier: NSFileProviderItemIdentifier) throws -> NSFileProviderItem {
-        if identifier == .rootContainer { return Root(name: try catalog().about().name) }
-        return Item(try catalog().item(id: identifier.rawValue))
+        let about = try catalog().about()
+        if identifier == .rootContainer { return Root(about) }
+        return Item(try catalog().item(id: identifier.rawValue), canEdit: about.canEdit)
     }
+
+    // MARK: Changes
+
+    private func shown(_ item: FilesItem) throws -> NSFileProviderItem {
+        Item(item, canEdit: try catalog().about().canEdit)
+    }
+
+    private static func id(_ identifier: NSFileProviderItemIdentifier) throws -> String {
+        // Files are deleted at once. History keeps them.
+        if identifier == .trashContainer { throw CocoaError(.featureUnsupported) }
+        return identifier == .rootContainer ? "root" : identifier.rawValue
+    }
+
+    private static func modified(_ item: NSFileProviderItem) -> UInt64 {
+        let date = (item.contentModificationDate ?? nil) ?? .now
+        return UInt64(min(max(date.timeIntervalSince1970, 0), 253_402_300_799) * 1000)
+    }
+
+    /// iOS then renames one of the two.
+    private func taken(_ parent: String, _ name: String) -> Error {
+        guard let other = try? catalog().find(parent: parent, name: name), let item = try? shown(other)
+        else { return NSFileProviderError(.serverUnreachable) }
+        return NSError.fileProviderErrorForCollision(with: item)
+    }
+
+    func create(_ item: NSFileProviderItem, contents: URL?, options: NSFileProviderCreateItemOptions) throws -> NSFileProviderItem? {
+        let (catalog, parent, name) = (try catalog(), try Self.id(item.parentItemIdentifier), item.filename)
+        let type = item.contentType ?? .data
+        // It could lead anywhere on another device.
+        if type.conforms(to: .symbolicLink) { throw NSFileProviderError(.excludedFromSync) }
+        let folder = type.conforms(to: .directory)
+        if !folder && contents == nil {
+            // iOS lost track of a file it has no contents of. Without a match it forgets it.
+            guard options.contains(.mayAlreadyExist) else { throw CocoaError(.fileReadNoSuchFile) }
+            return try catalog.find(parent: parent, name: name).flatMap { $0.folder ? nil : try shown($0) }
+        }
+        do {
+            return try shown(catalog.create(parent: parent, name: name, modifiedMs: Self.modified(item), source: folder ? nil : contents?.path))
+        } catch EngineError.Exists { throw taken(parent, name) }
+    }
+
+    func change(_ item: NSFileProviderItem, base: Data, fields: NSFileProviderItemFields, contents: URL?) throws -> NSFileProviderItem {
+        let (catalog, id) = (try catalog(), item.itemIdentifier.rawValue)
+        // Tags and dates only matter on this device.
+        guard !fields.isDisjoint(with: [.contents, .filename, .parentItemIdentifier]) else { return try self.item(item.itemIdentifier) }
+        let parent = fields.contains(.parentItemIdentifier) ? try Self.id(item.parentItemIdentifier) : nil
+        let name = fields.contains(.filename) ? item.filename : nil
+        // Without them iOS would take the edit for saved.
+        if fields.contains(.contents) && contents == nil { throw CocoaError(.fileReadNoSuchFile) }
+        let source = fields.contains(.contents) ? contents?.path : nil
+        func save(_ parent: String?, _ name: String?) throws -> NSFileProviderItem {
+            try shown(catalog.change(id: id, base: base, parent: parent, name: name, modifiedMs: Self.modified(item), source: source))
+        }
+        do {
+            return try save(parent, name)
+        } catch EngineError.Exists {
+            throw taken(try parent ?? catalog.item(id: id).parent, item.filename)
+        } catch EngineError.BadName {
+            // Leaving it out of the pool would delete it for everyone. It keeps its old name
+            // and place, which iOS then shows again.
+            return try save(nil, nil)
+        } catch EngineError.NotFound where parent != nil {
+            // Either the item is gone, or the folder it should go to.
+            _ = try self.item(item.itemIdentifier)
+            throw NSError.fileProviderErrorForNonExistentItem(withIdentifier: item.parentItemIdentifier)
+        }
+    }
+
+    func delete(_ identifier: NSFileProviderItemIdentifier, base: Data, recursive: Bool) throws {
+        do { try catalog().remove(id: identifier.rawValue, base: base, recursive: recursive) }
+        catch EngineError.Unavailable {
+            // It has changed since, and is shown again.
+            throw NSError.fileProviderErrorForRejectedDeletion(of: try item(identifier))
+        }
+    }
+
+    // MARK: Contents
 
     func fetch(_ identifier: NSFileProviderItemIdentifier, to file: URL, transfer: Transfer, progress: Foundation.Progress) throws -> NSFileProviderItem {
         let catalog = try catalog()
         let before = try catalog.item(id: identifier.rawValue)
         progress.totalUnitCount = Int64(clamping: before.size)
+        if try catalog.waitingContents(id: before.id, destination: file.path) { return try same(before, file) }
         let light = try take(transfer)
         defer { giveBack(transfer) }
         let timer = DispatchSource.makeTimerSource(queue: Self.work)
@@ -302,13 +401,17 @@ final class Pools: Sendable {
         timer.resume()
         defer { timer.cancel() }
         try light.fetch(catalog: catalog, item: before.id, destination: file.path, transfer: transfer)
-        // The app may have written a newer list in between. Never name the wrong version.
-        let after = try catalog.item(id: before.id)
+        return try same(before, file)
+    }
+
+    /// The list may have changed in between. Never name the wrong version.
+    private func same(_ before: FilesItem, _ file: URL) throws -> NSFileProviderItem {
+        let after = try catalog().item(id: before.id)
         guard after.content == before.content else {
             try? FileManager.default.removeItem(at: file)
             throw NSFileProviderError(.serverUnreachable)
         }
-        return Item(after)
+        return try shown(after)
     }
 
     /// Opening takes the pool's lock, so hold it only while something is being fetched. iOS

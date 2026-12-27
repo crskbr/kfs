@@ -4,13 +4,14 @@
 //! Names, sizes and keys are sealed; only random IDs and counters are readable.
 use super::*;
 use kfs::embedded::{FileBody, Place, open_bytes, seal_bytes};
+use journal::{Change, Journal, Over, Overlay};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{collections::hash_map::Entry as Slot, fs};
 
-type Id = [u8; 16];
+pub(crate) type Id = [u8; 16];
 type Key = [u8; 32];
 /// The pool's top folder, which has no row.
-const ROOT: Id = [0; 16];
+pub(crate) const ROOT: Id = [0; 16];
 const VERSION: i64 = 1;
 /// Folders inside each other: more than a path of 1024 bytes can hold.
 const DEEP: usize = 520;
@@ -34,8 +35,8 @@ impl From<Fault> for EngineError {
     fn from(_: Fault) -> Self { Self::other("The list of files is not available") }
 }
 
-fn random<const N: usize>() -> [u8; N] { rand::random() }
-fn hex(bytes: &[u8]) -> String { data_encoding::HEXLOWER.encode(bytes) }
+pub(crate) fn random<const N: usize>() -> [u8; N] { rand::random() }
+pub(crate) fn hex(bytes: &[u8]) -> String { data_encoding::HEXLOWER.encode(bytes) }
 fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     data_encoding::HEXLOWER.decode(text.as_bytes()).ok()?.try_into().ok()
 }
@@ -47,7 +48,7 @@ fn id_from(text: &str) -> Result<Id> {
 
 // ---- where it is ----
 
-fn folder(base: &Path, pool: &str) -> PathBuf { base.join("files").join(pool) }
+pub(crate) fn folder(base: &Path, pool: &str) -> PathBuf { base.join("files").join(pool) }
 fn key_id(pool: &str) -> String { format!("files-{pool}") }
 
 /// A pool that is shown in the Files app.
@@ -76,7 +77,7 @@ pub(crate) fn enable(base: &Path, pool: &str) -> Result<()> {
     make().map_err(|_| EngineError::other("Cannot turn on the Files app"))
 }
 
-/// Leaves anything else in the folder alone: changes not yet applied may be there.
+/// Drops changes that still wait. The caller has made sure of them.
 pub(crate) fn disable(base: &Path, pool: &str, keys: &Keys) -> Result<()> {
     let dir = folder(base, pool);
     for name in ["on", "catalog.sqlite", "catalog.sqlite-wal", "catalog.sqlite-shm"] {
@@ -85,7 +86,7 @@ pub(crate) fn disable(base: &Path, pool: &str, keys: &Keys) -> Result<()> {
             _ => {}
         }
     }
-    let _ = fs::remove_dir(&dir);
+    journal::Journal::erase(base, pool, keys)?;
     keys.0.delete(key_id(pool))
 }
 
@@ -160,6 +161,9 @@ struct Mirror {
     about: Option<About>,
 }
 
+/// Where items were put, by ID.
+pub(crate) type Placed = HashMap<Id, (Id, String)>;
+
 struct Rename { from: String, to: String, since: Instant }
 
 pub(crate) struct Writer {
@@ -200,9 +204,50 @@ impl Writer {
 
     fn path(&self) -> PathBuf { self.dir.join("catalog.sqlite") }
 
+    /// Where an item was at the last update, or was moved to since.
+    pub fn path_of(&self, id: &Id, moved: &Placed) -> Option<String> {
+        let (mut names, mut at) = (Vec::new(), *id);
+        while at != ROOT {
+            if names.len() > DEEP { return None }
+            let (parent, name) = self.place_of(&at, moved)?;
+            names.push(name);
+            at = parent;
+        }
+        names.reverse();
+        Some(names.join("/"))
+    }
+
+    pub fn place_of(&self, id: &Id, moved: &Placed) -> Option<(Id, String)> {
+        moved.get(id).cloned().or_else(|| self.mirror.as_ref()?.nodes.get(id).map(|n| (n.parent, n.detail.name.clone())))
+    }
+
+    pub fn contents_of(&self, id: &Id) -> Option<Key> {
+        self.mirror.as_ref()?.nodes.get(id)?.detail.file.as_ref().map(|f| f.plain)
+    }
+
+    /// The catalog as it was left, before it is brought up to date.
+    pub fn load(&mut self) -> Result<()> {
+        if self.mirror.is_some() || !self.path().exists() { return Ok(()) }
+        let Some(key) = self.keys.0.load(self.key_id.clone())?.and_then(|k| k.try_into().ok()) else { return Ok(()) };
+        let read = || -> Try<Mirror> {
+            let db = db::open(&self.path(), false)?;
+            load(&db, &key, &head(&db)?)
+        };
+        // A damaged one is made again by the update.
+        self.mirror = read().ok();
+        Ok(())
+    }
+
     /// Bring the catalog in line with the pool, all at once or not at all. True if
     /// anything changed. A catalog that cannot be read is made again.
+    #[cfg(test)]
     pub fn update(&mut self, pool: &dyn Source, stop: &dyn Fn() -> bool) -> Result<bool> {
+        self.update_with(pool, &Placed::new(), &[], stop)
+    }
+
+    /// `placed` says where new and moved items are. `touched` items are reported as changed whether
+    /// they are or not, and as deleted if they are not there. True: with all that is in them.
+    pub fn update_with(&mut self, pool: &dyn Source, placed: &Placed, touched: &[(Id, bool)], stop: &dyn Fn() -> bool) -> Result<bool> {
         let key = match self.keys.0.load(self.key_id.clone())?.map(<Key>::try_from) {
             Some(Ok(key)) => key,
             _ => {
@@ -212,13 +257,13 @@ impl Writer {
                 key
             }
         };
-        let mut result = self.attempt(&key, pool, stop);
+        let mut result = self.attempt(&key, pool, placed, touched, stop);
         if matches!(&result, Err(Fault::Damaged | Fault::Sql(_))) && !busy(&result) {
             self.mirror = None;
             for end in ["", "-wal", "-shm"] {
                 let _ = fs::remove_file(self.dir.join(format!("catalog.sqlite{end}")));
             }
-            result = self.attempt(&key, pool, stop);
+            result = self.attempt(&key, pool, placed, touched, stop);
         }
         // The copy in memory may be ahead of what was written.
         if result.is_err() { self.mirror = None }
@@ -228,7 +273,7 @@ impl Writer {
         }
     }
 
-    fn attempt(&mut self, key: &Key, pool: &dyn Source, stop: &dyn Fn() -> bool) -> Try<bool> {
+    fn attempt(&mut self, key: &Key, pool: &dyn Source, placed: &Placed, touched: &[(Id, bool)], stop: &dyn Fn() -> bool) -> Try<bool> {
         let mut db = match self.path().try_exists()? {
             true => db::open(&self.path(), false)?,
             false => { self.mirror = None; create(&self.path())? }
@@ -239,8 +284,11 @@ impl Writer {
         }
         let mirror = self.mirror.as_mut().unwrap();
         self.pass += 1;
-        let (changed, gone) = compare(mirror, pool, self.pass, &mut self.renames.lock().unwrap());
+        let (mut changed, mut gone) = compare(mirror, pool, self.pass, &mut self.renames.lock().unwrap(), placed);
         let about = pool.about();
+        // iOS keeps what may be done with each item, and only asks about those that changed.
+        if mirror.about.as_ref().is_some_and(|a| a.can_edit != about.can_edit) { changed.extend(mirror.nodes.keys()) }
+        touch(mirror, touched, &mut changed, &mut gone);
         if changed.is_empty() && gone.is_empty() && mirror.about.as_ref() == Some(&about) { return Ok(false) }
 
         let tx = db.transaction()?;
@@ -289,8 +337,26 @@ fn load(db: &Connection, key: &Key, now: &Head) -> Try<Mirror> {
 }
 
 /// Rows to write, parents first, and rows to mark as deleted.
-fn compare(m: &mut Mirror, pool: &dyn Source, pass: u64, renames: &mut Vec<Rename>) -> (Vec<Id>, Vec<Id>) {
+fn compare(m: &mut Mirror, pool: &dyn Source, pass: u64, renames: &mut Vec<Rename>, placed: &Placed) -> (Vec<Id>, Vec<Id>) {
     let mut changed = Vec::new();
+    // All leave their places before any takes its new one, as two may have swapped.
+    for id in placed.keys() {
+        let Some(node) = m.nodes.get(id) else { continue };
+        let name = (node.parent, node.detail.name.clone());
+        if m.names.get(&name) == Some(id) { m.names.remove(&name); }
+    }
+    let mut born: HashMap<&(Id, String), Id> = HashMap::new();
+    for (id, place) in placed {
+        // What was there has gone, and must not pass its ID on to this one.
+        let taken = m.names.get(place).is_some_and(|other| placed.contains_key(other));
+        if !taken { m.names.remove(place); }
+        let Some(node) = m.nodes.get_mut(id) else { born.insert(place, *id); continue };
+        if !taken {
+            m.names.insert(place.clone(), *id);
+            (node.parent, node.detail.name) = place.clone();
+            changed.push(*id);
+        }
+    }
     // Where renamed items are now, and which they are.
     let mut moves: HashMap<String, Id> = HashMap::new();
     let ends: Vec<_> = (0..renames.len()).map(|n| {
@@ -342,7 +408,8 @@ fn compare(m: &mut Mirror, pool: &dyn Source, pass: u64, renames: &mut Vec<Renam
             Slot::Vacant(at) => {
                 let own = (!moves.is_empty()).then(|| moves.get(&path.join("/")).copied()).flatten().filter(|id| m.nodes.get(id)
                     .is_some_and(|n| n.seen != pass && n.detail.file.is_some() == p.file.is_some()));
-                let id = own.unwrap_or_else(random);
+                let id = own.or_else(|| born.get(&(parent, p.name.to_owned())).copied().filter(|id| !m.nodes.contains_key(id)))
+                    .unwrap_or_else(random);
                 at.insert(id);
                 let old = m.nodes.insert(id, node_for(parent, &p, pass));
                 if let Some(old) = old {
@@ -365,6 +432,24 @@ fn compare(m: &mut Mirror, pool: &dyn Source, pass: u64, renames: &mut Vec<Renam
         if m.names.get(&name) == Some(id) { m.names.remove(&name); }
     }
     (changed, gone)
+}
+
+fn touch(m: &Mirror, touched: &[(Id, bool)], changed: &mut Vec<Id>, gone: &mut Vec<Id>) {
+    let mut known = std::collections::HashSet::new();
+    changed.retain(|id| m.nodes.contains_key(id) && known.insert(*id));
+    if touched.is_empty() { return }
+    known.extend(gone.iter().copied());
+    let mut below: HashMap<Id, Vec<Id>> = HashMap::new();
+    if touched.iter().any(|(id, deep)| *deep && m.nodes.get(id).is_some_and(|n| n.detail.file.is_none())) {
+        for (id, node) in &m.nodes { below.entry(node.parent).or_default().push(*id) }
+    }
+    for (id, deep) in touched {
+        let mut todo = vec![*id];
+        while let Some(id) = todo.pop() {
+            if known.insert(id) { if m.nodes.contains_key(&id) { changed.push(id) } else { gone.push(id) } }
+            if *deep { todo.extend(below.get(&id).into_iter().flatten()) }
+        }
+    }
 }
 
 /// Where a path is after `from` became `to`, if that moved it.
@@ -434,7 +519,20 @@ pub struct FilesAbout { pub name: String, pub can_edit: bool }
 
 /// Reads the list without the engine, the pool lock or the network.
 #[derive(uniffi::Object)]
-pub struct Catalog { path: PathBuf, key: Key }
+pub struct Catalog {
+    path: PathBuf,
+    key: Key,
+    base: PathBuf,
+    pool: String,
+    keys: Box<dyn KeyStore>,
+    /// None until the app has made it.
+    journal: Mutex<Option<Journal>>,
+}
+
+/// Part of a folder. `next` is where the rest starts.
+#[derive(uniffi::Record, Debug, PartialEq)]
+pub struct FilesPage { pub items: Vec<FilesItem>, pub next: Option<String> }
+
 
 impl Row {
     fn item(self) -> Option<FilesItem> {
@@ -446,6 +544,30 @@ impl Row {
             metadata: self.seq.to_be_bytes().to_vec(), only_here: d.only_here, name: d.name,
         })
     }
+}
+
+fn merge(id: Id, row: Option<Row>, over: Option<&Over>) -> Option<FilesItem> {
+    let item = row.and_then(Row::item);
+    let Some(over) = over else { return item };
+    if over.gone { return None }
+    // An edit of a file that has left the pool is shown where the file was.
+    let place = over.place.as_ref().or(if item.is_none() { over.last.as_ref() } else { None });
+    let mut item = match (item, place) {
+        (Some(item), _) => item,
+        (None, Some(_)) if over.new || over.contents.is_some() => FilesItem { id: id_text(&id), parent: String::new(), name: String::new(),
+            folder: over.folder, size: 0, modified_ms: 0, content: vec![0], metadata: vec![], only_here: true },
+        _ => return None,
+    };
+    if let Some((parent, name)) = place { (item.parent, item.name) = (id_text(parent), name.clone()) }
+    if let Some(c) = &over.contents {
+        (item.size, item.content) = (c.size, c.plain.to_vec());
+        item.only_here = true;
+    }
+    item.modified_ms = over.mtime.unwrap_or(item.modified_ms);
+    item.metadata.extend_from_slice(&over.seq.to_be_bytes());
+    // Also after a rename, which other devices have not heard of.
+    item.only_here = true;
+    Some(item)
 }
 
 fn anchor(generation: &Id, seq: i64) -> Vec<u8> { [generation.as_slice(), &seq.to_be_bytes()].concat() }
@@ -477,6 +599,95 @@ impl Catalog {
         rows.map(|r| r?.ok_or(Fault::Damaged)).collect()
     }
 
+    fn journal(&self) -> Result<Option<Journal>> {
+        let mut journal = self.journal.lock().unwrap();
+        if journal.is_none() { *journal = Journal::open(&self.base, &self.pool, &*self.keys)? }
+        Ok(journal.clone())
+    }
+
+    /// Read this before the catalog. The engine drops a change only once the catalog has
+    /// it, so that a change is never in neither.
+    fn overlay(&self) -> Result<Overlay> { self.journal()?.map_or(Ok(Overlay::new()), |j| j.overlay()) }
+
+    /// An item as it is with the changes that wait.
+    fn now(&self, tx: &Transaction, now: &Head, overlay: &Overlay, id: &Id) -> Try<Option<FilesItem>> {
+        let row = self.row(tx, now, id)?;
+        Ok(merge(*id, row, overlay.get(id)))
+    }
+
+    fn page(&self, overlay: &Overlay, parent: Id, after: Id, limit: usize) -> Result<Option<FilesPage>> {
+        self.read(|tx, now| {
+            if parent != ROOT && self.now(tx, now, overlay, &parent)?.is_none() { return Ok(None) }
+            let rows = self.rows(tx, now, "parent=? AND id>? AND deleted=0 ORDER BY id LIMIT ?", params![parent, after, limit as i64])?;
+            let end = (rows.len() == limit).then(|| rows[limit - 1].id);
+            let mut items: Vec<(Id, FilesItem)> = Vec::new();
+            for row in rows {
+                if !overlay.contains_key(&row.id) { items.push((row.id, row.item().ok_or(Fault::Damaged)?)) }
+            }
+            for id in overlay.keys().filter(|id| **id > after && end.is_none_or(|end| **id <= end)) {
+                if let Some(item) = self.now(tx, now, overlay, id)? && item.parent == id_text(&parent) { items.push((*id, item)) }
+            }
+            items.sort_by_key(|(id, _)| *id);
+            let mut next = end;
+            if items.len() > limit {
+                items.truncate(limit);
+                next = Some(items[limit - 1].0);
+            }
+            Ok(Some(FilesPage { items: items.into_iter().map(|(_, i)| i).collect(), next: next.map(|id| id_text(&id)) }))
+        })
+    }
+
+    fn each(&self, overlay: &Overlay, parent: Id, visit: &mut dyn FnMut(FilesItem) -> Result<()>) -> Result<()> {
+        let mut after = Some(ROOT);
+        while let Some(at) = after {
+            let page = self.page(overlay, parent, at, 200)?.ok_or(EngineError::NotFound)?;
+            for item in page.items { visit(item)? }
+            after = page.next.map(|id| id_from(&id)).transpose()?;
+        }
+        Ok(())
+    }
+
+    fn named(&self, overlay: &Overlay, parent: Id, name: &str) -> Result<Option<FilesItem>> {
+        let mut found = None;
+        self.each(overlay, parent, &mut |item| { if item.name == name { found = Some(item) } Ok(()) })?;
+        Ok(found)
+    }
+
+    fn add(&self, journal: &Journal, id: Id, change: Change) -> Result<FilesItem> {
+        let contents = if let Change::Create { contents, .. } = &change { contents.clone() } else { None };
+        if let Err(e) = journal.add(id, change) {
+            if let Some(c) = contents { journal.drop_contents(&c) }
+            return Err(e);
+        }
+        self.item(id_text(&id))
+    }
+
+    /// The journal, if this device may edit.
+    fn editing(&self) -> Result<Journal> {
+        let journal = self.journal()?.ok_or(EngineError::Unavailable)?;
+        if !self.about()?.can_edit { return Err(EngineError::ReadOnly) }
+        Ok(journal)
+    }
+
+    /// Whether an item can be there: a folder that exists, not inside the item itself, and
+    /// a name that every device takes.
+    fn check_place(&self, overlay: &Overlay, id: Option<&Id>, parent: Id, name: &str) -> Result<()> {
+        if name.contains('/') { return Err(EngineError::BadName) }
+        let path = self.read(|tx, now| {
+            let (mut names, mut at) = (vec![name.to_owned()], parent);
+            while at != ROOT {
+                if Some(&at) == id || names.len() > DEEP { return Ok(Err(EngineError::BadName)) }
+                let Some(item) = self.now(tx, now, overlay, &at)? else { return Ok(Err(EngineError::NotFound)) };
+                if !item.folder { return Ok(Err(EngineError::NotFolder)) }
+                names.push(item.name);
+                at = id_from(&item.parent).map_err(|_| Fault::Damaged)?;
+            }
+            names.reverse();
+            Ok(Ok(names.join("/")))
+        })??;
+        Ok(kfs::files::check_path(&path)?)
+    }
+
     /// For the light client. Never leaves Rust, since it holds the file's key.
     pub(crate) fn body(&self, id: &str) -> Result<FileBody> {
         let id = id_from(id)?;
@@ -484,8 +695,14 @@ impl Catalog {
         row.detail.and_then(|d| d.file).ok_or(EngineError::IsFolder)
     }
 
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Journal { self.journal().unwrap().unwrap() }
+
+    #[cfg(test)]
+    pub(crate) fn stuck(&self) -> Vec<String> { self.journal().unwrap().unwrap().describe() }
+
     /// Where an item is in the pool. None if it is gone.
-    #[allow(dead_code)] // For applying changes made in the Files app.
+    #[cfg(test)]
     pub(crate) fn path(&self, id: &str) -> Result<Option<String>> {
         let mut at = id_from(id)?;
         self.read(|tx, now| {
@@ -511,7 +728,8 @@ impl Catalog {
             unhex::<32>(&pool).ok_or(EngineError::NotFound)?;
             let key = keys.load(key_id(&pool))?.ok_or(EngineError::Unavailable)?;
             let key = key.try_into().map_err(|_| EngineError::KeysMissing)?;
-            Ok(Self { path: folder(Path::new(&base), &pool).join("catalog.sqlite"), key })
+            let base = PathBuf::from(base);
+            Ok(Self { path: folder(&base, &pool).join("catalog.sqlite"), key, base, pool, keys, journal: Mutex::default() })
         })
     }
 
@@ -520,24 +738,115 @@ impl Catalog {
             let sealed: Option<Vec<u8>> = tx.query_row("SELECT about FROM head", [], |r| r.get(0))?;
             let about = sealed.and_then(|b| open_about(&self.key, &now.generation, &b)).ok_or(Fault::Damaged)?;
             Ok(FilesAbout { name: about.name, can_edit: about.can_edit })
-        })
+        }).and_then(|about| Ok(FilesAbout { can_edit: about.can_edit && self.journal()?.is_some(), ..about }))
     }
 
     pub fn item(&self, id: String) -> Result<FilesItem> {
-        let id = id_from(&id)?;
-        self.read(|tx, now| self.row(tx, now, &id))?.and_then(Row::item).ok_or(EngineError::NotFound)
+        let (id, overlay) = (id_from(&id)?, self.overlay()?);
+        self.read(|tx, now| self.now(tx, now, &overlay, &id))?.ok_or(EngineError::NotFound)
     }
 
     /// Items in a folder, ordered by ID, after the ID given. The engine may write between
     /// pages: take `anchor` before the first page, and ask for the changes since.
-    pub fn children(&self, parent: String, after: Option<String>, limit: u32) -> Result<Vec<FilesItem>> {
+    pub fn children(&self, parent: String, after: Option<String>, limit: u32) -> Result<FilesPage> {
         let (parent, after) = (id_from(&parent)?, after.map_or(Ok(ROOT), |a| id_from(&a))?);
-        let rows = self.read(|tx, now| {
-            if parent != ROOT && self.row(tx, now, &parent)?.is_none() { return Ok(None) }
-            let rest = "parent=? AND id>? AND deleted=0 ORDER BY id LIMIT ?";
-            self.rows(tx, now, rest, params![parent, after, limit.clamp(1, 500)]).map(Some)
-        })?;
-        Ok(rows.ok_or(EngineError::NotFound)?.into_iter().filter_map(Row::item).collect())
+        self.page(&self.overlay()?, parent, after, limit.clamp(1, 500) as usize)?.ok_or(EngineError::NotFound)
+    }
+
+    pub fn find(&self, parent: String, name: String) -> Result<Option<FilesItem>> {
+        self.named(&self.overlay()?, id_from(&parent)?, &embedded::nfc(&name))
+    }
+
+    /// Add a folder, or a file with the contents of `source`. `Exists` if the name is taken,
+    /// unless by a folder or a file with the same contents. Then the result is that one: iOS
+    /// asks again after this process was killed, and does not say so.
+    /// This and the other changes are on the disk when they return. The engine makes them
+    /// in the pool when it runs.
+    pub fn create(&self, parent: String, name: String, modified_ms: u64, source: Option<String>) -> Result<FilesItem> {
+        guarded(|| {
+            let (journal, overlay) = (self.editing()?, self.overlay()?);
+            let (parent, name, id) = (id_from(&parent)?, embedded::nfc(&name), random());
+            self.check_place(&overlay, None, parent, &name)?;
+            let there = self.named(&overlay, parent, &name)?;
+            if there.as_ref().is_some_and(|i| i.folder != source.is_none()) { return Err(EngineError::Exists) }
+            let contents = source.map(|s| journal.keep(Path::new(&s))).transpose()?;
+            if let Some(there) = there {
+                let Some(c) = contents else { return Ok(there) };
+                journal.drop_contents(&c);
+                return if there.content == c.plain { Ok(there) } else { Err(EngineError::Exists) };
+            }
+            self.add(&journal, id, Change::Create { parent, name, mtime: modified_ms, contents })
+        })
+    }
+
+    /// Rename, move, or replace the contents, all with `None` for what stays. `base` is the
+    /// content that was edited: if the file has changed since, both versions are kept.
+    pub fn change(&self, id: String, base: Vec<u8>, parent: Option<String>, name: Option<String>,
+        modified_ms: u64, source: Option<String>) -> Result<FilesItem>
+    {
+        guarded(|| {
+            let (journal, overlay, key) = (self.editing()?, self.overlay()?, id_from(&id)?);
+            let now = self.item(id.clone())?;
+            if source.is_some() && now.folder { return Err(EngineError::IsFolder) }
+            let place = (parent.map_or_else(|| id_from(&now.parent), |p| id_from(&p))?, name.map_or(now.name.clone(), |n| embedded::nfc(&n)));
+            let mut changes = Vec::new();
+            if place != (id_from(&now.parent)?, now.name.clone()) {
+                self.check_place(&overlay, Some(&key), place.0, &place.1)?;
+                if self.named(&overlay, place.0, &place.1)?.is_some_and(|other| other.id != id) { return Err(EngineError::Exists) }
+                changes.push((key, Change::Move { parent: place.0, name: place.1.clone() }));
+            }
+            let mut kept = None;
+            if let Some(source) = source {
+                let contents = journal.keep(Path::new(&source))?;
+                if contents.plain[..] == now.content[..] { journal.drop_contents(&contents) }
+                else {
+                    kept = Some(contents.clone());
+                    changes.push((key, Change::Write { base: base.try_into().ok(), parent: place.0, name: place.1, mtime: modified_ms, contents }));
+                }
+            }
+            if let Err(e) = if changes.is_empty() { Ok(()) } else { journal.add_all(changes) } {
+                if let Some(c) = kept { journal.drop_contents(&c) }
+                return Err(e);
+            }
+            self.item(id)
+        })
+    }
+
+    /// `base` as in `change`: `Unavailable` if a file has changed since, and it stays.
+    pub fn remove(&self, id: String, base: Vec<u8>, recursive: bool) -> Result<()> {
+        guarded(|| {
+            let (journal, overlay) = (self.editing()?, self.overlay()?);
+            let item = match self.item(id) { Err(EngineError::NotFound) => return Ok(()), r => r? };
+            if !item.folder && item.content != base { return Err(EngineError::Unavailable) }
+            let (mut all, mut at) = (vec![item], 0);
+            while at < all.len() {
+                if all[at].folder {
+                    let parent = id_from(&all[at].id)?;
+                    self.each(&overlay, parent, &mut |child| {
+                        if !recursive { return Err(EngineError::NotEmpty) }
+                        // More than the journal takes. The app can delete it.
+                        if all.len() >= 5000 { return Err(EngineError::Unavailable) }
+                        all.push(child);
+                        Ok(())
+                    })?;
+                }
+                at += 1;
+            }
+            // What is in a folder goes before it.
+            journal.add_all(all.into_iter().rev().map(|i| {
+                Ok((id_from(&i.id)?, Change::Delete { base: if i.folder { None } else { i.content.try_into().ok() } }))
+            }).collect::<Result<_>>()?)
+        })
+    }
+
+    /// Contents that wait for the engine. False if there are none, and the pool has the file.
+    pub fn waiting_contents(&self, id: String, destination: String) -> Result<bool> {
+        guarded(|| {
+            let Some(journal) = self.journal()? else { return Ok(false) };
+            let Some(contents) = journal.overlay()?.remove(&id_from(&id)?).filter(|o| !o.gone).and_then(|o| o.contents) else { return Ok(false) };
+            journal.export(&contents, Path::new(&destination), || false)?;
+            Ok(true)
+        })
     }
 
     pub fn anchor(&self) -> Result<Vec<u8>> { self.read(|_, now| Ok(anchor(&now.generation, now.seq))) }
@@ -549,6 +858,7 @@ impl Catalog {
         let (generation, seq) = since.split_at(16);
         let seq = i64::from_be_bytes(seq.try_into().unwrap());
         let limit = limit.clamp(1, 500) as usize;
+        let overlay = self.overlay()?;
         self.read(|tx, now| {
             if generation != now.generation || seq < now.pruned || seq > now.seq { return Ok(None) }
             let rows = self.rows(tx, now, "seq>? ORDER BY seq LIMIT ?", params![seq, limit as i64])?;
@@ -556,7 +866,11 @@ impl Catalog {
             let last = if more { rows.last().map_or(now.seq, |r| r.seq) } else { now.seq };
             let mut out = FilesChanges { updated: vec![], deleted: vec![], anchor: anchor(&now.generation, last), more };
             for row in rows {
-                if row.deleted { out.deleted.push(id_text(&row.id)) } else { out.updated.extend(row.item()) }
+                let id = row.id;
+                match merge(id, (!row.deleted).then_some(row), overlay.get(&id)) {
+                    Some(item) => out.updated.push(item),
+                    None => out.deleted.push(id_text(&id)),
+                }
             }
             Ok(Some(out))
         })
