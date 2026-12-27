@@ -486,17 +486,24 @@ impl Core {
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
         }
-        let (departed_wanted, departed_since, departed_damaged) = match load_departed_wanted(&self.set.home) {
-            Ok((map, since, true)) => {
-                tracing::warn!("damaged departed wanted list; keeping all copies");
-                (map, since, true)
-            }
+        let (departed_wanted, mut departed_since, departed_damaged) = match load_departed_wanted(&self.set.home) {
             Ok(loaded) => loaded,
             Err(e) => {
                 tracing::warn!("damaged departed wanted list; keeping all copies: {e:#}");
                 (HashMap::new(), 0, true)
             }
         };
+        if departed_damaged && departed_since == 0 {
+            // The damage was found now. The 30 days start here, and the time is saved so that
+            // a restart does not start them again.
+            departed_since = now_ms();
+            if let Err(e) = save_departed_wanted(&self.set.home, &departed_wanted, departed_since, true) {
+                tracing::warn!("saving damaged departed wanted list: {e:#}");
+            }
+        }
+        if departed_damaged {
+            tracing::warn!("damaged departed wanted list; keeping all copies until it is cleared");
+        }
         {
             let mut st = self.state.write().unwrap();
             st.blobs = blobs;
@@ -724,14 +731,11 @@ impl Core {
         let mut clear_departed = false;
         let mut wanted: HashMap<Hash, u64> = HashMap::new();
         if storage {
-            let now = now_ms();
-            if !st.departed_wanted.is_empty()
-                && !st.departed_damaged
-                && !keep_departed_wanted(&m.view, &self.pool, &st.peers, st.departed_since, now)
-            {
+            if departed_expired(&st, &m.view, &self.pool, now_ms()) {
                 st.departed_wanted.clear();
                 st.departed_wanted.shrink_to_fit();
                 st.departed_since = 0;
+                st.departed_damaged = false;
                 clear_departed = true;
             }
             // Every editor lists what the pool needs. Keep what any active or departed editor asks for.

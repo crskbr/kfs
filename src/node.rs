@@ -712,6 +712,13 @@ pub(super) fn keep_departed_wanted(
     })
 }
 
+/// Whether a storage device may now drop what it keeps for departed editors. That covers
+/// both the wanted list and the damage flag, which is set when `departed.bin` was unreadable.
+fn departed_expired(st: &State, view: &View, pool: &EndpointId, now: u64) -> bool {
+    (!st.departed_wanted.is_empty() || st.departed_damaged)
+        && !keep_departed_wanted(view, pool, &st.peers, st.departed_since, now)
+}
+
 /// Where the last published index is, and the key it is encrypted with.
 fn saved_index(home: &std::path::Path) -> Result<Option<(KeyId, Hash)>> {
     saved_root(home, "index.json")
@@ -1864,9 +1871,7 @@ impl Core {
                 let m = self.members.read().unwrap();
                 let st = self.state.read().unwrap();
                 let expired = m.role == Some(Role::Storage)
-                    && !st.departed_wanted.is_empty()
-                    && !st.departed_damaged
-                    && !keep_departed_wanted(&m.view, &self.pool, &st.peers, st.departed_since, now_ms());
+                    && departed_expired(&st, &m.view, &self.pool, now_ms());
                 (!st.wanted_known, expired)
             };
             if forced || now_online != online || generation != now_generation || incomplete || departed_expired {
@@ -2730,7 +2735,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn storage_never_evicts_when_departed_file_is_damaged_even_after_new_departure() -> Result<()> {
+    async fn storage_keeps_damaged_departed_file_until_cleared() -> Result<()> {
         let home = std::env::temp_dir().join(format!("kfs-4b-damaged-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&home)?;
         let root = SecretKey::generate();
@@ -2779,6 +2784,12 @@ mod tests {
 
         let core = open_box(&home).await?;
         assert!(core.state.read().unwrap().departed_damaged);
+        // The time the damage was found is saved, so the 30 days can be counted from it.
+        let found = core.state.read().unwrap().departed_since;
+        assert!(found > 0 && found <= now_ms(), "the damage time must be recorded");
+        let (_, saved_since, saved_damaged) = load_departed_wanted(&home)?;
+        assert!(saved_damaged);
+        assert_eq!(saved_since, found);
         for h in [orphan, alice_blob, bob_blob] {
             core.store.tags().set(storage::blob_tag(&h), raw(h)).await?;
             core.state.write().unwrap().blobs.insert(h, storage::Item {
@@ -2810,14 +2821,15 @@ mod tests {
         assert!(core.state.read().unwrap().departed_damaged);
         assert!(core.state.read().unwrap().departed_wanted.contains_key(&alice_blob));
 
-        // Restart storage and verify both the damaged flag and Alice's list survived!
+        // Restart storage and verify both the damaged flag and Alice's list survived, and that
+        // the restart did not start the 30 days again.
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         let core = open_box(&home).await?;
         {
             let mut st = core.state.write().unwrap();
             assert!(st.departed_damaged, "damaged flag must survive rewrite and restart");
             assert!(st.departed_wanted.contains_key(&alice_blob), "new departed list must survive restart");
-            st.departed_since = now_ms().saturating_sub(DEPARTED_KEEP_MS);
+            assert!(st.departed_since > 0 && st.departed_since < now_ms(), "restart keeps the departure time");
             st.peers.insert(bob.key().public(), make_peer(&bob, HashMap::from([(bob_blob, 500)])));
             for b in st.blobs.values_mut() {
                 b.used = Instant::now() - Duration::from_secs(600);
@@ -2833,6 +2845,46 @@ mod tests {
         core.evict().await?;
         assert!(core.state.read().unwrap().blobs.contains_key(&orphan), "must still not evict after restart");
         assert!(core.state.read().unwrap().blobs.contains_key(&alice_blob));
+
+        // 30 days later, but Bob still has an older version that does not know chunks: keep.
+        {
+            let mut st = core.state.write().unwrap();
+            st.departed_since = now_ms().saturating_sub(DEPARTED_KEEP_MS);
+            st.peers.get_mut(&bob.key().public()).unwrap().ann.version = wire::CHUNKS_VERSION - 1;
+        }
+        core.refresh_wanted().await;
+        assert!(core.state.read().unwrap().departed_damaged, "an editor without chunk support keeps the flag");
+        assert!(core.state.read().unwrap().departed_wanted.contains_key(&alice_blob));
+
+        // Within 30 days, even with every editor on chunks: keep. This fails if the 30 days are not checked.
+        {
+            let mut st = core.state.write().unwrap();
+            st.departed_since = now_ms();
+            st.peers.get_mut(&bob.key().public()).unwrap().ann.version = wire::CHUNKS_VERSION;
+        }
+        core.refresh_wanted().await;
+        assert!(core.state.read().unwrap().departed_damaged, "the flag must stay for 30 days");
+        assert!(home.join("departed.bin").is_file());
+
+        // 30 days later, every editor on chunks: the flag and the list are cleared, the file is removed,
+        // and eviction may now drop what nobody wants.
+        {
+            let mut st = core.state.write().unwrap();
+            st.departed_since = now_ms().saturating_sub(DEPARTED_KEEP_MS);
+            st.peers.insert(alice.key().public(), make_peer(&alice, HashMap::new()));
+            st.peers.get_mut(&alice.key().public()).unwrap().complete.insert(orphan);
+            st.peers.get_mut(&bob.key().public()).unwrap().complete.insert(orphan);
+        }
+        core.refresh_wanted().await;
+        {
+            let st = core.state.read().unwrap();
+            assert!(!st.departed_damaged, "cleared after 30 days");
+            assert!(st.departed_wanted.is_empty());
+            assert!(st.wanted_known);
+        }
+        assert!(!home.join("departed.bin").exists(), "departed.bin is removed once cleared");
+        core.evict().await?;
+        assert!(!core.state.read().unwrap().blobs.contains_key(&orphan), "an unwanted copy may go once the flag is cleared");
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home).ok();
