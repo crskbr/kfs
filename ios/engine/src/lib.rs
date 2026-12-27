@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Synchronous bindings. Run calls off the UI thread. Each Engine owns one
 //! runtime. A Pool refers to exactly one start, even after a later restart.
+mod catalog;
+mod db;
 mod light;
 mod types;
 mod operations;
 pub use types::*;
+pub use catalog::{Catalog, files_pools};
 pub use light::LightPool;
 pub use operations::Transfer;
 
@@ -33,6 +36,9 @@ pub trait KeyStore: Send + Sync {
 impl From<uniffi::UnexpectedUniFFICallbackError> for EngineError {
     fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self { Self::other("Key store unavailable") }
 }
+
+/// How long a stop may take to bring the Files app's list up to date.
+const LAST_LIST: Duration = Duration::from_millis(300);
 
 struct Keys(Box<dyn KeyStore>);
 
@@ -72,6 +78,17 @@ pub struct Pool {
     ready: AtomicBool,
     observer: Mutex<Option<thread::JoinHandle<()>>>,
     callback: Arc<Mutex<()>>,
+    /// Present while the pool is shown in the Files app.
+    files: Mutex<Option<FilesTask>>,
+    listed: watch::Sender<u64>,
+}
+
+/// Keeps the catalog in step with the pool, on its own thread.
+struct FilesTask {
+    writer: Arc<Mutex<catalog::Writer>>,
+    renames: catalog::Renames,
+    stop: watch::Sender<bool>,
+    thread: thread::JoinHandle<()>,
 }
 
 fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -135,6 +152,7 @@ impl Engine {
             runtime: self.runtime.clone(), session: RwLock::default(), stop: watch::Sender::new(false),
             ready: AtomicBool::new(false), failed: AtomicBool::new(false),
             observer: Mutex::default(), callback: Arc::default(),
+            files: Mutex::default(), listed: watch::Sender::new(0),
         });
         // Publish the slot before opening keys or files. A racing stop signals
         // startup and then waits for this exclusive guard to be released.
@@ -156,7 +174,33 @@ impl Engine {
         });
         drop(slot);
         if result.is_err() { self.shutdown(&name, &pool, Instant::now())? }
+        else if let Ok(id) = embedded::pool_id(&self.base, &name) && catalog::enabled(&self.base, &id) {
+            // The pool works without it, and the next start tries again.
+            let _ = pool.start_files(&self.base, &id, &self.keys);
+        }
         result
+    }
+
+    pub fn files_enabled(&self, name: String) -> Result<bool> {
+        guarded(|| Ok(catalog::enabled(&self.base, &embedded::pool_id(&self.base, &name)?)))
+    }
+
+    /// Show a pool in the Files app, or stop doing so. Works on a stopped pool as well,
+    /// whose list is then written when it next starts.
+    pub fn set_files_enabled(&self, name: String, on: bool) -> Result<()> {
+        let name = embedded::nfc(&name);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let id = embedded::pool_id(&self.base, &name)?;
+            let pool = self.sessions.lock().unwrap().get(&name).cloned();
+            if on {
+                catalog::enable(&self.base, &id)?;
+                if let Some(pool) = pool { pool.start_files(&self.base, &id, &self.keys)? }
+                return Ok(());
+            }
+            if let Some(pool) = pool { pool.stop_files()? }
+            catalog::disable(&self.base, &id, &self.keys)
+        })
     }
 
     /// Milliseconds remaining for final publication. Local commits and shutdown
@@ -177,6 +221,7 @@ impl Engine {
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let _runtime = self.runtime.enter();
+            self.drop_files(&name)?;
             Ok(embedded::forget(&self.base, &name, Path::new(&destination), self.keys.clone())?
                 .map(|p| p.to_string_lossy().into_owned()))
         })
@@ -200,6 +245,7 @@ impl Engine {
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let _runtime = self.runtime.enter();
+            self.drop_files(&name)?;
             Ok(embedded::finish_leave(&self.base, &name, Path::new(&destination), self.keys.clone())?
                 .map(|p| p.to_string_lossy().into_owned()))
         })
@@ -207,6 +253,15 @@ impl Engine {
 }
 
 impl Engine {
+    /// For a pool that is about to go. After an interruption its ID may be gone already,
+    /// and then so is its catalog.
+    fn drop_files(&self, name: &str) -> Result<()> {
+        match embedded::pool_id(&self.base, name) {
+            Ok(id) if catalog::enabled(&self.base, &id) => catalog::disable(&self.base, &id, &self.keys),
+            _ => Ok(()),
+        }
+    }
+
     fn shutdown(&self, name: &str, pool: &Arc<Pool>, deadline: Instant) -> Result<()> {
         pool.shutdown(deadline)?;
         let mut sessions = self.sessions.lock().unwrap();
@@ -274,7 +329,7 @@ impl Pool {
     // The observer never holds an engine lock or runs on a Tokio worker.
     // Waiting after each delivery leaves a trailing watch update pending.
     fn observe(self: &Arc<Self>, mut changes: watch::Receiver<u64>, sink: Box<dyn Changes>) -> Result<()> {
-        let mut stop = self.stop.subscribe();
+        let (mut stop, mut listed) = (self.stop.subscribe(), self.listed.subscribe());
         let weak = Arc::downgrade(self);
         let runtime = self.runtime.clone();
         let callback = self.callback.clone();
@@ -284,6 +339,7 @@ impl Pool {
                     biased;
                     _ = stop.wait_for(|s| *s) => false,
                     r = changes.changed() => r.is_ok(),
+                    r = listed.changed() => r.is_ok(),
                 }
             }) {
                 {
@@ -303,14 +359,77 @@ impl Pool {
         Ok(())
     }
 
+    fn start_files(self: &Arc<Self>, base: &Path, id: &str, keys: &Arc<Keys>) -> Result<()> {
+        let mut slot = self.files.lock().unwrap();
+        if slot.is_some() || *self.stop.borrow() { return Ok(()) }
+        let renames = catalog::Renames::default();
+        let writer = Arc::new(Mutex::new(catalog::Writer::new(base, id, keys.clone(), &renames)));
+        let stop = watch::Sender::new(false);
+        let (weak, runtime, work) = (Arc::downgrade(self), self.runtime.clone(), writer.clone());
+        let (mut ended, mut closing) = (stop.subscribe(), self.stop.subscribe());
+        let mut changes = self.call(|s| Ok(s.changes()))?;
+        let thread = thread::Builder::new().name("kfs-files".into()).spawn(move || {
+            loop {
+                changes.borrow_and_update();
+                let Some(pool) = weak.upgrade() else { return };
+                let stopped = || *ended.borrow() || *closing.borrow();
+                let result = pool.call(|s| {
+                    let mut writer = work.lock().unwrap();
+                    Ok((writer.update(s, &stopped)?, writer.waiting()))
+                });
+                if let Ok((true, _)) = result { pool.listed.send_modify(|n| *n += 1) }
+                if stopped() { return }
+                drop(pool);
+                // Whether other devices have a file can change without a change to the list.
+                let again = if matches!(result, Ok((_, false))) { Duration::from_secs(3600) } else { Duration::from_secs(5) };
+                let go_on = runtime.block_on(async {
+                    let mut stop = std::pin::pin!(async {
+                        tokio::select! { _ = ended.wait_for(|s| *s) => {}, _ = closing.wait_for(|s| *s) => {} }
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop => return false,
+                        r = changes.changed() => if r.is_err() { return false },
+                        _ = tokio::time::sleep(again) => {}
+                    }
+                    // Changes come in bursts.
+                    tokio::time::timeout(Duration::from_millis(500), stop).await.is_err()
+                });
+                if !go_on { return }
+            }
+        }).map_err(|_| EngineError::other("Cannot start the Files app's list"))?;
+        *slot = Some(FilesTask { writer, renames, stop, thread });
+        Ok(())
+    }
+
+    fn stop_files(&self) -> Result<()> {
+        let Some(task) = self.files.lock().unwrap().take() else { return Ok(()) };
+        task.stop.send_replace(true);
+        // It may hold the last reference to this pool, and so be the thread that drops it.
+        if task.thread.thread().id() == thread::current().id() { return Ok(()) }
+        task.thread.join().map_err(|_| EngineError::Failed)
+    }
+
+    fn renaming(&self, from: &str, to: &str) {
+        if let Some(files) = &*self.files.lock().unwrap() { files.renames.add(from, to) }
+    }
+
     fn shutdown(&self, deadline: Instant) -> Result<()> {
         self.stop.send_replace(true);
         self.guard(|| {
             let mut slot = self.session.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(session) = slot.as_ref() { self.runtime.block_on(session.stop(deadline)) }
+            if let Some(session) = slot.as_ref() {
+                self.runtime.block_on(session.stop(deadline));
+                // The last changes, so that the Files app does not show an older list.
+                if let Some(files) = &*self.files.lock().unwrap() {
+                    let end = Instant::now() + LAST_LIST;
+                    let _ = files.writer.lock().unwrap().update(session, &|| Instant::now() > end);
+                }
+            }
             *slot = None;
             Ok(())
         })?;
+        self.stop_files()?;
         // Reentrant stop must never join its own thread. Concurrent stoppers
         // all wait for the callback in progress, outside the session lock.
         let observer = self.observer.lock().unwrap();

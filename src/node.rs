@@ -1409,6 +1409,18 @@ impl Core {
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    /// Files written here that no lasting device is known to hold in full.
+    pub(crate) fn only_here(&self) -> HashSet<Hash> {
+        let (me, st) = (self.ep.id(), self.state.read().unwrap());
+        st.index.records.values().flat_map(|r| &r.heads)
+            .filter(|h| h.author == me)
+            .filter_map(|h| match &h.body {
+                Body::File(f) if !st.backed_up(&f.hash) => Some(f.hash),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn with_tree<T>(&self, f: impl FnOnce(&Tree) -> T) -> T {
         f(&self.tree.read().unwrap())
     }

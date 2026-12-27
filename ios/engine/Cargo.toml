@@ -18,11 +18,20 @@ bindgen = ["uniffi/cli"]
 anyhow = "1"
 kfs = { path = "../..", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+data-encoding = "2"
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.10.5"
+serde = { version = "1", features = ["derive"] }
 uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 zeroize = "1"
 
+# Apple's own SQLite marks its locks so that iOS does not kill a suspended app over them.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rusqlite = { version = "0.37", default-features = false, features = ["limits"] }
+
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+rusqlite = { version = "0.37", default-features = false, features = ["limits", "bundled"] }
+
 [dev-dependencies]
 tempfile = "3"
-data-encoding = "2"
 iroh = "1.7"
-postcard = { version = "1", features = ["use-std"] }

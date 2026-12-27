@@ -25,6 +25,11 @@ impl LightPool {
         })
     }
 
+    /// Fetch an item of the catalog and decrypt it to `destination`, which must not exist.
+    pub fn fetch(&self, catalog: Arc<Catalog>, item: String, destination: String, transfer: Arc<Transfer>) -> Result<()> {
+        self.fetch_body(&catalog.body(&item)?, Path::new(&destination), &transfer)
+    }
+
     /// Cancels running fetches. The pool lock is free when this returns.
     pub fn close(&self) -> Result<()> {
         guarded(|| {

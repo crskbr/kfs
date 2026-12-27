@@ -119,6 +119,7 @@ impl Pool {
     }
 
     pub fn rename(&self, from: String, to: String) -> Result<()> {
+        self.renaming(&from, &to);
         self.call(|s| Ok(self.wait(s.files().rename(&from, &to))??))
     }
 

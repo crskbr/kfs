@@ -317,7 +317,8 @@ fn reentrant_stop() {
         engine.upgrade().unwrap().stop("test".into(), 0).unwrap();
         tx.send(()).unwrap();
     })))).unwrap();
-    p.make_dir("one".into()).unwrap();
+    // The callback can stop the pool before this returns.
+    let _ = p.make_dir("one".into());
     rx.recv_timeout(WAIT).unwrap();
     assert!(matches!(p.status(), Err(NotRunning)));
     app.start();
@@ -674,4 +675,58 @@ fn light_memory() {
         println!("idle {idle}: peak {:.1} MiB in {:.1} s", peak / 1048576.0, start.elapsed().as_secs_f32());
     }
     assert_eq!(fs::metadata(phone.dir.path().join("fetched")).unwrap().len(), data.len() as u64);
+}
+
+#[test]
+fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
+    let data = noise(2_000_000);
+    let (mac, phone, _) = phone_and_files(&[("photo", &data)]);
+    let base = text(phone.dir.path());
+    assert!(files_pools(base.clone()).unwrap().is_empty() && !phone.engine.files_enabled("test".into()).unwrap());
+    phone.engine.set_files_enabled("test".into(), true).unwrap();
+    assert!(phone.engine.files_enabled("test".into()).unwrap());
+    let pool = files_pools(base.clone()).unwrap().pop().unwrap();
+    assert_eq!(pool.name, "test");
+    let open = || Catalog::open(base.clone(), pool.id.clone(), Box::new(phone.memory.clone()));
+    assert!(matches!(open(), Err(Unavailable)));
+
+    let (tx, rx) = mpsc::channel();
+    let q = phone.engine.start("test".into(), Some(Box::new(Observe(move || { let _ = tx.send(()); })))).unwrap();
+    until(|| open().is_ok_and(|c| c.anchor().is_ok()));
+    rx.recv_timeout(WAIT).unwrap();
+    let c = Arc::new(open().unwrap());
+    assert_eq!(c.about().unwrap(), catalog::FilesAbout { name: "test".into(), can_edit: true });
+    let root = || c.children("root".into(), None, 100).unwrap();
+    let photo = root().pop().unwrap();
+    assert_eq!((&*photo.name, photo.size, photo.folder, photo.only_here), ("photo", 2_000_000, false, false));
+
+    // The rename and the new file are there straight after a stop.
+    q.make_dir("album".into()).unwrap();
+    q.rename("photo".into(), "album/renamed".into()).unwrap();
+    q.import_file(phone.source(b"mine"), "mine".into(), None, transfer()).unwrap();
+    phone.stop();
+    let moved = c.item(photo.id.clone()).unwrap();
+    assert_eq!((&*moved.name, &moved.content), ("renamed", &photo.content));
+    assert_ne!(moved.metadata, photo.metadata);
+    let mine = root().into_iter().find(|i| i.name == "mine").unwrap();
+    // The other device is a phone too in this test, so its copy does not count.
+    assert!(mine.only_here);
+    let light = phone.light().unwrap();
+    let out = phone.dir.path().join("out");
+    light.fetch(c.clone(), photo.id.clone(), text(&out), transfer()).unwrap();
+    assert!(fs::read(&out).unwrap() == data);
+    assert_eq!(light.fetch(c.clone(), moved.parent, text(&out), transfer()), Err(IsFolder));
+    light.close().unwrap();
+    phone.start();
+    drop(mac);
+
+    phone.engine.set_files_enabled("test".into(), false).unwrap();
+    assert!(files_pools(base.clone()).unwrap().is_empty() && !phone.dir.path().join("files").join(&pool.id).exists());
+    assert_eq!(c.anchor(), Err(Unavailable));
+    assert_eq!(phone.memory.records.lock().unwrap().len(), 1);
+    phone.engine.set_files_enabled("test".into(), true).unwrap();
+    until(|| open().is_ok_and(|c| c.anchor().is_ok()));
+    phone.engine.leave("test".into(), base.clone(), true).unwrap();
+    assert!(phone.memory.records.lock().unwrap().is_empty());
+    assert!(!phone.dir.path().join("files").join(&pool.id).exists());
 }
