@@ -42,6 +42,8 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				KFS.entitlements,
+				Info.plist,
+				Simulator.entitlements,
 			);
 			target = 1A52F9592A2B5288095F8C02 /* KFS */;
 		};
@@ -418,15 +420,14 @@
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan an invite to join a pool.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect directly to other devices in your pools on this network.";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UIFileSharingEnabled = YES;
+				INFOPLIST_FILE = App/Info.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration";
+				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
 				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -557,15 +558,14 @@
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Scan an invite to join a pool.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect directly to other devices in your pools on this network.";
-				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UIFileSharingEnabled = YES;
+				INFOPLIST_FILE = App/Info.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration";
+				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
 				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";

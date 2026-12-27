@@ -37,6 +37,9 @@ print(max(available, key=lambda r: list(map(int, r["version"].split("."))))["ide
     KFS_SIMULATOR=$(xcrun simctl create "KFS-$(uuidgen)" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
     trap 'xcrun simctl delete "$KFS_SIMULATOR"' EXIT
 fi
+# Unsigned simulator hosts still need the entitlement section for Keychain.
+# The device build gets its entitlements through normal automatic signing.
 xcodebuild -project KFS.xcodeproj -scheme KFS -derivedDataPath build/DerivedData \
     -destination "platform=iOS Simulator,id=$KFS_SIMULATOR" -parallel-testing-enabled NO \
+    ENABLE_DEBUG_DYLIB=NO KFS_SIM_ENTITLEMENTS="-Wl,-sectcreate,__TEXT,__entitlements,App/Simulator.entitlements" \
     CODE_SIGNING_ALLOWED=NO test $tests

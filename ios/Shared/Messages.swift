@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+
+func fileCount(_ n: UInt64) -> String { n == 1 ? "1 file" : "\(n) files" }
+
+func message(_ error: Error) -> String {
+    if let storage = error as? StorageError {
+        switch storage {
+        case .container: return "Can’t protect your files. Unlock this device and try again."
+        case .keychain: return "Can’t access your keys. Unlock this device and try again."
+        case .pending: return "Finish adding your files before leaving this pool."
+        }
+    }
+    guard let e = error as? EngineError else { return "Couldn’t finish. Check available space and try again." }
+    switch e {
+    case .NotFound: return "This item is no longer here."
+    case .Exists: return "That name is already in use."
+    case .IsFolder: return "That’s a folder. Choose a file instead."
+    case .NotFolder: return "This folder is no longer available."
+    case .NotEmpty: return "This folder still has files in it."
+    case .ReadOnly: return "You can only view files in this pool."
+    case .DeletesPaused: return "Many files were deleted recently. Review the deletions before deleting more."
+    case .Unavailable: return "Not available right now: no device that has this file is online"
+    case .NoSpace: return "There isn’t enough free space on this device."
+    case .BadName: return "Choose a shorter name without slashes or a leading dot."
+    case .AlreadyRunning: return "This pool is already open. Try again in a moment."
+    case .NotRunning: return "This pool is reconnecting."
+    case .BadInvite: return "That invite isn’t valid. Scan it again or paste the whole invite."
+    case .ExpiredInvite: return "That invite has expired. Ask for a new one."
+    case .StorageInvite: return "That invite is for storage. Ask for a reader or editor invite."
+    case .KeysMissing: return "The keys for this pool are missing from this device."
+    case .Cancelled: return "Cancelled."
+    case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
+    case let .UnsafeLeave(only, last, pending):
+        var warnings: [String] = []
+        if only > 0 { warnings.append("Only on this device: \(fileCount(only)).") }
+        if last > 0 { warnings.append("Last known copies from other devices: \(fileCount(last)).") }
+        if pending > 0 { warnings.append("Still being added: \(fileCount(pending)).") }
+        return (warnings + ["Other devices may lose access. Leave anyway?"]).joined(separator: "\n")
+    case .Other: return "Couldn’t finish. Please try again."
+    }
+}
+
+struct Invite {
+    var text = ""
+    mutating func take() -> String {
+        defer { text = "" }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+}
