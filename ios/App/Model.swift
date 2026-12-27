@@ -45,9 +45,17 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 
     func scene(_ phase: ScenePhase) {
         if phase == .active {
-            advance(life.request(true))
+            let syncing = life.syncing
+            let action = life.request(true)
+            if syncing { owner.allow(true) }
+            advance(action)
+            // A sync had opened the pools already.
+            if syncing && ready { Task { await arrived() } }
         } else if phase == .background {
-            owner.setForeground(false)
+            // iOS also says this when it starts the app only to sync.
+            guard !life.syncing else { return }
+            BackgroundSync.schedule()
+            owner.allow(false)
             revision += 1
             if let transfer {
                 transfer.cancel()
@@ -71,7 +79,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 
     private func advance(_ action: Lifecycle.Action?) {
         guard let action else { return }
-        if action == .start { owner.setForeground(true) }
+        if action == .start { owner.allow(true, background: !life.foreground) }
         Task { [self] in
             do {
                 switch action {
@@ -84,12 +92,47 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
             } catch { issue = message(error) }
             if action == .stop { endAssertion() }
             advance(life.finished(action))
-            if ready {
-                await refresh()
-                watch()
-                await matchFiles()
-            }
+            if ready { await arrived() }
         }
+    }
+
+    private func arrived() async {
+        await refresh()
+        watch()
+        await matchFiles()
+    }
+
+    /// Pass on what was changed here, mostly in the Files app, and hear what others changed.
+    /// True if nothing that was changed in the Files app is left waiting. Ends early when
+    /// everything is done, when the task is cancelled, and when the app comes to the front.
+    func sync(for limit: Duration) async -> Bool {
+        guard !life.foreground && !life.syncing else { return true }
+        let start = ContinuousClock.now
+        advance(life.sync(true))
+        var met: ContinuousClock.Instant?
+        var done = false
+        while life.syncing && !Task.isCancelled && start.duration(to: .now) < limit {
+            try? await Task.sleep(for: .milliseconds(500))
+            guard life.phase == .running, issue == nil else {
+                if issue != nil { break }
+                continue
+            }
+            guard let rows = try? await owner.refresh() else { continue }
+            let open = rows.filter { $0.status != nil && !$0.waiting }
+            done = rows.allSatisfy { $0.leaving || ($0.filesWaiting?.changes ?? 0) == 0 }
+            if open.isEmpty { break }
+            if met == nil, open.allSatisfy({ ($0.status?.onlinePeers ?? 0) > 0 }) { met = .now }
+            // The others need a moment to say what is new.
+            let shared = open.allSatisfy { $0.status?.onlyHere == 0 && $0.status?.unindexed == 0 }
+            if done, shared, let met, met.duration(to: .now) > .seconds(8) { break }
+        }
+        if !life.foreground { owner.allow(false) }
+        advance(life.sync(false))
+        // Of its own, as waiting in a cancelled task returns at once.
+        await Task {
+            while !life.foreground && life.phase != .stopped { try? await Task.sleep(for: .milliseconds(50)) }
+        }.value
+        return done
     }
 
     /// After a pool was left, or an earlier attempt was interrupted.
@@ -199,8 +242,14 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 
 @main
 struct KFSApp: App {
-    @State private var model = Model()
+    @State private var model: Model
     @Environment(\.scenePhase) private var phase
+
+    init() {
+        let model = Model()
+        _model = State(initialValue: model)
+        BackgroundSync.register(model)
+    }
 
     var body: some Scene {
         WindowGroup {

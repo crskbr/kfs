@@ -134,7 +134,7 @@ iPhone or iPad the app and the extension share the work:
 - **Edits go into a journal.** The extension encrypts what was changed, and it is on the disk
   before iOS is told that it is saved. The extension shows the list with the journal on top.
   The app makes the changes in the pool in the same order when it runs, so other devices get
-  them the next time KFS is opened. Each change is marked before it is made, and
+  them the next time KFS is opened or syncs in the background. Each change is marked before it is made, and
   again once the pool has saved it: after a crash the app checks what is in the pool instead of
   making it twice.
 - **An edit from the Files app never replaces what it did not start from.** If a file has
@@ -143,6 +143,13 @@ iPhone or iPad the app and the extension share the work:
   if the file has changed since.
 
 A pool is shown only after the user turns it on, because iOS keeps readable copies.
+
+iOS also wakes the app now and then to sync: for about half a minute, and for some minutes while
+the device is idle. The app opens its pools, makes the changes waiting in the journals, and
+closes them again once other devices have the files and it has heard what is new, or when the
+time is up. It leaves a pool alone that the extension is using. iOS decides when this happens,
+and it never does after the user closes KFS in the app switcher or turns off Background App
+Refresh. So a phone cannot be counted on to hold a copy for others.
 
 ## Members
 

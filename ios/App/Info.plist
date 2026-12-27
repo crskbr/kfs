@@ -3,6 +3,16 @@
 <dict>
     <key>UIFileSharingEnabled</key>
     <true/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>fetch</string>
+        <string>processing</string>
+    </array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+    <array>
+        <string>io.kmbr.kfs.ios.refresh</string>
+        <string>io.kmbr.kfs.ios.sync</string>
+    </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

@@ -19,7 +19,7 @@ private final class MemoryKeys: KeyStore, Sendable {
             (try Storage(root: root, temporary: root), MemoryKeys(), "none")
         }
         let observer = Observer {}
-        owner.setForeground(true)
+        owner.allow(true)
         try await owner.open(observer: observer)
         _ = try await owner.create("test", device: "Simulator")
         let rows = try await owner.refresh()
@@ -70,12 +70,12 @@ private final class MemoryKeys: KeyStore, Sendable {
                 try await Task.sleep(for: .milliseconds(2))
             }
             XCTAssertLessThan(batch.completed, more.count)
-            owner.setForeground(false)
+            owner.allow(false)
             try await owner.stop()
             try await group.waitForAll()
         }
 
-        owner.setForeground(true)
+        owner.allow(true)
         try await owner.open(observer: observer)
         let resumed = try await owner.refresh()
         let pending = try XCTUnwrap(resumed.first?.pending)
@@ -94,7 +94,7 @@ private final class MemoryKeys: KeyStore, Sendable {
             return bytes
         }
         XCTAssertEqual(contents.sorted(), Array(UInt8(0)..<24))
-        owner.setForeground(false)
+        owner.allow(false)
         try await owner.stop()
     }
 
@@ -104,7 +104,7 @@ private final class MemoryKeys: KeyStore, Sendable {
         let keys = MemoryKeys()
         let owner = EngineOwner { (try Storage(root: root, temporary: root), keys, "none") }
         let observer = Observer {}
-        owner.setForeground(true)
+        owner.allow(true)
         try await owner.open(observer: observer)
         _ = try await owner.create("test", device: "Simulator")
         let first = try await owner.refresh()
@@ -130,17 +130,17 @@ private final class MemoryKeys: KeyStore, Sendable {
 
         do { _ = try await owner.forget("test"); XCTFail("forgot a pool that has its keys") }
         catch let error as EngineError { XCTAssertTrue(error == .NotRunning || error == .AlreadyRunning) }
-        owner.setForeground(false)
+        owner.allow(false)
         try await owner.stop()
         keys.data.withLock { $0 = [:] }
-        owner.setForeground(true)
+        owner.allow(true)
         try await owner.open(observer: observer)
         let missing = try await owner.refresh()
         XCTAssertEqual(missing.first?.missingKeys, true)
         _ = try await owner.forget("test")
         let left = try await owner.refresh()
         XCTAssertTrue(left.isEmpty)
-        owner.setForeground(false)
+        owner.allow(false)
         try await owner.stop()
     }
 }
