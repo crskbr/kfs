@@ -15,7 +15,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
 | Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
-| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, when they change, device names, roles, kfs versions and builds, the transient flag and advertised holdings | Read file names, folders or contents, or hold a key |
+| Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, including the size of each chunk of a large file, when they change, device names, roles, kfs versions and builds, the transient flag and advertised holdings. For a large file whose link it serves, see which chunks make it up | Read file names, folders or contents, or hold a key |
 | Reader | Read everything in the pool | Change files |
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
@@ -25,7 +25,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 
 | Threat | Protected? |
 | --- | --- |
-| Someone reads the disk of a storage device | Yes. It never has a key |
+| Someone reads the disk of a storage device | Partly. It never has a key, so names and contents stay hidden. Sizes do not. See [What a storage device learns](#what-a-storage-device-learns) |
 | A device advertises itself through mDNS or contacts the public BitTorrent DHT | Yes, by default. `--local-discovery` advertises addresses on the local network. `--dht` publishes the endpoint ID and relay address, and DHT nodes contacted can see the source IP. Peers and relays still see connections with discovery off |
 | Someone copies a pool's data from a member's disk | No. The keys are beside it in `config.json`, readable only by the user. Disk encryption helps |
 | A removed device reads files added later | Yes, once the other members have heard of the removal. The pool key changes |
@@ -42,6 +42,27 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Files opened from the Files app on an iPhone or iPad | No. iOS keeps a readable copy of each file opened there, and its list of names, protected by the device's passcode. Turning off "Show in Files app" removes them. Edits made there wait for the app encrypted. kfs's own list for the Files app is encrypted under a key in the Keychain, and shows only how many files there are and when they change |
 | An editor puts a symbolic link in the pool that leads to a file elsewhere on another member's computer | Yes. kfs neither makes nor follows a link that leads out of the pool. An older kfs shows it as a file |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
+
+## What a storage device learns
+
+A storage device sees encrypted blobs, never a key. Its view still says things about the files:
+
+- **Sizes.** It sees the size of every blob. For a large file, that is the size of each chunk
+  and of the list. These sizes are not secret.
+- **Arrival.** The chunks of a large file arrive together, when the file is first sent or
+  changed. So the device can see that a group of chunks came from one change.
+- **Shared chunks.** Two versions that differ by a small edit share most of their chunks. The
+  device sees which chunks they share, so it knows the versions are related. It does not know
+  what they are.
+- **Guessing a file.** Where a file is cut depends on its contents, and the cut points are
+  public. So someone who already has a file can cut it the same way and compare the chunk sizes
+  with the blob sizes on a storage device. If many sizes match, in order, the pool very likely
+  holds that file. The check needs no key. The stored sizes are sealed sizes, which add 16 bytes
+  for each 64 KiB of contents, so the check must add them too. Cutting by contents is what keeps
+  edits small, so this cost comes with that.
+- **Serving a link.** To serve a link to a large file, the device reads the chunk hashes from the
+  person downloading it, and checks them against the link. So it learns which chunks make up that
+  file, and from their sizes roughly how large it is. It learns no name and no key.
 
 ## What counts as a vulnerability
 
