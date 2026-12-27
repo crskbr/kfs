@@ -134,7 +134,7 @@ struct FilesToggle: View {
                         do {
                             try await editAsAnotherApp(pool)
                             // As when iOS wakes the app. The simulator cannot do that.
-                            model.notice = await model.sync(for: .seconds(8)) ? "Edited" : "Not synced"
+                            model.notice = await model.sync(for: .seconds(8)).applied ? "Edited" : "Not synced"
                         } catch { model.notice = "\(error)" }
                     }
                 }

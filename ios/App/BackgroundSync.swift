@@ -37,9 +37,9 @@ import UIKit
     private static func run(_ task: BGTask, _ model: Model, _ limit: Duration) {
         schedule()
         let work = Task {
-            let done = await model.sync(for: limit)
-            if done { UserDefaults.standard.set(Date.now, forKey: last) }
-            task.setTaskCompleted(success: done)
+            let (applied, met) = await model.sync(for: limit)
+            if applied && met { UserDefaults.standard.set(Date.now, forKey: last) }
+            task.setTaskCompleted(success: applied)
         }
         // The pools are closed first, which takes up to about three seconds.
         // iOS may call this on any thread.

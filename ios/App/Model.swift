@@ -103,10 +103,11 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
     }
 
     /// Pass on what was changed here, mostly in the Files app, and hear what others changed.
-    /// True if nothing that was changed in the Files app is left waiting. Ends early when
-    /// everything is done, when the task is cancelled, and when the app comes to the front.
-    func sync(for limit: Duration) async -> Bool {
-        guard !life.foreground && !life.syncing else { return true }
+    /// Says whether every change from the Files app is in its pool, and whether another device
+    /// of every pool was online. Ends early when everything is done, when the task is
+    /// cancelled, and when the app comes to the front.
+    func sync(for limit: Duration) async -> (applied: Bool, met: Bool) {
+        guard !life.foreground && !life.syncing else { return (false, false) }
         let start = ContinuousClock.now
         advance(life.sync(true))
         var met: ContinuousClock.Instant?
@@ -119,7 +120,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
             }
             guard let rows = try? await owner.refresh() else { continue }
             let open = rows.filter { $0.status != nil && !$0.waiting }
-            done = rows.allSatisfy { $0.leaving || ($0.filesWaiting?.changes ?? 0) == 0 }
+            done = rows.allSatisfy { $0.leaving || ($0.status != nil && ($0.filesWaiting?.changes ?? 0) == 0) }
             if open.isEmpty { break }
             if met == nil, open.allSatisfy({ ($0.status?.onlinePeers ?? 0) > 0 }) { met = .now }
             // The others need a moment to say what is new.
@@ -132,7 +133,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         await Task {
             while !life.foreground && life.phase != .stopped { try? await Task.sleep(for: .milliseconds(50)) }
         }.value
-        return done
+        return (done, met != nil)
     }
 
     /// After a pool was left, or an earlier attempt was interrupted.
