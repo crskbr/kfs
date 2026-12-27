@@ -49,7 +49,7 @@ use crate::{
     config::{Config, alpn, write_durable, write_private},
     crypto::{self, Key, SealKey},
     gate::Gate,
-    index::{Body, Index, Keep, Record, TAG_PREFIX, Tree},
+    index::{Body, Index, Keep, Past, Record, TAG_PREFIX, Tree},
     members::{KeyId, Log, Ring, Role, View},
     settings,
     share::Made,
@@ -392,21 +392,36 @@ pub async fn open_store(home: &std::path::Path, collect: bool) -> Result<Store> 
     Ok(store)
 }
 
-async fn save_index(store: &Store, home: &std::path::Path, id: KeyId, hash: Hash) -> Result<()> {
+async fn save_index(store: &Store, home: &std::path::Path, id: KeyId, hash: Hash, older: Option<Hash>) -> Result<()> {
     // Acknowledged imports and tags can still be in an open transaction. Commit
     // them before even exposing the new root, outside the mount and state locks.
     store.sync_db().await.context("committing the blob store")?;
-    write_durable(&home.join("index.json"), &serde_json::to_vec(&(id, hash))?)
+    // Has a file of its own, since an older kfs cannot read more in index.json. It goes
+    // first: after a crash in between, both hold versions the other also knows.
+    if let Some(older) = older {
+        write_durable(&home.join("history.json"), &serde_json::to_vec(&(id, older))?)?;
+    }
+    write_durable(&home.join("index.json"), &serde_json::to_vec(&(id, hash))?)?;
+    if older.is_none() && let Err(e) = std::fs::remove_file(home.join("history.json"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e).context("removing history.json");
+    }
+    Ok(())
 }
 
 /// Where the last published index is, and the key it is encrypted with.
 fn saved_index(home: &std::path::Path) -> Result<Option<(KeyId, Hash)>> {
+    saved_root(home, "index.json")
+}
+
+fn saved_root(home: &std::path::Path, name: &str) -> Result<Option<(KeyId, Hash)>> {
     // Only a new pool can start without an index. Treating a read or parse
     // failure as an empty list would let the next publication overwrite it.
-    match std::fs::read(home.join("index.json")) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).context("damaged index.json")?)),
+    match std::fs::read(home.join(name)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| format!("damaged {name}"))?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("reading index.json"),
+        Err(e) => Err(e).with_context(|| format!("reading {name}")),
     }
 }
 
@@ -420,6 +435,29 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
         let bytes = store.blobs().get_bytes(hash).await?;
         for (path, record) in Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)? {
             index.merge(&path, &record);
+        }
+        seen.insert(hash);
+    }
+    let Some((key, root)) = saved_root(home, "history.json")? else { return Ok((index, seen)) };
+    // An older kfs that ran here meanwhile does not know this listing, and drops it.
+    let gone = || tracing::warn!("part of the list of older versions is gone; other devices may still have it");
+    let Some(key) = ring.get(&key).map(listing_key) else {
+        gone();
+        return Ok((index, seen));
+    };
+    if !store.blobs().has(root).await? {
+        gone();
+        return Ok((index, seen));
+    }
+    let root: Root = wire::read(&store.blobs().get_bytes(root).await?)?;
+    for hash in root.buckets.into_iter().flatten() {
+        if !store.blobs().has(hash).await? {
+            gone();
+            continue;
+        }
+        let bytes = store.blobs().get_bytes(hash).await?;
+        for (path, past) in Index::decode_older(&crypto::open_bytes(&key, b"history", &bytes)?)? {
+            index.merge_past(&path, past);
         }
         seen.insert(hash);
     }
@@ -1034,6 +1072,22 @@ impl Core {
                 // Unreadable here, but a new device may need it while its author is away.
                 self.buckets(&root, &from, &id, keep, MAX_INDEX, |_| true, |_, _| Ok(())).await?;
             }
+            // After the index, which has the files that these are versions of.
+            if let Some(older) = a.older {
+                let root: Root = wire::read(&self.fetch(older, &from, MAX_ROOT, &id, keep).await?)?;
+                if role.trusted() {
+                    let key = self.members.read().unwrap().ring.get(&key).copied();
+                    let key = listing_key(&key.context("this device does not have the key of that listing yet")?);
+                    let seen = self.state.read().unwrap().merged.clone();
+                    self.buckets(&root, &from, &id, keep, MAX_INDEX, |h| !seen.contains(h), |hash, part| {
+                        self.merge_older(hash, Index::decode_older(&crypto::open_bytes(&key, b"history", &part)?)?);
+                        Ok(())
+                    })
+                    .await?;
+                } else {
+                    self.buckets(&root, &from, &id, keep, MAX_INDEX, |_| true, |_, _| Ok(())).await?;
+                }
+            }
         }
         let mut wanted = None;
         if let Some(root) = a.wanted
@@ -1058,11 +1112,23 @@ impl Core {
             let keep = self.keep_history();
             records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
         }
-        let mut st = self.state.write().unwrap();
-        let mut changed = false;
-        for (path, record) in &records {
-            changed |= st.index.merge(path, record);
+        self.merged(bucket, |index| records.iter().fold(false, |any, (path, record)| index.merge(path, record) | any));
+    }
+
+    fn merge_older(&self, bucket: Hash, mut records: Vec<(String, Vec<Past>)>) {
+        if let Some(now) = self.expiry_time() {
+            let keep = self.keep_history();
+            records.iter_mut().for_each(|(_, past)| past.retain(|p| p.kept(keep, now)));
         }
+        self.merged(bucket, |index| {
+            records.into_iter().fold(false, |any, (path, past)| index.merge_past(&path, past) | any)
+        });
+    }
+
+    /// Merge one bucket of a listing. `merge` tells whether it changed anything.
+    fn merged(&self, bucket: Hash, merge: impl FnOnce(&mut Index) -> bool) {
+        let mut st = self.state.write().unwrap();
+        let changed = merge(&mut st.index);
         if st.merged.len() > 200_000 {
             st.merged.clear();
         }
@@ -1213,7 +1279,7 @@ impl Core {
             partial.sort_by_key(|h| *h.as_bytes());
             // The index and what it needs, unless neither it nor the key has changed.
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
-                |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets())),
+                |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets()), st.index.encode_older()),
             );
             (complete, partial, index)
         };
@@ -1224,17 +1290,25 @@ impl Core {
             let hash = self.store_own(postcard::to_stdvec(&holds)?, &mut used).await?;
             last.holds = Some((complete, partial, hash));
         }
-        if let Some((generation, id, key, parts)) = index {
-            let parts = parts.into_iter().map(|p| p.map(|b| crypto::seal_bytes(&key, b"index", &b))).collect();
-            let (root, hash) = self.store_root(parts, &mut used).await?;
+        if let Some((generation, id, key, parts, older)) = index {
+            let seal = |parts: Vec<Option<Vec<u8>>>, label: &[u8]| {
+                parts.into_iter().map(|p| p.map(|b| crypto::seal_bytes(&key, label, &b))).collect()
+            };
+            let (root, hash) = self.store_root(seal(parts, b"index"), &mut used).await?;
+            let older = match older {
+                Some(parts) => Some(self.store_root(seal(parts, b"history"), &mut used).await?),
+                None => None,
+            };
             #[cfg(test)]
             if std::env::var_os("KFS_TEST_IMPORT_CRASH").as_deref() == Some(self.set.home.as_os_str())
                 && self.set.home.join("crash-before-index").is_file()
             {
                 std::process::exit(79);
             }
-            save_index(&self.store, &self.set.home, id, hash).await?;
-            last.index_blobs = root.buckets.iter().flatten().copied().collect();
+            save_index(&self.store, &self.set.home, id, hash, older.as_ref().map(|o| o.1)).await?;
+            last.older = older.as_ref().map(|o| o.1);
+            let older = older.iter().flat_map(|o| &o.0.buckets);
+            last.index_blobs = root.buckets.iter().chain(older).flatten().copied().collect();
             last.index = Some((generation, id, hash));
             self.mark_published(generation, &last.index_blobs).await;
         }
@@ -1260,6 +1334,7 @@ impl Core {
             // Only announce an index encrypted with the current key.
             let current = self.pool_key().map(|k| k.0);
             ann.index = last.index.filter(|i| Some(i.1) == current).map(|(_, id, hash)| (id, hash));
+            ann.older = last.older.filter(|_| ann.index.is_some());
             ann.wanted = last.wanted.as_ref().map(|w| w.1);
         }
         ann.transient = uncounted;
@@ -1287,7 +1362,7 @@ impl Core {
 
         // Drop what this announcement no longer refers to, one announcement later, so
         // that peers still fetching the previous one can finish.
-        let mut now: HashSet<Hash> = [Some(log), Some(holds), last.index.map(|i| i.2), last.wanted.as_ref().map(|w| w.1)]
+        let mut now: HashSet<Hash> = [Some(log), Some(holds), last.index.map(|i| i.2), last.older, last.wanted.as_ref().map(|w| w.1)]
             .into_iter()
             .flatten()
             .collect();
@@ -1565,6 +1640,8 @@ impl Core {
 #[allow(clippy::type_complexity)]
 struct Published {
     index: Option<(u64, KeyId, Hash)>,
+    /// Lists the versions that `index` leaves out, if there are any.
+    older: Option<Hash>,
     index_blobs: HashSet<Hash>,
     holds: Option<(BTreeMap<Hash, ()>, Vec<Hash>, Hash)>,
     holds_blobs: HashSet<Hash>,
