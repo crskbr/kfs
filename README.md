@@ -299,11 +299,18 @@ Once you have checked the backup, remove the lost devices as described above.
 
     kfs verify
     kfs --pool family verify --json
+    kfs verify --repair
 
 While kfs is running, any member, including a storage device, can check every encrypted
 file copy this device lists as complete. kfs reads each distinct copy once and compares
 its hash with its content ID. It prints the IDs of missing, corrupt or unreadable copies
-and exits with an error if it finds any. It never downloads, deletes or repairs a copy.
+and exits with an error if it finds any. With `--repair` it replaces each of them with a good
+copy from a device that is online. Without a good copy the damaged one stays as it is, since
+most of it may still be readable.
+
+kfs also does this by itself: it checks every copy about once a month, and one that could not
+be read right away. `kfs status` and the Mac app show damaged copies that still wait for a good
+one. Other devices do not count on them meanwhile. Phones check only when asked.
 
 Uncached files and partial downloads are normal and are counted separately. A copy evicted
 during the scan is skipped. The counts reflect what this device knows when the scan starts.

@@ -232,6 +232,11 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+            if let damaged = pool.status?.damaged, damaged > 0 {
+                Label("\(damaged) damaged \(damaged == 1 ? "copy" : "copies") waiting for a good one from another device", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if let transfer = engine.transfers[pool.name] {
                 if let speed = transfer.bytesPerSecond {
                     Label("Receiving \(transferBytes(speed))/s", systemImage: "arrow.down.circle")
