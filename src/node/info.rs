@@ -391,10 +391,13 @@ mod tests {
         assert!(body.is_chunked());
         assert_eq!(body.len(), file_size);
 
+        // A complete chunk list must be on disk: the background passes read it, and a read that
+        // fails marks it damaged. So only part of the list is here until the test gives it its
+        // chunks, and box is offline meanwhile, so no pass fetches the rest.
         {
             let mut st = core.state.write().unwrap();
             st.index.write("docs/movie.bin", core.ep.id(), Body::File(body.clone()), now, now);
-            st.blobs.insert(list_h, storage::Item { bytes: body.sealed(), complete: true, used: Instant::now() });
+            st.blobs.insert(list_h, storage::Item { bytes: list_size / 2, complete: false, used: Instant::now() });
             // Box claims to have list_h + c1 + c2, but alice has NOT read the chunk list yet!
             let box_key = box_cfg.key();
             let mut ann = Announcement::new(EndpointAddr::new(box_key.public()), now_ms(), Hash::new("l"), Hash::new("h"));
@@ -407,7 +410,7 @@ mod tests {
                     complete: HashSet::from([list_h, c1, c2]),
                     partial: HashSet::new(),
                     wanted: HashMap::new(),
-                    last_seen: Some(Instant::now()),
+                    last_seen: None,
                 },
             );
         }
@@ -428,12 +431,16 @@ mod tests {
         assert_eq!(folder["pending"], json!(["docs/movie.bin"]));
 
         // 2. Now the chunk list is read, and box only has list + c1 (missing c2), while alice has list + c1 + c2.
+        // All of it changes under one lock, so a background pass sees the list either whole or not at all.
         {
             let mut st = core.state.write().unwrap();
+            st.blobs.insert(list_h, storage::Item { bytes: body.sealed(), complete: true, used: Instant::now() });
             st.chunks.insert(list_h, vec![(c1, 6 << 20), (c2, 6 << 20)]);
             st.blobs.insert(c1, storage::Item { bytes: 6 << 20, complete: true, used: Instant::now() });
             st.blobs.insert(c2, storage::Item { bytes: 6 << 20, complete: true, used: Instant::now() });
-            st.peers.get_mut(&box_cfg.key().public()).unwrap().complete.remove(&c2);
+            let box_peer = st.peers.get_mut(&box_cfg.key().public()).unwrap();
+            box_peer.complete.remove(&c2);
+            box_peer.last_seen = Some(Instant::now());
         }
         let reply = core.info("docs/movie.bin").await?;
         assert_eq!(reply["state"], "copying", "{reply}");
