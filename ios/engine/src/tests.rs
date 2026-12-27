@@ -730,3 +730,18 @@ fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
     assert!(phone.memory.records.lock().unwrap().is_empty());
     assert!(!phone.dir.path().join("files").join(&pool.id).exists());
 }
+
+#[test]
+fn offload_setting_applies_at_once_and_lasts() {
+    let app = App::new();
+    app.create();
+    let p = app.start();
+    assert!(!p.status().unwrap().offload);
+    p.set_offload(true).unwrap();
+    assert!(p.status().unwrap().offload);
+    app.stop();
+    let p = app.start();
+    assert!(p.status().unwrap().offload);
+    p.set_offload(false).unwrap();
+    assert!(!p.status().unwrap().offload);
+}

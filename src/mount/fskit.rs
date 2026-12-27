@@ -1157,7 +1157,7 @@ mod tests {
         let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms()).unwrap();
         cfg.init(&home.join("home"), &log).unwrap();
         std::fs::create_dir(home.join("work")).unwrap();
-        let flags = crate::settings::Saved { cache: None, replicas: None };
+        let flags = crate::settings::Saved::default();
         let set = Settings::new(home.join("home"), home.join("work"), iroh::RelayMode::Disabled, Discovery::default(), flags);
         let (_tx, mut stop) = tokio::sync::watch::channel(false);
         let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();

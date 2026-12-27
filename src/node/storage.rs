@@ -175,16 +175,17 @@ impl State {
         replicas.saturating_sub(self.copies(online.iter().copied(), hash).count())
     }
 
-    fn evictable(&self, hash: &Hash, me: EndpointId, transient: bool, over: bool) -> bool {
+    /// `over` means that the space is needed, or that nothing should stay here.
+    fn evictable(&self, hash: &Hash, me: EndpointId, uncounted: bool, over: bool) -> bool {
         if !self.mine.contains(hash) {
             if self.wanted_known && !self.wanted.contains_key(hash) { return true }
             if !self.blobs[hash].complete { return over }
         }
-        over && self.spare(hash, me, transient)
+        over && self.spare(hash, me, uncounted)
     }
 
-    fn spare(&self, hash: &Hash, me: EndpointId, transient: bool) -> bool {
-        if transient {
+    fn spare(&self, hash: &Hash, me: EndpointId, uncounted: bool) -> bool {
+        if uncounted {
             // Updated peers never rely on us, so there is no tie to break.
             return self.backed_up(hash);
         }
@@ -889,8 +890,8 @@ impl Core {
         });
         let tag = self.tasks.until_stop(tag).await.context("stopping")??;
         let hash = tag.hash();
-        // A repeated import may be using the tag a phone is evicting.
-        let _gate = if self.set.transient { Some(self.cache_gate.lock().await) } else { None };
+        // A repeated import may be using the tag of a copy that is being evicted.
+        let _gate = self.cache_gate.lock().await;
         self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
         let bytes = crypto::sealed_size(sealed.size);
         let item = Item { bytes, complete: true, used: Instant::now() };
@@ -987,9 +988,10 @@ impl Core {
         Ok(())
     }
 
-    /// A phone budgets for its own uploads too, even while they are pinned.
+    /// A device that may evict its own uploads budgets for them too, even while they stay.
     pub(super) fn cache_used(&self, st: &State) -> u64 {
-        st.blobs.iter().filter(|(h, _)| self.set.transient || !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+        let uncounted = self.set.uncounted();
+        st.blobs.iter().filter(|(h, _)| uncounted || !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
     }
 
     // Leave room for the database, filesystem overhead and other applications.
@@ -999,7 +1001,7 @@ impl Core {
     }
 
     pub(super) fn free(&self) -> u64 {
-        if self.set.transient || self.set.replicas() == 0 || self.leaving.load(Ordering::Relaxed) {
+        if self.set.uncounted() || self.set.replicas() == 0 || self.leaving.load(Ordering::Relaxed) {
             return 0;
         }
         let st = self.state.read().unwrap();
@@ -1083,13 +1085,19 @@ impl Core {
     }
 
     /// Drop blobs the pool no longer needs, then the least recently used ones while over
-    /// the limit. Ordinary devices always keep their own files. A phone can
-    /// drop an upload once another device has a full copy.
+    /// the limit. Ordinary devices always keep their own files. A device whose copies
+    /// do not count can drop an upload once another device has a full copy, and does so
+    /// without waiting for the limit if it is set to offload.
     async fn evict(&self) -> Result<()> {
         self.refresh_blobs().await?;
         let _gate = self.cache_gate.lock().await;
         let limit = self.set.cache_limit();
         let me = self.ep.id();
+        let uncounted = self.set.uncounted();
+        let offload = self.set.offload();
+        // Others may still be counting on the copies here, and dropping theirs.
+        let relied_on = uncounted && !self.may_rely_on_others();
+        let over = |used: u64| !relied_on && (offload || used > limit);
         let generation;
         let drop: Vec<Hash> = {
             let st = self.state.read().unwrap();
@@ -1099,9 +1107,9 @@ impl Core {
             generation = st.generation;
             let mut used = self.cache_used(&st);
             // An upload must be published and its readable work copy settled
-            // before its encrypted copy can leave a phone.
+            // before its encrypted copy can leave this device.
             let mut staged = HashSet::new();
-            if self.set.transient {
+            if uncounted {
                 if st.generation != st.wanted_generation || st.generation != st.published { return Ok(()) }
                 for path in st.staged.keys() {
                     if let Some(record) = st.index.records.get(path) {
@@ -1111,7 +1119,7 @@ impl Core {
                     }
                 }
             }
-            let protected = if self.set.transient { &staged } else { &st.mine };
+            let protected = if uncounted { &staged } else { &st.mine };
             let mut idle: Vec<_> = st
                 .blobs
                 .iter()
@@ -1123,7 +1131,7 @@ impl Core {
             idle.sort_by_key(|(_, b)| b.used);
             idle.into_iter()
                 .filter(|(h, b)| {
-                    let go = st.evictable(h, me, self.set.transient, used > limit);
+                    let go = st.evictable(h, me, uncounted, over(used));
                     if go {
                         used = used.saturating_sub(b.bytes);
                     }
@@ -1141,9 +1149,11 @@ impl Core {
                 if self.inflight.lock().unwrap().contains_key(&h) {
                     continue;
                 }
-                // Other candidates may have taken time to delete. A phone must
-                // still see the backup, even if the holder just changed its list.
-                if self.set.transient && (st.blobs[&h].used.elapsed() <= RECENT || !st.evictable(&h, me, true, true)) {
+                // Turning the setting off lets others count on the copies here again.
+                if self.set.uncounted() != uncounted || self.set.offload() != offload { break }
+                // Other candidates may have taken time to delete. The backup must still
+                // be there, even if the holder just changed its list.
+                if uncounted && (st.blobs[&h].used.elapsed() <= RECENT || !st.evictable(&h, me, true, !relied_on)) {
                     continue;
                 }
                 st.blobs.remove(&h);
@@ -1512,7 +1522,7 @@ mod tests {
         crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
         let work = crate::layout::work(&home)?;
         let mut set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(),
-            settings::Saved { cache: Some(0), replicas: None });
+            settings::Saved { cache: Some(0), ..Default::default() });
         set.transient = true;
         let (_tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
@@ -1547,6 +1557,71 @@ mod tests {
         std::fs::write(work.join("new"), b"three")?;
         assert_eq!(files.backup("photo").await?, Backup { files: 1, backed_up: 0 });
         assert_eq!(files.backup("").await?, Backup { files: 2, backed_up: 0 });
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offloading_waits_until_nobody_relies_on_the_copy() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-offload-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        for name in ["kept", "photo"] {
+            std::fs::write(work.join(name), name)?;
+        }
+        core.import_now().await;
+        let generation = core.state.read().unwrap().generation;
+        assert!(core.wait_for_import(generation).await);
+        core.refresh_wanted().await;
+        core.settle_on_stop().await;
+        let hash = |name: &str| {
+            let st = core.state.read().unwrap();
+            let Body::File(f) = &st.index.records[name].heads[0].body else { panic!("not a file") };
+            f.hash
+        };
+        let (kept, photo) = (hash("kept"), hash("photo"));
+        core.rebuild();
+        core.mark("kept", false).await?;
+        core.rebuild();
+        {
+            let mut st = core.state.write().unwrap();
+            let mut other = holder(photo, false);
+            other.complete.insert(kept);
+            st.peers.insert(other.ann.addr.id, other);
+        }
+        let evict = async || {
+            for b in core.state.write().unwrap().blobs.values_mut() {
+                b.used = Instant::now() - RECENT;
+            }
+            core.evict().await.unwrap();
+            let st = core.state.read().unwrap();
+            (st.blobs.contains_key(&kept), st.blobs.contains_key(&photo))
+        };
+        let since = |t| *core.uncounted_since.lock().unwrap() = t;
+        assert_eq!(evict().await, (true, true), "off by default");
+
+        core.set_offload(true)?;
+        assert!(core.set.uncounted());
+        assert_eq!((core.set.replicas(), core.free()), (0, 0));
+        since(None);
+        assert_eq!(evict().await, (true, true), "nobody has been told yet");
+        since(Some(Instant::now()));
+        assert_eq!(evict().await, (true, true), "others may not have heard");
+
+        let long_ago = Some(Instant::now() - NOT_COUNTED_AFTER);
+        since(long_ago);
+        core.state.write().unwrap().peers.values_mut().for_each(|p| p.ann.transient = true);
+        assert_eq!(evict().await, (true, true), "another offloading device is no backup");
+        core.state.write().unwrap().peers.values_mut().for_each(|p| p.ann.transient = false);
+        core.set_offload(false)?;
+        assert_eq!(evict().await, (true, true), "turned off again");
+        core.set_offload(true)?;
+        since(long_ago);
+        assert_eq!(evict().await, (true, false), "only the marked file stays");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         Ok(())

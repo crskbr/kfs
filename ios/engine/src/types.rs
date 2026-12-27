@@ -100,7 +100,7 @@ pub struct PoolStatus {
     pub waiting: bool, pub files: u64, pub conflicts: u64, pub shared: u64,
     pub only_here: u64, pub only_here_bytes: u64, pub last_copies: u64, pub unindexed: u64,
     pub unavailable: u64, pub cached: u64, pub cache_limit: u64, pub history_days: Option<u32>,
-    pub deletes_paused: Option<u64>, pub online_peers: u64,
+    pub deletes_paused: Option<u64>, pub online_peers: u64, pub offload: bool,
 }
 
 #[derive(uniffi::Record)]

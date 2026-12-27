@@ -324,6 +324,26 @@ applies a change within seconds. `kfs set --history` is different: it changes th
 pool (see History and restore). A `--cache` or `--replicas` given to `kfs start` wins
 until that kfs stops. Lowering the cache never removes a copy used in the last minute.
 
+To keep little on this device, let files leave it once they are safe elsewhere:
+
+    kfs --pool family set --offload on     # "off" goes back to keeping them
+
+The Mac app has this in a pool's settings as "Remove files from this Mac once synced", and
+the iPhone app in the pool's details. It is off by default and belongs to one pool on one
+device. A file goes once another online device has a full copy and it has not been used here for
+a minute; one added on a computer first stays readable for a minute after its last change.
+Turning it on takes about a minute and a half to have an effect. Then:
+
+- Files still show, and download again when you open them. That needs a device with a copy
+  to be online. Files marked with `kfs keep` stay.
+- Only computers and storage devices without this setting count as having a file. If every
+  device in the pool has it on, nothing is removed.
+- One such copy is enough for the file to leave. Keep a storage device or a second computer
+  in the pool if you do not want to depend on a single disk.
+- This device makes no automatic copies for the pool, whatever `--replicas` says.
+
+A storage device cannot use this setting.
+
 ## Leave a pool
 
     kfs --pool family leave

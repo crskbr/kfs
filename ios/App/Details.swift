@@ -31,6 +31,9 @@ struct PoolDetails: View {
                         if let memory = memoryUsed() { LabeledContent("App memory", value: bytes(memory)) }
                     }
                 }
+                if !row.waiting, let status = row.status {
+                    OffloadToggle(pool: row.id, on: status.offload)
+                }
                 if !row.waiting {
                     Section("Devices") {
                         if let problem { Text(problem) }
@@ -97,6 +100,33 @@ struct FilesToggle: View {
             defer { busy = false }
             do { try await model.owner.setFiles(pool, value) } catch { model.report(error) }
             await model.refresh()
+        }
+    }
+}
+
+struct OffloadToggle: View {
+    @Environment(Model.self) private var model
+    let pool: String
+    let on: Bool
+    @State private var busy = false
+
+    var body: some View {
+        Section {
+            Toggle("Remove files once synced", isOn: Binding(get: { on }, set: { set($0) }))
+                .disabled(busy || !model.ready)
+        } footer: {
+            Text("While KFS is open, files leave this \(deviceKind) about a minute after another device has them. They download again when you open them, which needs that device online. Phones, and devices with this setting on, don’t count.")
+        }
+    }
+
+    private func set(_ value: Bool) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await model.owner.withPool(pool) { handle, _ in try handle.setOffload(on: value) }
+                await model.refresh()
+            } catch { model.report(error) }
         }
     }
 }

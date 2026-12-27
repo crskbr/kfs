@@ -62,7 +62,7 @@ impl Pool {
                 shared: s.shared as u64, only_here: s.only_here as u64, only_here_bytes: s.only_here_bytes,
                 last_copies: s.last_copies as u64, unindexed: s.unindexed as u64, unavailable: s.unavailable as u64,
                 cached: s.cached, cache_limit: s.cache_limit, history_days: s.history_days,
-                deletes_paused: s.deletes_paused.map(|n| n as u64),
+                deletes_paused: s.deletes_paused.map(|n| n as u64), offload: s.offload,
                 online_peers: s.peers.iter().filter(|p| p.online).count() as u64,
             })
         })
@@ -158,6 +158,9 @@ impl Pool {
 
     pub fn keep(&self, path: String) -> Result<()> { self.mark(path, false) }
     pub fn unkeep(&self, path: String) -> Result<()> { self.mark(path, true) }
+
+    /// Remove copies from this device once an ordinary member has them. Marked paths stay.
+    pub fn set_offload(&self, on: bool) -> Result<()> { self.call(|s| Ok(s.set_offload(on)?)) }
 
     pub fn address(&self) -> Result<String> { self.call(|s| Ok(s.address())) }
 
