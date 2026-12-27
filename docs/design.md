@@ -270,7 +270,8 @@ blob of its own.
   count blobs. An editor publishes `wanted` only from lists it has read.
 - **A list that cannot be read.** An editor keeps its last complete list and adds any new
   blobs to it, so storage never keeps less than before. If it has never had a complete list,
-  it publishes none. While a list is unread, the editor evicts nothing. It retries a failed
+  it publishes none. While a list is unread, the editor
+  drops nothing for being unwanted. It can still offload a copy that a storage device has. It retries a failed
   read after 15 seconds. `kfs info` says that the chunk list has not been read on this device,
   so it is not known whether a storage device has all of the file. A damaged local copy of a
   list is repaired like any other damaged copy.

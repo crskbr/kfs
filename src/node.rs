@@ -2121,7 +2121,6 @@ impl Core {
                                 .count();
                             peer_files.insert(id, n);
                         }
-
                         (shared, only_here, only_here_bytes, last_copies, peer_files)
                     };
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
