@@ -395,7 +395,8 @@ fn deletion_pause_undo_and_space() {
     assert_eq!(p.undo().unwrap().restored, 1);
     assert_eq!(p.read("photo".into(), 0, 10).unwrap(), b"safe");
     let file = app.dir.path().join("sparse");
-    fs::File::create(&file).unwrap().set_len(1 << 44).unwrap();
+    // ext4 allows files of just under 16 TiB.
+    fs::File::create(&file).unwrap().set_len(1 << 43).unwrap();
     assert_eq!(p.import_file(text(&file), "large".into(), None, transfer()), Err(NoSpace));
 }
 
