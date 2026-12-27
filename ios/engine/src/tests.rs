@@ -313,11 +313,16 @@ fn reentrant_stop() {
     app.create();
     let engine = Arc::downgrade(&app.engine);
     let (tx, rx) = mpsc::channel();
+    let started = Arc::new(AtomicBool::new(false));
+    let ready = started.clone();
     let p = app.engine.start("test".into(), Some(Box::new(Observe(move || {
+        // Opening the pool can report a change too. Stopping then makes start fail.
+        if !ready.load(SeqCst) { return }
         engine.upgrade().unwrap().stop("test".into(), 0).unwrap();
         tx.send(()).unwrap();
     })))).unwrap();
-    // The callback can stop the pool before this returns.
+    started.store(true, SeqCst);
+    // A change from opening the pool may already have stopped it.
     let _ = p.make_dir("one".into());
     rx.recv_timeout(WAIT).unwrap();
     assert!(matches!(p.status(), Err(NotRunning)));
