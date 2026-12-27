@@ -35,7 +35,13 @@ calls off the main thread. The engine owns the runtime and the running pools.
   A refusal reports counts in `UnsafeLeave`. Force only with informed consent.
   The result names the folder of saved files, or nil when empty. If `pools`
   reports `leaving`, repeat `leave` without starting. The original destination
-  is recorded in the marker. Keep it intact until leave finishes.
+  is recorded in the marker. Keep it intact until leave finishes. If iOS has moved the
+  app's folders since, it is looked for by name in the destination given now.
+- `start` throws `KeysMissing` when the key store has no record for a pool, as on a phone
+  restored from a backup. What the pool stores on the phone can then never be read again.
+  After warning the user, `forget` removes it, so that they can join again with a new
+  invite. It saves files that were not yet encrypted, and throws `NotRunning` if the keys
+  are there after all.
 
 ## Files
 

@@ -66,7 +66,8 @@ fn vacant(base: &Path, name: &str, device: &str, pool: Option<iroh::EndpointId>)
     ensure!(!dir.join("config.json").try_exists()? && !leave::is_leaving(&dir), Problem::Exists);
     if let Some(id) = pool {
         for other in crate::pool_homes(base)? {
-            ensure!(config::metadata(&other)?.pool != id, Problem::Exists);
+            // A damaged pool cannot say which it is, and must not get in the way of others.
+            ensure!(config::metadata(&other).map_or(true, |m| m.pool != id), Problem::Exists);
         }
     }
     Ok(dir)
@@ -157,26 +158,61 @@ impl Session {
                 }.into());
             }
         }
-        let parent = parent.canonicalize()?;
-        ensure!(!parent.starts_with(self.core.set.home.canonicalize()?), Problem::BadName);
+        let parent = outside(&self.core.set.home, parent)?;
         leave::prepare(&self.core.set.home, &self.status().pool, &parent)?;
         self.core.farewell().await;
         Ok(())
     }
 }
 
+fn outside(home: &Path, parent: &Path) -> Result<PathBuf> {
+    let parent = parent.canonicalize()?;
+    ensure!(!parent.starts_with(home.canonicalize()?), Problem::BadName);
+    Ok(parent)
+}
+
 /// Resume from the durable marker, even if the keys have already gone.
-pub fn finish_leave(base: &Path, name: &str, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
+pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
     let dir = home(base, name)?;
     ensure!(leave::is_leaving(&dir), Problem::NotRunning);
     let _lock = lock(&dir)?;
-    let dest = leave::previous(&dir)?.ok_or(Problem::NotRunning)?;
-    let result = if !dir.join("config.json").try_exists()? && !config::retired_path(&dir).try_exists()? {
+    finish(&dir, name, parent, store, false)
+}
+
+/// Remove a pool whose keys are gone, as after restoring a phone from a backup. It cannot
+/// be started or left, and is in the way of joining again. Refuses while there are keys.
+pub fn forget(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
+    let dir = home(base, name)?;
+    ensure!(leave::is_leaving(&dir) || dir.join("config.json").try_exists()?, Problem::NotRunning);
+    let _lock = lock(&dir)?;
+    if !leave::is_leaving(&dir) {
+        match Config::load_with(&dir, Some(store.clone())) {
+            Ok(_) => return Err(Problem::NotRunning.into()),
+            Err(e) if e.is::<crate::MissingKeys>() => {}
+            Err(e) => return Err(e),
+        }
+        leave::prepare(&dir, name, &outside(&dir, parent)?)?;
+    }
+    finish(&dir, name, parent, store, true)
+}
+
+/// The caller holds the lock, and the pool is marked as leaving.
+fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_up: bool) -> Result<Option<PathBuf>> {
+    let mut dest = leave::previous(dir)?.ok_or(Problem::NotRunning)?;
+    if !dest.try_exists()? {
+        // iOS may move the app's folders when it updates the app. The folder then has the
+        // same name below the parent the app names now.
+        dest = outside(dir, parent)?.join(dest.file_name().ok_or(Problem::BadName)?);
+        if dir.join("config.json").try_exists()? && !dest.try_exists()? {
+            fs::create_dir(&dest)?;
+        }
+    }
+    let result = if !dir.join("config.json").try_exists()? && !config::retired_path(dir).try_exists()? {
         fs::remove_file(dir.join("pool.lock"))?;
-        fs::remove_file(leave::marker(&dir))?;
+        fs::remove_file(leave::marker(dir))?;
         dest.exists().then_some(dest)
     } else {
-        leave::finish(&dir, name, dest, Some(store))?.0
+        leave::finish(dir, name, dest, Some(store), give_up)?.0.filter(|d| d.exists())
     };
     let _ = fs::remove_dir(dir);
     Ok(result)

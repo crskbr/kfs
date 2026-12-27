@@ -127,7 +127,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
-    let (dest, renamed) = finish(home, &name, dest, store)?;
+    let (dest, renamed) = finish(home, &name, dest, store, false)?;
     let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
     // Empty once unmounted. Anything else in it makes this fail, which is fine.
     let _ = std::fs::remove_dir(&mount);
@@ -180,16 +180,23 @@ pub(crate) fn prepare(home: &Path, name: &str, parent: &Path) -> Result<(PathBuf
 }
 
 /// Caller owns pool.lock and the engine has stopped. Retiring config.json
-/// commits the export. From there on, retries need no keys.
-pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<(Option<PathBuf>, usize)> {
+/// commits the export. From there on, retries need no keys. With `give_up`, a pool whose
+/// keys are gone is removed too: what it stores can never be decrypted again, so only the
+/// files still being edited are saved.
+pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::sync::Arc<dyn KeyStore>>, give_up: bool) -> Result<(Option<PathBuf>, usize)> {
     let retired = config::retired_path(home);
     let renamed = if store.is_some() && retired.try_exists()? {
         0 // The files were already saved before the config was retired.
     } else {
-        let cfg = Config::load_with(home, store.clone())?;
-        save_files(home, &dest, &cfg).with_context(|| {
-            format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
-        })?
+        match Config::load_with(home, store.clone()) {
+            Err(e) if give_up && e.is::<config::MissingKeys>() => {
+                move_files(&home.join("work"), &dest)?;
+                0
+            }
+            cfg => save_files(home, &dest, &cfg?).with_context(|| {
+                format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
+            })?,
+        }
     };
     config::delete_external_config(home, store.as_deref())?;
     // Fails unless it is empty.
