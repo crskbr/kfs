@@ -46,6 +46,7 @@ pub enum Request {
     Deletes,
     AllowDeletes,
     UndoDeletes,
+    Status,
 }
 
 /// A snapshot shown instead of the live pool.
@@ -125,6 +126,13 @@ impl Core {
     }
 
     async fn command(&self, request: Request) -> Result<Value> {
+        if matches!(request, Request::Status) {
+            let mut status = self.fresh_status();
+            if self.edits() {
+                status.unindexed = self.unshared().await?;
+            }
+            return Ok(serde_json::to_value(status)?);
+        }
         ensure!(self.role().is_some(), "{}", self.waiting().unwrap_or_else(|| "this device is not in the pool yet".into()));
         let trusted = self.role().is_some_and(Role::trusted);
         match request {
