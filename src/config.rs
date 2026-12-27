@@ -109,6 +109,14 @@ impl Metadata {
 
 const BAD_KEYS: &str = "this copy of the pool cannot be used on this device because its keys are missing or damaged; join again";
 
+#[derive(Debug)]
+pub struct MissingKeys;
+
+impl std::fmt::Display for MissingKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(BAD_KEYS) }
+}
+impl std::error::Error for MissingKeys {}
+
 fn config_json<T: serde::de::DeserializeOwned>(home: &Path, raw: &[u8]) -> Result<T> {
     // Without the cause, which may include the offending value.
     serde_json::from_slice(raw).map_err(|_| anyhow::anyhow!("{} is damaged", path(home).display()))
@@ -185,6 +193,8 @@ impl Config {
         });
         self
     }
+
+    pub(crate) fn external_keys(&self) -> bool { self.external.is_some() }
 
     pub fn key(&self) -> SecretKey {
         SecretKey::from_bytes(&self.node_key)
@@ -269,21 +279,21 @@ impl Config {
         let Some(store) = store else { return config_json(home, &raw) };
         let ExternalConfig { name, device, peers, joining, key_store_id: id, node_id, seal_public, .. } = config_json(home, &raw)?;
         let record = store.load(&id).map_err(|_| anyhow::anyhow!("could not read this pool's keys from its key store"))?;
-        let record = Zeroizing::new(record.ok_or_else(|| anyhow::anyhow!(BAD_KEYS))?);
+        let record = Zeroizing::new(record.ok_or_else(|| anyhow::anyhow!(MissingKeys))?);
         let valid_length = match joining {
             Some(_) => record.len() == 96,
             // A completed config may still have its seed if the process stopped after
             // publishing config.json and before replacing the record.
             None => matches!(record.len(), 64 | 96),
         };
-        anyhow::ensure!(valid_length, BAD_KEYS);
+        anyhow::ensure!(valid_length, MissingKeys);
         let node_key = Zeroizing::new(record[..32].try_into()?);
         let seal_key = Zeroizing::new(record[32..64].try_into()?);
-        anyhow::ensure!(SecretKey::from_bytes(&node_key).public() == node_id, BAD_KEYS);
-        anyhow::ensure!(SealKey::from_bytes(&seal_key).public() == seal_public, BAD_KEYS);
+        anyhow::ensure!(SecretKey::from_bytes(&node_key).public() == node_id, MissingKeys);
+        anyhow::ensure!(SealKey::from_bytes(&seal_key).public() == seal_public, MissingKeys);
         let joining = if let Some(invite) = joining {
             let seed = Zeroizing::new(record[64..].try_into()?);
-            anyhow::ensure!(SecretKey::from_bytes(&seed).public() == invite.id, BAD_KEYS);
+            anyhow::ensure!(SecretKey::from_bytes(&seed).public() == invite.id, MissingKeys);
             Some(Invite { seed: *seed, role: invite.role, expires: invite.expires })
         } else {
             None
@@ -313,12 +323,10 @@ pub(crate) fn metadata(home: &Path) -> Result<Metadata> {
     config_json(home, &read_config(home)?)
 }
 
-#[cfg(feature = "cli")]
 pub(crate) fn retired_path(home: &Path) -> PathBuf {
     home.join("leaving-config.json")
 }
 
-#[cfg(feature = "cli")]
 pub(crate) fn leaving_metadata(home: &Path, store: Option<&dyn KeyStore>) -> Result<Metadata> {
     let backup = retired_path(home);
     let meta: Metadata = if backup.try_exists()? {
@@ -333,7 +341,6 @@ pub(crate) fn leaving_metadata(home: &Path, store: Option<&dyn KeyStore>) -> Res
 
 /// The caller holds the pool lock and has saved the local files. The retired
 /// config contains only public metadata and keeps the id available for retries.
-#[cfg(feature = "cli")]
 pub(crate) fn delete_external_config(home: &Path, store: Option<&dyn KeyStore>) -> Result<()> {
     let Some(store) = store else { return Ok(()) };
     let meta = leaving_metadata(home, Some(store))?;

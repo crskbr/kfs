@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+use std::{fs, sync::{Barrier, atomic::AtomicUsize, mpsc}};
+use tempfile::TempDir;
+use EngineError::*;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Memory {
+    records: Mutex<HashMap<String, Vec<u8>>>,
+    loads: AtomicUsize,
+    block_load: Mutex<Option<Arc<Barrier>>>,
+    fail_save: AtomicBool,
+    fail_delete: AtomicBool,
+    on_delete: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl KeyStore for Arc<Memory> {
+    fn load(&self, id: String) -> Result<Option<Vec<u8>>> {
+        self.loads.fetch_add(1, SeqCst);
+        if let Some(b) = self.block_load.lock().unwrap().take() {
+            b.wait();
+            b.wait();
+        }
+        Ok(self.records.lock().unwrap().get(&id).cloned())
+    }
+
+    fn save(&self, id: String, record: Vec<u8>) -> Result<()> {
+        if self.fail_save.load(SeqCst) { return Err(EngineError::other("private detail")) }
+        self.records.lock().unwrap().insert(id, record);
+        Ok(())
+    }
+
+    fn delete(&self, id: String) -> Result<()> {
+        if let Some(check) = self.on_delete.lock().unwrap().as_ref() { check() }
+        if self.fail_delete.load(SeqCst) { return Err(Unavailable) }
+        self.records.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+struct App {
+    engine: Arc<Engine>,
+    memory: Arc<Memory>,
+    dir: TempDir,
+}
+
+impl App {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = Arc::new(Memory::default());
+        let engine = Engine::new(text(dir.path()), Box::new(memory.clone()), "none".into()).unwrap();
+        Self { engine: Arc::new(engine), memory, dir }
+    }
+
+    fn create(&self) -> String { self.engine.create("test".into(), "one".into()).unwrap() }
+    fn start(&self) -> Arc<Pool> { self.engine.start("test".into(), None).unwrap() }
+    fn stop(&self) { self.engine.stop("test".into(), 1000).unwrap() }
+    fn home(&self) -> PathBuf { self.dir.path().join("pools/test") }
+
+    fn source(&self, bytes: &[u8]) -> String {
+        let path = self.dir.path().join("source");
+        fs::write(&path, bytes).unwrap();
+        text(&path)
+    }
+
+    fn import(&self, pool: &Pool, bytes: &[u8]) -> Vec<u8> {
+        let t = transfer();
+        let result = pool.import_file(self.source(bytes), "photo".into(), None, t.clone()).unwrap();
+        assert_eq!(t.progress().bytes, bytes.len() as u64);
+        let ImportResult::Published { version } = result else { panic!("not published") };
+        version
+    }
+}
+
+fn transfer() -> Arc<Transfer> { Arc::new(Transfer::new()) }
+fn text(path: &Path) -> String { path.to_str().unwrap().to_owned() }
+fn until(mut check: impl FnMut() -> bool) {
+    let end = Instant::now() + WAIT;
+    while !check() {
+        assert!(Instant::now() < end, "timed out");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn round_trip_and_file_errors() {
+    let app = App::new();
+    app.create();
+    let p = app.start();
+    assert!(matches!(app.engine.start("test".into(), None), Err(AlreadyRunning)));
+    assert_eq!(p.status().unwrap().role, Some(Role::Admin));
+    assert!(!app.home().join("control.sock").exists());
+    assert_eq!(p.stat("gone".into()).unwrap_err(), NotFound);
+    assert_eq!(p.make_dir("../bad".into()), Err(BadName));
+    p.make_dir("a".into()).unwrap();
+    assert_eq!(p.make_dir("a".into()), Err(Exists));
+    p.make_dir("a/b".into()).unwrap();
+    assert_eq!(p.delete("a".into(), None), Err(NotEmpty));
+    assert_eq!(p.read("a".into(), 0, 1), Err(IsFolder));
+    let v = app.import(&p, b"contents");
+    assert_eq!(p.stat("photo".into()).unwrap().version, Some(v.clone()));
+    assert_eq!(p.list("photo".into(), None, 1).unwrap_err(), NotFolder);
+    assert_eq!(p.list("".into(), None, 1).unwrap()[0].path, "a");
+    assert_eq!(p.list("".into(), Some("a".into()), 1).unwrap()[0].path, "photo");
+    assert!(matches!(p.read("photo".into(), 0, (8 << 20) + 1), Err(Other { .. })));
+    assert_eq!(p.read("photo".into(), 1, 3).unwrap(), b"ont");
+    p.keep("photo".into()).unwrap();
+    p.unkeep("photo".into()).unwrap();
+    assert_eq!(p.backup("".into()).unwrap().backed_up, 0);
+    app.stop();
+    app.stop();
+    let q = app.start();
+    assert!(matches!(p.status(), Err(NotRunning)));
+    assert_eq!(p.make_dir("old".into()), Err(NotRunning));
+    assert_eq!(p.read("".into(), 0, u32::MAX), Err(NotRunning));
+    assert_eq!(q.read("photo".into(), 0, 100).unwrap(), b"contents");
+    let out = app.dir.path().join("out");
+    let t = transfer();
+    q.export_file("photo".into(), text(&out), t.clone()).unwrap();
+    assert_eq!(t.progress().bytes, 8);
+    assert_eq!(fs::read(out).unwrap(), b"contents");
+    q.delete("photo".into(), Some(v)).unwrap();
+    let rev = q.history("photo".into(), 0, 1).unwrap().pop().unwrap();
+    assert_eq!(q.restore("photo".into(), Some(rev.version)).unwrap(), 1);
+    q.rename("photo".into(), "other".into()).unwrap();
+    assert_eq!(q.read("other".into(), 0, 8).unwrap(), b"contents");
+    app.stop();
+}
+
+#[test]
+fn keys_and_secret_errors() {
+    let app = App::new();
+    app.memory.fail_save.store(true, SeqCst);
+    let err = app.engine.create("test".into(), "one".into()).unwrap_err();
+    assert!(!format!("{err:?}").contains("private detail"));
+    app.memory.fail_save.store(false, SeqCst);
+    app.create();
+    app.memory.records.lock().unwrap().clear();
+    assert_eq!(app.engine.pools().unwrap()[0].state, PoolState::Stopped);
+    assert_eq!(app.memory.loads.load(SeqCst), 0);
+    assert!(matches!(app.engine.start("test".into(), None), Err(KeysMissing)));
+    assert!(matches!(app.engine.join("secret".into(), "two".into()), Err(BadInvite)));
+    assert_eq!(EngineError::from(kfs::files::Error::NoSpace), NoSpace);
+    assert_eq!(EngineError::from(kfs::files::Error::Unavailable), Unavailable);
+}
+
+#[test]
+fn storage_invite_writes_nothing() {
+    let admin = App::new();
+    admin.create();
+    let p = admin.start();
+    let app = App::new();
+    let ticket = p.invite(Role::Storage, 1, 1).unwrap();
+    let result = app.engine.join(ticket, "two".into());
+    assert_eq!(fs::read_dir(app.dir.path()).unwrap().count(), 0, "storage invite wrote to disk");
+    assert!(app.memory.records.lock().unwrap().is_empty());
+    assert!(matches!(result, Err(StorageInvite)));
+    // Postcard ticket with the public base point, name x, an editor invite
+    // expiring at 1 ms since the epoch and no peers.
+    let mut expired = vec![0x58];
+    expired.extend([0x66; 31]);
+    expired.extend([1, b'x', 1]);
+    expired.extend([0; 32]);
+    expired.extend([1, 1, 0]);
+    let ticket = format!("kfs2{}", data_encoding::BASE32_NOPAD.encode(&expired));
+    assert!(matches!(app.engine.join(ticket, "two".into()), Err(ExpiredInvite)));
+}
+
+#[test]
+fn join_share_recover_and_remove_without_relay() {
+    let (a, b, c) = (App::new(), App::new(), App::new());
+    let code = a.create();
+    let p = a.start();
+    a.import(&p, b"shared");
+    let invite = on_loopback(p.invite(Role::Reader, 1, 1).unwrap());
+    b.engine.join(invite.to_uppercase(), "two".into()).unwrap();
+    assert!(matches!(b.engine.join(invite, "duplicate".into()), Err(Exists)));
+    let q = b.start();
+    until(|| q.stat("photo".into()).is_ok());
+    assert_eq!(q.read("photo".into(), 0, 100).unwrap(), b"shared");
+    assert_eq!(q.make_dir("dir".into()), Err(ReadOnly));
+    assert_eq!(p.members(0, 20).unwrap().len(), 2);
+    let address = p.address().unwrap();
+    c.engine.recover(address, code, "three".into()).unwrap();
+    assert_eq!(c.start().status().unwrap().role, Some(Role::Admin));
+    p.remove("two".into(), None).unwrap();
+    assert!(p.members(0, 20).unwrap().iter().all(|m| m.name != "two"));
+}
+
+#[test]
+fn leave_order_and_resume() {
+    let app = App::new();
+    app.create();
+    let pool = app.start();
+    app.import(&pool, b"only copy");
+    let root = app.dir.path().to_owned();
+    let leave = |force| app.engine.leave("test".into(), text(&root), force);
+    assert!(matches!(leave(false), Err(UnsafeLeave { only_here: 1, .. })));
+    assert!(pool.status().is_ok());
+    let home = app.home();
+    let saved = root.join("test (left kfs)/photo");
+    *app.memory.on_delete.lock().unwrap() = Some(Box::new(move || {
+        assert_eq!(fs::read(&saved).unwrap(), b"only copy");
+        assert!(!home.join("config.json").exists(), "active config at key deletion");
+        assert!(home.join("leaving-config.json").is_file());
+        assert!(home.join("members.bin").is_file());
+    }));
+    app.memory.fail_delete.store(true, SeqCst);
+    assert!(matches!(leave(true), Err(Other { .. })));
+    assert!(app.home().join("leaving-config.json").is_file());
+    assert!(kfs::pool_homes(&root).unwrap().is_empty());
+    assert_eq!(app.engine.pools().unwrap()[0].state, PoolState::Leaving);
+    app.memory.fail_delete.store(false, SeqCst);
+    let folder = leave(true).unwrap().unwrap();
+    assert_eq!(fs::read(Path::new(&folder).join("photo")).unwrap(), b"only copy");
+    assert!(app.memory.records.lock().unwrap().is_empty());
+    assert!(app.engine.pools().unwrap().is_empty());
+    assert!(!app.home().exists());
+}
+
+#[test]
+fn stop_during_start() {
+    let app = App::new();
+    app.create();
+    let barrier = Arc::new(Barrier::new(2));
+    *app.memory.block_load.lock().unwrap() = Some(barrier.clone());
+    thread::scope(|s| {
+        let start = s.spawn(|| app.engine.start("test".into(), None));
+        barrier.wait();
+        let stop = s.spawn(|| app.stop());
+        until(|| app.engine.pools().unwrap()[0].state == PoolState::Stopping);
+        barrier.wait();
+        stop.join().unwrap();
+        assert!(matches!(start.join().unwrap(), Err(NotRunning)));
+    });
+    app.start();
+}
+
+#[test]
+fn panic_fails_only_this_session() {
+    let app = App::new();
+    app.create();
+    let pool = app.start();
+    let result: Result<()> = pool.call(|_| panic!("test hook"));
+    assert_eq!(result, Err(Failed));
+    assert_eq!(app.engine.pools().unwrap()[0].state, PoolState::Failed);
+    assert!(matches!(pool.status(), Err(Failed)));
+    app.stop();
+    assert!(app.start().status().is_ok());
+}
+
+struct Observe<F>(F);
+impl<F: Fn() + Send + Sync> Changes for Observe<F> {
+    fn changed(&self) { self.0() }
+}
+
+#[test]
+fn coalesces_and_delivers_last() {
+    let app = App::new();
+    app.create();
+    let (tx, rx) = mpsc::channel();
+    let engine = Arc::downgrade(&app.engine);
+    let p = app.engine.start("test".into(), Some(Box::new(Observe(move || {
+        let Some(engine) = engine.upgrade() else { return };
+        let pool = engine.sessions.lock().unwrap().get("test").cloned();
+        if let Some(pool) = pool {
+            let n = pool.list("".into(), None, 500).map(|v| v.len()).unwrap_or_default();
+            let _ = tx.send((Instant::now(), n));
+        }
+    })))).unwrap();
+    p.make_dir("first".into()).unwrap();
+    let first = rx.recv_timeout(WAIT).unwrap();
+    for i in 0..30 { p.make_dir(i.to_string()).unwrap() }
+    let last = rx.recv_timeout(WAIT).unwrap();
+    assert!(last.0.duration_since(first.0) >= Duration::from_millis(200));
+    assert_eq!(last.1, 31);
+    app.stop();
+}
+
+#[test]
+fn no_callback_after_stop() {
+    let app = App::new();
+    app.create();
+    let (tx, rx) = mpsc::channel();
+    let barrier = Arc::new(Barrier::new(2));
+    let gate = barrier.clone();
+    let p = app.engine.start("test".into(), Some(Box::new(Observe(move || {
+        tx.send("entered").unwrap();
+        gate.wait();
+        tx.send("returned").unwrap();
+    })))).unwrap();
+    p.make_dir("one".into()).unwrap();
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), "entered");
+    p.make_dir("two".into()).unwrap();
+    thread::scope(|scope| {
+        let a = scope.spawn(|| app.stop());
+        let b = scope.spawn(|| app.stop());
+        until(|| *p.stop.borrow());
+        thread::sleep(Duration::from_millis(300));
+        let early = a.is_finished() || b.is_finished();
+        barrier.wait();
+        assert!(!early, "stop returned during callback");
+    });
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), "returned");
+    assert!(rx.recv_timeout(Duration::from_millis(350)).is_err());
+}
+
+#[test]
+fn reentrant_stop() {
+    let app = App::new();
+    app.create();
+    let engine = Arc::downgrade(&app.engine);
+    let (tx, rx) = mpsc::channel();
+    let p = app.engine.start("test".into(), Some(Box::new(Observe(move || {
+        engine.upgrade().unwrap().stop("test".into(), 0).unwrap();
+        tx.send(()).unwrap();
+    })))).unwrap();
+    p.make_dir("one".into()).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
+    assert!(matches!(p.status(), Err(NotRunning)));
+    app.start();
+}
+
+#[test]
+fn stop_during_import_and_export() {
+    let app = App::new();
+    app.create();
+    let p = app.start();
+    let data = vec![7; 2 << 20];
+    let src = app.source(&data);
+    let t = transfer();
+    let gate = Arc::new(Barrier::new(2));
+    *t.paused.lock().unwrap() = Some(gate.clone());
+    thread::scope(|s| {
+        let import = s.spawn(|| p.import_file(src, "first".into(), None, t.clone()));
+        gate.wait();
+        let stop = s.spawn(|| app.stop());
+        until(|| *p.stop.borrow());
+        gate.wait();
+        stop.join().unwrap();
+        assert_eq!(import.join().unwrap().unwrap(), ImportResult::Cancelled);
+    });
+    let p = app.start();
+    assert_eq!(p.stat("first".into()).unwrap_err(), NotFound);
+    app.import(&p, &data);
+    let dest = app.dir.path().join("export");
+    let t = transfer();
+    *t.paused.lock().unwrap() = Some(gate.clone());
+    thread::scope(|s| {
+        let export = s.spawn(|| p.export_file("photo".into(), text(&dest), t.clone()));
+        gate.wait();
+        let stop = s.spawn(|| app.stop());
+        until(|| *p.stop.borrow());
+        gate.wait();
+        stop.join().unwrap();
+        assert_eq!(export.join().unwrap(), Err(NotRunning));
+    });
+    assert!(!dest.exists());
+    let p = app.start();
+    assert_eq!(p.read("photo".into(), 0, 1).unwrap(), [7]);
+    let t = transfer();
+    t.cancel();
+    assert_eq!(p.export_file("photo".into(), text(&dest), t), Err(Cancelled));
+}
+
+// Restrict the invite's bootstrap addresses to localhost. Keep the real
+// membership operation and the real network protocol for both engines.
+fn on_loopback(invite: String) -> String {
+    type Ticket = ([u8; 32], String, Option<([u8; 32], u32, u64)>, Vec<iroh::EndpointAddr>);
+    let encoding = data_encoding::BASE32_NOPAD;
+    let raw = encoding.decode(invite[4..].to_ascii_uppercase().as_bytes()).unwrap();
+    let mut t: Ticket = postcard::from_bytes(&raw).unwrap();
+    for peer in &mut t.3 {
+        let port = peer.ip_addrs().find(|a| a.is_ipv4()).unwrap().port();
+        *peer = iroh::EndpointAddr::new(peer.id).with_ip_addr(([127, 0, 0, 1], port).into());
+    }
+    format!("kfs2{}", encoding.encode(&postcard::to_stdvec(&t).unwrap()))
+}
+
+#[test]
+fn deletion_pause_undo_and_space() {
+    let app = App::new();
+    app.create();
+    fs::write(app.home().join("deletes.bin"), b"damaged").unwrap();
+    let p = app.start();
+    let v = app.import(&p, b"safe");
+    assert!(p.deletes().unwrap().paused);
+    assert_eq!(p.delete("photo".into(), Some(v.clone())), Err(DeletesPaused));
+    p.allow().unwrap();
+    app.stop();
+    let p = app.start();
+    p.delete("photo".into(), Some(v)).unwrap();
+    assert_eq!(p.undo().unwrap().restored, 1);
+    assert_eq!(p.read("photo".into(), 0, 10).unwrap(), b"safe");
+    let file = app.dir.path().join("sparse");
+    // ext4 allows files of just under 16 TiB.
+    fs::File::create(&file).unwrap().set_len(1 << 43).unwrap();
+    assert_eq!(p.import_file(text(&file), "large".into(), None, transfer()), Err(NoSpace));
+}
+
+#[test]
+fn cancellation_after_admission_reports_the_complete_edit() {
+    let app = App::new();
+    app.create();
+    let p = app.start();
+    let index = app.home().join("index.json");
+    // Block publication after admission, as in the Files test for retries.
+    until(|| index.is_file());
+    let saved = app.home().join("saved");
+    fs::rename(&index, &saved).unwrap();
+    fs::create_dir(&index).unwrap();
+    let t = transfer();
+    thread::scope(|s| {
+        let pending = s.spawn(|| p.import_file(app.source(b"complete"), "photo".into(), None, t.clone()));
+        until(|| p.stat("photo".into()).is_ok());
+        t.cancel();
+        assert!(matches!(pending.join().unwrap(), Ok(ImportResult::Accepted { .. })));
+    });
+    fs::remove_dir(&index).unwrap();
+    fs::rename(saved, index).unwrap();
+    app.stop();
+    let p = app.start();
+    until(|| p.read("photo".into(), 0, 100).is_ok_and(|v| v == b"complete"));
+}
+
+#[test]
+fn waiting_for_an_offline_admin_is_unavailable() {
+    let (a, b) = (App::new(), App::new());
+    a.create();
+    let invite = on_loopback(a.start().invite(Role::Editor, 1, 1).unwrap());
+    a.stop();
+    b.engine.join(invite, "two".into()).unwrap();
+    let p = b.start();
+    assert_eq!(p.list("".into(), None, 1).unwrap_err(), Unavailable);
+    b.stop();
+}
+
+#[test]
+fn leave_empty_pool_without_force() {
+    let app = App::new();
+    app.create();
+    let p = app.start();
+    assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), false).unwrap(), None);
+    assert!(matches!(p.status(), Err(NotRunning)));
+    assert!(app.engine.pools().unwrap().is_empty());
+}

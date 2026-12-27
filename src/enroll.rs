@@ -36,19 +36,19 @@ pub fn join_all(home: &Path, selected: Option<&str>, tickets: &str, report: impl
     }
 }
 
-fn open(ticket: &str) -> Result<(Ticket, Invite)> {
+pub(crate) fn open(ticket: &str) -> Result<(Ticket, Invite)> {
     let mut t = Ticket::decode(ticket)?;
     layout::validate(&t.name)?;
     let invite = t.invite.take().context("this is a pool's address, not an invite; ask an admin for `kfs invite`")?;
     Ok((t, invite))
 }
 
-fn unexpired(invite: &Invite) -> Result<()> {
+pub(crate) fn unexpired(invite: &Invite) -> Result<()> {
     ensure!(invite.expires > now_ms(), "this invite has expired; ask for a new one");
     Ok(())
 }
 
-fn create(home: &Path, selected: Option<&str>, t: Ticket, invite: Invite, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, Role)> {
+pub(crate) fn create(home: &Path, selected: Option<&str>, t: Ticket, invite: Invite, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, Role)> {
     unexpired(&invite)?;
     let home = layout::new_home(home, &t.name, selected)?;
     let role = invite.role;

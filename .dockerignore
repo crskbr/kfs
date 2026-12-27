@@ -6,3 +6,4 @@
 !src
 !docker/kfs
 !build.rs
+!ios/engine/Cargo.toml

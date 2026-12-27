@@ -55,11 +55,9 @@ use crate::{
     swarm::Swarm,
     wire::{self, Announcement, GossipMsg, Holds, MAX_BUCKET, MAX_ROOT, Peer, Root, Signed},
 };
-#[cfg(feature = "cli")]
 pub use join::recover;
 #[cfg(feature = "cli")]
 pub use share::get;
-#[cfg(feature = "cli")]
 pub use storage::export;
 
 /// What a device whose key is withheld tells its user.

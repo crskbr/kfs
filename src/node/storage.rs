@@ -699,7 +699,7 @@ impl Core {
     }
 
     /// Files on disk that are not shared yet, as of right now.
-    pub(super) async fn unshared(&self) -> Result<usize> {
+    pub(crate) async fn unshared(&self) -> Result<usize> {
         let work = self.set.work.clone();
         let found = self.tasks.blocking(move || scan(&work)).await??;
         Ok(self.count_unindexed(&found))
@@ -872,28 +872,30 @@ impl Core {
         let (_, key) = self.pool_key().context("this device does not have the pool's key")?;
         let secret = crypto::derive(&key, "files");
         let tmp = self.temp("import");
-        let result = async {
-            // Until the index is edited, the original is still dirty in work. A stop
-            // leaves it for the next scan instead of waiting for a large file.
-            let (src, dst, tasks) = (src.to_owned(), tmp.clone(), self.tasks.clone());
-            let sealed = self.tasks.blocking(move || crypto::seal_file(&src, &dst, &secret, || tasks.stopping())).await??;
-            let tag = swarm::again(|| async {
-                let opts = AddPathOptions { path: tmp.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
-                Ok(self.store.blobs().add_path_with_opts(opts).temp_tag().await?)
-            });
-            let tag = self.tasks.until_stop(tag).await.context("stopping")??;
-            let hash = tag.hash();
-            // A repeated import may be using the tag a phone is evicting.
-            let _gate = if self.set.transient { Some(self.cache_gate.lock().await) } else { None };
-            self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
-            let bytes = crypto::sealed_size(sealed.size);
-            let item = Item { bytes, complete: true, used: Instant::now() };
-            self.state.write().unwrap().blobs.insert(hash, item);
-            anyhow::Ok((FileBody { hash, size: sealed.size, key: sealed.key, plain: sealed.plain, exec: false }, tag))
-        }
-        .await;
-        std::fs::remove_file(&tmp).ok();
-        result
+        // Until the index is edited, the original is still dirty in work. A stop
+        // leaves it for the next scan instead of waiting for a large file.
+        let (src, dst, tasks) = (src.to_owned(), tmp.clone(), self.tasks.clone());
+        // The import may also be cancelled while the pool keeps running.
+        // Hand ownership of the temporary file back with the result so a
+        // dropped future cleans it up even if the worker is still writing.
+        let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
+        let (sealed, _cleanup) = self.tasks.blocking(move || {
+            let sealed = crypto::seal_file(&src, &dst, &secret, || tasks.stopping() || cancel.is_closed())?;
+            anyhow::Ok((sealed, crate::files::Temp(dst)))
+        }).await??;
+        let tag = swarm::again(|| async {
+            let opts = AddPathOptions { path: tmp.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
+            Ok(self.store.blobs().add_path_with_opts(opts).temp_tag().await?)
+        });
+        let tag = self.tasks.until_stop(tag).await.context("stopping")??;
+        let hash = tag.hash();
+        // A repeated import may be using the tag a phone is evicting.
+        let _gate = if self.set.transient { Some(self.cache_gate.lock().await) } else { None };
+        self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
+        let bytes = crypto::sealed_size(sealed.size);
+        let item = Item { bytes, complete: true, used: Instant::now() };
+        self.state.write().unwrap().blobs.insert(hash, item);
+        anyhow::Ok((FileBody { hash, size: sealed.size, key: sealed.key, plain: sealed.plain, exec: false }, tag))
     }
 
     pub(super) async fn settle_on_stop(&self) {
@@ -1229,7 +1231,6 @@ impl Core {
 /// there. For a pool that is not running. Returns how many files got another name because
 /// the disk takes theirs for the name of a different file, as macOS does when names
 /// differ only in capitals.
-#[cfg(feature = "cli")]
 pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
     let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
@@ -1288,14 +1289,12 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
 }
 
 /// Whether `path`, which exists below `dest`, goes by exactly that name there.
-#[cfg(any(feature = "cli", test))]
 fn same_name(dest: &Path, path: &Path) -> Result<bool> {
     Ok(dest.join(path).canonicalize()? == dest.canonicalize()?.join(path))
 }
 
 /// Create the folder `path` below `dest`. Where a file has the name of one of the folders
 /// on the way, that folder gets " (folder)" added to its name.
-#[cfg(any(feature = "cli", test))]
 fn real_folder(dest: &Path, path: &str) -> Result<PathBuf> {
     let mut at = dest.to_owned();
     for name in path.split('/').filter(|n| !n.is_empty()) {
@@ -1321,7 +1320,6 @@ fn real_folder(dest: &Path, path: &str) -> Result<PathBuf> {
 }
 
 /// Where to save the file `path`, or None if it is there already.
-#[cfg(any(feature = "cli", test))]
 fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> {
     for attempt in 0..1000 {
         let name = if attempt == 0 { path.to_owned() } else { crate::index::conflict_name(path, &f.plain, attempt - 1) };

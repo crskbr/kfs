@@ -1,0 +1,60 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+
+# Swift bindings
+
+Run `ios/build-engine.sh` with the Rust targets `aarch64-apple-ios` and
+`aarch64-apple-ios-sim` installed. Link `ios/build/KfsEngine.xcframework`
+as a static library, add `ios/build/kfs_engine.swift` to the app target, and
+link `-lresolv -framework Network -framework SystemConfiguration`. Both slices
+target iOS 26. Run `ios/tests/test.sh` on a Mac for the Swift 6 smoke test.
+
+## Lifetime
+
+Keep one `Engine(base:keys:relay:)` per private app directory. Pass an absolute
+directory and a relay of `none`, `default` or a relay URL. Calls are synchronous
+except for the async overloads of `importFile` and `exportFile`. Run blocking
+calls off the main thread. The engine owns the runtime and the running pools.
+
+- `KeyStore` must work on any thread. Atomically replace an opaque record in
+  `save`, return nil from `load` for an absent record, and let `delete` succeed
+  if it is already absent. Throw on failure. Never call the engine from the
+  store or wait for the UI. Keep records, invites and recovery codes out of logs.
+- `create` returns a recovery code for the user to save. `join` and `recover`
+  return a pool name. Start the pool to complete a pending join. A nil role
+  means the device is outside the membership. Check `status` again on changes.
+- `pools` needs no keys. `start` accepts an optional `Changes` observer.
+  `changed()` is a coalesced invalidation on a separate thread. Schedule a
+  refresh and return promptly. Avoid retaining the engine from the observer.
+- `stop(name:deadlineMs:)` takes a relative budget for final publication.
+  Blocking file and key store calls, commits, shutdown and an active observer
+  can take longer. Calling stop inside the observer skips waiting for itself.
+  Stops are idempotent. Discard old pool handles, including after a restart.
+  On `Failed`, stop before restarting. If shutdown itself fails, retain the
+  engine and report the failure instead of opening another writer.
+- Leave a running pool with an existing destination folder outside the pool.
+  A refusal reports counts in `UnsafeLeave`. Force only with informed consent.
+  The result names the folder of saved files, or nil when empty. If `pools`
+  reports `leaving`, repeat `leave` without starting. The original destination
+  is recorded in the marker. Keep it intact until leave finishes.
+
+## Files
+
+Use relative pool paths and the empty string for the root. `list` takes the
+last child name as its exclusive cursor. `members` and `history` take zero-based
+offsets. Limits are clamped to 1–500. Read at most 8 MiB per call. Pass the
+32-byte version from `stat` or `list` as the base for edits and file deletions.
+Use nil for a new file or folder deletion. `rename` has the mount's replacement
+semantics. History version IDs are separate strings for `restore`.
+
+Use a new `Transfer()` for each import or export. Poll `progress()` for copied
+bytes and source size. Encryption and publication may still be pending when
+the copy reaches its full size. Use `try await` so Swift task cancellation
+signals the transfer. Always inspect the returned import result.
+
+- `cancelled` means this request admitted no edit.
+- `accepted(version:)` means a complete local edit awaits publication.
+- `published(version:)` means the index was committed.
+
+Keep the source safe until `backup` reports a copy on an online non-transient
+member. An export needs a new destination on a filesystem supporting hard links.
+The app owns the protection and cleanup of exported plaintext.
