@@ -679,11 +679,17 @@ pub const ROOT: u64 = 1;
 pub struct Node {
     pub ino: u64,
     pub parent: u64,
-    pub name: String,
     /// The path shown to the user, which for a conflict copy is its conflict name.
     pub path: String,
     pub mtime: u64,
     pub kind: Kind,
+}
+
+impl Node {
+    /// The last component of `path`, or `""` for the root.
+    pub fn name(&self) -> &str {
+        self.path.rsplit_once('/').map_or(self.path.as_str(), |(_, name)| name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,7 +761,6 @@ impl Tree {
         let root = Node {
             ino: ROOT,
             parent: ROOT,
-            name: String::new(),
             path: String::new(),
             mtime: 1,
             kind: Kind::Dir(BTreeMap::new()),
@@ -917,7 +922,6 @@ impl Tree {
                     self.nodes.entry(id).or_insert(Node {
                         ino: id,
                         parent,
-                        name: name.to_string(),
                         path: path[..end].to_string(),
                         mtime,
                         kind,
@@ -964,7 +968,7 @@ impl Tree {
     }
 
     pub fn remove(&mut self, path: &str, now: u64) {
-        let Some((id, parent, name)) = self.find(path).filter(|n| n.ino != ROOT).map(|n| (n.ino, n.parent, n.name.clone()))
+        let Some((id, parent, name)) = self.find(path).filter(|n| n.ino != ROOT).map(|n| (n.ino, n.parent, n.name().to_string()))
         else {
             return;
         };
@@ -1777,7 +1781,9 @@ mod tests {
         let t = build(&idx, &none(), &Tree::empty(), 2);
         assert_eq!(t.file_count(), 2);
         assert_eq!(t.find("").unwrap().ino, ROOT);
-        assert_eq!(t.find("a/b/c.txt").unwrap().name, "c.txt");
+        assert_eq!(t.find("").unwrap().name(), "");
+        assert_eq!(t.find("a").unwrap().name(), "a");
+        assert_eq!(t.find("a/b/c.txt").unwrap().name(), "c.txt");
         assert!(t.find("a/x").is_none());
         assert!(t.find("a/d.txt/z").is_none());
     }
