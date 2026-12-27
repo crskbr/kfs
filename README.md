@@ -145,6 +145,11 @@ stops changing, such as a recording or a log, is shared as it is every five minu
 less often from about 75 MB. What others get then may be unfinished. Only the finished file goes
 into the history, along with what was there before.
 
+A file over 4 MiB is cut into parts at points set by its contents. A small change to a large
+file stores and sends only the parts that changed. Update your storage devices first, then the
+other devices. An older kfs shows a large file as a short notice that asks for an update, and
+cannot open the file.
+
 Any admin or editor can add, change, rename or delete any file in the pool, including
 files another member added. Readers can see changes but cannot make them.
 
@@ -185,10 +190,11 @@ shorter time removes older versions within seconds on every device that is onlin
 it back does not return them. Update kfs on every device before you change it: older
 versions of kfs cannot read the setting and stop syncing with devices that have it.
 
-Each version takes the space of the whole file, on every device that keeps a copy. If large
-files change often, a shorter time saves space. A kfs from before this had a limit of 30
-versions per file. It keeps working in the same pool, but shows only the newest 30 and drops
-its copies of older ones, so update every device.
+Each version takes the space of the whole file, on every device that keeps a copy, unless the
+file is large. A large file shares its unchanged parts with the versions before it, so a version
+takes only the space of what changed. If large files change often, a shorter time saves space.
+A kfs from before this had a limit of 30 versions per file. It keeps working in the same pool,
+but shows only the newest 30 and drops its copies of older ones, so update every device.
 
 Any leading part of a version id works. `kfs history --json` prints the same data as JSON.
 A restore is a change like any other, so it shows in the history too.
@@ -402,7 +408,8 @@ interrupted, kfs will not start that pool until you finish with
 ## Storage devices
 
 A storage device keeps encrypted copies of files for the other members. It cannot read
-file names, folder names or contents, and it never gets the pool key. Run one on a server
+file names, folder names or contents, and it never gets the pool key. It can see how large
+each stored part is, including each part of a large file. Run one on a server
 that is always on, so the pool stays available while your laptops are off. It keeps as
 many files as its cache allows (5G by default).
 
@@ -451,11 +458,14 @@ closes its open connections.
 - **Keys are in `config.json`,** readable only by your user. They are not in the Keychain.
 - **Files being edited are on disk in plain form,** in the pool's `work` folder, until
   about a minute after the last change.
-- **Members, including storage devices, can see** how many blobs there are, their sizes,
-  when they change, device names, roles, kfs versions and builds, and which device holds
-  which blobs. People on the network can see traffic between addresses.
+- **Members, including storage devices, can see** how many blobs there are, their sizes
+  (for a large file, the size of each part), when they change, device names, roles, kfs
+  versions and builds, and which device holds which blobs. A storage device serving a link to
+  a large file also learns which parts make it up. See [SECURITY.md](SECURITY.md).
+  People on the network can see traffic between addresses.
 - **Anyone with the pool key can check for a known file.** The same contents always
-  encrypt to the same bytes.
+  encrypt to the same bytes. Without the key, the sizes of a large file's parts can still
+  show that a known file is in the pool.
 - **Files with dot names are shared too,** such as `.env`, which often holds passwords, and
   everything in `.git`. Let two people work in one git repository at the same time only
   through a copy each: kfs keeps both versions of a file, and git expects one.

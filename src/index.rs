@@ -24,7 +24,7 @@ pub const TAG_PREFIX: &str = "\0tag/";
 const PAST_MAX: usize = 30;
 const HEADS_MAX: usize = 1024;
 const VV_MAX: usize = 4096;
-const SIZE_MAX: u64 = 1 << 50;
+pub(crate) const SIZE_MAX: u64 = 1 << 50;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -81,8 +81,9 @@ impl FromStr for Keep {
 pub struct FileBody {
     /// Hash of the encrypted bytes.
     pub hash: Hash,
-    /// Plaintext size.
-    pub size: u64,
+    /// Plaintext size of the blob (for a chunked file, the chunk list's plaintext size).
+    #[serde(rename = "size")]
+    blob_size: u64,
     pub key: Key,
     /// Hash of the plaintext: identifies the content regardless of encryption.
     pub plain: [u8; 32],
@@ -93,9 +94,54 @@ pub struct FileBody {
 pub const LINK_MAX: u64 = 1023;
 
 impl FileBody {
+    pub fn new(hash: Hash, blob_size: u64, key: Key, plain: [u8; 32], exec: bool) -> Self {
+        Self { hash, blob_size, key, plain, exec }
+    }
+
+    /// Plaintext size of the blob named by `hash` (the file itself, or its chunk list).
+    pub fn blob_size(&self) -> u64 {
+        self.blob_size
+    }
+
     /// Whether it is a symbolic link, with its target as contents.
     pub fn is_link(&self) -> bool {
-        (1..=LINK_MAX).contains(&self.size) && crypto::is_link_key(&self.key, &self.plain)
+        (1..=LINK_MAX).contains(&self.blob_size) && crypto::is_link_key(&self.key, &self.plain)
+    }
+
+    /// Real plaintext length when this is a valid chunked file.
+    /// `is_link` and `is_chunked` can never both be true: both marks live in `key[24..32]`
+    /// under distinct BLAKE3 derive contexts, and we also exclude links here so even a
+    /// crafted 64-bit collision when `size <= LINK_MAX` cannot satisfy both (matching older
+    /// kfs builds, which only recognise links).
+    fn chunked_len(&self) -> Option<u64> {
+        if self.blob_size > crate::chunks::LIST_MAX {
+            return None;
+        }
+        let len = crypto::chunk_list_size(&self.key, &self.plain)?;
+        if len <= crate::chunks::THRESHOLD || len > SIZE_MAX || self.is_link() {
+            return None;
+        }
+        Some(len)
+    }
+
+    /// Whether this file is stored as a list of content-defined chunks.
+    pub fn is_chunked(&self) -> bool {
+        self.chunked_len().is_some()
+    }
+
+    /// Real plaintext length of the file's contents.
+    pub fn len(&self) -> u64 {
+        self.chunked_len().unwrap_or(self.blob_size)
+    }
+
+    /// Whether the file has zero plaintext bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Encrypted size of the blob named by `hash` (the file itself, or its chunk list).
+    pub fn sealed(&self) -> u64 {
+        crypto::sealed_size(self.blob_size)
     }
 }
 
@@ -400,7 +446,7 @@ fn same_body(a: &Body, b: &Body) -> bool {
 
 fn check_body(body: &Body) -> Result<()> {
     if let Body::File(f) = body {
-        ensure!(f.size <= SIZE_MAX, "file larger than the limit");
+        ensure!(f.blob_size <= SIZE_MAX, "file larger than the limit");
     }
     Ok(())
 }
@@ -604,7 +650,7 @@ impl Index {
         ensure!(rest.is_empty(), "trailing bytes after history bucket");
         for (path, past) in &items {
             ensure!(valid_name(path), "bad path in history bucket");
-            ensure!(past.iter().all(|p| p.body.size <= SIZE_MAX), "file larger than the limit");
+            ensure!(past.iter().all(|p| p.body.blob_size <= SIZE_MAX), "file larger than the limit");
         }
         Ok(items)
     }
@@ -636,7 +682,7 @@ impl Index {
                 check_body(&h.body)?;
             }
             for p in &rec.past {
-                ensure!(p.body.size <= SIZE_MAX, "file larger than the limit");
+                ensure!(p.body.blob_size <= SIZE_MAX, "file larger than the limit");
             }
             absorb(out.entry(path).or_default(), rec);
         }
@@ -652,7 +698,7 @@ impl Index {
                 _ => None,
             });
             for f in heads.chain(rec.past.iter().map(|p| &p.body)) {
-                out.insert(f.hash, crypto::sealed_size(f.size));
+                out.insert(f.hash, f.sealed());
             }
         }
         out
@@ -1062,7 +1108,7 @@ mod tests {
     fn fbody(s: &str) -> Body {
         Body::File(FileBody {
             hash: Hash::new(s),
-            size: s.len() as u64,
+            blob_size: s.len() as u64,
             key: [9; 32],
             plain: plain(s),
             exec: false,
@@ -1508,7 +1554,7 @@ mod tests {
             assert!(Index::decode_older(&encode(bad, &past)).is_err(), "{bad:?}");
         }
         let mut huge = past.clone();
-        huge[0].body.size = SIZE_MAX + 1;
+        huge[0].body.blob_size = SIZE_MAX + 1;
         assert!(Index::decode_older(&encode("p", &huge)).is_err());
         let good = encode("p", &past);
         assert!(Index::decode_older(&[&good[..], &[0]].concat()).is_err());
@@ -1608,7 +1654,7 @@ mod tests {
             heads: vec![Head {
                 body: match fbody("x") {
                     Body::File(f) => Body::File(FileBody {
-                        size: SIZE_MAX + 1,
+                        blob_size: SIZE_MAX + 1,
                         ..f
                     }),
                     other => other,
@@ -2166,5 +2212,217 @@ mod tests {
         assert!(idx.prune(Keep::Days(1), 10 * DAY_MS));
         assert!(idx.records["f"].past.is_empty());
         check(&idx);
+    }
+
+    #[test]
+    fn chunked_file_body_mark_limits_and_wire_bytes() {
+        let secret = [4; 32];
+        let file_plain = plain("a large file");
+        let list_plain = plain("its chunk list");
+        let real_len = (10 << 20) + 7;
+        let list_len = 512;
+
+        // Ordinary file: postcard bytes match the five fields in order, and is_chunked is false.
+        let ordinary = FileBody {
+            hash: Hash::new("blob"),
+            blob_size: 1234,
+            key: [9; 32],
+            plain: file_plain,
+            exec: true,
+        };
+        assert!(!ordinary.is_chunked());
+        assert!(!ordinary.is_link());
+        assert_eq!(ordinary.len(), 1234);
+        assert_eq!(ordinary.sealed(), crypto::sealed_size(1234));
+        let wire = postcard::to_stdvec(&ordinary).unwrap();
+        let expected_wire = postcard::to_stdvec(&(
+            ordinary.hash,
+            ordinary.blob_size,
+            ordinary.key,
+            ordinary.plain,
+            ordinary.exec,
+        ))
+        .unwrap();
+        assert_eq!(wire, expected_wire);
+        // JSON keeps the `"size"` field name for checkout.json compatibility.
+        let json = serde_json::to_value(&ordinary).unwrap();
+        assert_eq!(json["size"], 1234);
+        assert_eq!(serde_json::from_value::<FileBody>(json).unwrap(), ordinary);
+
+        // Symbolic link: is_link is true and is_chunked is false.
+        let dir = std::env::temp_dir().join(format!("kfs-idx-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, "target.txt").unwrap();
+        let sealed_link = crypto::seal_link(&src, &dst, &secret, || false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let link = FileBody {
+            hash: Hash::new("link"),
+            blob_size: sealed_link.size,
+            key: sealed_link.key,
+            plain: sealed_link.plain,
+            exec: false,
+        };
+        assert!(link.is_link());
+        assert!(!link.is_chunked());
+        assert_eq!(link.len(), sealed_link.size);
+
+        // Valid chunked file: is_chunked is true, len() is the real size, sealed() is the list blob size.
+        let key = crypto::chunk_list_key(&secret, &list_plain, list_len, &file_plain, real_len);
+        let chunked = FileBody {
+            hash: Hash::new("list"),
+            blob_size: list_len,
+            key,
+            plain: file_plain,
+            exec: false,
+        };
+        assert!(chunked.is_chunked());
+        assert!(!chunked.is_link());
+        assert_eq!(chunked.len(), real_len);
+        assert_eq!(chunked.sealed(), crypto::sealed_size(list_len));
+
+        // Boundary sizes that invalidate the chunked mark fall back to an ordinary file.
+        for (bad_list_len, bad_file_len) in [
+            (list_len, 0),
+            (list_len, crate::chunks::THRESHOLD),
+            (list_len, SIZE_MAX + 1),
+            (crate::chunks::LIST_MAX + 1, real_len),
+        ] {
+            let k = crypto::chunk_list_key(&secret, &list_plain, bad_list_len, &file_plain, bad_file_len);
+            let f = FileBody { hash: Hash::new("bad"), blob_size: bad_list_len, key: k, plain: file_plain, exec: false };
+            assert!(!f.is_chunked(), "list={bad_list_len} file={bad_file_len}");
+            assert_eq!(f.len(), bad_list_len);
+        }
+        // Boundary sizes that are valid: just over 4 MiB, SIZE_MAX, and LIST_MAX.
+        for (ok_list_len, ok_file_len) in [
+            (list_len, crate::chunks::THRESHOLD + 1),
+            (list_len, SIZE_MAX),
+            (crate::chunks::LIST_MAX, real_len),
+        ] {
+            let k = crypto::chunk_list_key(&secret, &list_plain, ok_list_len, &file_plain, ok_file_len);
+            let f = FileBody { hash: Hash::new("ok"), blob_size: ok_list_len, key: k, plain: file_plain, exec: false };
+            assert!(f.is_chunked(), "list={ok_list_len} file={ok_file_len}");
+            assert_eq!(f.len(), ok_file_len);
+        }
+    }
+
+    #[test]
+    fn whole_and_chunked_versions_of_the_same_file_merge_without_conflict() {
+        let secret = [5; 32];
+        let file_plain = plain("same 10 MiB contents");
+        let real_len = 10 << 20;
+        let list_plain = plain("chunk list bytes");
+        let list_len = 720;
+
+        let whole = FileBody {
+            hash: Hash::new("whole-blob"),
+            blob_size: real_len,
+            key: [1; 32],
+            plain: file_plain,
+            exec: false,
+        };
+        let chunked = FileBody {
+            hash: Hash::new("chunk-list-blob"),
+            blob_size: list_len,
+            key: crypto::chunk_list_key(&secret, &list_plain, list_len, &file_plain, real_len),
+            plain: file_plain,
+            exec: false,
+        };
+        assert!(!whole.is_chunked() && chunked.is_chunked());
+        assert_eq!(whole.len(), chunked.len());
+        assert_ne!(whole.hash, chunked.hash);
+
+        // Two devices concurrently add the exact same file: one older (whole), one newer (chunked).
+        let (mut a, mut b) = (Index::default(), Index::default());
+        a.write("video.mkv", id(1), Body::File(whole.clone()), 100, 100);
+        b.write("video.mkv", id(2), Body::File(chunked.clone()), 200, 200);
+
+        // Merging in either order produces the exact same index and tree.
+        let (mut ab, mut ba) = (a.clone(), b.clone());
+        merge_all(&mut ab, &b);
+        merge_all(&mut ba, &a);
+        assert_eq!(ab, ba);
+        assert_eq!(ab.encode(16), ba.encode(16));
+
+        let tab = build(&ab, &none(), &Tree::empty(), 300);
+        let tba = build(&ba, &none(), &Tree::empty(), 300);
+        assert_eq!(tab.nodes, tba.nodes);
+        assert_eq!(tab.conflicts, tba.conflicts);
+        // Same `plain`, so no conflict copy is shown.
+        assert_eq!(paths(&tab), vec!["video.mkv".to_string()]);
+        assert!(tab.conflicts.is_empty());
+
+        // Writing the other representation onto an existing single head is a no-op.
+        let before = a.clone();
+        a.write("video.mkv", id(2), Body::File(chunked.clone()), 250, 250);
+        assert_eq!(a, before);
+        a.write_over("video.mkv", Some(file_plain), id(2), Body::File(chunked.clone()), 250, 250);
+        assert_eq!(a, before);
+
+        // Replacing or deleting the merged record replaces both concurrent heads cleanly.
+        ab.write_over("video.mkv", Some(file_plain), id(1), Body::Deleted, 400, 400);
+        assert_eq!(ab.records["video.mkv"].heads.len(), 1);
+        assert!(matches!(ab.records["video.mkv"].heads[0].body, Body::Deleted));
+        assert!(paths(&build(&ab, &none(), &Tree::empty(), 500)).is_empty());
+    }
+
+    #[test]
+    fn older_kfs_editing_a_chunked_file_produces_an_ordinary_file_and_keeps_chunked_history() {
+        let secret = [7; 32];
+        let file_plain = plain("10 MiB real video contents");
+        let real_len = 10 << 20;
+        let list_plain = plain("This is a large file saved by a newer version of kfs...");
+        let list_len = 512;
+
+        let chunked = FileBody::new(
+            Hash::new("chunk-list-blob"),
+            list_len,
+            crypto::chunk_list_key(&secret, &list_plain, list_len, &file_plain, real_len),
+            file_plain,
+            false,
+        );
+        assert!(chunked.is_chunked());
+
+        // Newer device writes the chunked file; older device merges it.
+        let mut newer = Index::default();
+        newer.write("movie.mkv", id(1), Body::File(chunked.clone()), 100, 100);
+        let mut older = Index::default();
+        merge_all(&mut older, &newer);
+
+        // Older device opens the list blob as a small file, edits it (or even just re-saves
+        // the notice bytes), and commits with `over = Some(chunked.plain)`.
+        let edited_bytes = b"edited on older kfs";
+        let ordinary = FileBody::new(
+            Hash::new("edited-blob"),
+            edited_bytes.len() as u64,
+            [3; 32],
+            *blake3::hash(edited_bytes).as_bytes(),
+            false,
+        );
+        assert!(!ordinary.is_chunked());
+        assert!(!same_body(&Body::File(chunked.clone()), &Body::File(ordinary.clone())));
+        older.write_over("movie.mkv", Some(chunked.plain), id(2), Body::File(ordinary.clone()), 200, 200);
+
+        // Merging in either order converges: ordinary file is current, chunked version is in past.
+        let (mut a, mut b) = (newer.clone(), older.clone());
+        merge_all(&mut a, &older);
+        merge_all(&mut b, &newer);
+        assert_eq!(a, b);
+        let rec = &a.records["movie.mkv"];
+        assert_eq!(rec.heads.len(), 1);
+        assert_eq!(rec.heads[0].body, Body::File(ordinary.clone()));
+        assert_eq!(rec.past.len(), 1);
+        assert_eq!(rec.past[0].body, chunked);
+        assert!(rec.past[0].body.is_chunked());
+
+        // Even re-saving the unmodified notice bytes (e.g. chmod on older kfs) has a different
+        // plaintext hash from the real file, so it also becomes an ordinary file with history.
+        let notice_only = FileBody::new(Hash::new("re-sealed-notice"), list_len, [4; 32], list_plain, true);
+        assert!(!same_body(&Body::File(chunked.clone()), &Body::File(notice_only.clone())));
+        let mut older2 = newer.clone();
+        older2.write_over("movie.mkv", Some(chunked.plain), id(2), Body::File(notice_only.clone()), 200, 200);
+        assert_eq!(older2.records["movie.mkv"].heads[0].body, Body::File(notice_only));
+        assert_eq!(older2.records["movie.mkv"].past[0].body, chunked);
     }
 }

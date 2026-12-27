@@ -17,6 +17,8 @@ pub enum Problem {
     AlreadyRunning, BadInvite, ExpiredInvite, StorageInvite, Exists, BadName, NotRunning,
     /// From `Light`: nobody online has the file; the pool no longer has this device.
     Unavailable, NotMember, NoSpace, Cancelled, Damaged,
+    /// From `Light`: the file's chunk list is larger than the light client reads at once.
+    TooLarge,
     UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize },
 }
 

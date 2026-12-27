@@ -221,7 +221,7 @@ impl Kfs {
                 (ftype3::NF3REG, 0o644 | meta.permissions().mode() & 0o111, 1, meta.len(), mtime_ms(meta))
             }
             Item::Remote { body, mtime } => {
-                (ftype3::NF3REG, if body.exec { 0o755 } else { 0o644 }, 1, body.size, *mtime)
+                (ftype3::NF3REG, if body.exec { 0o755 } else { 0o644 }, 1, body.len(), *mtime)
             }
         };
         let (type_, mode) = if item.kind() == Type::Link { (ftype3::NF3LNK, 0o777) } else { (type_, mode) };
@@ -332,12 +332,13 @@ impl NfsReadFileSystem for Kfs {
             },
             Item::Remote { body, .. } => {
                 drop(gate);
-                let start = offset.min(body.size);
-                let end = offset.saturating_add(u64::from(count)).min(body.size);
+                let len = body.len();
+                let start = offset.min(len);
+                let end = offset.saturating_add(u64::from(count)).min(len);
                 if start == end {
-                    return Ok((Bytes::new(), end == body.size));
+                    return Ok((Bytes::new(), end == len));
                 }
-                Ok((self.fetch(&body, start..end).await?, end == body.size))
+                Ok((self.fetch(&body, start..end).await?, end == len))
             }
         }
     }
@@ -385,7 +386,7 @@ impl NfsReadFileSystem for Kfs {
                 if !self.core.reachable(&body.hash) {
                     return Err(NFS3ERR_IO);
                 }
-                self.fetch(&body, 0..body.size).await?.to_vec()
+                self.fetch(&body, 0..body.len()).await?.to_vec()
             }
             Item::Local { path, .. } => fs::read_link(path).map_err(error)?.into_os_string().into_encoded_bytes(),
             Item::Dir { .. } => return Err(NFS3ERR_INVAL),

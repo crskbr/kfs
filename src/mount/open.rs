@@ -125,8 +125,9 @@ impl Files {
             let result = match self.opened(ino) {
                 Some(Opened::Local(file)) => return read_at(&file, offset, size),
                 Some(Opened::Remote(body, _)) => {
-                    let start = offset.min(body.size);
-                    let end = offset.saturating_add(size.into()).min(body.size);
+                    let len = body.len();
+                    let start = offset.min(len);
+                    let end = offset.saturating_add(size.into()).min(len);
                     if start == end {
                         return Ok(Bytes::new());
                     }

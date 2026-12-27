@@ -92,9 +92,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Check complete encrypted copies on this device without fetching or repairing files
+    /// Check complete encrypted blobs on this device without fetching or repairing them
     Verify {
-        /// Replace damaged copies with good ones from other devices
+        /// Replace damaged blobs with good ones from other devices
         #[arg(long)]
         repair: bool,
         #[arg(long)]
@@ -495,14 +495,14 @@ async fn main() -> Result<()> {
                 for issue in reply["issues"].as_array().into_iter().flatten() {
                     println!("{}  {}", issue["status"].as_str().unwrap_or_default(), issue["hash"].as_str().unwrap_or_default());
                 }
-                println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
+                println!("Blobs: {} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
                     reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
                     reply["uncached"], reply["partial"], reply["evicted"]);
                 if repair {
                     println!("{} repaired", reply["repaired"]);
                 }
                 if reply["wanted_known"] == false {
-                    println!("The pool's file list is incomplete. More uncached files may exist.");
+                    println!("The pool's list of blobs is incomplete. More uncached blobs may exist.");
                 }
             }
             ensure!(reply["ok"] == true, "local verification failed");
@@ -726,10 +726,11 @@ async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, discovery: node:
     let dest = if to.is_dir() { to.join(&link.name) } else { to };
     let shown = std::io::stderr().is_terminal();
     let last = std::cell::Cell::new(None);
+    let total = link.file_size();
     let progress = |done: u64| {
-        let percent = done * 100 / link.size.max(1);
+        let percent = done * 100 / total.max(1);
         if shown && last.replace(Some(percent)) != Some(percent) {
-            eprint!("\r{percent}% of {}", human(link.size));
+            eprint!("\r{percent}% of {}", human(total));
         }
     };
     let result = tokio::select! {
@@ -871,20 +872,26 @@ fn kfs_note(kfs: &Option<node::KfsStatus>) -> String {
 }
 
 fn print_status(s: &node::Status) {
-    println!("Pool {:?}: {} files, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), kfs_note(&s.kfs));
+    let storage = s.role.as_deref() == Some("storage");
+    let items = if storage { "blobs" } else { "files" };
+    println!("Pool {:?}: {} {items}, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), kfs_note(&s.kfs));
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
     if let Some(n) = s.deletes_paused {
         println!("Deleting is paused after {n} files. Run `kfs deletes undo` to bring them back or `kfs deletes allow` to go on");
     }
-    println!("Added {} files", s.shared);
+    if !storage {
+        println!("Added {} files", s.shared);
+    }
     if let Some(line) = copies_line(s) {
         println!("{line}");
     }
     match s.last_copies {
         0 => {}
+        1 if storage => println!("1 blob from another member has its last copy on this device"),
         1 => println!("1 file from another member has its last copy on this device"),
+        n if storage => println!("{n} blobs from other members have their last copy on this device"),
         n => println!("{n} files from other members have their last copy on this device"),
     }
     match s.damaged {
@@ -905,14 +912,14 @@ fn print_status(s: &node::Status) {
     if s.offload {
         println!("{}", offloading(s.recent, s.cache_limited));
         // Only a storage device in the pool lets files leave, whether it is online or not.
-        let storage = s.role.as_deref() == Some("storage") || s.peers.iter().any(|p| p.role == "storage");
-        if !storage {
+        let has_storage = storage || s.peers.iter().any(|p| p.role == "storage");
+        if !has_storage {
             println!("Nothing leaves this device until the pool has a storage device");
         }
     }
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}, {}): holds {} files, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));
+        println!("  {state} {} ({}, {}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));
     }
 }
 

@@ -237,7 +237,7 @@ impl Core {
         out
     }
 
-    async fn tag(&self, name: String) -> Result<Value> {
+    pub(super) async fn tag(&self, name: String) -> Result<Value> {
         self.must_edit()?;
         crate::layout::validate(&name)?;
         ensure!(!name.eq_ignore_ascii_case("HEAD"), "HEAD is the name of the live pool");
@@ -253,7 +253,7 @@ impl Core {
         ensure!(bytes.len() as u64 <= MAX_BUCKET, "too many files for a snapshot");
         let tmp = self.set.home.join("tmp").join(format!("manifest-{:016x}", rand::random::<u64>()));
         write_private(&tmp, &bytes)?;
-        let sealed = self.seal(&tmp).await;
+        let sealed = self.seal_manifest(&tmp).await;
         std::fs::remove_file(&tmp).ok();
         let (body, _guard) = sealed?;
         self.edit(|index, me, now| index.write(&format!("{TAG_PREFIX}{name}"), me, Body::File(body), now, now));
@@ -453,7 +453,7 @@ pub struct Revision {
 }
 
 fn past(p: &Past, view: &View) -> Revision {
-    Revision { version: version_id(&p.body.plain), size: p.body.size, modified: p.mtime,
+    Revision { version: version_id(&p.body.plain), size: p.body.len(), modified: p.mtime,
         by: author(&p.author, view), replaced: Some(p.replaced), replaced_by: Some(author(&p.by, view)), ..Default::default() }
 }
 
@@ -461,7 +461,7 @@ fn past(p: &Past, view: &View) -> Revision {
 pub(super) fn versions(index: &Index, path: &str, view: &View, now: u64) -> Vec<Revision> {
     let Some(r) = index.records.get(path) else { return vec![] };
     let current = r.heads.iter().filter_map(|h| match &h.body {
-        Body::File(f) => Some(Revision { version: version_id(&f.plain), size: f.size, modified: h.mtime,
+        Body::File(f) => Some(Revision { version: version_id(&f.plain), size: f.len(), modified: h.mtime,
             by: author(&h.author, view), current: Some(true), ..Default::default() }),
         _ => None,
     });

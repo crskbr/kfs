@@ -563,7 +563,7 @@ impl Row {
         let d = self.detail?;
         Some(FilesItem {
             id: id_text(&self.id), parent: id_text(&self.parent), folder: d.file.is_none(),
-            size: d.file.as_ref().map_or(0, |f| f.size), modified_ms: d.mtime,
+            size: d.file.as_ref().map_or(0, |f| f.len()), modified_ms: d.mtime,
             content: d.file.as_ref().map_or(vec![0], |f| f.plain.to_vec()),
             metadata: self.seq.to_be_bytes().to_vec(), only_here: d.only_here, name: d.name,
         })

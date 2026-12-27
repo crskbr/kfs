@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The kfs pool engine.
+mod chunks;
 mod config;
 pub mod embedded;
 mod crypto;

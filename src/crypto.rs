@@ -116,6 +116,57 @@ pub fn is_link_key(key: &Key, plain: &[u8; 32]) -> bool {
     key[24..] == link_mark(key, plain)
 }
 
+/// Key for one chunk of a chunked file, separated from ordinary file keys.
+pub fn chunk_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
+    file_key(&derive(secret, "chunks"), plain, size)
+}
+
+/// The key of a chunk list, which also carries the chunked mark and the real file size
+/// so a reader can tell from the index without fetching the list. An older kfs uses it
+/// like any other key and opens the list's readable notice.
+pub fn chunk_list_key(
+    secret: &Key,
+    list_plain: &[u8; 32],
+    list_size: u64,
+    file_plain: &[u8; 32],
+    file_size: u64,
+) -> Key {
+    let mut h = blake3::Hasher::new_keyed(&derive(secret, "chunk lists"));
+    h.update(list_plain);
+    h.update(&list_size.to_le_bytes());
+    h.update(file_plain);
+    h.update(&file_size.to_le_bytes());
+    let mut key = [0u8; 32];
+    key[..16].copy_from_slice(&h.finalize().as_bytes()[..16]);
+    let mask = u64::from_le_bytes(chunk_size_mask(&key, file_plain));
+    key[16..24].copy_from_slice(&(file_size ^ mask).to_le_bytes());
+    let mark = chunk_list_mark(&key, file_plain);
+    key[24..].copy_from_slice(&mark);
+    key
+}
+
+fn chunk_size_mask(key: &Key, plain: &[u8; 32]) -> [u8; 8] {
+    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 chunked size");
+    h.update(&key[..16]).update(plain);
+    h.finalize().as_bytes()[..8].try_into().expect("8 bytes")
+}
+
+fn chunk_list_mark(key: &Key, plain: &[u8; 32]) -> [u8; 8] {
+    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 chunk list");
+    h.update(&key[..24]).update(plain);
+    h.finalize().as_bytes()[..8].try_into().expect("8 bytes")
+}
+
+/// If `key` carries a valid chunk-list mark for `plain`, returns the real file size.
+pub fn chunk_list_size(key: &Key, plain: &[u8; 32]) -> Option<u64> {
+    if key[24..] != chunk_list_mark(key, plain) {
+        return None;
+    }
+    let masked = u64::from_le_bytes(key[16..24].try_into().expect("8 bytes"));
+    let mask = u64::from_le_bytes(chunk_size_mask(key, plain));
+    Some(masked ^ mask)
+}
+
 pub struct SealedFile {
     pub key: Key,
     /// BLAKE3 of the plaintext.
@@ -217,6 +268,30 @@ fn seal_pass(
     Ok(())
 }
 
+/// Encrypts a plaintext buffer in place using the segment format, growing `buf`
+/// by one 16-byte tag per segment. Sealing from the last segment down lets every
+/// segment shift into place without a second buffer of the same size.
+pub(crate) fn seal_segments_in_place(key: &Key, buf: &mut Vec<u8>) -> Result<()> {
+    let size = buf.len() as u64;
+    let cipher = segment_cipher(key);
+    let n = segments(size);
+    let total = sealed_size(size) as usize;
+    buf.resize(total, 0);
+    for i in (0..n).rev() {
+        let len = seg_len(i, size) as usize;
+        let src = (i * SEGMENT) as usize;
+        let dst = (i * SEALED_SEGMENT) as usize;
+        if dst != src && len > 0 {
+            buf.copy_within(src..src + len, dst);
+        }
+        let tag = cipher
+            .seal_in_place_separate_tag(chunk_nonce(i, i + 1 == n), Aad::empty(), &mut buf[dst..dst + len])
+            .map_err(|_| anyhow!("encryption failed"))?;
+        buf[dst + len..dst + len + TAG as usize].copy_from_slice(tag.as_ref());
+    }
+    Ok(())
+}
+
 fn open_pass(input: &mut impl Read, out: &mut impl Write, key: &Key, plain: u64) -> Result<()> {
     let cipher = segment_cipher(key);
     let n = segments(plain);
@@ -279,7 +354,7 @@ pub fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     hash(&mut file).with_context(|| format!("read {}", path.display()))
 }
 
-fn hash(file: &mut impl Read) -> io::Result<([u8; 32], u64)> {
+pub(crate) fn hash(file: &mut impl Read) -> io::Result<([u8; 32], u64)> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; SEGMENT as usize];
     let mut size = 0u64;
@@ -923,5 +998,52 @@ mod tests {
     fn derived_keys_are_separated() {
         assert_ne!(derive(&[1; 32], "file key"), derive(&[1; 32], "nonce"));
         assert_ne!(derive(&[1; 32], "a"), derive(&[2; 32], "a"));
+    }
+
+    #[test]
+    fn chunk_list_keys_carry_mark_and_real_size() {
+        let secret = [7; 32];
+        let list_plain = *blake3::hash(b"chunk list plaintext").as_bytes();
+        let file_plain = *blake3::hash(b"whole file plaintext").as_bytes();
+        let file_size = 10 << 20;
+        let list_size = 512;
+
+        let key = chunk_list_key(&secret, &list_plain, list_size, &file_plain, file_size);
+        assert_eq!(chunk_list_size(&key, &file_plain), Some(file_size));
+        assert!(!is_link_key(&key, &file_plain));
+        // Wrong file hash, tampered key byte, ordinary key and link key all fail the mark.
+        assert_eq!(chunk_list_size(&key, &[1; 32]), None);
+        for pos in 0..32 {
+            let mut bad = key;
+            bad[pos] ^= 1;
+            assert_eq!(chunk_list_size(&bad, &file_plain), None, "byte {pos}");
+        }
+        let plain_key = file_key(&secret, &file_plain, file_size);
+        assert_eq!(chunk_list_size(&plain_key, &file_plain), None);
+        let lkey = link_key(&secret, &file_plain, 32);
+        assert_eq!(chunk_list_size(&lkey, &file_plain), None);
+        // Bound to secret, list contents, list size, file hash and file size.
+        assert_ne!(key, chunk_list_key(&[8; 32], &list_plain, list_size, &file_plain, file_size));
+        assert_ne!(key, chunk_list_key(&secret, &[2; 32], list_size, &file_plain, file_size));
+        assert_ne!(key, chunk_list_key(&secret, &list_plain, list_size + 1, &file_plain, file_size));
+        assert_ne!(key, chunk_list_key(&secret, &list_plain, list_size, &[3; 32], file_size));
+        assert_ne!(key, chunk_list_key(&secret, &list_plain, list_size, &file_plain, file_size + 1));
+        // Chunk keys are domain-separated from ordinary file keys.
+        assert_ne!(chunk_key(&secret, &file_plain, 4096), file_key(&secret, &file_plain, 4096));
+    }
+
+    #[test]
+    fn seal_segments_in_place_matches_seal_file() {
+        let dir = Scratch::new("inplace");
+        for size in SIZES {
+            let data = noise(size as usize, 31 + size);
+            let src = dir.path(&format!("src-{size}"));
+            let dst = dir.path(&format!("dst-{size}"));
+            fs::write(&src, &data).unwrap();
+            let sealed = seal_file(&src, &dst, &[9; 32], || false).unwrap();
+            let mut buf = data.clone();
+            seal_segments_in_place(&sealed.key, &mut buf).unwrap();
+            assert_eq!(buf, fs::read(&dst).unwrap(), "size {size}");
+        }
     }
 }

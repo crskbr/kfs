@@ -155,7 +155,7 @@ async fn check_file(home: &Home, data: &[u8]) -> Result<()> {
     assert_eq!(fs::read_dir(home.0.join("tmp"))?.count(), 0);
     let core = home.open(false).await?;
     let f = file(&core);
-    assert_eq!(core.read(&f, 0..f.size).await?, data);
+    assert_eq!(core.read(&f, 0..f.len()).await?, data);
     stop(core).await;
     Ok(())
 }
@@ -261,7 +261,7 @@ async fn stop_during_download() -> Result<()> {
     until(|| dest.0.join("index.json").exists()).await;
     core.merge_index(Hash::new(b"bucket"), vec![("draft".into(), record)]);
     let f = file(&core);
-    let size = crypto::sealed_size(f.size);
+    let size = f.sealed();
     core.keep(f.hash).await?;
     core.swarm.ensure(f.hash, size, 0..PIECE).await?;
     let c = core.clone();
@@ -279,7 +279,7 @@ async fn stop_during_download() -> Result<()> {
     let core = dest.open(false).await?;
     connect(&core);
     let f = file(&core);
-    assert_eq!(core.read(&f, 0..f.size).await?, data);
+    assert_eq!(core.read(&f, 0..f.len()).await?, data);
     stop(sender).await;
     stop(core).await;
     check_file(&dest, &data).await

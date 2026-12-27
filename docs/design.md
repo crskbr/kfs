@@ -105,10 +105,11 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   stayed the same for one full scan.
 - A file that keeps changing is shared every five minutes anyway, or it would be on one
   device for as long as a program writes to it. Large files wait longer, one second for each
-  256 KiB, because all of it is sent again. kfs encrypts a copy made in one moment, as
-  contents must not change while they are encrypted. On Linux, changes through the mount do
-  not wait for the copy of a file over 64 MB, so it can mix two moments. The next such version
-  replaces the last one without putting it in the history, unless another device edited it.
+  256 KiB, because all of it is read and encrypted again. Only changed chunks are sent.
+  kfs encrypts a copy made in one moment, as contents must not change while they are
+  encrypted. On Linux, changes through the mount do not wait for the copy of a file over 64 MB,
+  so it can mix two moments. The next such version replaces the last one without putting it in
+  the history, unless another device edited it.
 - The readable copy normally goes away about a minute after the last change. This spares
   editors that save often from encrypting and decrypting each time. When kfs stops,
   it removes unused copies without waiting for that minute. An edit stays until
@@ -242,17 +243,64 @@ one before it by the same author.
 | One key for all files | After a removal, every file would have to be encrypted and sent again |
 | A random key for each file | The same file added twice would be stored and sent twice |
 
+## Large files
+
+A file up to 4 MiB is one blob. A larger file is cut into chunks, and its list of chunks is a
+blob of its own.
+
+- **Cut by contents.** The cut points depend on the bytes. An edit changes only the chunks
+  near it, and the others keep their hashes, so they are already stored and are not sent
+  again. Cuts at fixed offsets would move every chunk after an insertion.
+- **Sizes.** Every device uses the same table of cut points, so it cuts a file the same way.
+  The average chunk is 1 MiB for a file up to 1 GiB, 4 MiB up to 64 GiB, 16 MiB up to 1 TiB,
+  and 64 MiB above that. No chunk is smaller than a quarter of its average, or larger than
+  four times it.
+- **Chunks.** Each chunk is an ordinary sealed blob. Its key comes from its own contents and
+  the pool's file secret, so the same bytes give the same blob in any file and any version.
+- **The list.** It starts with a readable notice, which an older kfs shows, followed by each
+  chunk's hash, size and key: about 68 bytes a chunk. It is sealed as one blob and never cut.
+  Its key carries the real file size, masked, and a mark. So the index shows that a file is
+  chunked, and how large it is, without fetching the list. A list over 64 MiB is refused,
+  which is about 980,000 chunks.
+- **Phones.** A phone reads a list of up to 4 MiB, about 61,000 chunks. That is a file of about
+  960 GiB in the 16 MiB tier, or about 3.8 TiB in the 64 MiB tier. A phone refuses a larger file
+  before it fetches anything, and says that it is too large to fetch while the app is closed.
+- **Wanted.** Editors list the list and every chunk, with its sealed size, in what the pool
+  needs (`wanted`). Storage devices cannot read lists, so they keep what `wanted` names and
+  count blobs. An editor publishes `wanted` only from lists it has read.
+- **A list that cannot be read.** An editor keeps its last complete list and adds any new blobs
+  to it, so storage never keeps less than before. If it has never had a complete list, it
+  publishes none. While a list is unread, the editor drops nothing for being unwanted. It can
+  still offload a copy that a storage device has. It retries a failed read after 15 seconds.
+  `kfs info` says that the chunk list has not been read on this device, so it is not known
+  whether a storage device has all of the file. A damaged local copy of a list is repaired like
+  any other damaged copy.
+- **Departed editors.** A storage device keeps a departed editor's `wanted` list for 30 days.
+  After that it keeps it while a remaining editor does not know chunks or has not published
+  `wanted`. The list is in `departed.bin`, with the time of the last departure and a checksum.
+  Editors need that time to merge the departed editor's last index and fetch its chunk lists.
+  If `departed.bin` is damaged, the device keeps every copy. It saves the time it found the
+  damage, and the same rule clears the flag and removes the file. Nothing is evicted until then.
+- **Copies.** A large file counts as held on a device only with its list and every chunk.
+- **Links.** A link to a large file holds the list's key and two grants with the same id,
+  maker and expiry. The first names the list. The second names a commitment: a BLAKE3 hash of
+  the number and order of the chunk hashes, repeats included. The downloader reads the list,
+  and asks for the chunks by their hashes. The serving device checks the hashes against the
+  commitment before it sends any chunk. The downloader checks the same commitment, then the
+  whole file's hash. So a device serving the link cannot put in other chunks.
+
 ## Links to files
 
 A link lets somebody outside the pool download one version of one file. Each file has its own
 key, so the link holds that key and never the pool's. It also holds a grant: the hash of the
 encrypted file, an expiry and an id, signed by the device that made the link. The key and the
 file's name are not sent to the device that serves it, so a storage device can serve links and
-still learns neither.
+still learns neither. A large file's grant names its list. See [Large files](#large-files).
 
 - **A protocol of its own.** The one members use serves any blob by its hash, so strangers
   cannot be let in there. The one for links sends the file that the grant names, and only if
-  it is a file and the maker of the link is still a member that may edit.
+  it is a file and the maker of the link is still a member that may edit. For a large file it
+  sends the chunks as well, once they match the commitment.
 - **Cancelling.** Each device lists the links it cancelled in its announcements. The member log
   would have been the other place, but a new operation there makes older versions reject the
   log. A device that has no announcement from the maker of a link refuses it, since it cannot
@@ -273,7 +321,8 @@ Sending the whole index after every change would cost megabytes in a pool of 100
 The index is split into 16, 256 or 4,096 buckets by a hash of the path, depending on the
 number of paths. A device fetches a small root that names each bucket's hash, then only the
 buckets that changed. The list of blobs a device holds works the same way. Storage devices
-cannot read the index, so they get a separate list of the blobs the pool needs. Buckets are
+cannot read the index, so they get a separate list of the blobs the pool needs, which names
+every chunk of a large file. Buckets are
 handled one by one as they arrive, and a member's lists are refused beyond 4 GB for the index
 and 256 MB for each of the others.
 
@@ -371,6 +420,18 @@ files can omit them, and the peer protocol and disk formats are independent of t
 - Running as a phone belongs to one run. Older builds and ordinary sessions ignore
   `deletes.bin`. It contains local paths and version hashes, so use a current build to
   leave a pool that has run in transient mode. Older builds leave the file behind.
+- Large files need a kfs that knows them, so update storage devices first, then the other
+  devices. Storage devices come first because an older one does not keep a departed editor's
+  list, so it can drop chunks that the remaining editors still need.
+- An older editor or reader cannot read a large file. It sees a short file that starts with the
+  notice, and it does not list the chunks in `wanted`. While a newer editor is online, its list
+  keeps the chunks, so an older editor does no harm. If an older editor saves over the file, the
+  file is replaced there, and the earlier version stays in the history.
+- An older phone shows a large file as the notice and cannot fetch it. A newer phone refuses
+  a list over 4 MiB (see Large files). An older phone that saves a large file saves it as one
+  blob, which a newer kfs reads like any other file.
+- An older `kfs get` refuses a link to a large file, and needs a newer kfs. A device that serves
+  such a link needs a newer kfs too, so update storage devices first.
 
 ## Mac notifications
 
@@ -413,8 +474,8 @@ Installing without asking was rejected: it would unmount pools while files in th
 | Asking for part of the recovery code back on the command line | The Mac app does |
 | Pausing after many files are overwritten | Only deletions are counted. History is the way back |
 | An ignore file | Only names that systems make for themselves stay on the device |
-| Sending only the changed parts of a file | Matters for disk images and databases |
 | Forgetting old deletions | Their records stay in the index |
+| Files of about 60 TiB or more | A chunk list would be over 64 MiB. The index allows files up to 1 PiB |
 | Measurements | Index size and merge time in pools of 100,000 files and more, and encryption speed |
 | Outside review of the encryption | |
 | Single sign-on and an audit log, for companies | |
