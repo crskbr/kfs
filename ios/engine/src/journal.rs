@@ -1,0 +1,763 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Changes made in the Files app, until the engine has them. The Files extension writes them
+//! and may be killed at any time, so each is on the disk before it is reported as saved.
+//! Unlike the catalog this cannot be made again: nothing here is dropped without a trace.
+use super::*;
+use catalog::{Id, Placed, ROOT, folder, random, Writer};
+use kfs::embedded::{open_bytes, open_file, seal_bytes, seal_file};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use std::{collections::HashSet, fs};
+
+type Key = [u8; 32];
+
+/// Where a crash is tried.
+#[cfg(test)]
+fn step() -> Result<()> { tests::step() }
+#[cfg(not(test))]
+fn step() -> Result<()> { Ok(()) }
+
+const VERSION: i64 = 1;
+/// Takes no more changes, as it is about to be erased.
+const CLOSED: i64 = 2;
+/// The extension reads all of them on each call, with little memory.
+const MOST: i64 = 5000;
+/// Changes made between two updates of the catalog.
+const BATCH: usize = 200;
+/// Left free, since iOS and other apps need room as well.
+const SPARE: u64 = 64 << 20;
+
+/// Contents in a file of their own, encrypted under a key that comes from them.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+pub(crate) struct Contents { file: Id, key: Key, pub plain: Key, pub size: u64 }
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+pub(crate) enum Change {
+    /// A folder has no contents.
+    Create { parent: Id, name: String, mtime: u64, contents: Option<Contents> },
+    /// The place is for when the file is gone from the pool. The edit is then a new file.
+    Write { base: Option<Key>, parent: Id, name: String, mtime: u64, contents: Contents },
+    Move { parent: Id, name: String },
+    /// A folder has no base.
+    Delete { base: Option<Key> },
+}
+
+impl Change {
+    fn parent(&self) -> Option<&Id> {
+        match self {
+            Self::Create { parent, .. } | Self::Write { parent, .. } | Self::Move { parent, .. } => Some(parent),
+            Self::Delete { .. } => None,
+        }
+    }
+    fn contents(&self) -> Option<&Contents> {
+        match self {
+            Self::Create { contents, .. } => contents.as_ref(),
+            Self::Write { contents, .. } => Some(contents),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Waiting,
+    /// The engine may have made it. The extension must not alter it any more.
+    Begun,
+    /// In the pool, which has saved it, and not yet in the catalog.
+    Done,
+    /// The user gave it up.
+    Dropped,
+}
+
+struct Op { seq: i64, id: Id, state: State, change: Change }
+
+/// An item as the changes leave it. What is None is as in the catalog.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Over {
+    pub new: bool,
+    pub folder: bool,
+    pub gone: bool,
+    pub place: Option<(Id, String)>,
+    pub contents: Option<Contents>,
+    pub mtime: Option<u64>,
+    /// Where an edited file was, in case the pool no longer has it.
+    pub last: Option<(Id, String)>,
+    pub seq: i64,
+}
+pub(crate) type Overlay = HashMap<Id, Over>;
+
+#[derive(Clone)]
+pub(crate) struct Journal { dir: PathBuf, key: Key }
+
+fn key_id(pool: &str) -> String { format!("journal-{pool}") }
+fn sql(_: rusqlite::Error) -> EngineError { EngineError::other("Changes from the Files app are not available") }
+fn disk(e: std::io::Error) -> EngineError {
+    if e.kind() == std::io::ErrorKind::StorageFull { EngineError::NoSpace } else { EngineError::other("Cannot save changes from the Files app") }
+}
+fn context(seq: i64, id: &Id) -> Vec<u8> { [b"journal".as_slice(), &seq.to_le_bytes(), id].concat() }
+
+/// Changes that wait for the engine, and why, if something is in the way.
+#[derive(uniffi::Record, Debug, PartialEq)]
+pub struct FilesWaiting { pub changes: u64, pub problem: Option<EngineError> }
+
+impl Journal {
+    fn at(base: &Path, pool: &str) -> PathBuf { folder(base, pool).join("journal.sqlite") }
+
+    /// Without the key nothing can be read, or added in a way that can be read later.
+    pub fn open(base: &Path, pool: &str, keys: &dyn KeyStore) -> Result<Option<Self>> {
+        let Some(key) = keys.load(key_id(pool))? else {
+            return if Self::at(base, pool).exists() { Err(EngineError::KeysMissing) } else { Ok(None) };
+        };
+        Ok(Some(Self { dir: folder(base, pool), key: key.try_into().map_err(|_| EngineError::KeysMissing)? }))
+    }
+
+    /// For the app, before the extension can add anything. Opens one that was closed.
+    pub fn create(base: &Path, pool: &str, keys: &Keys) -> Result<Self> {
+        let journal = match Self::open(base, pool, &*keys.0)? {
+            Some(journal) => journal,
+            None => {
+                keys.0.save(key_id(pool), random::<32>().to_vec())?;
+                Self::open(base, pool, &*keys.0)?.ok_or(EngineError::KeysMissing)?
+            }
+        };
+        journal.prepare()?;
+        Ok(journal)
+    }
+
+    /// After all. Does nothing if it was erased.
+    pub fn reopen(&self) -> Result<()> {
+        if self.dir.join("journal.sqlite").exists() { self.prepare() } else { Ok(()) }
+    }
+
+    fn prepare(&self) -> Result<()> {
+        fs::create_dir_all(self.dir.join("changes")).map_err(disk)?;
+        let mut db = db::open(&self.dir.join("journal.sqlite"), true).map_err(sql)?;
+        Self::durable(&db)?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        // AUTOINCREMENT never uses a number again, so a sealed row fits one place only.
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL,
+            state INTEGER NOT NULL, sealed BLOB NOT NULL); CREATE TABLE IF NOT EXISTS head(sealed BLOB NOT NULL);").map_err(sql)?;
+        if !self.fits(&tx)? {
+            self.read(&tx)?;
+            tx.execute("DELETE FROM head", []).map_err(sql)?;
+            tx.execute("INSERT INTO head(sealed) VALUES(?)", [seal_bytes(&self.key, b"head", b"")]).map_err(sql)?;
+        }
+        tx.pragma_update(None, "user_version", VERSION).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        for dir in [&self.dir.join("changes"), &self.dir] {
+            fs::File::open(dir).and_then(|d| d.sync_all()).map_err(disk)?;
+        }
+        Ok(())
+    }
+
+    /// Whether it was made with this key. Changes under another could never be read.
+    fn fits(&self, db: &Connection) -> Result<bool> {
+        let sealed: Option<Vec<u8>> = db.query_row("SELECT sealed FROM head", [], |r| r.get(0)).optional().map_err(sql)?;
+        Ok(sealed.is_some_and(|b| open_bytes(&self.key, b"head", &b).is_ok()))
+    }
+
+    fn version(db: &Connection) -> Result<i64> { db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(sql) }
+
+    /// Take no more changes. False, and nothing happens, if some wait.
+    pub fn close(&self) -> Result<bool> {
+        let Some(mut db) = self.connect()? else { return Ok(true) };
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        if tx.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map_err(sql)? > 0 { return Ok(false) }
+        tx.pragma_update(None, "user_version", CLOSED).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(true)
+    }
+
+    /// Everything, including what is waiting.
+    pub fn erase(base: &Path, pool: &str, keys: &Keys) -> Result<()> {
+        let dir = folder(base, pool);
+        // The extension may have it open, and would go on in the erased file.
+        if dir.join("journal.sqlite").exists() && let Ok(db) = db::open(&dir.join("journal.sqlite"), false) {
+            let _ = db.pragma_update(None, "user_version", CLOSED);
+        }
+        for name in ["journal.sqlite", "journal.sqlite-wal", "journal.sqlite-shm"] {
+            match fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+                _ => {}
+            }
+        }
+        match fs::remove_dir_all(dir.join("changes")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+            _ => {}
+        }
+        let _ = fs::remove_dir(&dir);
+        keys.0.delete(key_id(pool))
+    }
+
+    fn file(&self, id: &Id) -> PathBuf { self.dir.join("changes").join(catalog::hex(id)) }
+
+    fn connect(&self) -> Result<Option<Connection>> {
+        let path = self.dir.join("journal.sqlite");
+        if !path.exists() { return Ok(None) }
+        let db = db::open(&path, false).map_err(sql)?;
+        Self::durable(&db)?;
+        match Self::version(&db)? {
+            VERSION => if self.fits(&db)? { Ok(Some(db)) } else { Err(EngineError::KeysMissing) },
+            // Killed while making it, or closed. It holds nothing.
+            0 | CLOSED => Ok(None),
+            _ => Err(EngineError::Damaged),
+        }
+    }
+
+    fn durable(db: &Connection) -> Result<()> {
+        db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;").map_err(sql)
+    }
+
+    /// Only the app makes one. Otherwise a change could end up in one that was just erased.
+    fn connected(&self) -> Result<Connection> { self.connect()?.ok_or(EngineError::Unavailable) }
+
+    fn read(&self, db: &Connection) -> Result<Vec<Op>> {
+        let mut query = db.prepare("SELECT seq, id, state, sealed FROM ops ORDER BY seq").map_err(sql)?;
+        let rows = query.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Id>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?))
+        }).map_err(sql)?;
+        rows.map(|r| {
+            let (seq, id, state, sealed) = r.map_err(sql)?;
+            let change = open_bytes(&self.key, &context(seq, &id), &sealed).ok()
+                .and_then(|b| postcard::from_bytes(&b).ok()).ok_or(EngineError::Damaged)?;
+            let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped, _ => return Err(EngineError::Damaged) };
+            Ok(Op { seq, id, state, change })
+        }).collect()
+    }
+
+    fn ops(&self) -> Result<Vec<Op>> {
+        self.connect()?.map_or(Ok(vec![]), |db| self.read(&db))
+    }
+
+    pub fn count(&self) -> Result<u64> {
+        let Some(db) = self.connect()? else { return Ok(0) };
+        db.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(sql)
+    }
+
+    #[cfg(test)]
+    pub fn describe(&self) -> Vec<String> {
+        self.ops().unwrap().iter().map(|op| format!("{} {} {:?} {:?}", op.seq, catalog::hex(&op.id), op.state, op.change)).collect()
+    }
+
+    pub fn overlay(&self) -> Result<Overlay> { Ok(fold(&self.ops()?)) }
+
+    fn insert(&self, tx: &Connection, id: &Id, change: &Change) -> Result<()> {
+        tx.execute("INSERT INTO ops(id, state, sealed) VALUES(?, 0, x'')", [id]).map_err(sql)?;
+        self.put(tx, tx.last_insert_rowid(), id, change)
+    }
+
+    fn put(&self, tx: &Connection, seq: i64, id: &Id, change: &Change) -> Result<()> {
+        let sealed = seal_bytes(&self.key, &context(seq, id), &postcard::to_stdvec(change).expect("serializes"));
+        tx.execute("UPDATE ops SET sealed=? WHERE seq=?", params![sealed, seq]).map(drop).map_err(sql)
+    }
+
+    /// Add a change, or alter the one it follows on. On the disk when this returns.
+    pub fn add(&self, id: Id, change: Change) -> Result<()> {
+        self.add_all(vec![(id, change)])
+    }
+
+    pub fn add_all(&self, changes: Vec<(Id, Change)>) -> Result<()> {
+        let mut db = self.connected()?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        // It may have been closed since it was opened.
+        if Self::version(&tx)? != VERSION { return Err(EngineError::Unavailable) }
+        let count: i64 = tx.query_row("SELECT count(*) FROM ops", [], |r| r.get(0)).map_err(sql)?;
+        // The app has to take some first.
+        if count + changes.len() as i64 > MOST { return Err(EngineError::Unavailable) }
+        let (mut unused, mut dropped) = (Vec::new(), HashSet::new());
+        let ops = self.read(&tx)?;
+        for (id, change) in changes {
+            let own = || ops.iter().filter(|op| op.id == id);
+            match &change {
+                // Saving a file again and again is one change.
+                Change::Write { base, mtime, contents, .. } => {
+                    let last = own().rfind(|op| op.change.contents().is_some());
+                    if let Some(op) = last.filter(|op| op.state == State::Waiting && op.change.contents().map(|c| c.plain) == *base) {
+                        let mut new = op.change.clone();
+                        match &mut new {
+                            Change::Create { mtime: m, contents: c, .. } => (*m, *c) = (*mtime, Some(contents.clone())),
+                            Change::Write { mtime: m, contents: c, .. } => (*m, *c) = (*mtime, contents.clone()),
+                            _ => unreachable!("has contents"),
+                        }
+                        unused.extend(op.change.contents().map(|c| c.file));
+                        self.put(&tx, op.seq, &id, &new)?;
+                        continue;
+                    }
+                }
+                // Other devices need not hear of what was never in the pool. A folder that
+                // something else was moved into, or out of, has to be there for that.
+                Change::Delete { .. } if own().all(|op| op.state == State::Waiting)
+                    && own().any(|op| matches!(op.change, Change::Create { .. }))
+                    && !ops.iter().any(|op| op.change.parent() == Some(&id) && !dropped.contains(&op.id)) =>
+                {
+                    unused.extend(own().filter_map(|op| op.change.contents()).map(|c| c.file));
+                    tx.execute("DELETE FROM ops WHERE id=?", [id]).map_err(sql)?;
+                    dropped.insert(id);
+                    continue;
+                }
+                _ => {}
+            }
+            self.insert(&tx, &id, &change)?;
+        }
+        tx.commit().map_err(sql)?;
+        for file in unused { let _ = fs::remove_file(self.file(&file)); }
+        Ok(())
+    }
+
+    /// Encrypt a file into the journal. Nothing refers to it until it is added.
+    pub fn keep(&self, source: &Path) -> Result<Contents> {
+        drop(self.connected()?);
+        let size = fs::metadata(source).map_err(disk)?.len();
+        if size > self.room()? { return Err(EngineError::NoSpace) }
+        let file = random();
+        let path = self.file(&file);
+        let sealed = seal_file(source, &path, &self.key, || false)?;
+        let sync = || { fs::File::open(&path)?.sync_all()?; fs::File::open(self.dir.join("changes"))?.sync_all() };
+        if let Err(e) = sync() {
+            let _ = fs::remove_file(&path);
+            return Err(disk(e));
+        }
+        Ok(Contents { file, key: sealed.key, plain: sealed.plain, size: sealed.size })
+    }
+
+    pub fn drop_contents(&self, contents: &Contents) { let _ = fs::remove_file(self.file(&contents.file)); }
+
+    fn room(&self) -> Result<u64> { Ok(kfs::embedded::free_space(&self.dir)?.saturating_sub(SPARE)) }
+
+    /// `destination` must not exist.
+    pub fn export(&self, contents: &Contents, destination: &Path, stop: impl Fn() -> bool) -> Result<()> {
+        if contents.size > self.room()? { return Err(EngineError::NoSpace) }
+        open_file(&contents.key, contents.size, &self.file(&contents.file), destination, stop)?;
+        fs::File::open(destination).and_then(|f| f.sync_all()).map_err(disk)
+    }
+
+    fn set(&self, op: &Op, state: State) -> Result<()> {
+        step()?;
+        let mut db = self.connected()?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        self.put(&tx, op.seq, &op.id, &op.change)?;
+        tx.execute("UPDATE ops SET state=? WHERE seq=?", params![state as i64, op.seq]).map_err(sql)?;
+        tx.commit().map_err(sql)
+    }
+
+    /// The pool has saved these.
+    fn done(&self, ops: &[Op]) -> Result<()> {
+        step()?;
+        let mut db = self.connected()?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        for op in ops { tx.execute("UPDATE ops SET state=2 WHERE seq=?", [op.seq]).map_err(sql)?; }
+        tx.commit().map_err(sql)
+    }
+
+    /// Take a change that waits. The extension may just have altered or dropped it.
+    fn begin(&self, seq: i64) -> Result<Option<Op>> {
+        let mut db = self.connected()?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        let known: Option<(Id, i64, Vec<u8>)> = tx.query_row("SELECT id, state, sealed FROM ops WHERE seq=?", [seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(sql)?;
+        let Some((id, state, sealed)) = known else { return Ok(None) };
+        let change = open_bytes(&self.key, &context(seq, &id), &sealed).ok()
+            .and_then(|b| postcard::from_bytes(&b).ok()).ok_or(EngineError::Damaged)?;
+        tx.execute("UPDATE ops SET state=1 WHERE seq=?", [seq]).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        step()?;
+        Ok(Some(Op { seq, id, state: if state == 0 { State::Waiting } else { State::Begun }, change }))
+    }
+
+    fn remove(&self, ops: &[Op]) -> Result<()> {
+        let Some(mut db) = self.connect()? else { return Ok(()) };
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        for op in ops { tx.execute("DELETE FROM ops WHERE seq=?", [op.seq]).map_err(sql)?; }
+        tx.commit().map_err(sql)?;
+        for op in ops { if let Some(c) = op.change.contents() { self.drop_contents(c) } }
+        Ok(())
+    }
+
+    /// Give up on what is not in the pool yet. The records go once iOS has heard that the
+    /// items are as they were.
+    pub fn give_up(&self) -> Result<()> {
+        let Some(db) = self.connect()? else { return Ok(()) };
+        db.execute("UPDATE ops SET state=3 WHERE state<>2", []).map(drop).map_err(sql)
+    }
+
+    /// Left by a process that was killed. The extension may be about to add a recent one.
+    pub fn sweep(&self) {
+        let Ok(ops) = self.ops() else { return };
+        let used: HashSet<String> = ops.iter().filter_map(|op| op.change.contents()).map(|c| catalog::hex(&c.file)).collect();
+        for entry in fs::read_dir(self.dir.join("changes")).into_iter().flatten().flatten() {
+            let old = entry.metadata().and_then(|m| m.modified()).ok()
+                .and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
+            let plain = entry.path().extension().is_some();
+            if plain || (old && !used.contains(&*entry.file_name().to_string_lossy())) { let _ = fs::remove_file(entry.path()); }
+        }
+    }
+
+    /// Readable copies of new contents, for when they cannot go into the pool.
+    pub fn save(&self, destination: &Path) -> Result<u64> {
+        let mut saved = 0;
+        let overlay = self.overlay()?;
+        for op in self.ops()?.into_iter().filter(|op| op.state != State::Dropped) {
+            let Some(contents) = op.change.contents() else { continue };
+            let name = match &op.change {
+                Change::Create { name, .. } | Change::Write { name, .. } => overlay[&op.id].place.as_ref().map_or(name, |p| &p.1),
+                _ => continue,
+            };
+            let free = (1..).map(|n| destination.join(numbered(name, n))).find(|p| p.symlink_metadata().is_err()).unwrap();
+            self.export(contents, &free, || false)?;
+            saved += 1;
+        }
+        Ok(saved)
+    }
+}
+
+/// `photo.jpg`, `photo 2.jpg` and so on.
+fn numbered(name: &str, n: usize) -> String {
+    if n == 1 { return name.into() }
+    let (stem, end) = match name.rfind('.') { Some(at) if at > 0 => name.split_at(at), _ => (name, "") };
+    let end = if end.len() > 32 { "" } else { end };
+    let number = format!(" {n}");
+    let mut most = stem.len().min(255 - end.len() - number.len());
+    while !stem.is_char_boundary(most) { most -= 1 }
+    format!("{}{number}{end}", &stem[..most])
+}
+
+fn fold(ops: &[Op]) -> Overlay {
+    let mut out = Overlay::new();
+    for op in ops.iter().filter(|op| op.state != State::Dropped) {
+        let over = out.entry(op.id).or_default();
+        over.seq = op.seq;
+        match &op.change {
+            Change::Create { parent, name, mtime, contents } => {
+                *over = Over { new: true, folder: contents.is_none(), gone: false, place: Some((*parent, name.clone())),
+                    contents: contents.clone(), mtime: Some(*mtime), last: None, seq: op.seq };
+            }
+            Change::Write { parent, name, mtime, contents, .. } => {
+                (over.contents, over.mtime, over.gone) = (Some(contents.clone()), Some(*mtime), false);
+                over.last = Some((*parent, name.clone()));
+            }
+            Change::Move { parent, name } => over.place = Some((*parent, name.clone())),
+            Change::Delete { .. } => over.gone = true,
+        }
+    }
+    out
+}
+
+// ---- the engine's side ----
+
+/// What stopped a change from being made. It is tried again.
+type Attempt = std::result::Result<(), EngineError>;
+
+pub(crate) struct Applier { journal: Journal, problem: Arc<Mutex<Option<EngineError>>> }
+
+/// The pool, as far as this needs it. Paths are relative to its top folder.
+struct Target<'a> { pool: &'a Pool, session: &'a Session, journal: &'a Journal, writer: &'a Writer, moved: Placed }
+
+impl Applier {
+    pub fn new(journal: Journal, problem: Arc<Mutex<Option<EngineError>>>) -> Self {
+        journal.sweep();
+        Self { journal, problem }
+    }
+
+    pub fn idle(&self) -> bool { self.journal.ops().is_ok_and(|ops| ops.is_empty()) }
+
+    /// Bring the pool in line with the changes, and the catalog in line with the pool. True
+    /// if the catalog changed. The second value is true if there is more to do right away.
+    pub fn run(&self, pool: &Pool, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<(bool, bool)> {
+        writer.load()?;
+        self.recover(pool, session, writer)?;
+        let mut changed = self.settle(session, writer, stop)?;
+        let made = self.apply(pool, session, writer, stop)?;
+        if made > 0 { changed |= self.settle(session, writer, stop)?; }
+        Ok((changed, made >= BATCH))
+    }
+
+    /// A change that has begun may have been made just before a crash. Find out before the
+    /// catalog is brought up to date, which would take the result for something new.
+    fn recover(&self, pool: &Pool, session: &Session, writer: &Writer) -> Result<()> {
+        let ops = self.journal.ops()?;
+        if !ops.iter().any(|op| op.state == State::Begun) { return Ok(()) }
+        saved(pool, session)?;
+        let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new() };
+        let mut contents: HashMap<Id, Key> = HashMap::new();
+        for op in ops.iter().filter(|op| matches!(op.state, State::Begun | State::Done)) {
+            let place = match &op.change {
+                Change::Create { parent, name, .. } | Change::Move { parent, name } => (*parent, name.clone()),
+                Change::Write { parent, name, .. } if target.path(&op.id).is_none() => (*parent, name.clone()),
+                _ => continue,
+            };
+            let to = target.at(&place.0, &place.1);
+            let there = match &to { Some(to) if op.state == State::Begun => target.stat(to)?, _ => None };
+            let made = op.state == State::Done || there.is_some_and(|there| match &op.change {
+                Change::Move { .. } => {
+                    let known = contents.get(&op.id).copied().or_else(|| writer.contents_of(&op.id));
+                    let from = target.path(&op.id);
+                    from != to && from.is_some_and(|f| matches!(target.stat(&f), Ok(None))) && there.version == known
+                }
+                change => match change.contents() {
+                    Some(c) => there.version == Some(c.plain),
+                    None => there.is_dir && to.is_some_and(|to| target.is_empty(&to)),
+                },
+            });
+            if !made { continue }
+            if op.state == State::Begun { self.journal.set(op, State::Done)? }
+            if let Some(c) = op.change.contents() { contents.insert(op.id, c.plain); }
+            target.moved.insert(op.id, place);
+        }
+        Ok(())
+    }
+
+    /// The last list, once the pool has stopped. A change that has begun may be in the pool
+    /// without being known here, so then the next start finds out.
+    pub fn finish(&self, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<bool> {
+        if self.journal.ops()?.iter().any(|op| op.state == State::Begun) { return Ok(false) }
+        self.settle(session, writer, stop)
+    }
+
+    /// Everything that is done is in the pool. Once the catalog has it as well, the
+    /// journal no longer needs it. iOS is told again about each item, whatever it became.
+    pub fn settle(&self, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let done: Vec<Op> = self.journal.ops()?.into_iter().filter(|op| matches!(op.state, State::Done | State::Dropped)).collect();
+        let placed = fold(&done).into_iter().filter(|(_, o)| !o.gone).filter_map(|(id, o)| {
+            // An edit has a place of its own only if the file was gone.
+            Some((id, o.place.or(o.last.filter(|_| writer.place_of(&id, &Placed::new()).is_none()))?))
+        }).collect();
+        let touched: Vec<_> = done.iter().map(|op| (op.id, matches!(op.change, Change::Delete { .. }))).collect();
+        let changed = writer.update_with(session, &placed, &touched, stop)?;
+        if stop() { return Ok(changed) }
+        step()?;
+        if !done.is_empty() { self.journal.remove(&done)? }
+        step()?;
+        Ok(changed)
+    }
+
+    fn apply(&self, pool: &Pool, session: &Session, writer: &Writer, stop: &dyn Fn() -> bool) -> Result<usize> {
+        let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new() };
+        let mut made = 0;
+        // Later changes to an item, or below it, have to wait for a change that cannot be made.
+        let (mut held, mut problem) = (HashSet::new(), None);
+        let mut open = Open::default();
+        let mut held_paths: Vec<String> = Vec::new();
+        for op in self.journal.ops()? {
+            if stop() || made >= BATCH { break }
+            if matches!(op.state, State::Done | State::Dropped) { continue }
+            let above = op.change.parent().copied();
+            // Where a file still is that should have been deleted, and folders around it.
+            let path = target.path(&op.id);
+            let new = target.place(&op.change);
+            let in_the_way = held_paths.iter().any(|h| new.as_ref() == Some(h)
+                || path.as_ref().is_some_and(|p| h == p || h.starts_with(&format!("{p}/"))));
+            if held.contains(&op.id) || above.is_some_and(|p| held.contains(&p)) || in_the_way {
+                held.insert(op.id);
+                continue;
+            }
+            // What a crash leaves must show which changes were made. So save before a change
+            // that hides an earlier one, or that may have to take another name.
+            let unsure = match &op.change {
+                Change::Delete { .. } => false,
+                Change::Write { .. } => path.is_none(),
+                _ => match &new { Some(new) => target.stat(new)?.is_some(), None => true },
+            };
+            if unsure || path.iter().chain(&new).any(|p| open.touches(p)) { open.save(self, pool, session)? }
+            let Some(mut op) = self.journal.begin(op.seq)? else { continue };
+            match target.make(&mut op) {
+                Ok(()) => {
+                    open.paths.extend(path);
+                    open.paths.extend(target.place(&op.change));
+                    match &op.change {
+                        Change::Create { parent, name, .. } | Change::Move { parent, name } => {
+                            target.moved.insert(op.id, (*parent, name.clone()));
+                        }
+                        // An edit of a file that was gone made a new one.
+                        Change::Write { parent, name, .. } if target.path(&op.id).is_none() => {
+                            target.moved.insert(op.id, (*parent, name.clone()));
+                        }
+                        _ => {}
+                    }
+                    // An import has waited for the pool to save it already.
+                    let import = op.change.contents().is_some();
+                    open.ops.push(op);
+                    if import { open.save(self, pool, session)? }
+                    made += 1;
+                }
+                Err(EngineError::NotRunning | EngineError::Cancelled) => break,
+                Err(EngineError::Failed) => return Err(EngineError::Failed),
+                Err(e) => {
+                    held.insert(op.id);
+                    held_paths.extend(path);
+                    problem.get_or_insert(e);
+                }
+            }
+        }
+        open.save(self, pool, session)?;
+        if !stop() { *self.problem.lock().unwrap() = problem }
+        Ok(made)
+    }
+}
+
+/// Changes that were made, and that the pool may not have saved yet.
+#[derive(Default)]
+struct Open { ops: Vec<Op>, paths: Vec<String> }
+
+impl Open {
+    /// Whether a path is one of theirs, or above or below it.
+    fn touches(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| through(p, path) || through(path, p))
+    }
+
+    fn save(&mut self, applier: &Applier, pool: &Pool, session: &Session) -> Result<()> {
+        if self.ops.is_empty() { return Ok(()) }
+        saved(pool, session)?;
+        applier.journal.done(&self.ops)?;
+        *self = Self::default();
+        Ok(())
+    }
+}
+
+/// Whether `path` is `above` or in it.
+fn through(path: &str, above: &str) -> bool {
+    path.strip_prefix(above).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A rename or a deletion returns before it is on the disk.
+fn saved(pool: &Pool, session: &Session) -> Result<()> {
+    if pool.wait(session.saved())? { Ok(()) } else { Err(EngineError::Unavailable) }
+}
+
+impl Target<'_> {
+    /// Where an item is now. None if it is gone.
+    fn path(&self, id: &Id) -> Option<String> { self.writer.path_of(id, &self.moved) }
+
+    fn at(&self, parent: &Id, name: &str) -> Option<String> {
+        let above = self.path(parent)?;
+        Some(if above.is_empty() { name.into() } else { format!("{above}/{name}") })
+    }
+
+    fn place(&self, change: &Change) -> Option<String> {
+        match change {
+            Change::Create { parent, name, .. } | Change::Move { parent, name } => self.at(parent, name),
+            _ => None,
+        }
+    }
+
+    fn stat(&self, path: &str) -> Result<Option<kfs::files::Entry>> {
+        match self.pool.wait(self.session.files().stat(path))? {
+            Ok(entry) => Ok(Some(entry)),
+            Err(kfs::files::Error::NotFound) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn is_empty(&self, path: &str) -> bool {
+        matches!(self.pool.wait(self.session.files().list(path, None, 1)), Ok(Ok(items)) if items.is_empty())
+    }
+
+    fn is_folder(&self, path: &str) -> Result<bool> { Ok(path.is_empty() || self.stat(path)?.is_some_and(|e| e.is_dir)) }
+
+    /// Make one change. It may have been made already, just before a crash.
+    fn make(&self, op: &mut Op) -> Attempt {
+        let again = op.state == State::Begun;
+        match op.change.clone() {
+            Change::Create { parent, name, mtime, contents } => self.create(op, parent, &name, mtime, contents, again),
+            Change::Write { base, parent, name, mtime, contents } => {
+                if let Some(path) = self.path(&op.id) && let Some(now) = self.stat(&path)? && !now.is_dir {
+                    // Keep the place true, so that the item is found again under its ID.
+                    if now.version == Some(contents.plain) { return Ok(()) }
+                    return self.import(&contents, &path, base, mtime);
+                }
+                self.create(op, parent, &name, mtime, Some(contents), again)
+            }
+            Change::Move { parent, name } => {
+                // Deleted by another device. The deletion stands, as nothing in it changed here.
+                let Some(from) = self.path(&op.id) else { return Ok(()) };
+                for n in 1.. {
+                    let name = numbered(&name, n);
+                    // The folder it should go to is gone. Then it stays where it is.
+                    let Some(to) = self.at(&parent, &name) else { return self.stay(op) };
+                    if from == to { return self.moved_to(op, parent, name) }
+                    if n > 1000 { return Err(EngineError::Exists) }
+                    self.moved_to(op, parent, name)?;
+                    match self.pool.wait(self.session.files().rename_new(&from, &to))?.map_err(EngineError::from) {
+                        Err(EngineError::Exists) if again && self.stat(&from)?.is_none() => return Ok(()),
+                        Err(EngineError::Exists) => continue,
+                        Err(EngineError::NotFound | EngineError::NotFolder) => return self.stay(op),
+                        // A folder into itself, after another device moved one of them.
+                        Err(EngineError::BadName) => return self.stay(op),
+                        other => return other,
+                    }
+                }
+                unreachable!()
+            }
+            Change::Delete { base } => {
+                let Some(path) = self.path(&op.id) else { return Ok(()) };
+                match self.pool.wait(self.session.files().delete(&path, base))?.map_err(EngineError::from) {
+                    // Something new is in the folder, or in the place of the item. That stays.
+                    Ok(()) | Err(EngineError::NotFound | EngineError::NotEmpty | EngineError::NotFolder) => Ok(()),
+                    other => other,
+                }
+            }
+        }
+    }
+
+    /// On the disk before it is tried, so that trying again looks in the same place.
+    fn moved_to(&self, op: &mut Op, to: Id, called: String) -> Attempt {
+        let (Change::Create { parent, name, .. } | Change::Write { parent, name, .. } | Change::Move { parent, name }) = &mut op.change
+            else { return Ok(()) };
+        if *parent == to && *name == called { return Ok(()) }
+        (*parent, *name) = (to, called);
+        self.journal.set(op, State::Begun)
+    }
+
+    fn stay(&self, op: &mut Op) -> Attempt {
+        match self.writer.place_of(&op.id, &self.moved) {
+            Some((parent, name)) => self.moved_to(op, parent, name),
+            None => Ok(()),
+        }
+    }
+
+    /// A new item never takes the place of another one. It gets a number instead.
+    fn create(&self, op: &mut Op, parent: Id, name: &str, mtime: u64, contents: Option<Contents>, again: bool) -> Attempt {
+        // Its folder was deleted meanwhile. The item must survive, so it goes to the top.
+        let parent = match self.path(&parent) { Some(p) if self.is_folder(&p)? => parent, _ => ROOT };
+        for n in 1..=1000 {
+            let name = numbered(name, n);
+            let path = self.at(&parent, &name).ok_or(EngineError::NotFound)?;
+            self.moved_to(op, parent, name)?;
+            let there = self.stat(&path)?;
+            match &contents {
+                Some(contents) => match there {
+                    None => return self.import(contents, &path, None, mtime),
+                    Some(e) if e.version == Some(contents.plain) => return Ok(()),
+                    Some(_) => {}
+                },
+                None => match there {
+                    None => return Ok(self.pool.wait(self.session.files().make_dir(&path))??),
+                    Some(e) if again && e.is_dir && self.is_empty(&path) => return Ok(()),
+                    Some(_) => {}
+                },
+            }
+        }
+        Err(EngineError::Exists)
+    }
+
+    fn import(&self, contents: &Contents, path: &str, base: Option<Key>, mtime: u64) -> Attempt {
+        struct Gone(PathBuf);
+        impl Drop for Gone { fn drop(&mut self) { let _ = fs::remove_file(&self.0); } }
+        // `sweep` knows readable files by their extension.
+        let plain = Gone(self.journal.dir.join("changes").join(format!("{}.plain", catalog::hex(&random::<16>()))));
+        let stop = self.pool.stop.subscribe();
+        if let Err(e) = self.journal.export(contents, &plain.0, || *stop.borrow()) {
+            return Err(if *stop.borrow() { EngineError::NotRunning } else { e });
+        }
+        let file = fs::File::options().write(true).open(&plain.0).map_err(disk)?;
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_millis(mtime)).map_err(disk)?;
+        if self.pool.wait(self.session.body(path))?.is_ok_and(|b| b.exec) {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o700)).map_err(disk)?;
+        }
+        drop(file);
+        self.pool.wait(self.session.files().import(&plain.0, path, base))?.map(drop).map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod tests;

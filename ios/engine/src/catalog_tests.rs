@@ -5,7 +5,7 @@ use rand::RngExt;
 
 /// Paths, with contents for files.
 #[derive(Clone, Default)]
-struct Fake(BTreeMap<String, Option<(u64, FileBody)>>, BTreeSet<String>);
+struct Fake(BTreeMap<String, Option<(u64, FileBody)>>, BTreeSet<String>, bool);
 
 fn body(n: u64) -> FileBody {
     let hash = |tag: u8| { let mut h = [tag; 32]; h[..8].copy_from_slice(&n.to_le_bytes()); h };
@@ -40,7 +40,7 @@ impl Source for Fake {
         }
     }
     fn shows(&self, path: &str) -> bool { self.0.contains_key(path) }
-    fn about(&self) -> About { About { name: "secret pool".into(), can_edit: true } }
+    fn about(&self) -> About { About { name: "secret pool".into(), can_edit: !self.2 } }
 }
 
 #[derive(Default)]
@@ -76,15 +76,16 @@ fn list(c: &Catalog, page: u32) -> BTreeMap<String, FilesItem> {
     while let Some(parent) = todo.pop() {
         let mut after = None;
         loop {
-            let items = c.children(parent.clone(), after, page).unwrap();
-            let Some(last) = items.last() else { break };
-            after = Some(last.id.clone());
-            for i in items {
+            let part = c.children(parent.clone(), after, page).unwrap();
+            assert!(part.items.len() <= page as usize);
+            for i in part.items {
                 assert_eq!(i.parent, parent);
                 assert_eq!(c.item(i.id.clone()).unwrap(), i);
                 if i.folder { todo.push(i.id.clone()) }
                 assert!(out.insert(i.id.clone(), i).is_none());
             }
+            after = part.next;
+            if after.is_none() { break }
         }
     }
     out
@@ -205,6 +206,11 @@ fn ids_follow_edits_and_own_renames_only() {
     fake.1.clear(); rig.update(&fake); assert!(!only_here(&rig) && !rig.writer.waiting());
     fake.1.insert("z".into()); assert!(!rig.update(&fake)); assert!(!only_here(&rig));
     fake.file("z", 2); rig.update(&fake); assert!(only_here(&rig));
+    // Another role allows other things with every item.
+    let at = rig.open().anchor().unwrap();
+    fake.2 = true; rig.update(&fake);
+    assert_eq!(rig.open().changes(at, 500).unwrap().unwrap().updated.len(), ids(&rig).len());
+    assert!(!rig.update(&fake));
 }
 
 #[test]
@@ -213,7 +219,9 @@ fn damage_lost_keys_and_interruptions() {
     for i in 0..600 { fake.file(&format!("private name {i}"), i) }
     rig.update(&fake);
     let (c, at) = (rig.open(), rig.open().anchor().unwrap());
-    assert_eq!(c.about().unwrap(), FilesAbout { name: "secret pool".into(), can_edit: true });
+    // Not until there is a place to keep edits.
+    assert_eq!(c.about().unwrap(), FilesAbout { name: "secret pool".into(), can_edit: false });
+    assert_eq!(c.remove(list(&c, 500).into_keys().next().unwrap(), vec![], true), Err(EngineError::Unavailable));
     let before = list(&c, 500);
 
     // Stopped part of the way: the old state in full, and the next update catches up.
@@ -294,7 +302,7 @@ fn listing_while_the_engine_writes_misses_nothing() {
     let c = rig.open();
     let (at, mut have, mut after) = (c.anchor().unwrap(), BTreeMap::new(), None);
     for round in 0.. {
-        let items = c.children("root".into(), after, 7).unwrap();
+        let items = c.children("root".into(), after, 7).unwrap().items;
         let Some(last) = items.last() else { break };
         after = Some(last.id.clone());
         have.extend(items.into_iter().map(|i| (i.id.clone(), i)));
@@ -349,7 +357,7 @@ fn catalog_paging_child() {
     while let Some(parent) = todo.pop() {
         let mut after = None;
         loop {
-            let items = c.children(parent.clone(), after, 100).unwrap();
+            let items = c.children(parent.clone(), after, 100).unwrap().items;
             let Some(last) = items.last() else { break };
             after = Some(last.id.clone());
             n += items.len();
