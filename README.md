@@ -47,10 +47,12 @@ The app stays in the menu bar with the window closed. Quitting it stops every po
 uses the same pools as the command line. Snapshots are only on the command line.
 
 The app looks for a newer alpha release on GitHub when it starts and every six hours, and
-shows it in the window and the menu bar. It installs one only when you choose Update and
-Restart, because your pools close for a moment. Turn the checks off with Check for Updates
-Automatically in the menu. A copy from before this was added has to be replaced by hand once.
-A `kfs` you built for the command line is not updated.
+shows it in the window and the menu bar. To look right away, click Check for Updates in
+the window, or choose it in the KFS menu or the menu bar icon's menu. It installs one only
+when you choose Update and Restart, because your pools close for a moment. Turn the checks
+off with Check for Updates Automatically in the menu bar icon's menu. A copy from before
+this was added has to be replaced by hand once. A `kfs` you built for the command line is
+not updated.
 
 The app needs macOS 27 and runs on the kind of Mac that built it. The download
 from the release page is signed and notarized. One you build yourself is not, so other Macs block a

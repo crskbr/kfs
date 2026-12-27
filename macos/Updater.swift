@@ -2,6 +2,7 @@
 import AppKit
 import CryptoKit
 import Security
+import SwiftUI
 
 /// Finds newer builds of the app on GitHub and installs one when the user asks. It never restarts
 /// by itself, because that stops every pool while files in it may be open.
@@ -25,6 +26,8 @@ final class Updater: ObservableObject {
 
     @Published private var release: Release?
     @Published private(set) var busy = false
+    /// While a check the user asked for waits for an answer.
+    @Published private(set) var checking = false
     @Published var automatic = UserDefaults.standard.object(forKey: "checkForUpdates") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(automatic, forKey: "checkForUpdates")
@@ -72,7 +75,10 @@ final class Updater: ObservableObject {
 
     /// Checks because the user asked, and always says what it found.
     func check() async {
+        guard !busy, !checking else { return }
         do {
+            checking = true
+            defer { checking = false }
             try await look()
         } catch {
             return await Self.alert("KFS could not check for updates", error.localizedDescription)
@@ -236,5 +242,18 @@ final class Updater: ObservableObject {
         await withCheckedContinuation { done in
             RunLoop.main.perform { done.resume(returning: MainActor.assumeIsolated(action)) }
         }
+    }
+}
+
+/// In the window, the KFS menu and the menu bar icon's menu.
+struct UpdateButton: View {
+    @ObservedObject private var updater = Updater.shared
+
+    var body: some View {
+        Button(updater.busy ? "Updating…" : updater.checking ? "Checking for Updates…"
+               : updater.available ? "Update KFS…" : "Check for Updates…") {
+            Task { await updater.check() }
+        }
+        .disabled(updater.busy || updater.checking)
     }
 }
