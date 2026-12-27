@@ -1909,9 +1909,12 @@ def phone(t):
 
 
 def offloading(t):
-    """Files leave devices set to offload, but only once a device without the setting has them."""
+    """Files leave devices set to offload only once a storage device has them. An ordinary
+    computer's copy is not enough, and recent mode keeps the recently used files."""
     a = t.node("alice", flags=[])
     b = t.node("bob", flags=[])
+    # Recent mode is tested with a short idle time, and a disk with room: only the limit applies.
+    b.extra_env.update({"KFS_TEST_RECENT_SECS": "2", "KFS_TEST_VOLUME": f"{1 << 40},{1 << 39}"})
     data = {"photo": os.urandom(2 * MB), "kept": os.urandom(MB)}
     for path, contents in data.items():
         (a.work / path).write_bytes(contents)
@@ -1920,31 +1923,61 @@ def offloading(t):
     total = sum(sealed(len(v)) for v in data.values())
     until("both devices hold every file", lambda: b.status()["cached"] == total and b.status()["files"] == 2, 60)
     a.cli("keep", "kept")
+    # An ordinary computer that holds everything. Its copies must not let the others go.
+    c = t.admit(a, t.node("carol", flags=[]))
+    c.cli("keep", ".")
+    until("carol holds every file", lambda: c.status()["cached"] == total, 60)
     # At the same moment, so each could take the other's copy for a safe one.
     for n in (a, b):
         n.cli("set", "--offload", "on")
     on = time.time()
     until("both offload", lambda: all(n.status()["offload"] and n.status()["replicas"] == 0 for n in (a, b)))
+    assert "Nothing leaves this device until the pool has a storage device" in a.cli("set")
     # Long enough for a file to settle, and for each to stop waiting for the other.
     while time.time() - on < 95:
         assert a.status()["cached"] == b.status()["cached"] == total, (a.status(), b.status())
         time.sleep(1)
-    t.ok("two offloading devices never rely on each other")
+    t.ok("an ordinary computer holding every file is no backup for devices that offload")
 
-    c = t.admit(a, t.node("server", flags=[]), "storage")
-    c.refusal("set", "--offload", "on", contains="storage device")
-    until("the server holds every file", lambda: c.status()["cached"] == total, 60)
+    server = t.admit(a, t.node("server", flags=[]), "storage")
+    server.refusal("set", "--offload", "on", contains="storage device")
+    server.refusal("set", "--offload", "recent", contains="storage device")
+    until("the server holds every file", lambda: server.status()["cached"] == total, 60)
     until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
     until("bob keeps nothing", lambda: b.status()["cached"] == 0, 60)
     assert a.status()["files"] == b.status()["files"] == 2 and a.status()["only_here"] == 0
+    assert "Nothing leaves" not in a.cli("set")
     t.ok("both free their space once a storage device has the files")
 
+    # Carol's full copies would count for alice's replication, so she goes offline here.
+    c.stop()
     b.cli("keep", "photo")
     until("photo is back", lambda: b.status()["cached"] == sealed(len(data["photo"])))
     assert json.loads(b.cli("verify", "--json"))["verified"] == 1
     a.cli("set", "--offload", "off")
     until("alice copies files again", lambda: json.loads(a.cli("verify", "--json"))["verified"] == 2, 60)
     t.ok("a file downloads again, and turning the setting off brings the copies back")
+
+    if not knows("KFS_TEST_RECENT_SECS"):
+        raise Skip("recent mode needs a debug build, or it would wait a minute for each file")
+    # Recent mode on bob. Without a limit nothing leaves; with one, the least recently used goes.
+    b.cli("set", "--offload", "recent")
+    b.cli("keep", "kept")  # downloads it now, and marks it
+    until("kept is on bob", lambda: all(row["complete"] for row in json.loads(b.cli("keep", "--json"))), 60)
+    b.cli("keep", "--stop", "photo")
+    b.cli("keep", "--stop", "kept")
+    time.sleep(3)
+    assert b.status()["recent"] and not b.status()["cache_limited"], b.status()
+    assert b.status()["cached"] == total, b.status()
+    t.ok("recent mode without a cache limit keeps every file it has")
+    b.cli("set", "--cache", "2M")
+    until("the least recently used copy goes", lambda: b.status()["cached"] == sealed(len(data["kept"])), 30)
+    assert b.status()["cache_limited"] and b.status()["cache_limit"] == 2 * MB, b.status()
+    t.ok("with a limit, recent mode removes the least recently used file and keeps the recent one")
+    b.cli("set", "--cache", "default")
+    until("no limit again", lambda: not b.status()["cache_limited"], 10)
+    assert "cache no limit" in b.cli("set"), b.cli("set")
+    t.ok("set --cache default removes the saved limit")
 
 
 def replicating_many(t):
