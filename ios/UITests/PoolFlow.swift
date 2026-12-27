@@ -117,7 +117,9 @@ import XCTest
         tap(files.tabBars.buttons["Browse"], "browse")
         let back = files.buttons["BackButton"]
         if back.waitForExistence(timeout: 3) { back.tap() }
-        tap(labelled(files, name), "the pool in Files")
+        // A single pool is listed as KFS, without its name.
+        let named = labelled(files, name)
+        tap(named.waitForExistence(timeout: 5) ? named : files.cells["DOC.sidebar.item.KFS"], "the pool in Files")
         // iOS asks once for each app, and lets nobody change its files before that.
         if files.alerts.buttons["Turn On"].waitForExistence(timeout: 5) { files.alerts.buttons["Turn On"].tap() }
         tap(labelled(files, "Welcome"), "the file in Files")

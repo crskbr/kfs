@@ -16,7 +16,7 @@ import UIKit
         #if DEBUG
         if NSClassFromString("XCTestCase") != nil { return }
         #endif
-        for (id, limit) in [(refresh, Duration.seconds(24)), (long, .seconds(600))] {
+        for (id, limit) in [(refresh, Duration.seconds(22)), (long, .seconds(600))] {
             BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { task in
                 nonisolated(unsafe) let task = task
                 MainActor.assumeIsolated { run(task, model, limit) }
@@ -41,7 +41,7 @@ import UIKit
             if done { UserDefaults.standard.set(Date.now, forKey: last) }
             task.setTaskCompleted(success: done)
         }
-        // Stopping closes the pools first, which takes well under a second.
+        // The pools are closed first, which takes up to about three seconds.
         // iOS may call this on any thread.
         task.expirationHandler = { @Sendable in work.cancel() }
     }
