@@ -94,6 +94,9 @@ enum Cmd {
     },
     /// Check complete encrypted copies on this device without fetching or repairing files
     Verify {
+        /// Replace damaged copies with good ones from other devices
+        #[arg(long)]
+        repair: bool,
         #[arg(long)]
         json: bool,
     },
@@ -465,8 +468,8 @@ async fn main() -> Result<()> {
             Config::load(&first)?;
             say(request(&first, &Request::Invite { role, uses, days }).await?)
         }
-        Cmd::Verify { json } => {
-            let reply = request(&first, &Request::Verify).await?;
+        Cmd::Verify { repair, json } => {
+            let reply = request(&first, if repair { &Request::Repair } else { &Request::Verify }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&reply)?);
             } else {
@@ -476,6 +479,9 @@ async fn main() -> Result<()> {
                 println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
                     reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
                     reply["uncached"], reply["partial"], reply["evicted"]);
+                if repair {
+                    println!("{} repaired", reply["repaired"]);
+                }
                 if reply["wanted_known"] == false {
                     println!("The pool's file list is incomplete. More uncached files may exist.");
                 }
@@ -787,11 +793,22 @@ fn next_step(base: &Path, name: &str) -> String {
     }
 }
 
+/// Warns of files that kfs never copies to another device.
+fn private_line(s: &node::Status) -> Option<String> {
+    match s.private {
+        0 => None,
+        1 => Some("1 file is only on this device, because its name or folder starts with a dot. kfs does not share it".into()),
+        n => Some(format!("{n} files are only on this device, because their names or folders start with a dot. kfs does not share them")),
+    }
+}
+
 /// Whether this device could be turned off without taking its own files away from
 /// the pool. None when there is nothing to say.
 fn copies_line(s: &node::Status) -> Option<String> {
     if s.only_here == 0 && s.unindexed == 0 {
-        return (s.shared > 0).then(|| "All your files have a copy on another device".into());
+        // Files with a dot name are the exception, and get a line of their own.
+        let which = if s.private > 0 { "All your shared files" } else { "All your files" };
+        return (s.shared > 0).then(|| format!("{which} have a copy on another device"));
     }
     if s.only_here == 0 {
         let files = if s.unindexed == 1 { "1 file".to_string() } else { format!("{} files", s.unindexed) };
@@ -827,10 +844,18 @@ fn print_status(s: &node::Status) {
     if let Some(line) = copies_line(s) {
         println!("{line}");
     }
+    if let Some(line) = private_line(s) {
+        println!("{line}");
+    }
     match s.last_copies {
         0 => {}
         1 => println!("1 file from another member has its last copy on this device"),
         n => println!("{n} files from other members have their last copy on this device"),
+    }
+    match s.damaged {
+        0 => {}
+        1 => println!("1 copy stored here is damaged. kfs replaces it once a device with a good copy is online"),
+        n => println!("{n} copies stored here are damaged. kfs replaces them once devices with good copies are online"),
     }
     match s.unavailable {
         0 => {}
@@ -908,6 +933,10 @@ mod tests {
         };
         assert_eq!(copies_line(&status(0, 0, 0, 3)).unwrap(), "All your files have a copy on another device");
         assert_eq!(copies_line(&status(0, 0, 0, 0)), None);
+        let private = Status { private: 2, ..status(0, 0, 0, 3) };
+        assert_eq!(copies_line(&private).unwrap(), "All your shared files have a copy on another device");
+        assert!(super::private_line(&private).unwrap().starts_with("2 files are only on this device"));
+        assert_eq!(super::private_line(&status(0, 0, 0, 3)), None);
         assert_eq!(copies_line(&status(1, 2048, 0, 1)).unwrap(), "1 file (2.0 KB) exists only on this device");
         assert_eq!(copies_line(&status(2, 0, 0, 2)).unwrap(), "2 files (0 B) exist only on this device");
         assert_eq!(

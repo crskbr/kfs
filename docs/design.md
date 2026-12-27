@@ -46,8 +46,9 @@ copy of the pool's data: a copy restored from a backup gets a new one, or it wou
 numbers and others would take its edits for ones they have already replaced. It is recognised
 by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed.
 
-Replaced and deleted versions are kept for 90 days, up to 30 per file. The number of days is
-an operation in the member log, so that every device applies the same one. The record of a
+Replaced and deleted versions are kept for 90 days, without a limit on their number: with one,
+a program that saves every few seconds pushed out the last good version within minutes. The
+number of days is an operation in the member log, so that every device applies the same one. The record of a
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
@@ -61,6 +62,11 @@ file blobs, index buckets, root and their tags to the store in its power-loss mo
 index pointer, keys and member log are each written to a private file and synced before
 rename, then the directory is synced. If a sync fails, the publication failed and is tried
 again. The old and the new index both point to committed blobs.
+
+The index has the newest 30 replaced versions of each file, which is all that an older kfs
+accepts. The others are in a second listing, which `history.json` points to. It is split by
+path and by the day a version was replaced, so saving a file with a long history sends that
+day again and not all of it.
 
 In that mode the store flushes the whole volume when it opens, which iOS does not allow an
 app to do. There, `src/store_flush.rs` answers the call and syncs each of the store's files.
@@ -185,6 +191,12 @@ one before it by the same author.
   it again. It bypasses the swarm so a check cannot fetch data or refresh cache use.
   The daemon's inventory determines which copies to expect. A rename or restore can
   make this device the latest author without it ever having read the file.
+- **Every copy is checked about once a month,** at 20 MB/s at most, and at once when reading it
+  fails. `checked.json` holds how far the check got. Phones check only when asked. A damaged
+  copy is announced as a partial one, so nobody drops a good copy because of it. The
+  replacement is fetched into a separate store and checked there, then takes the place of the
+  damaged copy in one rename. Until there is one, the damaged copy stays: most of it may still
+  be readable. Deleting it first was rejected for that reason.
 - **Names, folders, dates and file keys** are in the index, encrypted with the pool key.
 - **The pool key** changes when a device that held it is removed. Only the index is encrypted
   again. Files keep their keys, because the removed device could already read them, so removal
@@ -290,6 +302,11 @@ files can omit them, and the peer protocol and disk formats are independent of t
   leaves earlier fields usable and the device counts as an ordinary member.
   Devices compare the builds in the latest announcements they have from members with
   their own. These builds are claims by members, used only for display.
+- Next comes the hash of the listing with the replaced versions beyond the newest 30 per file,
+  if there are any. An older kfs does not read it. It goes on syncing, shows the newest 30 and
+  removes its copies of the others, even of versions made on it. What it sends back takes
+  nothing away from the history on newer devices. An older kfs started on a newer one's data
+  ignores `history.json`. After the next upgrade other devices supply what that lost.
 - Older readers count every complete copy they see. To avoid discouraging a second ordinary
   copy, a phone withdraws even partial listings for blobs that an online ordinary member lists
   in full. It waits for signed announcements and verified listing buckets. A changed claim

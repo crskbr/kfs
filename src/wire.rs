@@ -46,6 +46,10 @@ pub struct Announcement {
     /// May supply blobs, but its copies do not count towards replication.
     #[serde(skip)]
     pub transient: bool,
+    /// Replaced versions that `index` leaves out (`Root`), encrypted with the same key.
+    /// An older kfs ignores it and keeps to the newest versions, which `index` has.
+    #[serde(skip)]
+    pub older: Option<Hash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -73,7 +77,7 @@ impl Kfs {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()), transient: false }
+        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()), transient: false, older: None }
     }
 }
 
@@ -95,6 +99,9 @@ impl Signed {
             if let Some(kfs) = &a.kfs {
                 body.extend(postcard::to_stdvec(kfs).expect("kfs version serializes"));
                 body.push(u8::from(a.transient));
+                if let Some(older) = &a.older {
+                    body.extend(postcard::to_stdvec(older).expect("hash serializes"));
+                }
             }
         }
         let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
@@ -116,6 +123,7 @@ impl Signed {
             if let Some((kfs, rest)) = Kfs::decode(tail) {
                 a.kfs = Some(kfs);
                 a.transient = rest.first() == Some(&1);
+                a.older = rest.get(1..).and_then(|b| read(b).ok());
             }
         }
         Ok(a)
@@ -216,6 +224,26 @@ mod tests {
         assert_eq!(signed.open(&pool).unwrap().cancelled, ann.cancelled);
         assert_eq!(read::<Announcement>(&signed.body).unwrap().free, 7, "an older kfs reads the rest");
         assert!(signed.body.len() < 6000, "gossip messages are limited to 8192 bytes");
+    }
+
+    #[test]
+    fn older_history_follows_the_transient_flag() {
+        let (alice, pool) = (SecretKey::generate(), SecretKey::generate().public());
+        let mut ann = Announcement::new(EndpointAddr::new(alice.public()), 1, Hash::new("l"), Hash::new("h"));
+        ann.cancelled = Some(vec![[9; 8]; crate::share::MAX_LINKS]);
+        for transient in [false, true] {
+            ann.transient = transient;
+            ann.older = None;
+            let without = Signed::new(&ann, &alice, &pool);
+            assert_eq!(without.open(&pool).unwrap().older, None);
+            ann.older = Some(Hash::new("older"));
+            let with = Signed::new(&ann, &alice, &pool);
+            let opened = with.open(&pool).unwrap();
+            assert_eq!((opened.older, opened.transient), (ann.older, transient));
+            assert!(with.body.starts_with(&without.body), "an older kfs reads what it did before");
+            assert_eq!(old_open(&with, &pool).unwrap().cancelled, ann.cancelled);
+            assert!(with.body.len() < 6000, "gossip messages are limited to 8192 bytes");
+        }
     }
 
     // The previous reader, including how it discarded bytes after the build.
