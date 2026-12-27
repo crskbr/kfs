@@ -363,13 +363,19 @@ def sharing(t):
     (m / ".DS_Store").write_text("only mine")
     (m / "run.sh").write_text("#!/bin/sh\necho hi\n")
     os.chmod(m / "run.sh", 0o755)
-    try:
-        os.symlink("/etc/passwd", m / "link")
-        links = True
-    except OSError:
-        links = False  # the mount may refuse links outright; then there is nothing to share
+    # Relative to where it is, to a folder, to nothing yet, and through another link.
+    (m / "links").mkdir()
+    linked = {"links/note": "../docs/deep/er/note.txt", "links/dir": "../docs", "links/later": "not-there", "links/two": "dir/deep/er/note.txt"}
+    for name, target in linked.items():
+        os.symlink(target, m / name)
+    for target in ("/etc/passwd", "../outside", "docs/../../outside"):
+        try:
+            os.symlink(target, m / "out")
+        except PermissionError:
+            continue
+        raise AssertionError(f"a link to {target} was made")
     shared = {"docs/", "docs/deep/", "docs/deep/er/", "docs/deep/er/note.txt", "empty.txt", "empty-folder/",
-              "big.bin", "copied.txt", "run.sh"}
+              "big.bin", "copied.txt", "run.sh", "links/", "links/dir/"} | linked.keys() - {"links/dir"}
     for n in (b, c):
         until(f"{n.name} sees every file", lambda: listing(n.mnt) == shared)
         assert (n.mnt / "docs/deep/er/note.txt").read_text() == "nested note"
@@ -394,9 +400,52 @@ def sharing(t):
         until(f"{n.name} has the dotfile", lambda: (n.mnt / ".env").read_text() == "hidden, not private")
         assert gone(n.mnt / ".DS_Store"), "a system file was shared"
     assert (m / ".DS_Store").read_text() == "only mine"
-    if links:
-        assert gone(b.mnt / "link") and gone(c.mnt / "link"), "a symlink was shared"
-    t.ok("dotfiles arrive, and system files stay on their own mount" + ("; symlinks stay private" if links else "; links are refused"))
+    t.ok("dotfiles arrive, and system files stay on their own mount")
+
+    for n in (a, b, c):
+        for name, target in linked.items():
+            path = n.mnt / name
+            assert path.is_symlink() and os.readlink(path) == target and path.lstat().st_size == len(target), (n.name, name)
+        assert (n.mnt / "links/note").read_text() == (n.mnt / "links/two").read_text() == "nested note"
+        assert not (n.mnt / "links/later").exists() and sorted(os.listdir(n.mnt / "links/dir")) == ["deep"]
+    (b.mnt / "links/not-there").write_text("now it is")
+    until("alice's link leads to bob's new file", lambda: (a.mnt / "links/later").read_text() == "now it is")
+    # Replaced the way programs do it, by a link and by a file, and moved with its folder.
+    os.symlink("not-there", b.mnt / "links/tmp")
+    os.replace(b.mnt / "links/tmp", b.mnt / "links/note")
+    until("alice has the new target", lambda: os.readlink(a.mnt / "links/note") == "not-there")
+    (a.mnt / "links/note").unlink()
+    (a.mnt / "links/note").write_text("not-there")
+    until("a file with the same contents is a file", lambda: not (b.mnt / "links/note").is_symlink() and (b.mnt / "links/note").read_text() == "not-there")
+    (a.mnt / "links/note").unlink()
+    os.symlink("not-there", a.mnt / "links/note")
+    until("and a link again", lambda: (b.mnt / "links/note").is_symlink())
+    (b.mnt / "links").rename(b.mnt / "docs/links")
+    until("moved deeper, a link still is one", lambda: os.readlink(a.mnt / "docs/links/dir") == "../docs")
+    (b.mnt / "docs/links").rename(b.mnt / "links")
+    until("and back", lambda: (a.mnt / "links/two").read_text() == "nested note")
+    # Moved to where it would lead out of the pool, it is not followed.
+    (b.mnt / "links/two").unlink()
+    (b.mnt / "links/dir").rename(b.mnt / "dir")
+    try:
+        os.readlink(b.mnt / "dir")
+        raise AssertionError("a link out of the pool was followed")
+    except PermissionError:
+        pass
+    (b.mnt / "dir").rename(b.mnt / "links/dir")
+    # A trash keeps it as a link too.
+    (b.mnt / ".Trash-1000").mkdir()
+    subprocess.run(["mv", str(b.mnt / "links/dir"), str(b.mnt / ".Trash-1000/dir")], check=True)
+    assert os.readlink(b.mnt / ".Trash-1000/dir") == "../docs"
+    until("it is deleted for alice", lambda: not os.path.lexists(a.mnt / "links/dir"))
+    subprocess.run(["mv", str(b.mnt / ".Trash-1000/dir"), str(b.mnt / "links/dir")], check=True)
+    until("and comes back", lambda: os.readlink(a.mnt / "links/dir") == "../docs")
+    a.refusal("share", "links/note", contains="symbolic link")
+    shutil.rmtree(b.mnt / "links")
+    until("deleting the folder leaves what the links led to", lambda: not (a.mnt / "links").exists()
+          and (a.mnt / "docs/deep/er/note.txt").read_text() == "nested note")
+    t.ok("symbolic links work on every device, can be changed and moved, and never lead out of the pool")
+    shared -= {"links/", "links/dir/"} | linked.keys()
     a.stop()
     assert not os.path.ismount(a.mnt) and a.proc.returncode == 0, "shutdown did not unmount"
     a.start().wait_mounted()
@@ -462,6 +511,7 @@ def editing(t):
 
     (a.mnt / "repo").mkdir()
     git(a, "init", "-q")
+    os.symlink("code.txt", a.mnt / "repo/link")
     for i in range(3):
         (a.mnt / "repo/code.txt").write_text(f"version {i}")
         git(a, "add", ".")
@@ -2179,7 +2229,7 @@ class Reader:
 
     def attr(self):
         a = Attr(*self.get("QQBIIIQQqI"))
-        return a._replace(dir=bool(a.dir))
+        return a._replace(dir=a.dir == 1)
 
 
 class Volume:
@@ -2229,7 +2279,7 @@ class Volume:
             assert self._frame() is None, "a reply arrived while waiting for a push"
 
     def hello(self):
-        err, body = self.call(1, struct.pack(">I", 1))
+        err, body = self.call(1, struct.pack(">I", 2))
         assert err == 0, f"hello: errno {err}"
         r = Reader(body)
         version, = r.get("I")
@@ -2297,11 +2347,11 @@ def mac_volume(t):
             assert r.returncode == 0, f"kfs-check failed (exit {r.returncode}):\n{r.stdout}{r.stderr}"
         t.ok("kfs-check passes twice against the socket")
 
-        b = t.admit(a, t.node("bob"))  # no mount: bob's work folder is the only way in
+        b = t.admit(a, t.node("bob", flags=[]))  # no mount: bob's work folder is the only way in
         v = Volume(str(sock))
         try:
             version, name, root = v.hello()
-            assert version == 1 and root.id == 1 and root.dir, (version, root)
+            assert version == 2 and root.id == 1 and root.dir, (version, root)
             assert "from-bob.txt" not in v.list(1), "the file was there before bob added it"
             v.pushes.clear()  # the root has been looked in; only changes after this count
 
@@ -2324,6 +2374,17 @@ def mac_volume(t):
             (got,) = until("the volume reads bob's file", read_back, 120)
             assert got == data, "read: contents differ from what bob wrote"
             t.ok("a file bob adds is found by LOOKUP, reads back, and changes the root for the client")
+
+            for name, target in (("in", "from-bob.txt"), ("sub", ".")):
+                err, _ = v.call(16, struct.pack(">Q", 1) + wire_str(name) + wire_str(target))
+                assert err == 0, f"symlink: errno {err}"
+            until("bob has the links", lambda: b.status()["files"] == 3 and a.status()["only_here"] == 0, 60)
+            b.stop()
+            out = subprocess.run([BIN, "--home", str(b.home), "leave", "--force"], capture_output=True, text=True, env=b.env(), timeout=60)
+            assert out.returncode == 0, out.stderr
+            saved = next(p.parent for p in b.dir.rglob("in") if p.is_symlink())
+            assert os.readlink(saved / "in") == "from-bob.txt" and (saved / "in").read_bytes() == data and os.readlink(saved / "sub") == "."
+            t.ok("symbolic links arrive, and are saved as links when a device leaves")
         finally:
             v.close()
 

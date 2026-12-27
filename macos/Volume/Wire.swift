@@ -2,7 +2,7 @@
 // The messages between this extension and kfs. All integers are big endian.
 import Foundation
 
-let wireVersion: UInt32 = 1
+let wireVersion: UInt32 = 2
 let wireRoot: UInt64 = 1
 let maxFrame = 2 << 20 + 64 << 10
 let maxData = 1 << 20
@@ -50,15 +50,20 @@ struct Reader {
     func end() throws { guard left == 0 else { throw Malformed() } }
 }
 
+enum Kind: UInt8 { case file = 0, folder = 1, link = 2 }
+
 struct Attr: Equatable {
-    var id: UInt64, parent: UInt64, dir: Bool, mode: UInt32, uid: UInt32, gid: UInt32
+    var id: UInt64, parent: UInt64, kind: Kind, mode: UInt32, uid: UInt32, gid: UInt32
     var size: UInt64, used: UInt64, secs: Int64, nanos: UInt32
     init(_ r: inout Reader) throws {
-        id = try r.int(); parent = try r.int(); dir = try r.flag()
+        id = try r.int(); parent = try r.int()
+        guard let kind = Kind(rawValue: try r.int()) else { throw Malformed() }
+        self.kind = kind
         mode = try r.int(); uid = try r.int(); gid = try r.int()
         size = try r.int(); used = try r.int(); secs = try r.int(); nanos = try r.int()
         guard id > 0, nanos < 1_000_000_000 else { throw Malformed() }
     }
+    var dir: Bool { kind == .folder }
 }
 
 struct Hello { let version: UInt32, name: String, root: Attr }
@@ -126,6 +131,9 @@ extension Request where Answer == (item: Attr, dir: Attr) {
     static func create(_ dir: UInt64, _ name: String, folder: Bool, mode: UInt32) -> Self {
         Self(5, { $0.int(dir); $0.str(name); $0.int(UInt8(folder ? 1 : 0)); $0.int(mode) }) { r in (try Attr(&r), try Attr(&r)) }
     }
+    static func symlink(_ dir: UInt64, _ name: String, to target: String) -> Self {
+        Self(16, { $0.int(dir); $0.str(name); $0.str(target) }) { r in (try Attr(&r), try Attr(&r)) }
+    }
     static func remove(_ dir: UInt64, _ name: String, _ id: UInt64, folder: Bool) -> Self {
         Self(6, { $0.int(dir); $0.str(name); $0.int(id); $0.int(UInt8(folder ? 1 : 0)) }) { r in (try Attr(&r), try Attr(&r)) }
     }
@@ -152,6 +160,10 @@ extension Request where Answer == (attr: Attr, data: Data) {
             return answer
         }
     }
+}
+
+extension Request where Answer == (attr: Attr, target: String) {
+    static func readlink(_ id: UInt64) -> Self { Self(17, { $0.int(id) }) { r in (try Attr(&r), try r.str()) } }
 }
 
 extension Request where Answer == Page {

@@ -96,6 +96,26 @@ fn file_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
     *h.finalize().as_bytes()
 }
 
+/// The key of a symbolic link, whose contents are its target. Its last bytes mark it as one,
+/// so that whoever has the file list can tell without fetching anything. An older kfs uses
+/// the key like any other and shows a file with the target in it.
+fn link_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
+    let mut key = file_key(&derive(secret, "links"), plain, size);
+    let mark = link_mark(&key, plain);
+    key[24..].copy_from_slice(&mark);
+    key
+}
+
+fn link_mark(key: &Key, plain: &[u8; 32]) -> [u8; 8] {
+    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 symbolic link");
+    h.update(&key[..24]).update(plain);
+    h.finalize().as_bytes()[..8].try_into().expect("8 bytes")
+}
+
+pub fn is_link_key(key: &Key, plain: &[u8; 32]) -> bool {
+    key[24..] == link_mark(key, plain)
+}
+
 pub struct SealedFile {
     pub key: Key,
     /// BLAKE3 of the plaintext.
@@ -105,7 +125,12 @@ pub struct SealedFile {
 
 /// Fails soon after `stop` turns true, leaving nothing at `dst`.
 pub fn seal_file(src: &Path, dst: &Path, secret: &Key, stop: impl Fn() -> bool) -> Result<SealedFile> {
-    seal_file_with(src, dst, secret, || {}, stop)
+    seal_file_with(src, dst, file_key, secret, || {}, stop)
+}
+
+/// Like `seal_file`, for a symbolic link. `src` holds its target.
+pub fn seal_link(src: &Path, dst: &Path, secret: &Key, stop: impl Fn() -> bool) -> Result<SealedFile> {
+    seal_file_with(src, dst, link_key, secret, || {}, stop)
 }
 
 /// A large file takes minutes to read. This lets a pool stop without waiting for it.
@@ -124,13 +149,14 @@ impl<R: Read, F: Fn() -> bool> Read for Until<R, F> {
 fn seal_file_with(
     src: &Path,
     dst: &Path,
+    key_of: fn(&Key, &[u8; 32], u64) -> Key,
     secret: &Key,
     between: impl FnOnce(),
     stop: impl Fn() -> bool,
 ) -> Result<SealedFile> {
     let open = || Ok(Until(File::open(src).with_context(|| format!("open {}", src.display()))?, &stop));
     let (plain, size) = hash(&mut open()?).with_context(|| format!("read {}", src.display()))?;
-    let key = file_key(secret, &plain, size);
+    let key = key_of(secret, &plain, size);
     between();
     let mut out = create_private(dst)?;
     let result = open().and_then(|mut input| seal_pass(&mut input, &mut out, &key, size, &plain));
@@ -668,6 +694,23 @@ mod tests {
     }
 
     #[test]
+    fn links_are_marked_and_open_like_files() {
+        let dir = Scratch::new("links");
+        let (src, a, b, out) = (dir.path("src"), dir.path("a"), dir.path("b"), dir.path("out"));
+        fs::write(&src, "../docs/plan.txt").unwrap();
+        let link = seal_link(&src, &a, &[5; 32], || false).unwrap();
+        let file = seal_file(&src, &b, &[5; 32], || false).unwrap();
+        assert!(is_link_key(&link.key, &link.plain) && !is_link_key(&file.key, &file.plain));
+        assert_eq!(link.plain, file.plain);
+        assert_ne!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+        // As an older kfs does.
+        open_file(&link.key, link.size, &a, &out, || false).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"../docs/plan.txt");
+        // The mark is of no use with other contents.
+        assert!(!is_link_key(&link.key, &[1; 32]));
+    }
+
+    #[test]
     fn seal_file_detects_a_change_between_passes() {
         let dir = Scratch::new("changed");
         let src = dir.path("src");
@@ -675,14 +718,14 @@ mod tests {
         fs::write(&src, noise(1000, 2)).unwrap();
 
         // Same length, different content.
-        let r = seal_file_with(&src, &dst, &[6; 32], || {
+        let r = seal_file_with(&src, &dst, file_key, &[6; 32], || {
             fs::write(&src, noise(1000, 4)).unwrap()
         }, || false);
         assert!(r.is_err());
         assert!(!dst.exists());
 
         // Grown between the passes.
-        let r = seal_file_with(&src, &dst, &[6; 32], || {
+        let r = seal_file_with(&src, &dst, file_key, &[6; 32], || {
             OpenOptions::new()
                 .append(true)
                 .open(&src)
@@ -694,7 +737,7 @@ mod tests {
         assert!(!dst.exists());
 
         // Shrunk between the passes.
-        let r = seal_file_with(&src, &dst, &[6; 32], || fs::write(&src, b"short").unwrap(), || false);
+        let r = seal_file_with(&src, &dst, file_key, &[6; 32], || fs::write(&src, b"short").unwrap(), || false);
         assert!(r.is_err());
         assert!(!dst.exists());
 

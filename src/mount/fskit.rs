@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use nfs3_server::{
-    nfs3_types::nfs3::{fattr3, filename3, ftype3, nfsstat3, sattr3, set_mode3},
+    nfs3_types::nfs3::{fattr3, filename3, ftype3, nfspath3, nfsstat3, sattr3, set_mode3},
     vfs::{NfsFileSystem, NfsReadFileSystem},
 };
 use nfsstat3::*;
@@ -38,12 +38,12 @@ use tokio::{
 };
 
 use super::{
-    Item, Kfs, MAX_TRANSFER,
+    Item, Kfs, MAX_TRANSFER, Type,
     open::{Changes, Files, Opened, id},
 };
 use crate::index::ROOT;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_FRAME: usize = (2 << 20) + (64 << 10);
 /// About as much as one reply to LIST holds.
 const MAX_LIST: usize = 1 << 20;
@@ -74,6 +74,8 @@ const SYNC: u8 = 12;
 const LIST: u8 = 13;
 const STATFS: u8 = 14;
 const FORGET: u8 = 15;
+const SYMLINK: u8 = 16;
+const READLINK: u8 = 17;
 
 enum Request {
     Hello { version: u32 },
@@ -91,6 +93,8 @@ enum Request {
     List { dir: u64, after: u64 },
     Statfs,
     Forget { id: u64 },
+    Symlink { dir: u64, name: String, target: String },
+    Readlink { id: u64 },
 }
 
 /// The rest of a frame. Every read is checked against what is there.
@@ -166,6 +170,8 @@ fn parse(frame: Bytes) -> Option<(u64, Request)> {
         LIST => Request::List { dir: c.u64()?, after: c.u64()? },
         STATFS => Request::Statfs,
         FORGET => Request::Forget { id: c.u64()? },
+        SYMLINK => Request::Symlink { dir: c.u64()?, name: c.str()?, target: c.str()? },
+        READLINK => Request::Readlink { id: c.u64()? },
         _ => return None,
     };
     c.0.is_empty().then_some((tag, request))
@@ -214,6 +220,7 @@ struct Attr {
     id: u64,
     parent: u64,
     dir: bool,
+    link: bool,
     mode: u32,
     uid: u32,
     gid: u32,
@@ -231,6 +238,7 @@ impl Attr {
             id: a.fileid,
             parent,
             dir: matches!(a.type_, ftype3::NF3DIR),
+            link: matches!(a.type_, ftype3::NF3LNK),
             mode: a.mode & 0o7777,
             uid: a.uid,
             gid: a.gid,
@@ -244,7 +252,7 @@ impl Attr {
     fn put(&self, out: &mut Vec<u8>) {
         out.extend(self.id.to_be_bytes());
         out.extend(self.parent.to_be_bytes());
-        out.push(self.dir.into());
+        out.push(if self.link { 2 } else { self.dir.into() });
         for n in [self.mode, self.uid, self.gid] {
             out.extend(n.to_be_bytes());
         }
@@ -415,7 +423,7 @@ impl Conn {
         let folder = fs.folder(id)?;
         let children = fs.children(&folder)?;
         let mut ids = fs.ids.lock().unwrap();
-        Ok(children.into_iter().map(|(name, dir)| (ids.id(dir, &super::join(&folder, &name)), name, dir)).collect())
+        Ok(children.into_iter().map(|(name, kind)| (ids.id(kind, &super::join(&folder, &name)), name, kind == Type::Dir)).collect())
     }
 
     fn sum(names: &[(u64, String, bool)]) -> u128 {
@@ -571,6 +579,20 @@ impl Conn {
                 let made = made.map_err(errno)?.0.as_u64();
                 self.adjust(dir, entry(&name, folder, made));
                 attrs(&[&self.attr(made, true).await?, &self.attr(dir, false).await?])
+            }
+            Request::Symlink { dir, name, target } => {
+                self.rely(dir).await;
+                let _books = self.books.read().await;
+                let (named, target) = (name3(name.clone()), nfspath3::from(target.into_bytes()));
+                let made = fs.symlink(&id(dir), &named, &target, &sattr3::default()).await.map_err(errno)?.0.as_u64();
+                self.adjust(dir, entry(&name, false, made));
+                attrs(&[&self.attr(made, true).await?, &self.attr(dir, false).await?])
+            }
+            Request::Readlink { id } => {
+                let target = files.readlink(id).await.map_err(errno)?;
+                let mut out = attrs(&[&self.attr(id, false).await?]);
+                put_str(&mut out, &target);
+                out
             }
             Request::Remove { dir, name, id: item, folder } => {
                 self.rely(dir).await;
@@ -1033,10 +1055,13 @@ mod tests {
     }
 
     fn attr_from(c: &mut Cursor) -> Attr {
+        let (id, parent, kind) = (c.u64().unwrap(), c.u64().unwrap(), c.u8().unwrap());
+        assert!(kind <= 2);
         Attr {
-            id: c.u64().unwrap(),
-            parent: c.u64().unwrap(),
-            dir: c.flag().unwrap(),
+            id,
+            parent,
+            dir: kind == 1,
+            link: kind == 2,
             mode: c.u32().unwrap(),
             uid: c.u32().unwrap(),
             gid: c.u32().unwrap(),
@@ -1053,7 +1078,7 @@ mod tests {
         let (tag, got) = parse(body(&request(7, CREATE, &payload))).unwrap();
         assert!(matches!(got, Request::Create { dir: 1, ref name, folder: true, mode: 0o755 } if name == "a b"));
         assert_eq!(tag, 7);
-        let a = Attr { id: 16, parent: 1, dir: false, mode: 0o644, uid: 501, gid: 20, size: 3, used: 4, secs: -5, nanos: 6 };
+        let a = Attr { id: 16, parent: 1, dir: false, link: true, mode: 0o644, uid: 501, gid: 20, size: 3, used: 4, secs: -5, nanos: 6 };
         let mut out = vec![];
         a.put(&mut out);
         assert_eq!((out.len(), attr_from(&mut Cursor(out.into()))), (Attr::LEN, a));
@@ -1185,13 +1210,13 @@ mod tests {
         early.stream.write_all(&request(1, STATFS, &[])).await.unwrap();
         closed(early).await;
         let mut newer = Client::new(&server);
-        let refused = newer.call(HELLO, &2u32.to_be_bytes()).await.err();
+        let refused = newer.call(HELLO, &(VERSION + 1).to_be_bytes()).await.err();
         assert_eq!(refused, Some(Errno::PROTONOSUPPORT.raw_os_error() as u32));
         closed(newer).await;
 
         let mut c = Client::new(&server);
         let mut hello = c.call(HELLO, &VERSION.to_be_bytes()).await.ok().unwrap();
-        assert_eq!((hello.u32(), hello.str().as_deref()), (Some(1), Some("test")));
+        assert_eq!((hello.u32(), hello.str().as_deref()), (Some(VERSION), Some("test")));
         let root = attr_from(&mut hello);
         assert_eq!((root.id, root.parent, root.dir), (1, 1, true));
 

@@ -612,6 +612,28 @@ impl Core {
         self.changed();
     }
 
+    /// Add a symbolic link that is encrypted already. It never is in the work folder, where
+    /// a program could follow it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn put_link(&self, path: &str, body: FileBody) {
+        let mut time = 0;
+        self.edit(|index, me, now| {
+            time = now;
+            Self::put_dirs(index, path, me, now);
+            index.write_over(path, None, me, Body::File(body.clone()), now, now);
+        });
+        self.state.write().unwrap().mine.insert(body.hash);
+        self.tree.write().unwrap().put_file(path, body, time, now_ms());
+        self.changed();
+    }
+
+    /// Whether a blob is here, or somebody is online who may have it.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn reachable(&self, hash: &Hash) -> bool {
+        let st = self.state.read().unwrap();
+        st.blobs.get(hash).is_some_and(|b| b.complete) || st.peers.values().any(|p| p.online())
+    }
+
     /// Delete the version the user saw at `path`. Other versions of the file stay.
     pub fn delete(&self, path: &str) {
         let (record, plain) = self.seen(path);
@@ -1013,6 +1035,16 @@ impl Core {
 
     /// Encrypt a file into the blob store.
     pub(crate) async fn seal(&self, src: &Path) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
+        self.seal_as(src, false).await
+    }
+
+    /// Encrypt a symbolic link, whose target is in `src`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn seal_link(&self, src: &Path) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
+        self.seal_as(src, true).await
+    }
+
+    async fn seal_as(&self, src: &Path, link: bool) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
         let (_, key) = self.pool_key().context("this device does not have the pool's key")?;
         let secret = crypto::derive(&key, "files");
         let tmp = self.temp("import");
@@ -1024,7 +1056,8 @@ impl Core {
         // dropped future cleans it up even if the worker is still writing.
         let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
         let (sealed, _cleanup) = self.tasks.blocking(move || {
-            let sealed = crypto::seal_file(&src, &dst, &secret, || tasks.stopping() || cancel.is_closed())?;
+            let stop = || tasks.stopping() || cancel.is_closed();
+            let sealed = if link { crypto::seal_link(&src, &dst, &secret, stop) } else { crypto::seal_file(&src, &dst, &secret, stop) }?;
             anyhow::Ok((sealed, crate::files::Temp(dst)))
         }).await??;
         let tag = swarm::again(|| async {
@@ -1412,9 +1445,17 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
             std::fs::remove_file(&part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
             let written = async {
                 store.blobs().export(f.hash, &sealed).finish().await?;
-                let (f, sealed, to) = (f.clone(), sealed.clone(), part.clone());
+                let (path, f, sealed, to) = (path.clone(), f.clone(), sealed.clone(), part.clone());
                 tokio::task::spawn_blocking(move || {
                     crypto::open_file(&f.key, f.size, &sealed, &to, || false)?;
+                    // One that leads out of the pool is saved as a file that says where to.
+                    if f.is_link()
+                        && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
+                        && crate::index::link_stays(&path, &goal)
+                    {
+                        std::fs::remove_file(&to)?;
+                        return Ok(std::os::unix::fs::symlink(goal, &to)?);
+                    }
                     let file = std::fs::File::options().write(true).open(&to)?;
                     use std::os::unix::fs::PermissionsExt;
                     file.set_permissions(std::fs::Permissions::from_mode(if f.exec { 0o755 } else { 0o644 }))?;
@@ -1482,9 +1523,13 @@ fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> 
         let Ok(found) = target.symlink_metadata() else { return Ok(Some(target)) };
         // The same name in full: saved by an earlier attempt, or being edited, and then
         // it is newer than what is stored.
-        let done = found.is_file()
+        let done = if found.is_symlink() {
+            f.is_link() && blake3::hash(std::fs::read_link(&target)?.as_os_str().as_encoded_bytes()) == f.plain
+        } else {
+            found.is_file()
             && (target == dest.join(&name) && same_name(dest, Path::new(&name))?
-                || found.len() == f.size && crypto::hash_file(&target)?.0 == f.plain);
+                || found.len() == f.size && crypto::hash_file(&target)?.0 == f.plain)
+        };
         if done {
             return Ok(None);
         }

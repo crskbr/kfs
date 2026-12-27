@@ -215,6 +215,7 @@ impl Core {
                 None => anyhow::bail!("there is no file at {path:?}"),
             }
         };
+        ensure!(!file.is_link(), "{path:?} is a symbolic link; share the file it leads to");
         let expires = now_ms() + u64::from(days) * DAY;
         let grant = Grant::new(&self.key, &self.pool, file.hash, expires);
         let (peers, stored) = self.servers(&file.hash);

@@ -90,6 +90,17 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 - Dot names are shared like others, without a setting: people who keep a project here expect
   all of it on the other device. Versions before that kept them on one device. At the first
   start after the update they are added as new files, so different ones become conflicts.
+- A symbolic link is stored as a file with the target as contents. The last 8 bytes of its key
+  are a hash of the rest and of the contents' hash, which marks it as a link: a device sees that
+  in the file list, without fetching the contents. An older kfs shows a small file with the
+  target in it. If someone edits that there, it becomes a file everywhere.
+- The system follows links on the computer that reads them, so a link that leaves the pool could
+  have a program there change any file of the user. kfs refuses to make one, and to say where
+  it leads if another device made it or it was moved. ".." may only come first in a target, as
+  after another link it goes up from an unknown place. Links in a trash stay on the device and
+  may lead anywhere, so a shared one may not lead to a name that stays on the device.
+- A new link goes straight into the index and never into `work`, where kfs itself could follow
+  it. When a device leaves the pool, links are saved as links.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
 - A file that keeps changing is shared every five minutes anyway, or it would be on one
@@ -384,7 +395,6 @@ Installing without asking was rejected: it would unmount pools while files in th
 | Asking for part of the recovery code back on the command line | The Mac app does |
 | Pausing after many files are overwritten | Only deletions are counted. History is the way back |
 | An ignore file | Only names that systems make for themselves stay on the device |
-| Symlinks | Skipped |
 | Sending only the changed parts of a file | Matters for disk images and databases |
 | Forgetting old deletions | Their records stay in the index |
 | Measurements | Index size and merge time in pools of 100,000 files and more, and encryption speed |
