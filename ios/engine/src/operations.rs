@@ -31,7 +31,7 @@ impl Transfer {
 }
 
 impl Transfer {
-    fn report(&self, bytes: u64, total: u64) {
+    pub(crate) fn report(&self, bytes: u64, total: u64) {
         *self.progress.lock().unwrap() = Progress { bytes, total };
         #[cfg(test)]
         if let Some(b) = self.paused.lock().unwrap().take() {
@@ -40,7 +40,7 @@ impl Transfer {
         }
     }
 
-    async fn run<T>(&self, operation: impl Future<Output = T>) -> Result<T> {
+    pub(crate) async fn run<T>(&self, operation: impl Future<Output = T>) -> Result<T> {
         if self.started.swap(true, SeqCst) { return Err(EngineError::other("Transfer already used")) }
         let mut cancel = self.cancel.subscribe();
         tokio::select! {
@@ -119,6 +119,7 @@ impl Pool {
     }
 
     pub fn rename(&self, from: String, to: String) -> Result<()> {
+        self.renaming(&from, &to);
         self.call(|s| Ok(self.wait(s.files().rename(&from, &to))??))
     }
 

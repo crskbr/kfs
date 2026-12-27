@@ -92,7 +92,7 @@ async fn fifty_restarts() -> Result<()> {
     }
     eprintln!("50 cycles, descriptors after first and last: {baseline}, {}", descriptors());
     let _lock = leave::try_lock(&home.0)?.unwrap();
-    open_store(&home.0).await?.shutdown().await?;
+    open_store(&home.0, true).await?.shutdown().await?;
     Ok(())
 }
 

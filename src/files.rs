@@ -734,7 +734,7 @@ impl Files {
         Ok((tmp, (before.dev(), before.ino())))
     }
 
-    async fn file_body(&self, path: &str) -> Result<FileBody> {
+    pub(crate) async fn file_body(&self, path: &str) -> Result<FileBody> {
         validate(path, true)?;
         let _gate = self.core.mount_gate.read().await;
         self.require_readable()?;
@@ -786,7 +786,7 @@ fn same_source(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 pub(crate) struct Temp(pub PathBuf);
 
 impl Temp {
-    fn create(path: PathBuf) -> io::Result<(Self, fs::File)> {
+    pub(crate) fn create(path: PathBuf) -> io::Result<(Self, fs::File)> {
         let file = fs::File::options().write(true).create_new(true).mode(0o600).open(&path)?;
         Ok((Self(path), file))
     }

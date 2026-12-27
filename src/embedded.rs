@@ -8,10 +8,15 @@ use tokio::sync::watch;
 use crate::{Config, Discovery, Files, KeyStore, Role, Status, config, crypto, device_name, enroll, layout, leave, node};
 pub use crate::node::control::{History, Revision};
 pub use crate::layout::nfc;
+pub use crate::index::FileBody;
+pub use crate::crypto::{open_bytes, seal_bytes};
+use crate::index::{Kind, ROOT};
 
 #[derive(Debug)]
 pub enum Problem {
     AlreadyRunning, BadInvite, ExpiredInvite, StorageInvite, Exists, BadName, NotRunning,
+    /// From `Light`: nobody online has the file; the pool no longer has this device.
+    Unavailable, NotMember, NoSpace, Cancelled, Damaged,
     UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize },
 }
 
@@ -101,6 +106,21 @@ pub async fn recover(base: &Path, address: &str, code: &str, device: String, rel
     Ok(cfg.name)
 }
 
+/// The ID of a pool, without its keys.
+pub fn pool_id(base: &Path, name: &str) -> Result<String> {
+    Ok(data_encoding::HEXLOWER.encode(config::metadata(&home(base, name)?)?.pool.as_bytes()))
+}
+
+/// A file or folder that `Session::walk` passes. Items in the pool's top folder have depth 0.
+pub struct Place<'a> {
+    pub depth: usize,
+    pub name: &'a str,
+    pub mtime: u64,
+    pub file: Option<&'a FileBody>,
+    /// Written here, and no lasting device is known to have all of it.
+    pub only_here: bool,
+}
+
 /// Stop before dropping. The file lock outlives all engine work.
 pub struct Session {
     core: Arc<node::Core>,
@@ -128,6 +148,28 @@ impl Session {
 
     pub fn failed(&self) -> bool { self.core.tasks.failed() }
     pub fn files(&self) -> Files { Files::new(self.core.clone()) }
+    pub async fn body(&self, path: &str) -> Result<FileBody, crate::files::Error> { self.files().file_body(path).await }
+    /// Every file and folder, each folder before what is in it. Holds up changes meanwhile.
+    pub fn walk(&self, visit: &mut dyn FnMut(Place)) {
+        let only_here = self.core.only_here();
+        self.core.with_tree(|tree| {
+            let below = |id: &u64| match tree.nodes.get(id).map(|n| &n.kind) {
+                Some(Kind::Dir(items)) => Some(items.iter()),
+                _ => None,
+            };
+            let mut open: Vec<_> = below(&ROOT).into_iter().collect();
+            while let Some(items) = open.last_mut() {
+                let Some((name, id)) = items.next() else { open.pop(); continue };
+                let Some(node) = tree.nodes.get(id) else { continue };
+                let file = match &node.kind { Kind::File(f) => Some(f), Kind::Dir(_) => None };
+                visit(Place { depth: open.len() - 1, name, mtime: node.mtime, file,
+                    only_here: file.is_some_and(|f| only_here.contains(&f.hash)) });
+                open.extend(below(id));
+            }
+        })
+    }
+
+    pub fn shows(&self, path: &str) -> bool { self.core.with_tree(|tree| tree.find(path).is_some()) }
     pub fn changes(&self) -> watch::Receiver<u64> { self.core.changes.subscribe() }
     pub fn status(&self) -> Status { self.core.status() }
     pub fn role(&self) -> Option<Role> { self.core.role() }
@@ -163,6 +205,31 @@ impl Session {
         self.core.farewell().await;
         Ok(())
     }
+}
+
+/// Fetches files while no session runs, without loading the pool's file list. Holds the
+/// same lock as a session, so close it before dropping.
+pub struct Light {
+    light: node::light::Light,
+    _lock: File,
+}
+
+impl Light {
+    pub async fn open(base: &Path, name: &str, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<Self> {
+        let dir = home(base, name)?;
+        ensure!(dir.join("config.json").try_exists()?, Problem::NotRunning);
+        let lock = lock(&dir)?;
+        ensure!(!leave::is_leaving(&dir), Problem::NotRunning);
+        let cfg = Config::load_with(&dir, Some(store))?;
+        ensure!(nfc(&cfg.name) == nfc(name), Problem::BadName);
+        Ok(Self { light: node::light::Light::open(&cfg, dir, relay).await?, _lock: lock })
+    }
+
+    pub async fn fetch(&self, file: &FileBody, destination: &Path, progress: impl FnMut(u64, u64)) -> Result<()> {
+        self.light.fetch(file, destination, progress).await
+    }
+
+    pub async fn close(&self) { self.light.close().await }
 }
 
 fn outside(home: &Path, parent: &Path) -> Result<PathBuf> {

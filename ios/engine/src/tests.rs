@@ -317,7 +317,8 @@ fn reentrant_stop() {
         engine.upgrade().unwrap().stop("test".into(), 0).unwrap();
         tx.send(()).unwrap();
     })))).unwrap();
-    p.make_dir("one".into()).unwrap();
+    // The callback can stop the pool before this returns.
+    let _ = p.make_dir("one".into());
     rx.recv_timeout(WAIT).unwrap();
     assert!(matches!(p.status(), Err(NotRunning)));
     app.start();
@@ -507,4 +508,225 @@ fn a_damaged_pool_does_not_stop_joining_another() {
     fs::create_dir_all(&broken).unwrap();
     fs::write(broken.join("config.json"), b"{").unwrap();
     assert_eq!(b.engine.join(invite, "two".into()).unwrap(), "test");
+}
+
+/// A computer with files, and a phone that knows of them and has stopped its engine.
+fn phone_and_files(files: &[(&str, &[u8])]) -> (App, App, Vec<kfs::embedded::FileBody>) {
+    let (mac, phone) = (App::new(), App::new());
+    mac.create();
+    let p = mac.start();
+    let invite = on_loopback(p.invite(Role::Editor, 1, 1).unwrap());
+    phone.engine.join(invite, "phone".into()).unwrap();
+    let q = phone.start();
+    until(|| q.status().unwrap().role.is_some());
+    for (name, bytes) in files {
+        p.import_file(mac.source(bytes), name.to_string(), None, transfer()).unwrap();
+    }
+    until(|| files.iter().all(|(name, _)| q.stat(name.to_string()).is_ok()));
+    let bodies = files.iter().map(|(name, _)| q.call(|s| Ok(q.wait(s.body(name))??)).unwrap()).collect();
+    phone.stop();
+    (mac, phone, bodies)
+}
+
+impl App {
+    fn light(&self) -> Result<LightPool> {
+        LightPool::open(text(self.dir.path()), "test".into(), Box::new(self.memory.clone()), "none".into())
+    }
+}
+
+fn noise(len: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    (0..len).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+}
+
+#[test]
+fn light_fetch_shares_the_store_with_the_engine() {
+    let large = noise(3_300_001);
+    let (mac, phone, bodies) = phone_and_files(&[("large", &large), ("small", b"small"), ("empty", b""), ("later", b"later")]);
+    let before = phone.start().status().unwrap().cached;
+    phone.stop();
+    let light = phone.light().unwrap();
+    assert!(matches!(phone.engine.start("test".into(), None), Err(AlreadyRunning)));
+    assert!(matches!(phone.light(), Err(AlreadyRunning)));
+    let dir = tempfile::tempdir().unwrap();
+    for (i, want) in [&large[..], b"small", b""].into_iter().enumerate() {
+        let (dest, t) = (dir.path().join(i.to_string()), transfer());
+        light.fetch_body(&bodies[i], &dest, &t).unwrap();
+        assert!(fs::read(&dest).unwrap() == want, "file {i} differs");
+        assert_eq!((t.progress().bytes, t.progress().total), (want.len() as u64, want.len() as u64));
+        assert_eq!(light.fetch_body(&bodies[i], &dest, &transfer()), Err(Exists));
+    }
+    let (mut key, mut plain, mut size) = (bodies[0].clone(), bodies[0].clone(), bodies[0].clone());
+    key.key[0] ^= 1;
+    plain.plain[0] ^= 1;
+    size.size = u64::MAX;
+    for wrong in [key, plain, size] {
+        assert_eq!(light.fetch_body(&wrong, &dir.path().join("wrong"), &transfer()), Err(Damaged));
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "left something behind");
+    light.close().unwrap();
+    assert_eq!(light.fetch_body(&bodies[1], &dir.path().join("closed"), &transfer()), Err(NotRunning));
+
+    // What was fetched needs nobody else, and the engine counts it as its own cache.
+    mac.stop();
+    let light = phone.light().unwrap();
+    light.fetch_body(&bodies[0], &dir.path().join("offline"), &transfer()).unwrap();
+    assert!(fs::read(dir.path().join("offline")).unwrap() == large);
+    assert_eq!(light.fetch_body(&bodies[3], &dir.path().join("later"), &transfer()), Err(Unavailable));
+    drop(light);
+    let q = phone.start();
+    assert!(q.status().unwrap().cached >= before + large.len() as u64);
+    assert_eq!(q.read("large".into(), 3_300_000, 1).unwrap(), large[3_300_000..]);
+    assert_eq!(q.list("".into(), None, 10).unwrap().len(), 4);
+}
+
+#[test]
+fn light_fetch_cancels_and_continues() {
+    let data = noise(24 << 20);
+    let (mac, phone, bodies) = phone_and_files(&[("large", &data)]);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    let light = phone.light().unwrap();
+    let (t, gate) = (transfer(), Arc::new(Barrier::new(2)));
+    *t.paused.lock().unwrap() = Some(gate.clone());
+    thread::scope(|s| {
+        let fetch = s.spawn(|| light.fetch_body(&bodies[0], &dest, &t));
+        gate.wait();
+        gate.wait();
+        until(|| t.progress().bytes > 0);
+        t.cancel();
+        assert_eq!(fetch.join().unwrap(), Err(Cancelled));
+    });
+    assert!(t.progress().bytes < data.len() as u64);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    // Closing cancels as well, also while nobody answers, and lets go of the lock.
+    mac.stop();
+    thread::scope(|s| {
+        let fetch = s.spawn(|| light.fetch_body(&bodies[0], &dest, &transfer()));
+        thread::sleep(Duration::from_millis(100));
+        light.close().unwrap();
+        assert!(matches!(fetch.join().unwrap(), Err(Cancelled | Unavailable)));
+    });
+    let q = phone.start();
+    let partial = q.status().unwrap().cached;
+    assert!(partial >= t.progress().bytes && partial < data.len() as u64, "kept {partial}");
+}
+
+#[test]
+fn light_fetches_at_the_same_time() {
+    let files: Vec<_> = (1..5).map(|i| noise(i * 1_500_000)).collect();
+    let names = ["a", "b", "c", "d"];
+    let list: Vec<_> = names.iter().zip(&files).map(|(n, f)| (*n, &f[..])).collect();
+    let (_mac, phone, bodies) = phone_and_files(&list);
+    let (light, dir) = (phone.light().unwrap(), tempfile::tempdir().unwrap());
+    thread::scope(|s| {
+        for (body, name) in bodies.iter().zip(names) {
+            let (light, dest) = (&light, dir.path().join(name));
+            s.spawn(move || light.fetch_body(body, &dest, &transfer()).unwrap());
+        }
+    });
+    for (name, data) in &list { assert!(fs::read(dir.path().join(name)).unwrap() == *data) }
+}
+
+#[test]
+fn light_fetch_is_refused_after_removal() {
+    let (mac, phone, bodies) = phone_and_files(&[("secret", b"secret")]);
+    let p = mac.engine.sessions.lock().unwrap()["test"].clone();
+    p.remove("phone".into(), None).unwrap();
+    let light = phone.light().unwrap();
+    let dest = phone.dir.path().join("out");
+    assert_eq!(light.fetch_body(&bodies[0], &dest, &transfer()), Err(NotMember));
+    assert!(!dest.exists());
+}
+
+/// Prints the peak memory of a process that only fetches. An iOS extension may use 20 MiB.
+/// KFS_LIGHT_MB=2048 cargo test --release -p kfs-engine light_memory -- --ignored --nocapture
+#[test]
+#[ignore = "measures, on macOS"]
+fn light_memory() {
+    const ME: &str = "tests::light_memory";
+    if let Ok(dir) = std::env::var("KFS_LIGHT_CHILD") {
+        let dir = Path::new(&dir);
+        let (records, body): (HashMap<String, Vec<u8>>, kfs::embedded::FileBody) =
+            postcard::from_bytes(&fs::read(dir.join("child")).unwrap()).unwrap();
+        let memory = Arc::new(Memory { records: Mutex::new(records), ..Default::default() });
+        let light = LightPool::open(text(dir), "test".into(), Box::new(memory), "none".into()).unwrap();
+        if std::env::var("KFS_LIGHT_IDLE").is_err() {
+            light.fetch_body(&body, &dir.join("fetched"), &transfer()).unwrap();
+        }
+        return light.close().unwrap();
+    }
+    let mb: usize = std::env::var("KFS_LIGHT_MB").map_or(64, |v| v.parse().unwrap());
+    let data = noise(mb << 20);
+    let (_mac, phone, bodies) = phone_and_files(&[("large", &data)]);
+    let child = (phone.memory.records.lock().unwrap().clone(), bodies[0].clone());
+    fs::write(phone.dir.path().join("child"), postcard::to_stdvec(&child).unwrap()).unwrap();
+    for idle in [true, false] {
+        let mut run = std::process::Command::new("/usr/bin/time");
+        run.arg("-l").arg(std::env::current_exe().unwrap()).args([ME, "--exact", "--ignored"])
+            .env("KFS_LIGHT_CHILD", phone.dir.path());
+        if idle { run.env("KFS_LIGHT_IDLE", "1"); }
+        let start = Instant::now();
+        let out = run.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let err = String::from_utf8_lossy(&out.stderr);
+        let peak: f64 = err.lines().find(|l| l.contains("peak memory footprint")).unwrap()
+            .split_whitespace().next().unwrap().parse().unwrap();
+        println!("idle {idle}: peak {:.1} MiB in {:.1} s", peak / 1048576.0, start.elapsed().as_secs_f32());
+    }
+    assert_eq!(fs::metadata(phone.dir.path().join("fetched")).unwrap().len(), data.len() as u64);
+}
+
+#[test]
+fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
+    let data = noise(2_000_000);
+    let (mac, phone, _) = phone_and_files(&[("photo", &data)]);
+    let base = text(phone.dir.path());
+    assert!(files_pools(base.clone()).unwrap().is_empty() && !phone.engine.files_enabled("test".into()).unwrap());
+    phone.engine.set_files_enabled("test".into(), true).unwrap();
+    assert!(phone.engine.files_enabled("test".into()).unwrap());
+    let pool = files_pools(base.clone()).unwrap().pop().unwrap();
+    assert_eq!(pool.name, "test");
+    let open = || Catalog::open(base.clone(), pool.id.clone(), Box::new(phone.memory.clone()));
+    assert!(matches!(open(), Err(Unavailable)));
+
+    let (tx, rx) = mpsc::channel();
+    let q = phone.engine.start("test".into(), Some(Box::new(Observe(move || { let _ = tx.send(()); })))).unwrap();
+    until(|| open().is_ok_and(|c| c.anchor().is_ok()));
+    rx.recv_timeout(WAIT).unwrap();
+    let c = Arc::new(open().unwrap());
+    assert_eq!(c.about().unwrap(), catalog::FilesAbout { name: "test".into(), can_edit: true });
+    let root = || c.children("root".into(), None, 100).unwrap();
+    let photo = root().pop().unwrap();
+    assert_eq!((&*photo.name, photo.size, photo.folder, photo.only_here), ("photo", 2_000_000, false, false));
+
+    // The rename and the new file are there straight after a stop.
+    q.make_dir("album".into()).unwrap();
+    q.rename("photo".into(), "album/renamed".into()).unwrap();
+    q.import_file(phone.source(b"mine"), "mine".into(), None, transfer()).unwrap();
+    phone.stop();
+    let moved = c.item(photo.id.clone()).unwrap();
+    assert_eq!((&*moved.name, &moved.content), ("renamed", &photo.content));
+    assert_ne!(moved.metadata, photo.metadata);
+    let mine = root().into_iter().find(|i| i.name == "mine").unwrap();
+    // The other device is a phone too in this test, so its copy does not count.
+    assert!(mine.only_here);
+    let light = phone.light().unwrap();
+    let out = phone.dir.path().join("out");
+    light.fetch(c.clone(), photo.id.clone(), text(&out), transfer()).unwrap();
+    assert!(fs::read(&out).unwrap() == data);
+    assert_eq!(light.fetch(c.clone(), moved.parent, text(&out), transfer()), Err(IsFolder));
+    light.close().unwrap();
+    phone.start();
+    drop(mac);
+
+    phone.engine.set_files_enabled("test".into(), false).unwrap();
+    assert!(files_pools(base.clone()).unwrap().is_empty() && !phone.dir.path().join("files").join(&pool.id).exists());
+    assert_eq!(c.anchor(), Err(Unavailable));
+    assert_eq!(phone.memory.records.lock().unwrap().len(), 1);
+    phone.engine.set_files_enabled("test".into(), true).unwrap();
+    until(|| open().is_ok_and(|c| c.anchor().is_ok()));
+    phone.engine.leave("test".into(), base.clone(), true).unwrap();
+    assert!(phone.memory.records.lock().unwrap().is_empty());
+    assert!(!phone.dir.path().join("files").join(&pool.id).exists());
 }

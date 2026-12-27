@@ -428,7 +428,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
 				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -567,7 +567,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
 				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";

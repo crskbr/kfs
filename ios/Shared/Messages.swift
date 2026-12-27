@@ -29,6 +29,8 @@ func message(_ error: Error) -> String {
     case .ExpiredInvite: return "That invite has expired. Ask for a new one."
     case .StorageInvite: return "That invite is for storage. Ask for a reader or editor invite."
     case .KeysMissing: return "The keys for this pool are missing from this device."
+    case .NotMember: return "This device is no longer in this pool."
+    case .Damaged: return "This file is damaged and can’t be opened."
     case .Cancelled: return "Cancelled."
     case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
     case let .UnsafeLeave(only, last, pending):
