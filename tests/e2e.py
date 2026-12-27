@@ -448,7 +448,9 @@ def editing(t):
 
     def git(n, *args):
         r = subprocess.run(["git", "-c", "safe.directory=*", "-c", "user.name=t", "-c", "user.email=t@example.com",
-                            "-C", str(n.mnt / "repo"), *args], capture_output=True, text=True, env=n.env())
+                            "-C", str(n.mnt / "repo"), *args], capture_output=True, text=True,
+                           # Or `git status` rewrites the index, and a delete that has not seen that does not win.
+                           env={**n.env(), "GIT_OPTIONAL_LOCKS": "0"})
         if r.returncode:
             raise RuntimeError(f"git {args[0]}: {r.stdout}{r.stderr}")
         return r.stdout.strip()
@@ -467,8 +469,15 @@ def editing(t):
     head = git(b, "rev-parse", "HEAD")
     until("alice has bob's commit", lambda: git(a, "rev-parse", "HEAD") == head and not git(a, "status", "--porcelain")
           and git(a, "fsck", "--full") is not None, 60)
+    everything = lambda n: sorted(str(p.relative_to(n.mnt)) for p in (n.mnt / "repo").rglob("*"))
+    until("both have the same and nothing is waiting", lambda: a.status()["unindexed"] == b.status()["unindexed"] == 0
+          and a.status()["files"] == b.status()["files"] and everything(a) == everything(b))
+    assert not [p for p in everything(a) if "(conflict" in p], everything(a)
     shutil.rmtree(b.mnt / "repo")
-    until("alice sees all of it go", lambda: gone(a.mnt / "repo"))
+    try:
+        until("alice sees all of it go", lambda: gone(a.mnt / "repo"))
+    except AssertionError as e:
+        raise AssertionError(f"{e}; left on alice: {everything(a)}, on bob: {everything(b)}")
     t.ok("a git repository works on both sides, and can be deleted")
 
     os.truncate(b.mnt / "papers/renamed.txt", 6)
