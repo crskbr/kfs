@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
 
@@ -24,18 +24,14 @@ pub const THRESHOLD: u64 = 4 << 20;
 /// Maximum plaintext size of a chunk list.
 pub const LIST_MAX: u64 = 64 << 20;
 /// Maximum plaintext size of a single chunk (4x the largest average tier).
-#[allow(dead_code)] // Stage B decodes chunk lists from peers.
 pub const CHUNK_MAX: u64 = 256 << 20;
 /// Maximum number of chunks in one list (bounded by `LIST_MAX`, ~65 bytes per entry).
-#[allow(dead_code)] // Stage B decodes chunk lists from peers.
 pub const COUNT_MAX: usize = 1_000_000;
 
 /// Readable notice prefixed to every chunk list's plaintext so an older kfs sees a message.
-#[allow(dead_code)] // Stage B encodes and decodes chunk lists.
 pub const NOTICE: &str = "This is a large file saved by a newer version of kfs. Update kfs on this device to open it.\n";
 
 /// Target average chunk size for a file of `size` bytes, or `None` if it is not chunked.
-#[allow(dead_code)] // Stage B chooses between whole and chunked sealing.
 pub fn average(size: u64) -> Option<u64> {
     if size <= THRESHOLD {
         None
@@ -51,7 +47,6 @@ pub fn average(size: u64) -> Option<u64> {
 }
 
 /// Fixed 256-entry gear table derived from BLAKE3 so every device cuts identically for ever.
-#[allow(dead_code)] // Stage B seals chunked files.
 static GEAR: LazyLock<[u64; 256]> = LazyLock::new(|| {
     let mut table = [0u64; 256];
     for (i, entry) in table.iter_mut().enumerate() {
@@ -65,7 +60,6 @@ static GEAR: LazyLock<[u64; 256]> = LazyLock::new(|| {
 /// FastCDC normalized masks (level 2): stricter before `avg`, looser from `avg` to `max`.
 /// Mask bits sit at the top of the 64-bit fingerprint so every cut depends on the full
 /// 64-byte sliding window once warmed up.
-#[allow(dead_code)] // Stage B seals chunked files.
 fn masks(avg: u64) -> (u64, u64) {
     let bits = avg.trailing_zeros();
     debug_assert!(avg.is_power_of_two() && (4..=60).contains(&bits));
@@ -73,7 +67,6 @@ fn masks(avg: u64) -> (u64, u64) {
 }
 
 /// Streaming FastCDC gear-hash cutter.
-#[allow(dead_code)] // Stage B seals chunked files.
 pub struct Cutter {
     min: usize,
     avg: usize,
@@ -85,7 +78,6 @@ pub struct Cutter {
     table: &'static [u64; 256],
 }
 
-#[allow(dead_code)] // Stage B seals chunked files.
 impl Cutter {
     pub fn new(avg: u64) -> Self {
         let (mask_s, mask_l) = masks(avg);
@@ -100,10 +92,6 @@ impl Cutter {
             fp: 0,
             table: &GEAR,
         }
-    }
-
-    pub fn min(&self) -> usize {
-        self.min
     }
 
     pub fn max(&self) -> usize {
@@ -171,6 +159,7 @@ impl Cutter {
     }
 
     /// Finds the next chunk length within `bytes` (assumed to be a whole chunk buffer or tail).
+    #[cfg(test)]
     pub fn cut(&self, bytes: &[u8]) -> usize {
         let mut c = Self::new(self.avg as u64);
         c.feed(bytes).unwrap_or(bytes.len())
@@ -189,7 +178,6 @@ pub struct Chunk {
 
 /// A validated chunk list with prefix offsets for O(log N) range lookups.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Stage B reads and caches decoded chunk lists.
 pub struct ChunkList {
     chunks: Vec<Chunk>,
     /// Cumulative end offset of each chunk in the file's plaintext.
@@ -198,7 +186,6 @@ pub struct ChunkList {
 
 /// One chunk's contribution to a plaintext range read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Stage B fetches each span when reading chunked files.
 pub struct Span {
     /// Index into `ChunkList::chunks()`.
     pub index: usize,
@@ -206,15 +193,15 @@ pub struct Span {
     pub range: Range<u64>,
 }
 
-#[allow(dead_code)] // Stage B uses ChunkList for random reads and replication.
 impl ChunkList {
+    #[cfg(test)]
     pub fn new(chunks: Vec<Chunk>) -> Result<Self> {
         ensure!(!chunks.is_empty() && chunks.len() <= COUNT_MAX, "bad chunk count");
         let mut ends = Vec::with_capacity(chunks.len());
         let mut total = 0u64;
         for c in &chunks {
             ensure!((1..=CHUNK_MAX).contains(&c.size), "chunk size out of range");
-            total = total.checked_add(c.size).ok_or_else(|| anyhow!("chunk sizes overflow"))?;
+            total = total.checked_add(c.size).ok_or_else(|| anyhow::anyhow!("chunk sizes overflow"))?;
             ends.push(total);
         }
         Ok(Self { chunks, ends })
@@ -226,6 +213,26 @@ impl ChunkList {
 
     pub fn len(&self) -> u64 {
         self.ends.last().copied().unwrap_or(0)
+    }
+
+    /// Approximate heap bytes held by this list, for bounding the decoded list cache.
+    pub fn memory_bytes(&self) -> usize {
+        self.chunks.capacity() * std::mem::size_of::<Chunk>()
+            + self.ends.capacity() * std::mem::size_of::<u64>()
+            + std::mem::size_of::<Self>()
+    }
+
+    /// Deduplicated `(chunk hash, sealed size)` pairs, for `State::chunks` and `wanted`.
+    pub fn compact(&self) -> Vec<(Hash, u64)> {
+        let mut seen = std::collections::HashSet::with_capacity(self.chunks.len());
+        let mut out = Vec::with_capacity(self.chunks.len());
+        for c in &self.chunks {
+            if seen.insert(c.hash) {
+                out.push((c.hash, crypto::sealed_size(c.size)));
+            }
+        }
+        out.shrink_to_fit();
+        out
     }
 
     /// Which chunks, and which plaintext range in each, cover `range`.
@@ -256,13 +263,11 @@ impl ChunkList {
 }
 
 /// Convenience wrapper for `entries.locate(range)`.
-#[allow(dead_code)] // Stage B calls locate when serving range reads.
 pub fn locate(entries: &ChunkList, range: Range<u64>) -> Result<Vec<Span>> {
     entries.locate(range)
 }
 
 /// Encodes a chunk list's plaintext: the notice sentence followed by postcard `Vec<Chunk>`.
-#[allow(dead_code)] // Stage B seals chunked files.
 pub fn encode(chunks: &[Chunk]) -> Result<Vec<u8>> {
     ensure!(!chunks.is_empty() && chunks.len() <= COUNT_MAX, "bad chunk count");
     let mut out = Vec::with_capacity(NOTICE.len() + chunks.len().saturating_mul(68));
@@ -316,7 +321,6 @@ impl<'de> Deserialize<'de> for BoundedChunks {
 }
 
 /// Decodes and validates an untrusted chunk list plaintext against `expected_len`.
-#[allow(dead_code)] // Stage B decodes chunk lists fetched from peers or disk.
 pub fn decode(bytes: &[u8], expected_len: u64) -> Result<ChunkList> {
     ensure!(bytes.len() as u64 <= LIST_MAX, "chunk list is too large");
     let Some(body) = bytes.strip_prefix(NOTICE.as_bytes()) else {
@@ -330,23 +334,22 @@ pub fn decode(bytes: &[u8], expected_len: u64) -> Result<ChunkList> {
 }
 
 /// The sealed list and index fields returned by `seal_chunked`.
-#[allow(dead_code)] // Stage B stores the list blob and publishes the FileBody.
 pub struct SealedChunked {
     /// Hash of the sealed chunk list blob (`FileBody.hash`).
     pub hash: Hash,
-    /// Plaintext size of the chunk list (`FileBody.size`).
+    /// Plaintext size of the chunk list (`FileBody.blob_size()`).
     pub size: u64,
     /// Marked key of the chunk list (`FileBody.key`).
     pub key: Key,
     /// BLAKE3 of the whole file's plaintext (`FileBody.plain`).
     pub plain: [u8; 32],
     /// Plaintext size of the whole file (`FileBody::len()`).
+    #[allow(dead_code)]
     pub file_size: u64,
     /// Sealed chunk list bytes, matching `hash` and `crypto::sealed_size(size)`.
     pub list: Vec<u8>,
 }
 
-#[allow(dead_code)] // Stage B builds FileBody from SealedChunked.
 impl SealedChunked {
     pub fn body(&self, exec: bool) -> FileBody {
         FileBody::new(self.hash, self.size, self.key, self.plain, exec)
@@ -358,7 +361,6 @@ impl SealedChunked {
 /// (which may skip chunks it already has), and finally returns the sealed chunk list.
 /// Fails with the same errors as `crypto::seal_file` if the file changes between passes
 /// or `stop` turns true.
-#[allow(dead_code)] // Stage B calls seal_chunked for files over THRESHOLD.
 pub fn seal_chunked(
     src: &Path,
     secret: &Key,
@@ -369,7 +371,6 @@ pub fn seal_chunked(
 }
 
 /// `between` runs after the first pass; tests use it to change the file mid-seal.
-#[allow(dead_code)] // Called by seal_chunked and unit tests.
 fn seal_chunked_with(
     src: &Path,
     secret: &Key,

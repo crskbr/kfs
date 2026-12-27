@@ -253,7 +253,7 @@ impl Core {
         ensure!(bytes.len() as u64 <= MAX_BUCKET, "too many files for a snapshot");
         let tmp = self.set.home.join("tmp").join(format!("manifest-{:016x}", rand::random::<u64>()));
         write_private(&tmp, &bytes)?;
-        let sealed = self.seal(&tmp).await;
+        let sealed = self.seal_manifest(&tmp).await;
         std::fs::remove_file(&tmp).ok();
         let (body, _guard) = sealed?;
         self.edit(|index, me, now| index.write(&format!("{TAG_PREFIX}{name}"), me, Body::File(body), now, now));

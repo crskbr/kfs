@@ -49,7 +49,7 @@ use crate::{
     config::{Config, alpn, write_durable, write_private},
     crypto::{self, Key, SealKey},
     gate::Gate,
-    index::{Body, Index, Keep, Past, Record, TAG_PREFIX, Tree},
+    index::{Body, FileBody, Index, Keep, Past, Record, TAG_PREFIX, Tree},
     members::{KeyId, Log, Ring, Role, View},
     settings,
     share::Made,
@@ -211,6 +211,8 @@ struct State {
     staged: HashMap<String, storage::Staged>,
     /// Blobs named by each snapshot manifest read so far.
     snapshots: HashMap<Hash, Vec<(Hash, u64)>>,
+    /// Unique `(chunk hash, sealed size)` pairs named by each chunk list read so far.
+    chunks: HashMap<Hash, Vec<(Hash, u64)>>,
     peers: HashMap<EndpointId, Peer>,
     /// A newer signed claim invalidated a listing we might otherwise rely on. Keep
     /// the sequence even if loading fails or an older fetch finishes out of order.
@@ -257,6 +259,53 @@ impl State {
 
     fn cache_used(&self, uncounted: bool) -> u64 {
         self.blobs.iter().filter(|(h, _)| uncounted || !self.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+    }
+
+    /// Whether `pred` holds for every blob of `f` (its list and every chunk when chunked).
+    /// Returns false if `f` is chunked and its chunk list has not been read yet.
+    fn all_blobs(&self, f: &FileBody, mut pred: impl FnMut(&Hash) -> bool) -> bool {
+        if !pred(&f.hash) {
+            return false;
+        }
+        if !f.is_chunked() {
+            return true;
+        }
+        let Some(chunks) = self.chunks.get(&f.hash) else { return false };
+        chunks.iter().all(|(h, _)| pred(h))
+    }
+
+    /// Calls `visit` with `(hash, sealed_size)` for every known blob of `f`.
+    /// Returns false if `f` is chunked and its chunk list has not been read yet.
+    fn for_file_blobs(&self, f: &FileBody, mut visit: impl FnMut(Hash, u64)) -> bool {
+        visit(f.hash, f.sealed());
+        if !f.is_chunked() {
+            return true;
+        }
+        let Some(chunks) = self.chunks.get(&f.hash) else { return false };
+        for &(h, s) in chunks {
+            visit(h, s);
+        }
+        true
+    }
+
+    /// Whether this device holds a complete copy of `f` (list and every chunk when chunked).
+    fn has_file(&self, f: &FileBody) -> bool {
+        self.all_blobs(f, |h| self.blobs.get(h).is_some_and(|b| b.complete))
+    }
+
+    /// Whether every blob of `f` has a complete copy on some online, non-transient peer.
+    #[allow(dead_code)] // Used by step 3 for backup, only_here and status.
+    fn file_backed_up(&self, f: &FileBody) -> bool {
+        self.all_blobs(f, |h| self.backed_up(h))
+    }
+
+    /// Whether every blob of `f` is complete here or on some online peer.
+    #[allow(dead_code)] // Used by step 3 for Tree::build's missing set.
+    fn file_available(&self, f: &FileBody) -> bool {
+        self.all_blobs(f, |h| {
+            self.blobs.get(h).is_some_and(|b| b.complete)
+                || self.peers.values().any(|p| p.online() && p.complete.contains(h))
+        })
     }
 }
 
@@ -347,6 +396,8 @@ struct CachedCounts {
 
 pub struct Core {
     pub(crate) tasks: tasks::Tasks,
+    /// Self-reference for spawning background read-ahead from `&self`. Never holds a strong count.
+    weak: std::sync::OnceLock<std::sync::Weak<Core>>,
     router: Router,
     stopped: std::sync::OnceLock<watch::Receiver<Option<Duration>>>,
     socket: Mutex<Option<PathBuf>>,
@@ -375,6 +426,13 @@ pub struct Core {
     status_counts: Mutex<Option<CachedCounts>>,
     /// Cached `cache_used` result: `(state_version, uncounted, bytes)`. Leaf lock only.
     cached_used: Mutex<Option<(u64, bool, u64)>>,
+    /// Decoded chunk lists for reading, bounded LRU by memory. Leaf lock only.
+    chunk_lists: Mutex<storage::ListCache>,
+    /// Sequential read-ahead state per chunked file `(next_offset, window_bytes)`. Leaf lock only.
+    chunk_reads: Mutex<HashMap<Hash, (u64, u64)>>,
+    /// Chunk lists that recently failed to fetch or decode, so one bad list does not spin. Leaf lock only.
+    #[allow(dead_code)] // Used in step 3 by refresh_wanted.
+    list_skip: Mutex<HashMap<Hash, Instant>>,
     /// State version at which `refresh_blobs` saw no incomplete blobs. 0 means unknown.
     all_complete_at: AtomicU64,
     /// The snapshot being shown instead of the live pool.
@@ -677,6 +735,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
 
     let core = Arc::new(Core {
         tasks: gate.tasks().clone(),
+        weak: Default::default(),
         router,
         stopped: Default::default(),
         socket: Default::default(),
@@ -703,6 +762,9 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         state: Default::default(),
         status_counts: Default::default(),
         cached_used: Default::default(),
+        chunk_lists: Mutex::new(storage::ListCache::new()),
+        chunk_reads: Default::default(),
+        list_skip: Default::default(),
         all_complete_at: AtomicU64::new(0),
         cache_gate: Default::default(),
         marks: Default::default(),
@@ -734,6 +796,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     });
     core.role_changed();
     let weak = Arc::downgrade(&core);
+    let _ = core.weak.set(weak.clone());
     swarm.set_providers(Arc::new(move |h| weak.upgrade().map(|c| c.providers(h)).unwrap_or_default()));
     // No publication or peer save until we have loaded the previous run in full.
     let ready = tokio::select! {

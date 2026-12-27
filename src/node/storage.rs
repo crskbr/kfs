@@ -9,9 +9,76 @@ use tokio::task::JoinSet;
 
 use super::*;
 use crate::{
+    chunks::{self, ChunkList},
     index::FileBody,
     swarm::{self, PIECE},
 };
+
+/// Memory budget for cached decoded chunk lists used by reads.
+const LIST_CACHE_BYTES: usize = 32 << 20;
+/// Chunk spans or missing chunks fetched in parallel during reads and staging.
+const CHUNK_PARALLEL: usize = 8;
+/// Plaintext bytes decrypted per slice when streaming chunks to disk, keeping extra RAM small.
+const DECRYPT_SLICE: u64 = 16 * crypto::SEGMENT;
+
+/// Bounded-by-memory LRU cache of decoded chunk lists for random and sequential reads.
+pub(super) struct ListCache {
+    entries: HashMap<Hash, (Arc<ChunkList>, usize, u64)>,
+    order: BTreeMap<u64, Hash>,
+    bytes: usize,
+    tick: u64,
+    limit: usize,
+}
+
+impl ListCache {
+    pub(super) fn new() -> Self {
+        Self::with_limit(LIST_CACHE_BYTES)
+    }
+
+    pub(super) fn with_limit(limit: usize) -> Self {
+        Self { entries: HashMap::new(), order: BTreeMap::new(), bytes: 0, tick: 0, limit }
+    }
+
+    fn get(&mut self, hash: &Hash) -> Option<Arc<ChunkList>> {
+        let entry = self.entries.get_mut(hash)?;
+        self.order.remove(&entry.2);
+        self.tick = self.tick.wrapping_add(1);
+        entry.2 = self.tick;
+        self.order.insert(self.tick, *hash);
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, hash: Hash, list: Arc<ChunkList>) {
+        let size = list.memory_bytes();
+        if size > self.limit {
+            return;
+        }
+        if let Some((_, old_size, old_tick)) = self.entries.remove(&hash) {
+            self.order.remove(&old_tick);
+            self.bytes = self.bytes.saturating_sub(old_size);
+        }
+        while self.bytes + size > self.limit {
+            let Some((_, oldest)) = self.order.pop_first() else { break };
+            if let Some((_, old_size, _)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(old_size);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(hash, (list, size, self.tick));
+        self.order.insert(self.tick, hash);
+        self.bytes += size;
+    }
+}
+
+/// Keeps sealed blobs protected from garbage collection until the index names the file.
+pub(crate) struct SealGuard(#[allow(dead_code)] Vec<iroh_blobs::api::TempTag>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SealKind {
+    File,
+    Link,
+    Manifest,
+}
 
 /// Larger sizes in a listing can only be nonsense.
 pub(super) const MAX_FILE: u64 = 1 << 50;
@@ -548,16 +615,124 @@ impl Core {
         Ok(())
     }
 
+    /// Decode and cache the chunk list for a chunked file, fetching the list blob if needed.
+    pub(super) async fn chunk_list(&self, f: &FileBody) -> Result<Arc<ChunkList>> {
+        ensure!(f.is_chunked() && f.blob_size() <= chunks::LIST_MAX, "invalid chunked file");
+        if let Some(list) = self.chunk_lists.lock().unwrap().get(&f.hash)
+            && list.len() == f.len()
+        {
+            return Ok(list);
+        }
+        self.keep(f.hash).await?;
+        let sealed = self.swarm.read(f.hash, f.sealed(), 0..f.sealed()).await;
+        let plain = sealed.and_then(|data| crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &data));
+        let plain = match plain {
+            Ok(p) => p,
+            Err(e) => {
+                self.suspect(f.hash);
+                return Err(e);
+            }
+        };
+        let list = Arc::new(chunks::decode(&plain, f.len())?);
+        self.chunk_lists.lock().unwrap().insert(f.hash, list.clone());
+        let mut st = self.state.write().unwrap();
+        st.chunks.entry(f.hash).or_insert_with(|| list.compact());
+        Ok(list)
+    }
+
+    /// Prefetch chunks past `range` when reads advance sequentially, so streaming a chunked
+    /// file keeps the network busy across chunk boundaries.
+    fn read_ahead_chunks(&self, list_hash: Hash, list: &Arc<ChunkList>, range: &Range<u64>) {
+        let ahead_bytes = {
+            let mut reads = self.chunk_reads.lock().unwrap();
+            if reads.len() > 4096 {
+                reads.clear();
+            }
+            let (next, window) = reads.entry(list_hash).or_default();
+            // Same sequential heuristic as Swarm::read_ahead: allow kernel reordering.
+            let near = range.start <= *next + 4 * PIECE && range.end + 4 * PIECE >= *next;
+            *window = if near { (*window * 2).clamp(2 * PIECE, 32 * PIECE) } else { 0 };
+            *next = if near { (*next).max(range.end) } else { range.end };
+            *window
+        };
+        let ahead = range.end..range.end.saturating_add(ahead_bytes).min(list.len());
+        if ahead.is_empty() {
+            return;
+        }
+        let Ok(spans) = chunks::locate(list, ahead) else { return };
+        let todo: Vec<(Hash, u64, Range<u64>)> = {
+            let st = self.state.read().unwrap();
+            let mut seen = HashSet::new();
+            spans.into_iter().filter_map(|span| {
+                let c = &list.chunks()[span.index];
+                if !seen.insert(c.hash) || st.blobs.get(&c.hash).is_some_and(|b| b.complete) {
+                    return None;
+                }
+                // Avoid creating empty blob tags when nobody online can supply the chunk.
+                let online = st.peers.values().any(|p| p.online() && (p.complete.contains(&c.hash) || p.partial.contains(&c.hash)));
+                online.then(|| (c.hash, crypto::sealed_size(c.size), crypto::sealed_range(span.range, c.size)))
+            }).collect()
+        };
+        if todo.is_empty() {
+            return;
+        }
+        let Some(core) = self.weak.get().and_then(std::sync::Weak::upgrade) else { return };
+        self.tasks.spawn(async move {
+            for (hash, sealed_size, sealed_range) in todo {
+                if core.keep(hash).await.is_ok() {
+                    core.swarm.start(hash, sealed_size, sealed_range).await.ok();
+                }
+            }
+        });
+    }
+
     /// Read and decrypt part of a file, fetching what is not here.
     pub async fn read(&self, f: &FileBody, range: Range<u64>) -> Result<Vec<u8>> {
-        self.keep(f.hash).await?;
-        let sealed = crypto::sealed_range(range.clone(), f.blob_size());
-        let data = self.swarm.read(f.hash, f.sealed(), sealed).await;
-        let result = data.and_then(|data| crypto::open_range(&f.key, f.blob_size(), range, &data));
-        if result.is_err() {
-            self.suspect(f.hash);
+        if !f.is_chunked() {
+            self.keep(f.hash).await?;
+            let sealed = crypto::sealed_range(range.clone(), f.blob_size());
+            let data = self.swarm.read(f.hash, f.sealed(), sealed).await;
+            let result = data.and_then(|data| crypto::open_range(&f.key, f.blob_size(), range, &data));
+            if result.is_err() {
+                self.suspect(f.hash);
+            }
+            return result;
         }
-        result
+        ensure!(range.start <= range.end && range.end <= f.len(), "range is outside the file");
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let list = self.chunk_list(f).await?;
+        let spans = chunks::locate(&list, range.clone())?;
+        self.read_ahead_chunks(f.hash, &list, &range);
+        let count = spans.len();
+        let mut parts = n0_future::stream::iter(spans.into_iter().enumerate())
+            .map(|(pos, span)| {
+                let list = list.clone();
+                async move {
+                    let c = &list.chunks()[span.index];
+                    let sealed_size = crypto::sealed_size(c.size);
+                    self.keep(c.hash).await?;
+                    let sealed = crypto::sealed_range(span.range.clone(), c.size);
+                    let data = self.swarm.read(c.hash, sealed_size, sealed).await;
+                    let result = data.and_then(|d| crypto::open_range(&c.key, c.size, span.range, &d));
+                    if result.is_err() {
+                        self.suspect(c.hash);
+                    }
+                    result.map(|bytes| (pos, bytes))
+                }
+            })
+            .buffered_unordered(CHUNK_PARALLEL);
+        let mut ordered = vec![Vec::new(); count];
+        while let Some(part) = parts.next().await {
+            let (pos, bytes) = part?;
+            ordered[pos] = bytes;
+        }
+        let mut out = Vec::with_capacity((range.end - range.start) as usize);
+        for bytes in ordered {
+            out.extend_from_slice(&bytes);
+        }
+        Ok(out)
     }
 
     /// The decrypted contents of a snapshot manifest.
@@ -656,18 +831,95 @@ impl Core {
     /// Fetch a whole file and write it out decrypted.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
-        self.keep(f.hash).await?;
-        let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
-        self.tasks.until_stop(fetch).await.context("stopping")??;
-        let sealed = self.temp("sealed");
+        if !f.is_chunked() {
+            self.keep(f.hash).await?;
+            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
+            self.tasks.until_stop(fetch).await.context("stopping")??;
+            let sealed = self.temp("sealed");
+            let result = async {
+                let export = self.store.blobs().export(f.hash, &sealed);
+                self.tasks.until_stop(export.finish()).await.context("stopping")??;
+                let (f, sealed, dst, tasks) = (f.clone(), sealed.clone(), dst.to_owned(), self.tasks.clone());
+                self.tasks.blocking(move || crypto::open_file(&f.key, f.blob_size(), &sealed, &dst, || tasks.stopping())).await?
+            }
+            .await;
+            std::fs::remove_file(&sealed).ok();
+            return result;
+        }
+        self.fetch_chunked_file(f, dst).await
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn fetch_chunked_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use tokio::io::AsyncWriteExt;
+
+        let list = self.tasks.until_stop(self.chunk_list(f)).await.context("stopping")??;
+        let mut seen = HashSet::new();
+        let mut tags = Vec::new();
+        let mut missing = Vec::new();
+        for c in list.chunks() {
+            if !seen.insert(c.hash) {
+                continue;
+            }
+            // Hold a temp tag per unique chunk so eviction cannot drop early chunks while
+            // later ones are still downloading.
+            tags.push(self.store.tags().temp_tag(raw(c.hash)).await?);
+            if !self.store.blobs().has(c.hash).await? {
+                missing.push((c.hash, crypto::sealed_size(c.size)));
+            }
+        }
+        if !missing.is_empty() {
+            let mut fetches = n0_future::stream::iter(missing)
+                .map(|(hash, sealed_size)| async move {
+                    self.keep(hash).await?;
+                    let fetch = self.swarm.fetch_all(hash, sealed_size, || true);
+                    self.tasks.until_stop(fetch).await.context("stopping")??;
+                    anyhow::Ok(())
+                })
+                .buffered_unordered(CHUNK_PARALLEL);
+            while let Some(res) = fetches.next().await {
+                res?;
+            }
+            self.refresh_blobs().await.ok();
+            self.publish.notify_one();
+        }
+        // Stream chunk by chunk directly into `dst` so extra disk space stays near zero.
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)
+            .with_context(|| format!("create {}", dst.display()))?;
+        let mut out = tokio::fs::File::from_std(file);
         let result = async {
-            let export = self.store.blobs().export(f.hash, &sealed);
-            self.tasks.until_stop(export.finish()).await.context("stopping")??;
-            let (f, sealed, dst, tasks) = (f.clone(), sealed.clone(), dst.to_owned(), self.tasks.clone());
-            self.tasks.blocking(move || crypto::open_file(&f.key, f.blob_size(), &sealed, &dst, || tasks.stopping())).await?
+            let mut hasher = blake3::Hasher::new();
+            for c in list.chunks() {
+                let mut off = 0u64;
+                while off < c.size {
+                    ensure!(!self.tasks.stopping(), "stopping");
+                    let end = (off + DECRYPT_SLICE).min(c.size);
+                    let sr = crypto::sealed_range(off..end, c.size);
+                    let raw = self.swarm.stored(c.hash, sr).await;
+                    let plain = raw.and_then(|d| crypto::open_range(&c.key, c.size, off..end, &d));
+                    let plain = match plain {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.suspect(c.hash);
+                            return Err(e);
+                        }
+                    };
+                    hasher.update(&plain);
+                    out.write_all(&plain).await?;
+                    off = end;
+                }
+            }
+            out.flush().await?;
+            ensure!(hasher.finalize().as_bytes() == &f.plain, "file contents did not match expected hash");
+            anyhow::Ok(())
         }
         .await;
-        std::fs::remove_file(&sealed).ok();
+        drop(out);
+        drop(tags);
+        if result.is_err() {
+            std::fs::remove_file(dst).ok();
+        }
         result
     }
 
@@ -1144,7 +1396,9 @@ impl Core {
         });
         let mut st = self.state.write().unwrap();
         let generation = st.generation;
-        st.mine.insert(f.hash);
+        let mut blobs = Vec::new();
+        st.for_file_blobs(&f, |h, _| blobs.push(h));
+        st.mine.extend(blobs);
         // Several imports can finish while the same publication is failing.
         // Replay against the last published base, not an intermediate edit.
         let previous = st.staged.get(path).and_then(|s| s.pending.as_ref()).map_or(base, |p| p.previous);
@@ -1169,19 +1423,30 @@ impl Core {
     }
 
     /// Encrypt a file into the blob store.
-    pub(crate) async fn seal(&self, src: &Path) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
-        self.seal_as(src, false).await
+    pub(crate) async fn seal(&self, src: &Path) -> Result<(FileBody, SealGuard)> {
+        self.seal_as(src, SealKind::File).await
     }
 
     /// Encrypt a symbolic link, whose target is in `src`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub(crate) async fn seal_link(&self, src: &Path) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
-        self.seal_as(src, true).await
+    pub(crate) async fn seal_link(&self, src: &Path) -> Result<(FileBody, SealGuard)> {
+        self.seal_as(src, SealKind::Link).await
     }
 
-    async fn seal_as(&self, src: &Path, link: bool) -> Result<(FileBody, iroh_blobs::api::TempTag)> {
+    /// Encrypt a snapshot manifest as a single blob, never chunked.
+    pub(crate) async fn seal_manifest(&self, src: &Path) -> Result<(FileBody, SealGuard)> {
+        self.seal_as(src, SealKind::Manifest).await
+    }
+
+    async fn seal_as(&self, src: &Path, kind: SealKind) -> Result<(FileBody, SealGuard)> {
         let (_, key) = self.pool_key().context("this device does not have the pool's key")?;
         let secret = crypto::derive(&key, "files");
+        if kind == SealKind::File {
+            let len = std::fs::metadata(src).with_context(|| format!("stat {}", src.display()))?.len();
+            if chunks::average(len).is_some() {
+                return self.seal_chunked_file(src, &secret).await;
+            }
+        }
         let tmp = self.temp("import");
         // Until the index is edited, the original is still dirty in work. A stop
         // leaves it for the next scan instead of waiting for a large file.
@@ -1190,6 +1455,7 @@ impl Core {
         // Hand ownership of the temporary file back with the result so a
         // dropped future cleans it up even if the worker is still writing.
         let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
+        let link = kind == SealKind::Link;
         let (sealed, _cleanup) = self.tasks.blocking(move || {
             let stop = || tasks.stopping() || cancel.is_closed();
             let sealed = if link { crypto::seal_link(&src, &dst, &secret, stop) } else { crypto::seal_file(&src, &dst, &secret, stop) }?;
@@ -1207,7 +1473,123 @@ impl Core {
         let bytes = crypto::sealed_size(sealed.size);
         let item = Item { bytes, complete: true, used: Instant::now() };
         self.state.write().unwrap().blobs.insert(hash, item);
-        anyhow::Ok((FileBody::new(hash, sealed.size, sealed.key, sealed.plain, false), tag))
+        anyhow::Ok((FileBody::new(hash, sealed.size, sealed.key, sealed.plain, false), SealGuard(vec![tag])))
+    }
+
+    async fn seal_chunked_file(&self, src: &Path, secret: &Key) -> Result<(FileBody, SealGuard)> {
+        enum ChunkMsg {
+            Check { hash: Hash, size: u64, reply: std::sync::mpsc::SyncSender<bool> },
+            Store { hash: Hash, bytes: Vec<u8> },
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChunkMsg>(1);
+        let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
+        let (src, secret, tasks) = (src.to_owned(), *secret, self.tasks.clone());
+        let mut worker = self.tasks.blocking(move || {
+            let stop = || tasks.stopping() || cancel.is_closed();
+            let mut seen = HashSet::new();
+            chunks::seal_chunked(&src, &secret, stop, |entry, bytes| {
+                if !seen.insert(entry.hash) {
+                    return Ok(());
+                }
+                let size = bytes.len() as u64;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                if tx.blocking_send(ChunkMsg::Check { hash: entry.hash, size, reply: reply_tx }).is_err() {
+                    anyhow::bail!("stopping");
+                }
+                match reply_rx.recv() {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(_) => anyhow::bail!("stopping"),
+                }
+                tx.blocking_send(ChunkMsg::Store { hash: entry.hash, bytes: bytes.to_vec() })
+                    .map_err(|_| anyhow::anyhow!("stopping"))
+            })
+        });
+
+        // Each chunk is protected from GC by a TempTag from its first byte, and only gets a
+        // persistent `blob/` tag once sealing finishes cleanly. A failure or stop drops `tags`
+        // so any newly written chunks become collectable instead of lingering for ever.
+        let mut tags = Vec::new();
+        let mut chunks_meta: Vec<(Hash, u64)> = Vec::new();
+        while let Some(msg) = self.tasks.until_stop(rx.recv()).await.context("stopping")? {
+            match msg {
+                ChunkMsg::Check { hash, size, reply } => {
+                    let known = {
+                        let st = self.state.read().unwrap();
+                        st.blobs.get(&hash).is_some_and(|b| b.complete) && !st.damaged.contains(&hash)
+                    };
+                    let have = if known {
+                        let tag = self.store.tags().temp_tag(raw(hash)).await?;
+                        if self.store.blobs().has(hash).await? {
+                            tags.push(tag);
+                            chunks_meta.push((hash, size));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let _ = reply.send(have);
+                }
+                ChunkMsg::Store { hash, bytes } => {
+                    let size = bytes.len() as u64;
+                    let data = bytes::Bytes::from(bytes);
+                    let tag = swarm::again(|| {
+                        let data = data.clone();
+                        async move { Ok(self.store.blobs().add_bytes(data).temp_tag().await?) }
+                    });
+                    let tag = self.tasks.until_stop(tag).await.context("stopping")??;
+                    ensure!(tag.hash() == hash, "chunk hash mismatch");
+                    tags.push(tag);
+                    chunks_meta.push((hash, size));
+                }
+            }
+        }
+        let sealed = (&mut worker).await??;
+        let body = sealed.body(false);
+        let list_bytes = bytes::Bytes::from(sealed.list);
+        let list_size = list_bytes.len() as u64;
+        let list_tag = swarm::again(|| {
+            let list_bytes = list_bytes.clone();
+            async move { Ok(self.store.blobs().add_bytes(list_bytes).temp_tag().await?) }
+        });
+        let list_tag = self.tasks.until_stop(list_tag).await.context("stopping")??;
+        ensure!(list_tag.hash() == body.hash, "chunk list hash mismatch");
+        tags.push(list_tag);
+
+        // Protect every chunk and the list blob with persistent `blob/` tags under `cache_gate`
+        // before the index can name this file.
+        let _gate = self.cache_gate.lock().await;
+        let existing: HashSet<Hash> = {
+            let st = self.state.read().unwrap();
+            chunks_meta.iter().map(|(h, _)| *h).chain([body.hash]).filter(|h| st.blobs.contains_key(h)).collect()
+        };
+        let mut added_tags = Vec::new();
+        for (h, _) in chunks_meta.iter().copied().chain([(body.hash, list_size)]) {
+            if let Err(e) = self.store.tags().set(blob_tag(&h), raw(h)).await {
+                for done in added_tags {
+                    self.store.tags().delete(blob_tag(&done)).await.ok();
+                }
+                return Err(e.into());
+            }
+            if !existing.contains(&h) {
+                added_tags.push(h);
+            }
+        }
+        {
+            let now = Instant::now();
+            let mut st = self.state.write().unwrap();
+            for &(h, bytes) in &chunks_meta {
+                st.blobs.insert(h, Item { bytes, complete: true, used: now });
+                st.damaged.remove(&h);
+            }
+            st.blobs.insert(body.hash, Item { bytes: list_size, complete: true, used: now });
+            st.damaged.remove(&body.hash);
+            chunks_meta.shrink_to_fit();
+            st.chunks.insert(body.hash, chunks_meta);
+        }
+        Ok((body, SealGuard(tags)))
     }
 
     pub(super) async fn settle_on_stop(&self) {
@@ -1261,8 +1643,7 @@ impl Core {
                 let st = self.state.read().unwrap();
                 st.index.records.get(&path).is_some_and(|r| {
                     r.heads.iter().map(|h| &h.body).any(|b| {
-                        matches!(b, Body::File(f) if Some(f.plain) == base
-                            && st.blobs.get(&f.hash).is_some_and(|b| b.complete))
+                        matches!(b, Body::File(f) if Some(f.plain) == base && st.has_file(f))
                     }) || !r.heads.iter().any(|h| matches!(&h.body, Body::File(f) if Some(f.plain) == base))
                 })
             };
@@ -1648,31 +2029,51 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
             if !store.blobs().has(f.hash).await? {
                 continue;
             }
+            // For a chunked file, decode its list and ensure every chunk is present locally.
+            let chunk_list = if f.is_chunked() {
+                let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
+                ensure!(raw.len() as u64 == f.sealed(), "chunk list size mismatch");
+                let plain = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw)?;
+                let list = chunks::decode(&plain, f.len())?;
+                let mut seen = HashSet::new();
+                let mut complete = true;
+                for c in list.chunks() {
+                    if seen.insert(c.hash) && !store.blobs().has(c.hash).await? {
+                        complete = false;
+                        break;
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                Some(list)
+            } else {
+                None
+            };
             let Some(target) = free_place(dest, &path, f)? else { continue };
             renamed += usize::from(target != dest.join(&path));
             let sealed = home.join("tmp").join(format!("export-{:016x}", rand::random::<u64>()));
             std::fs::remove_file(&part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
             let written = async {
-                store.blobs().export(f.hash, &sealed).finish().await?;
-                let (path, f, sealed, to) = (path.clone(), f.clone(), sealed.clone(), part.clone());
-                tokio::task::spawn_blocking(move || {
-                    crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
-                    // One that leads out of the pool is saved as a file that says where to.
-                    if f.is_link()
-                        && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
-                        && crate::index::link_stays(&path, &goal)
-                    {
-                        std::fs::remove_file(&to)?;
-                        return Ok(std::os::unix::fs::symlink(goal, &to)?);
-                    }
-                    let file = std::fs::File::options().write(true).open(&to)?;
-                    use std::os::unix::fs::PermissionsExt;
-                    file.set_permissions(std::fs::Permissions::from_mode(if f.exec { 0o755 } else { 0o644 }))?;
-                    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
-                    rustix::fs::fsync(&file)?;
-                    anyhow::Ok(())
-                })
-                .await??;
+                if let Some(list) = chunk_list {
+                    export_chunked(&store, f, &list, &part, mtime).await?;
+                } else {
+                    store.blobs().export(f.hash, &sealed).finish().await?;
+                    let (path, f, sealed, to) = (path.clone(), f.clone(), sealed.clone(), part.clone());
+                    tokio::task::spawn_blocking(move || {
+                        crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
+                        // One that leads out of the pool is saved as a file that says where to.
+                        if f.is_link()
+                            && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
+                            && crate::index::link_stays(&path, &goal)
+                        {
+                            std::fs::remove_file(&to)?;
+                            return Ok(std::os::unix::fs::symlink(goal, &to)?);
+                        }
+                        finish_exported(&to, f.exec, mtime)
+                    })
+                    .await??;
+                }
                 std::fs::rename(&part, &target)?;
                 std::fs::File::open(target.parent().context("no parent folder")?)?.sync_all()?;
                 anyhow::Ok(())
@@ -1690,6 +2091,47 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     .await;
     store.shutdown().await.ok();
     result.context("saving your files")
+}
+
+/// Set permissions, mtime and flush a decrypted file before renaming it into place.
+fn finish_exported(to: &Path, exec: bool, mtime: u64) -> Result<()> {
+    let file = std::fs::File::options().write(true).open(to)?;
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
+    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
+    rustix::fs::fsync(&file)?;
+    Ok(())
+}
+
+/// Decrypt a chunked file straight from the local store slice by slice, verifying its
+/// whole-file BLAKE3 hash before finishing.
+async fn export_chunked(store: &Store, f: &FileBody, list: &ChunkList, to: &Path, mtime: u64) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to)
+        .with_context(|| format!("create {}", to.display()))?;
+    let mut out = tokio::fs::File::from_std(file);
+    let mut hasher = blake3::Hasher::new();
+    for c in list.chunks() {
+        let mut off = 0u64;
+        while off < c.size {
+            let end = (off + DECRYPT_SLICE).min(c.size);
+            let sr = crypto::sealed_range(off..end, c.size);
+            let raw = store.blobs().export_ranges(c.hash, sr.clone()).concatenate().await?;
+            ensure!(raw.len() as u64 == sr.end - sr.start, "short read while exporting chunk");
+            let plain = crypto::open_range(&c.key, c.size, off..end, &raw)?;
+            hasher.update(&plain);
+            out.write_all(&plain).await?;
+            off = end;
+        }
+    }
+    out.flush().await?;
+    drop(out);
+    ensure!(hasher.finalize().as_bytes() == &f.plain, "exported file contents did not match expected hash");
+    let to = to.to_owned();
+    let exec = f.exec;
+    tokio::task::spawn_blocking(move || finish_exported(&to, exec, mtime)).await?
 }
 
 /// Whether `path`, which exists below `dest`, goes by exactly that name there.
@@ -2328,6 +2770,150 @@ mod tests {
         std::fs::write(dest.join("docs/x"), "newer")?;
         assert_eq!(free_place(&dest, "docs/x", &body("docs/x"))?, None);
         std::fs::remove_dir_all(&dest)?;
+        Ok(())
+    }
+
+    fn test_noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        let mut out = vec![0u8; len];
+        for chunk in out.chunks_mut(8) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let bytes = s.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        out
+    }
+
+    #[test]
+    fn list_cache_evicts_least_recently_used_within_memory_budget() {
+        let make = |n: usize, seed: u8| {
+            let chunks = (0..n).map(|i| chunks::Chunk {
+                hash: Hash::new([seed, i as u8]),
+                size: 1 << 20,
+                key: [seed; 32],
+            }).collect();
+            Arc::new(ChunkList::new(chunks).unwrap())
+        };
+        let (a, b, c) = (make(4, 1), make(4, 2), make(4, 3));
+        let one = a.memory_bytes();
+        let mut cache = ListCache::with_limit(one * 2 + 16);
+        let (ha, hb, hc) = (Hash::new("a"), Hash::new("b"), Hash::new("c"));
+        cache.insert(ha, a.clone());
+        cache.insert(hb, b.clone());
+        // Touch `a` so `b` becomes least recently used.
+        assert!(cache.get(&ha).is_some());
+        cache.insert(hc, c.clone());
+        assert!(cache.get(&ha).is_some(), "recently used list stays");
+        assert!(cache.get(&hb).is_none(), "least recently used list evicted");
+        assert!(cache.get(&hc).is_some(), "newly inserted list stays");
+        assert!(cache.bytes <= cache.limit);
+        // Oversized entry is skipped without panicking.
+        let huge = make(64, 9);
+        assert!(huge.memory_bytes() > cache.limit);
+        cache.insert(Hash::new("huge"), huge);
+        assert!(cache.get(&Hash::new("huge")).is_none());
+    }
+
+    #[tokio::test]
+    async fn chunked_read_across_borders_fetch_and_corrupted_chunk_fail() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-chunk-rw-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+
+        let data = test_noise((6 << 20) + 123, 77);
+        std::fs::write(work.join("video.bin"), &data)?;
+        core.import_now().await;
+        let generation = core.state.read().unwrap().generation;
+        assert!(core.wait_for_import(generation).await);
+
+        let body = {
+            let st = core.state.read().unwrap();
+            let Body::File(f) = &st.index.records["video.bin"].heads[0].body else { panic!("not a file") };
+            assert!(f.is_chunked());
+            assert_eq!(f.len(), data.len() as u64);
+            assert!(st.chunks.contains_key(&f.hash), "sealing caches chunk list immediately");
+            f.clone()
+        };
+
+        // Read across every chunk border, plus whole file and empty range.
+        let list = core.chunk_list(&body).await?;
+        assert!(list.chunks().len() >= 3);
+        assert!(core.read(&body, 0..0).await?.is_empty());
+        let mut off = 0u64;
+        for c in list.chunks() {
+            off += c.size;
+            if off < body.len() {
+                let start = off.saturating_sub(70_000);
+                let end = (off + 70_000).min(body.len());
+                let got = core.read(&body, start..end).await?;
+                assert_eq!(got, &data[start as usize..end as usize], "border at {off}");
+            }
+        }
+        assert_eq!(core.read(&body, 0..body.len()).await?, data);
+
+        // fetch_file reassembles the file byte-for-byte.
+        let fetched = home.join("tmp/fetched-ok");
+        core.fetch_file(&body, &fetched).await?;
+        assert_eq!(std::fs::read(&fetched)?, data);
+        std::fs::remove_file(&fetched)?;
+
+        // Corrupt the second chunk on disk (flip a byte in place).
+        let target = &list.chunks()[1];
+        let border = list.chunks()[0].size;
+        let blob_path = home.join("blobs/data").join(format!("{}.data", target.hash.to_hex()));
+        let mut raw_bytes = std::fs::read(&blob_path)?;
+        raw_bytes[17] ^= 0xff;
+        std::fs::write(&blob_path, &raw_bytes)?;
+
+        // Reading across the border into the corrupted chunk must fail and suspect that chunk.
+        assert!(core.read(&body, border - 64..border + 64).await.is_err());
+        assert!(core.state.read().unwrap().damaged.contains(&target.hash));
+
+        // Reading only the first (healthy) chunk still succeeds.
+        assert_eq!(core.read(&body, 0..1024).await?, &data[..1024]);
+
+        // fetch_file must fail and leave no partial/corrupt destination behind.
+        let bad_dst = home.join("tmp/fetched-bad");
+        assert!(core.fetch_file(&body, &bad_dst).await.is_err());
+        assert!(!bad_dst.exists(), "corrupted fetch must not expose output");
+
+        // Restore the chunk, stop, and verify `export` (used by `kfs leave`).
+        raw_bytes[17] ^= 0xff;
+        std::fs::write(&blob_path, &raw_bytes)?;
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+
+        let dest = home.join("exported");
+        std::fs::create_dir(&dest)?;
+        let cfg = Config::load_with(&home, None)?;
+        export(&home, &dest, &cfg).await?;
+        assert_eq!(std::fs::read(dest.join("video.bin"))?, data);
+
+        // If a chunk is missing from the store (collected after its tag goes), `export` skips
+        // the incomplete file cleanly.
+        let dest2 = home.join("exported-missing");
+        std::fs::create_dir(&dest2)?;
+        {
+            let dir = home.join("blobs");
+            let mut opts = Options::new(&dir);
+            opts.gc = Some(GcConfig { interval: Duration::from_millis(50), add_protected: None });
+            let store: Store = FsStore::load_with_opts(dir.join("blobs.db"), opts).await?.into();
+            store.tags().delete(blob_tag(&target.hash)).await?;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while store.blobs().has(target.hash).await.unwrap_or(true) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await?;
+            store.shutdown().await?;
+        }
+        export(&home, &dest2, &cfg).await?;
+        assert!(!dest2.join("video.bin").exists());
+
+        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 }

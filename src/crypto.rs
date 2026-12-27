@@ -117,7 +117,6 @@ pub fn is_link_key(key: &Key, plain: &[u8; 32]) -> bool {
 }
 
 /// Key for one chunk of a chunked file, separated from ordinary file keys.
-#[allow(dead_code)] // Stage B seals chunked files from the engine.
 pub fn chunk_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
     file_key(&derive(secret, "chunks"), plain, size)
 }
@@ -125,7 +124,6 @@ pub fn chunk_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
 /// The key of a chunk list, which also carries the chunked mark and the real file size
 /// so a reader can tell from the index without fetching the list. An older kfs uses it
 /// like any other key and opens the list's readable notice.
-#[allow(dead_code)] // Stage B seals chunked files from the engine.
 pub fn chunk_list_key(
     secret: &Key,
     list_plain: &[u8; 32],
@@ -273,7 +271,6 @@ fn seal_pass(
 /// Encrypts a plaintext buffer in place using the segment format, growing `buf`
 /// by one 16-byte tag per segment. Sealing from the last segment down lets every
 /// segment shift into place without a second buffer of the same size.
-#[allow(dead_code)] // Stage B seals chunked files from the engine.
 pub(crate) fn seal_segments_in_place(key: &Key, buf: &mut Vec<u8>) -> Result<()> {
     let size = buf.len() as u64;
     let cipher = segment_cipher(key);
