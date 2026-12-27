@@ -98,7 +98,7 @@ fn changes_show_at_once_and_reach_the_pool() {
     assert_eq!(app.create_in(&c, "root", "New", None).unwrap(), dir);
     assert_eq!(app.create_in(&c, &dir.id, "n.txt", Some(b"fresh")).unwrap(), new);
     assert_eq!(app.create_in(&c, "root", "../x", Some(b"x")), Err(EngineError::BadName));
-    assert_eq!(app.create_in(&c, "root", ".hidden", Some(b"x")), Err(EngineError::BadName));
+    assert_eq!(app.create_in(&c, "root", ".DS_Store", Some(b"x")), Err(EngineError::BadName));
     let new = app.write(&c, &new, b"fresher");
     let a = app.write(&c, &item("a.txt"), b"one more");
     let a = app.write(&c, &a, b"one more time");
