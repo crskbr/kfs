@@ -2164,7 +2164,8 @@ def offline_partial(t):
     a.create().start()
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     until("big.bin listed", lambda: (b.mnt / "big.bin").exists(), 60)
-    until("verify sees the uncached file", lambda: json.loads(b.cli("verify", "--json"))["uncached"] == 1)
+    # Verify counts blobs, and a file this size is a list and at least 50 chunks.
+    until("verify sees the uncached chunks", lambda: json.loads(b.cli("verify", "--json"))["uncached"] >= 50)
     with open(b.mnt / "big.bin", "rb") as f:
         assert f.read(MB) == big[:MB]
     time.sleep(2)  # read-ahead fetches a few more pieces after the first read
@@ -2184,7 +2185,8 @@ def offline_partial(t):
             raise AssertionError("read a part that was never copied")
         assert time.time() - start < 10
     report = json.loads(b.cli("verify", "--json"))
-    assert report["partial"] == 1 and report["verified"] == report["missing"] == 0, report
+    # What was copied is intact, and most of the last 50 MB, at least 10 chunks, never came.
+    assert report["ok"] and report["verified"] >= 1 and report["missing"] == 0 and report["uncached"] >= 10, report
     t.ok("the part copied before alice left still reads; the rest fails fast")
 
 
