@@ -92,9 +92,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Check complete encrypted copies on this device without fetching or repairing files
+    /// Check complete encrypted blobs on this device without fetching or repairing them
     Verify {
-        /// Replace damaged copies with good ones from other devices
+        /// Replace damaged blobs with good ones from other devices
         #[arg(long)]
         repair: bool,
         #[arg(long)]
@@ -495,14 +495,14 @@ async fn main() -> Result<()> {
                 for issue in reply["issues"].as_array().into_iter().flatten() {
                     println!("{}  {}", issue["status"].as_str().unwrap_or_default(), issue["hash"].as_str().unwrap_or_default());
                 }
-                println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
+                println!("Blobs: {} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
                     reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
                     reply["uncached"], reply["partial"], reply["evicted"]);
                 if repair {
                     println!("{} repaired", reply["repaired"]);
                 }
                 if reply["wanted_known"] == false {
-                    println!("The pool's file list is incomplete. More uncached files may exist.");
+                    println!("The pool's list of blobs is incomplete. More uncached blobs may exist.");
                 }
             }
             ensure!(reply["ok"] == true, "local verification failed");

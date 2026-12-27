@@ -7,6 +7,7 @@ use iroh_blobs::api::{Error as BlobError, blobs::{AddPathOptions, BlobStatus, Im
 use std::io::ErrorKind;
 use serde_json::{Value, json};
 
+/// Counts are over stored blobs (whole files up to 4 MiB, plus chunk lists and chunks).
 #[derive(Default, Serialize)]
 struct Report {
     verified: usize,
@@ -333,5 +334,116 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["unreadable"], 1);
         assert!(!value.to_string().contains("private path"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn repairs_a_damaged_and_missing_chunk_of_a_chunked_file() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("kfs-verify-chunk-{:016x}", rand::random::<u64>()));
+        let (a_home, b_home) = (dir.join("alice"), dir.join("box"));
+        std::fs::create_dir_all(&a_home)?;
+        std::fs::create_dir_all(&b_home)?;
+        let root = SecretKey::generate();
+        let alice_cfg = Config::new(root.public(), "test".into(), "alice".into());
+        let box_cfg = Config::new(root.public(), "test".into(), "box".into());
+        let now = now_ms();
+        let (mut log, _) = Log::create(&root, alice_cfg.as_device(), now)?;
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 1)?;
+        alice_cfg.init(&a_home, &log)?;
+        box_cfg.init(&b_home, &log)?;
+
+        let open = |home: PathBuf| async move {
+            let work = crate::layout::work(&home)?;
+            let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+            let (_tx, mut stop) = watch::channel(false);
+            start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+        };
+
+        let alice = open(a_home.clone()).await?;
+        let mut loaded = Config::load_with(&b_home, None)?;
+        loaded.peers = vec![alice.addr()];
+        loaded.save(&b_home)?;
+        let box_node = open(b_home.clone()).await?;
+
+        // Create a 5 MiB chunked file on alice.
+        let mut s = 17u64;
+        let mut data = vec![0u8; (5 << 20) + 123];
+        for b in &mut data {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *b = s as u8;
+        }
+        std::fs::write(alice.set.work.join("big.bin"), &data)?;
+        alice.import_now().await;
+        alice.refresh_wanted().await;
+        alice.rebuild();
+
+        let body = match alice.tree.read().unwrap().find("big.bin").map(|n| n.kind.clone()) {
+            Some(crate::index::Kind::File(f)) => f,
+            _ => panic!("big.bin missing"),
+        };
+        assert!(body.is_chunked());
+        let list = alice.chunk_list(&body).await?;
+        let unique: Vec<Hash> = list.compact().into_iter().map(|(h, _)| h).collect();
+        let expected_blobs = 1 + unique.len();
+        assert!(unique.len() >= 3);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while {
+            let b_st = box_node.state.read().unwrap();
+            let a_st = alice.state.read().unwrap();
+            !(b_st.blobs.get(&body.hash).is_some_and(|b| b.complete)
+                && unique.iter().all(|h| b_st.blobs.get(h).is_some_and(|b| b.complete))
+                && a_st.peers.get(&box_node.ep.id()).is_some_and(|p| p.complete.contains(&body.hash) && unique.iter().all(|h| p.complete.contains(h))))
+        } {
+            assert!(Instant::now() < deadline, "timed out waiting for box to hold all chunks");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Corrupt one chunk on box.
+        let victim = unique[1];
+        let box_chunk_path = b_home.join("blobs/data").join(format!("{}.data", victim.to_hex()));
+        let good_bytes = std::fs::read(&box_chunk_path)?;
+        let mut bad_bytes = good_bytes.clone();
+        bad_bytes[128] ^= 1;
+        std::fs::write(&box_chunk_path, &bad_bytes)?;
+
+        let report = box_node.verify(false).await;
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["corrupt"], 1, "{report}");
+        assert_eq!(report["verified"], expected_blobs - 1, "{report}");
+        assert_eq!(report["issues"], json!([{ "hash": victim.to_hex().to_string(), "status": "corrupt" }]));
+        assert_eq!(box_node.status().damaged, 1);
+
+        // Repair the corrupt chunk on box from alice.
+        let repaired = box_node.verify(true).await;
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert_eq!(repaired["repaired"], 1, "{repaired}");
+        assert_eq!(repaired["verified"], expected_blobs, "{repaired}");
+        assert_eq!(box_node.status().damaged, 0);
+        assert_eq!(std::fs::read(&box_chunk_path)?, good_bytes);
+
+        // Wait for alice to see box's repaired copy again, then delete a chunk on alice and repair it from box.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !alice.state.read().unwrap().peers.get(&box_node.ep.id()).is_some_and(|p| p.complete.contains(&victim)) {
+            assert!(Instant::now() < deadline, "alice did not see box's repaired chunk");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let alice_chunk_path = a_home.join("blobs/data").join(format!("{}.data", victim.to_hex()));
+        std::fs::remove_file(&alice_chunk_path)?;
+        let report = alice.verify(false).await;
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(report["issues"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(report["issues"][0]["hash"], victim.to_hex().to_string());
+        let repaired = alice.verify(true).await;
+        assert_eq!(repaired["ok"], true, "{repaired}");
+        assert_eq!(repaired["repaired"], 1, "{repaired}");
+        assert_eq!(repaired["verified"], expected_blobs, "{repaired}");
+        assert_eq!(alice.read(&body, 0..body.len()).await?, data);
+
+        alice.stop(Instant::now() + Duration::from_secs(2)).await;
+        box_node.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
     }
 }
