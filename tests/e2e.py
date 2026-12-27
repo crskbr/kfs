@@ -467,7 +467,9 @@ def editing(t):
     head = git(b, "rev-parse", "HEAD")
     until("alice has bob's commit", lambda: git(a, "rev-parse", "HEAD") == head and not git(a, "status", "--porcelain")
           and git(a, "fsck", "--full") is not None, 60)
-    t.ok("a git repository works on both sides")
+    shutil.rmtree(b.mnt / "repo")
+    until("alice sees all of it go", lambda: gone(a.mnt / "repo"))
+    t.ok("a git repository works on both sides, and can be deleted")
 
     os.truncate(b.mnt / "papers/renamed.txt", 6)
     reads(a, "papers/renamed.txt", "atomic")
