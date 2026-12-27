@@ -56,6 +56,7 @@ impl From<anyhow::Error> for EngineError {
                 Problem::NoSpace => Self::NoSpace,
                 Problem::Cancelled => Self::Cancelled,
                 Problem::Damaged => Self::Damaged,
+                Problem::TooLarge => Self::other("This file is too large to fetch while the app is closed. Open the app to get it."),
                 Problem::UnsafeLeave { only_here, last_copies, unindexed } => Self::UnsafeLeave {
                     only_here: only_here as u64, last_copies: last_copies as u64, unindexed: unindexed as u64,
                 },
