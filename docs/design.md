@@ -116,6 +116,25 @@ and kfs does the rest. A write is answered only once it is in the `work` folder.
 file or folder changes on another device, kfs tells the extension, which drops what it had
 cached. Linux uses FUSE.
 
+## The Files app
+
+iOS stops a Files extension at 20 MiB of memory, which is too little for the engine. So on an
+iPhone or iPad the app and the extension share the work:
+
+- **The app keeps a list** of each pool shown in the Files app, in SQLite. Each file has a
+  random ID that stays the same through edits and through renames made on the device. The
+  list can always be made again from the index. Names, sizes and keys in it are encrypted.
+- **The extension reads that list** and fetches one file at a time through a small client, in
+  pieces, straight into a file for iOS. It checks and decrypts each piece as the engine does.
+- **They take turns.** Both lock the pool's folder to use it. When the app opens it asks the
+  extension to stop. While the app has the pool, the Files app can list files but not fetch
+  them, and iOS tries again when the app lets go.
+- **The list is as new as the app's last run.** The extension does not hear of changes from
+  other devices. A file that changed since then is fetched as it was, if a device still has it.
+- **Reading only.** The extension refuses edits.
+
+A pool is shown only after the user turns it on, because iOS keeps readable copies.
+
 ## Members
 
 The member list is a signed log of operations that only grows. Every device works out the

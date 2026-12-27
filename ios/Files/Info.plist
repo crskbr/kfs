@@ -1,0 +1,18 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<plist version="1.0">
+<dict>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key>
+        <string>com.apple.fileprovider-nonui</string>
+        <key>NSExtensionPrincipalClass</key>
+        <string>$(PRODUCT_MODULE_NAME).FilesExtension</string>
+        <key>NSExtensionFileProviderDocumentGroup</key>
+        <string>group.io.kmbr.kfs</string>
+        <key>NSExtensionFileProviderSupportsEnumeration</key>
+        <true/>
+        <key>NSExtensionFileProviderDownloadPipelineDepth</key>
+        <integer>2</integer>
+    </dict>
+</dict>
+</plist>

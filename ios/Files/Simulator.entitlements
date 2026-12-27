@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<plist version="1.0">
+<dict>
+    <key>application-identifier</key>
+    <string>XLMQR95K98.io.kmbr.kfs.ios.files</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>XLMQR95K98.io.kmbr.kfs.ios</string>
+    </array>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>group.io.kmbr.kfs</string>
+    </array>
+</dict>
+</plist>

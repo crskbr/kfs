@@ -7,6 +7,8 @@ struct Summary: Identifiable, Equatable, Sendable {
     var status: PoolStatus?
     var problem: String?
     var missingKeys = false
+    /// Shown in the Files app. Nil where that is not possible.
+    var inFiles: Bool?
     var leaving = false
     var pending: [Pending] = []
 
@@ -76,6 +78,7 @@ final class EngineOwner: @unchecked Sendable {
             }
             observer = nil
             shutdownFailed = failed
+            if let base = storage?.files { Task { await FilesApp.shared.released(base) } }
             if failed { throw EngineError.Failed }
         }
     }
@@ -102,9 +105,10 @@ final class EngineOwner: @unchecked Sendable {
                 do {
                     if info.state == .failed { throw EngineError.Failed }
                     if handles[info.name] == nil {
-                        handles[info.name] = try engine.start(name: info.name, changes: observer)
+                        handles[info.name] = try start(info.name, engine)
                     }
                     let status = try handles[info.name]?.status()
+                    if storage.files != nil { row.inFiles = try? engine.filesEnabled(name: info.name) }
                     row.status = status
                     row.pending = pending.filter { $0.device == status?.importID }
                 } catch {
@@ -114,6 +118,27 @@ final class EngineOwner: @unchecked Sendable {
                 return row
             }
         }
+    }
+
+    /// The Files extension may be fetching from the pool. It stops when asked.
+    private func start(_ name: String, _ engine: Engine) throws -> Pool {
+        for _ in 0..<15 {
+            do { return try engine.start(name: name, changes: observer) }
+            catch EngineError.AlreadyRunning {
+                Turn.ask()
+                Thread.sleep(forTimeInterval: 0.2)
+                try check()
+            }
+        }
+        return try engine.start(name: name, changes: observer)
+    }
+
+    /// Nil in tests that use a folder of their own.
+    func filesBase() async throws -> String? { try await run { _, storage in storage.files } }
+
+    func setFiles(_ name: String, _ on: Bool) async throws {
+        try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
+        if let base = try await filesBase() { try await FilesApp.shared.match(base) }
     }
 
     func create(_ name: String, device: String) async throws -> String {
