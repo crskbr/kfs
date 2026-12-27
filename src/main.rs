@@ -94,6 +94,9 @@ enum Cmd {
     },
     /// Check complete encrypted copies on this device without fetching or repairing files
     Verify {
+        /// Replace damaged copies with good ones from other devices
+        #[arg(long)]
+        repair: bool,
         #[arg(long)]
         json: bool,
     },
@@ -465,8 +468,8 @@ async fn main() -> Result<()> {
             Config::load(&first)?;
             say(request(&first, &Request::Invite { role, uses, days }).await?)
         }
-        Cmd::Verify { json } => {
-            let reply = request(&first, &Request::Verify).await?;
+        Cmd::Verify { repair, json } => {
+            let reply = request(&first, if repair { &Request::Repair } else { &Request::Verify }).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&reply)?);
             } else {
@@ -476,6 +479,9 @@ async fn main() -> Result<()> {
                 println!("{} verified, {} missing, {} corrupt, {} unreadable, {} uncached, {} partial, {} evicted",
                     reply["verified"], reply["missing"], reply["corrupt"], reply["unreadable"],
                     reply["uncached"], reply["partial"], reply["evicted"]);
+                if repair {
+                    println!("{} repaired", reply["repaired"]);
+                }
                 if reply["wanted_known"] == false {
                     println!("The pool's file list is incomplete. More uncached files may exist.");
                 }
@@ -845,6 +851,11 @@ fn print_status(s: &node::Status) {
         0 => {}
         1 => println!("1 file from another member has its last copy on this device"),
         n => println!("{n} files from other members have their last copy on this device"),
+    }
+    match s.damaged {
+        0 => {}
+        1 => println!("1 copy stored here is damaged. kfs replaces it once a device with a good copy is online"),
+        n => println!("{n} copies stored here are damaged. kfs replaces them once devices with good copies are online"),
     }
     match s.unavailable {
         0 => {}

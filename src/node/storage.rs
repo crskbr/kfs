@@ -189,7 +189,7 @@ fn owed(st: &State, flight: &HashMap<Hash, u64>) -> u64 {
     flight.iter().map(|(h, &size)| remaining(st, h, size)).sum()
 }
 
-fn disk_budget(available: u64) -> u64 {
+pub(super) fn disk_budget(available: u64) -> u64 {
     let room = available.saturating_sub(256 << 20);
     room - room / 100
 }
@@ -404,8 +404,12 @@ impl Core {
     pub async fn read(&self, f: &FileBody, range: Range<u64>) -> Result<Vec<u8>> {
         self.keep(f.hash).await?;
         let sealed = crypto::sealed_range(range.clone(), f.size);
-        let data = self.swarm.read(f.hash, crypto::sealed_size(f.size), sealed).await?;
-        crypto::open_range(&f.key, f.size, range, &data)
+        let data = self.swarm.read(f.hash, crypto::sealed_size(f.size), sealed).await;
+        let result = data.and_then(|data| crypto::open_range(&f.key, f.size, range, &data));
+        if result.is_err() {
+            self.suspect(f.hash);
+        }
+        result
     }
 
     /// The decrypted contents of a snapshot manifest.
@@ -1193,6 +1197,7 @@ impl Core {
                     continue;
                 }
                 st.blobs.remove(&h);
+                st.damaged.remove(&h);
             }
             self.store.tags().delete(blob_tag(&h)).await?;
             self.publish.notify_one();
@@ -1414,7 +1419,7 @@ mod tests {
             let mut root = Root { buckets: vec![None; 16] };
             root.buckets[slot] = Some(bucket.hash);
             let root = store.blobs().add_bytes(postcard::to_stdvec(&root)?).with_named_tag("root").await?;
-            save_index(&store, &home, id, root.hash).await?;
+            save_index(&store, &home, id, root.hash, None).await?;
             process::exit(0); // No shutdown or destructors.
         }
 
@@ -1436,7 +1441,7 @@ mod tests {
         store.shutdown().await?;
         // A failed database sync must leave the readable index in place.
         let saved = saved_index(&home)?;
-        assert!(save_index(&store, &home, id, Hash::new(b"other")).await.is_err());
+        assert!(save_index(&store, &home, id, Hash::new(b"other"), None).await.is_err());
         assert_eq!(saved_index(&home)?, saved);
         fs::remove_dir_all(home)?;
         Ok(())

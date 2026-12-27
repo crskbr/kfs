@@ -35,6 +35,7 @@ pub enum Request {
     Restore { path: String, version: Option<String> },
     Invite { role: Role, uses: u32, days: u32 },
     Verify,
+    Repair,
     Address,
     Members,
     Remove { device: String, recovery: Option<String> },
@@ -127,7 +128,8 @@ impl Core {
         ensure!(self.role().is_some(), "{}", self.waiting().unwrap_or_else(|| "this device is not in the pool yet".into()));
         let trusted = self.role().is_some_and(Role::trusted);
         match request {
-            Request::Verify => return Ok(self.verify().await),
+            Request::Verify => return Ok(self.verify(false).await),
+            Request::Repair => return Ok(self.verify(true).await),
             Request::Address => return Ok(json!(self.ticket(None).encode())),
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
             Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),

@@ -104,6 +104,7 @@ struct PoolStatus: Decodable {
     /// Files with dot names, which kfs never shares.
     let `private`: Int?
     let unavailable: Int?
+    let damaged: Int?
     let replicas: Int?
     let cacheLimit: Int?
     /// Files leave this Mac once another device has them.
@@ -509,6 +510,7 @@ func diagnostics(_ pools: [Pool]) -> String {
         lines.append("Files: \(s.files)")
         for (label, count) in [("Only here", s.onlyHere), ("Last copies", s.lastCopies),
                                ("Unindexed", s.unindexed), ("Dot names", s.private), ("Unavailable", s.unavailable),
+                               ("Damaged", s.damaged),
                                ("Replica target", s.replicas)] {
             if let count { lines.append("\(label): \(count)") }
         }

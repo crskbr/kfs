@@ -198,12 +198,15 @@ struct InfoView: View {
     private func history(_ info: FileInfo, _ versions: [FileInfo.Version]) -> some View {
         let role = engine.pools.first { $0.name == info.pool }?.status?.role
         return section("History") {
-            ForEach(Array(versions.enumerated()), id: \.offset) { _, version in
-                line(date(version.modified), "\(version.by) · \(bytes(version.size))") {
-                    if version.current == true {
-                        Text("Current").foregroundStyle(.secondary)
-                    } else if role == "admin" || role == "editor" {
-                        Button("Restore") { restore(info, version) }.disabled(busy)
+            // There can be thousands.
+            LazyVStack(alignment: .leading) {
+                ForEach(Array(versions.enumerated()), id: \.offset) { _, version in
+                    line(date(version.modified), "\(version.by) · \(bytes(version.size))") {
+                        if version.current == true {
+                            Text("Current").foregroundStyle(.secondary)
+                        } else if role == "admin" || role == "editor" {
+                            Button("Restore") { restore(info, version) }.disabled(busy)
+                        }
                     }
                 }
             }

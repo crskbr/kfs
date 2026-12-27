@@ -167,8 +167,8 @@ contents, so every device shows the same name. A long name is cut short to make 
     kfs restore docs/cat.jpg 3f9c2a1b  # bring back one version, by its id
     kfs restore docs                   # bring back every file deleted in docs
 
-Replaced and deleted versions are kept for 90 days, up to 30 per file. After that they are
-removed from every device for good. The current version of a file always stays, however old
+Every replaced and deleted version is kept for 90 days, however many there are. After that they
+are removed from every device for good. The current version of a file always stays, however old
 it is. A deleted file has no current version, so it is gone 90 days after the delete.
 Snapshots keep their files regardless.
 
@@ -179,6 +179,11 @@ This applies to the whole pool, and only an admin can change it, while kfs is ru
 shorter time removes older versions within seconds on every device that is online. Setting
 it back does not return them. Update kfs on every device before you change it: older
 versions of kfs cannot read the setting and stop syncing with devices that have it.
+
+Each version takes the space of the whole file, on every device that keeps a copy. If large
+files change often, a shorter time saves space. A kfs from before this had a limit of 30
+versions per file. It keeps working in the same pool, but shows only the newest 30 and drops
+its copies of older ones, so update every device.
 
 Any leading part of a version id works. `kfs history --json` prints the same data as JSON.
 A restore is a change like any other, so it shows in the history too.
@@ -299,11 +304,18 @@ Once you have checked the backup, remove the lost devices as described above.
 
     kfs verify
     kfs --pool family verify --json
+    kfs verify --repair
 
 While kfs is running, any member, including a storage device, can check every encrypted
 file copy this device lists as complete. kfs reads each distinct copy once and compares
 its hash with its content ID. It prints the IDs of missing, corrupt or unreadable copies
-and exits with an error if it finds any. It never downloads, deletes or repairs a copy.
+and exits with an error if it finds any. With `--repair` it replaces each of them with a good
+copy from a device that is online. Without a good copy the damaged one stays as it is, since
+most of it may still be readable.
+
+kfs also does this by itself: it checks every copy about once a month, and one that could not
+be read right away. `kfs status` and the Mac app show damaged copies that still wait for a good
+one. Other devices do not count on them meanwhile. Phones check only when asked.
 
 Uncached files and partial downloads are normal and are counted separately. A copy evicted
 during the scan is skipped. The counts reflect what this device knows when the scan starts.
