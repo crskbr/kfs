@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MPL-2.0
+import XCTest
+@testable import KFS
+
+final class RulesTests: XCTestCase {
+    func testNoDoubleStart() {
+        var life = Lifecycle()
+        XCTAssertEqual(life.request(true), .start)
+        XCTAssertNil(life.finished(.start))
+        XCTAssertNil(life.request(true))
+        XCTAssertEqual(life.request(false), .stop)
+        XCTAssertNil(life.request(true))
+        XCTAssertEqual(life.finished(.stop), .start)
+        XCTAssertNil(life.request(false))
+        XCTAssertEqual(life.finished(.start), .stop)
+        XCTAssertNil(life.finished(.stop))
+    }
+
+    func testSlowEngine() {
+        struct Fake {
+            var running = false
+            var operation: Lifecycle.Action?
+            var stopRequired = false
+            mutating func accept(_ action: Lifecycle.Action?, active: Bool) {
+                guard let action else { return }
+                XCTAssertNil(operation)
+                switch action {
+                case .start:
+                    XCTAssertTrue(active)
+                    XCTAssertFalse(running || stopRequired)
+                case .stop: XCTAssertTrue(running)
+                }
+                operation = action
+            }
+            mutating func finish(_ life: inout Lifecycle) {
+                guard let operation else { return }
+                self.operation = nil
+                running = operation == .start
+                if !running { stopRequired = false }
+                accept(life.finished(operation), active: life.foreground)
+            }
+        }
+        var life = Lifecycle()
+        var engine = Fake()
+        var random: UInt64 = 17
+        for _ in 0..<10000 {
+            random = random &* 6364136223846793005 &+ 1
+            if random % 3 == 0 { engine.finish(&life) }
+            else {
+                let active = random % 3 == 1
+                if !active && (engine.running || engine.operation == .start) { engine.stopRequired = true }
+                engine.accept(life.request(active), active: active)
+            }
+            if engine.operation == nil { XCTAssertEqual(engine.running, life.foreground) }
+        }
+        engine.accept(life.request(false), active: false)
+        engine.finish(&life)
+        engine.finish(&life)
+        XCTAssertFalse(engine.running || engine.stopRequired)
+        XCTAssertNil(engine.operation)
+    }
+
+    func testInvite() {
+        var invite = Invite(text: "  INVITE-DEMO\n")
+        XCTAssertEqual(invite.take(), "invite-demo")
+        XCTAssertTrue(invite.text.isEmpty)
+    }
+
+    func testMessages() {
+        let errors: [EngineError] = [.NotFound, .Exists, .IsFolder, .NotFolder, .NotEmpty, .ReadOnly,
+            .DeletesPaused, .Unavailable, .NoSpace, .BadName, .AlreadyRunning, .NotRunning, .BadInvite,
+            .ExpiredInvite, .StorageInvite, .KeysMissing, .Cancelled, .Failed,
+            .UnsafeLeave(onlyHere: 1, lastCopies: 2, unindexed: 3), .Other(message: "private")]
+        for error in errors {
+            let text = message(error)
+            XCTAssertFalse(text.isEmpty || text.contains("private") || text.contains("EngineError") || text.contains("kfs"))
+        }
+        XCTAssertEqual(Set(errors.map(message)).count, errors.count)
+    }
+
+    func testKeepBoth() throws {
+        XCTAssertEqual(try copyName("A.tar.gz", number: 2), "A.tar (2).gz")
+        XCTAssertEqual(try copyName("A", number: 3), "A (3)")
+        XCTAssertLessThanOrEqual(try copyName(String(repeating: "é", count: 127), number: 12).utf8.count, 255)
+        for name in ["", "..", "file/next", ".hidden"] { XCTAssertThrowsError(try childPath("", name)) }
+    }
+
+    func testImportDoesNotReplace() throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try Storage(root: root, temporary: root)
+        let file = root.appending(component: "one.txt")
+        try Data([1]).write(to: file)
+        var request = try Pending.stage(file, device: "device", folder: "", storage: storage)
+        var attempts = 0
+        let result = try request.submit(storage: storage, exists: { $0 == "one.txt" }) { _, path, base in
+            XCTAssertNil(base)
+            attempts += 1
+            if attempts == 1 {
+                XCTAssertEqual(path, "one (2).txt")
+                throw EngineError.Exists
+            }
+            XCTAssertEqual(path, "one (3).txt")
+            return .published(version: Data([1]))
+        }
+        XCTAssertEqual(result, Data([1]))
+    }
+
+    func testImportResults() throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = try Storage(root: root, temporary: root)
+        let file = root.appending(component: "one")
+        try Data([1]).write(to: file)
+        var request = try Pending.stage(file, device: "device", folder: "", storage: storage)
+        XCTAssertThrowsError(try request.submit(storage: storage, exists: { _ in false }) { _, _, _ in
+            throw EngineError.Failed
+        })
+        var retry = try XCTUnwrap(Pending.all(storage).first)
+        XCTAssertEqual(retry.destination, "one")
+        for result in [ImportResult.published(version: Data([1])), .accepted(version: Data([1])), .cancelled] {
+            let version = try retry.submit(storage: storage, exists: { _ in true }) { _, path, base in
+                XCTAssertEqual(path, "one")
+                XCTAssertNil(base)
+                return result
+            }
+            XCTAssertEqual(version, result == .cancelled ? nil : Data([1]))
+        }
+        XCTAssertNil(try Pending.all(storage).first?.destination)
+    }
+}
