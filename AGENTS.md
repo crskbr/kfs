@@ -63,6 +63,7 @@ A change often works in one place and is missing in another. Check each of these
     cargo build && python3 tests/e2e.py sharing       # only the scenarios you name
     python3 tests/random_pool.py --seed 1 --steps 10  # one random pool after cargo build
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
+    python3 tests/scale.py --files 10000              # CPU, memory and disk after cargo build --release
     macos/build.sh                                    # dist/KFS.app and dist/KFS.dmg
 
 - For a longer local run use `python3 tests/random_pool.py --minutes 20`. Run it separately
