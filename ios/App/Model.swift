@@ -32,6 +32,7 @@ let uiTesting = CommandLine.arguments.contains("-test-pool")
     private var revision = 0
     private var refreshing = false
     private var dirty = false
+    private var watcher: Task<Void, Never>?
     var rows: [Summary] = []
     var loaded = false
     var issue: String?
@@ -75,16 +76,46 @@ let uiTesting = CommandLine.arguments.contains("-test-pool")
                 switch action {
                 case .start:
                     issue = nil
-                    try await self.owner.open(observer: Observer { [weak self] in
-                        Task { @MainActor in self?.invalidate() }
-                    })
+                    try await open()
                 case .stop: try await owner.stop()
                 }
             } catch is CancellationError {
             } catch { issue = message(error) }
             if action == .stop { endAssertion() }
             advance(life.finished(action))
-            if ready { await refresh() }
+            if ready {
+                await refresh()
+                watch()
+            }
+        }
+    }
+
+    private func open() async throws {
+        try await owner.open(observer: Observer { [weak self] in
+            Task { @MainActor in self?.invalidate() }
+        })
+    }
+
+    func tryAgain() {
+        guard life.foreground && life.phase == .running else { return }
+        issue = nil
+        Task {
+            do { try await open() } catch { if !(error is CancellationError) { issue = message(error) } }
+            await refresh()
+            watch()
+        }
+    }
+
+    /// The engine reports changed files. Devices that come and go, or that finish
+    /// copying a file from here, show only in the status.
+    private func watch() {
+        watcher?.cancel()
+        watcher = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard let self, self.ready, !Task.isCancelled else { return }
+                await self.refresh(quietly: true)
+            }
         }
     }
 
@@ -97,17 +128,21 @@ let uiTesting = CommandLine.arguments.contains("-test-pool")
         }
     }
 
-    func refresh() async {
+    /// Quietly means that the lists are read again only if a status changed.
+    func refresh(quietly: Bool = false) async {
         guard ready else { dirty = false; return }
-        if refreshing { dirty = true; return }
+        if refreshing { if !quietly { dirty = true }; return }
         refreshing = true
         defer { refreshing = false }
+        var quiet = quietly
         repeat {
+            if dirty { quiet = false }
             dirty = false
             let before = revision
             do {
                 let next = try await owner.refresh()
                 guard revision == before && ready else { continue }
+                if quiet && loaded && rows == next { continue }
                 rows = next
                 loaded = true
                 changes += 1
@@ -129,7 +164,10 @@ let uiTesting = CommandLine.arguments.contains("-test-pool")
     }
 
     func transferring(total: Int = 1, _ work: (TransferControl) async throws -> Void) async {
-        guard transfer == nil, ready else { return }
+        guard transfer == nil, ready else {
+            notice = "KFS wasn’t ready. Nothing was changed. Please try again."
+            return
+        }
         let control = TransferControl(total: total)
         transfer = control
         UIApplication.shared.isIdleTimerDisabled = true

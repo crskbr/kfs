@@ -18,8 +18,11 @@ struct PoolsView: View {
         NavigationStack(path: $path) {
             Group {
                 if let issue = model.issue {
-                    ContentUnavailableView("Can’t open pools", systemImage: "lock.trianglebadge.exclamationmark",
-                                           description: Text(issue))
+                    ContentUnavailableView {
+                        Label("Can’t open pools", systemImage: "lock.trianglebadge.exclamationmark")
+                    } description: { Text(issue) } actions: {
+                        Button("Try again") { model.tryAgain() }.buttonStyle(.borderedProminent)
+                    }
                 } else if !model.loaded {
                     ProgressView("Opening pools…")
                 } else if model.rows.isEmpty {

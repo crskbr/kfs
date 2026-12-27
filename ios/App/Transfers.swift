@@ -110,11 +110,22 @@ extension Model {
         }
     }
 
-    func retry(_ item: Pending, pool: String) async {
-        await transferring { control in
+    func retry(_ items: [Pending], pool: String) async {
+        await transferring(total: items.count) { control in
             let (handle, storage) = try await owner.withPool(pool) { ($0, $1) }
-            try await owner.imports.submit(item, pool: handle, storage: storage, control: control)
+            let imports = owner.imports
+            await withTaskGroup(of: Void.self) { group in
+                for item in items {
+                    // The queue bounds these, and records why any of them failed.
+                    group.addTask { try? await imports.submit(item, pool: handle, storage: storage, control: control) }
+                }
+            }
         }
+    }
+
+    func discard(_ item: Pending) async {
+        do { try await owner.discard(item) } catch { report(error) }
+        invalidate()
     }
 
     func add(_ files: [Selection], pool: String, folder: String) async {

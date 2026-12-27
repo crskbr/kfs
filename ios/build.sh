@@ -35,8 +35,10 @@ available = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"]
 if not available: sys.exit("Install an iOS 26 or later simulator runtime in Xcode.")
 print(max(available, key=lambda r: list(map(int, r["version"].split("."))))["identifier"])')
     KFS_SIMULATOR=$(xcrun simctl create "KFS-$(uuidgen)" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
-    trap 'xcrun simctl delete "$KFS_SIMULATOR"' EXIT
+    trap 'xcrun simctl shutdown "$KFS_SIMULATOR" || :; xcrun simctl delete "$KFS_SIMULATOR"' EXIT
 fi
+# A simulator that is still starting for the first time refuses to open apps.
+xcrun simctl bootstatus "$KFS_SIMULATOR" -b >/dev/null
 # Unsigned simulator hosts still need the entitlement section for Keychain.
 # The device build gets its entitlements through normal automatic signing.
 xcodebuild -project KFS.xcodeproj -scheme KFS -derivedDataPath build/DerivedData \

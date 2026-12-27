@@ -32,7 +32,7 @@ func copyName(_ name: String, number: Int) throws -> String {
 /// Write the chosen destination before handing the file to Rust. On an
 /// ambiguous failure replay that exact path with nil base. The index merges
 /// identical content and keeps both versions if another writer won the race.
-struct Pending: Codable, Identifiable, Sendable {
+struct Pending: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let device: String
     let folder: String
@@ -182,6 +182,15 @@ final class ImportQueue: Sendable {
 
     func pending(_ storage: Storage) throws -> [Pending] {
         try metadata.withLock { try Pending.all(storage) }
+    }
+
+    func discard(_ item: Pending, _ storage: Storage) throws {
+        try metadata.withLock {
+            // Rename first, so that a crash leaves nothing half there in the list.
+            let gone = storage.staging.appending(component: item.id.uuidString)
+            try FileManager.default.moveItem(at: item.directory(storage), to: gone)
+            try FileManager.default.removeItem(at: gone)
+        }
     }
 
     func submit(_ item: Pending, pool: Pool, storage: Storage, control: TransferControl) async throws {

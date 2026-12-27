@@ -24,6 +24,7 @@ struct Browser: View {
     @State private var loading = true
     @State private var problem: String?
     @State private var delete: Entry?
+    @State private var discard: Pending?
     @State private var info = false
     @State private var generation = 0
     @State private var uploads: Set<Data> = []
@@ -34,8 +35,7 @@ struct Browser: View {
                 Section {
                     PoolStateView(row: row)
                     if row.missingKeys {
-                        // Add the confirmed removal action here once Engine.forget is available.
-                        Text("You’ll need a new invite to join again.").foregroundStyle(.secondary)
+                        ForgetButton(pool: row.id)
                     }
                     if row.leaving { LeaveButton(row: row) }
                     if let paused = row.status?.deletesPaused, row.canEdit {
@@ -44,15 +44,24 @@ struct Browser: View {
                 }
                 if !row.pending.isEmpty && model.transfer == nil {
                     Section("Waiting to add") {
+                        if row.pending.count > 1 {
+                            Button("Try all again", systemImage: "arrow.clockwise") {
+                                Task { await model.retry(row.pending, pool: row.id) }
+                            }.disabled(!model.ready)
+                        }
                         ForEach(row.pending) { pending in
                             Button {
-                                Task { await model.retry(pending, pool: row.id) }
+                                Task { await model.retry([pending], pool: row.id) }
                             } label: {
                                 VStack(alignment: .leading) {
                                     Label("Try again · \(pending.name)", systemImage: "arrow.clockwise")
                                     if let reason = pending.problem { Text(reason).font(.caption).foregroundStyle(.secondary) }
                                 }
-                            }.disabled(model.transfer != nil || !model.ready)
+                            }
+                            .disabled(model.transfer != nil || !model.ready)
+                            .swipeActions(allowsFullSwipe: false) {
+                                Button("Don’t add", systemImage: "xmark", role: .destructive) { discard = pending }
+                            }
                         }
                     }
                 }
@@ -120,6 +129,14 @@ struct Browser: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { item in Text(item.name) }
+        .alert("Don’t add this file?", isPresented: Binding(
+            get: { discard != nil }, set: { if !$0 { discard = nil } }
+        ), presenting: discard) { item in
+            Button("Don’t add", role: .destructive) { Task { await model.discard(item) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { item in
+            Text("KFS will delete its copy of \(item.name). It isn’t in the pool yet, so check that you still have the original.")
+        }
     }
 
     private func load(more: Bool = false) async {

@@ -121,6 +121,36 @@ struct LeaveButton: View {
     }
 }
 
+struct ForgetButton: View {
+    @Environment(Model.self) private var model
+    let pool: String
+    @State private var confirm = false
+
+    var body: some View {
+        Text("This can happen after restoring this \(deviceKind) from a backup. The pool can’t be opened here any more. Remove it, then join again with a new invite.")
+            .foregroundStyle(.secondary)
+        Button("Remove this pool", role: .destructive) { confirm = true }
+            .disabled(!model.ready)
+            .alert("Remove this pool from this \(deviceKind)?", isPresented: $confirm) {
+                Button("Remove", role: .destructive) {
+                    Task {
+                        do {
+                            let saved = try await model.owner.forget(pool)
+                            await model.refresh()
+                            if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → KFS." }
+                        } catch EngineError.NotRunning {
+                            model.notice = "The keys are available again, so the pool wasn’t removed."
+                            model.invalidate()
+                        } catch { model.report(error) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Files other devices have stay in the pool. Any that were only on this \(deviceKind) can’t be recovered.")
+            }
+    }
+}
+
 struct DeletionReview: View {
     @Environment(Model.self) private var model
     let pool: String

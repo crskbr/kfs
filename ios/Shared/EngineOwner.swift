@@ -2,7 +2,7 @@
 import Foundation
 import Synchronization
 
-struct Summary: Identifiable, Sendable {
+struct Summary: Identifiable, Equatable, Sendable {
     let id: String
     var status: PoolStatus?
     var problem: String?
@@ -90,7 +90,8 @@ final class EngineOwner: @unchecked Sendable {
 
     func refresh() async throws -> [Summary] {
         try await run { [self] engine, storage in
-            let pending = try imports.pending(storage)
+            // A damaged request must not hide the pools. Leaving still refuses.
+            let pending = (try? imports.pending(storage)) ?? []
             return try engine.pools().map { info in
                 try check()
                 var row = Summary(id: info.name)
@@ -136,6 +137,20 @@ final class EngineOwner: @unchecked Sendable {
             if let uploads { try? FileManager.default.removeItem(at: uploads.file) }
             return saved != nil
         }
+    }
+
+    /// Only for a pool whose keys are gone. The engine refuses otherwise.
+    func forget(_ name: String) async throws -> Bool {
+        try await run { [self] engine, _ in
+            let saved = try engine.forget(name: name, destination: URL.documentsDirectory.path)
+            handles[name] = nil
+            return saved != nil
+        }
+    }
+
+    /// Drop the private copy of a file that is not being added right now.
+    func discard(_ item: Pending) async throws {
+        try await run { [self] _, storage in try imports.discard(item, storage) }
     }
 
     func withPool<T: Sendable>(_ name: String,

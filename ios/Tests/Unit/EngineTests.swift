@@ -97,5 +97,51 @@ private final class MemoryKeys: KeyStore, Sendable {
         owner.setForeground(false)
         try await owner.stop()
     }
+
+    func testDiscardForgetAndDamagedRequest() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keys = MemoryKeys()
+        let owner = EngineOwner { (try Storage(root: root, temporary: root), keys, "none") }
+        let observer = Observer {}
+        owner.setForeground(true)
+        try await owner.open(observer: observer)
+        _ = try await owner.create("test", device: "Simulator")
+        let first = try await owner.refresh()
+        let device = try XCTUnwrap(first.first?.status?.importID)
+        try await owner.withPool("test") { _, storage in
+            let file = root.appending(component: "sample")
+            try Data("one".utf8).write(to: file)
+            _ = try Pending.stage(file, device: device, folder: "", storage: storage)
+        }
+        let waiting = try await owner.refresh()
+        let item = try XCTUnwrap(waiting.first?.pending.first)
+        try await owner.discard(item)
+        let discarded = try await owner.refresh()
+        XCTAssertEqual(discarded.first?.pending, [])
+
+        try await owner.withPool("test") { _, storage in
+            let damaged = storage.inbox.appending(component: UUID().uuidString)
+            try FileManager.default.createDirectory(at: damaged, withIntermediateDirectories: false)
+        }
+        let shown = try await owner.refresh()
+        XCTAssertNotNil(shown.first?.status)
+        do { _ = try await owner.leave("test", force: true); XCTFail("left with an unknown file waiting") } catch {}
+
+        do { _ = try await owner.forget("test"); XCTFail("forgot a pool that has its keys") }
+        catch let error as EngineError { XCTAssertTrue(error == .NotRunning || error == .AlreadyRunning) }
+        owner.setForeground(false)
+        try await owner.stop()
+        keys.data.withLock { $0 = [:] }
+        owner.setForeground(true)
+        try await owner.open(observer: observer)
+        let missing = try await owner.refresh()
+        XCTAssertEqual(missing.first?.missingKeys, true)
+        _ = try await owner.forget("test")
+        let left = try await owner.refresh()
+        XCTAssertTrue(left.isEmpty)
+        owner.setForeground(false)
+        try await owner.stop()
+    }
 }
 #endif
