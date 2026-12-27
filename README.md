@@ -167,8 +167,8 @@ contents, so every device shows the same name. A long name is cut short to make 
     kfs restore docs/cat.jpg 3f9c2a1b  # bring back one version, by its id
     kfs restore docs                   # bring back every file deleted in docs
 
-Replaced and deleted versions are kept for 90 days, up to 30 per file. After that they are
-removed from every device for good. The current version of a file always stays, however old
+Every replaced and deleted version is kept for 90 days, however many there are. After that they
+are removed from every device for good. The current version of a file always stays, however old
 it is. A deleted file has no current version, so it is gone 90 days after the delete.
 Snapshots keep their files regardless.
 
@@ -179,6 +179,11 @@ This applies to the whole pool, and only an admin can change it, while kfs is ru
 shorter time removes older versions within seconds on every device that is online. Setting
 it back does not return them. Update kfs on every device before you change it: older
 versions of kfs cannot read the setting and stop syncing with devices that have it.
+
+Each version takes the space of the whole file, on every device that keeps a copy. If large
+files change often, a shorter time saves space. A kfs from before this had a limit of 30
+versions per file. It keeps working in the same pool, but shows only the newest 30 and drops
+its copies of older ones, so update every device.
 
 Any leading part of a version id works. `kfs history --json` prints the same data as JSON.
 A restore is a change like any other, so it shows in the history too.

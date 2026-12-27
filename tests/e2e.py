@@ -294,6 +294,28 @@ class Pool:
 
 def mixed_versions(t):
     """The previous binary can host or join, edit both ways, then upgrade in place."""
+    new, old = t.node("new"), t.node("old")
+    old.binary = str(TMP / "bin/previous")
+    (new.work / "busy.txt").write_text("the first version")
+    new.create().start()
+    t.admit(new, old)
+    until("the old device lists the file", lambda: old.cli("history", "busy.txt"))
+    until("the first version is shared", lambda: new.status()["unindexed"] == 0)
+    (new.work / "busy.txt").write_text("the second version, longer")
+    until("there is a version to restore", lambda: past_ids(new, "busy.txt"))
+    until("the readable copy may give way", lambda: new.run("restore", "busy.txt").returncode == 0, 90)
+    restore_often(new, "busy.txt", 40)
+    expected = past_ids(new, "busy.txt")
+    until("the old device lists the newest versions", lambda: past_ids(old, "busy.txt")[:30] == expected[:30])
+    old.cli("restore", "busy.txt")
+    until("a change made there arrives", lambda: past_ids(new, "busy.txt")[1:] == expected)
+    old.stop()
+    old.binary = BIN
+    old.start()
+    until("it lists all versions once upgraded", lambda: past_ids(old, "busy.txt")[1:] == expected)
+    new.stop()
+    old.stop()
+    t.ok("a long history does not disturb the previous version, and is complete after its upgrade")
     for old_hosts in [True, False]:
         name = "oldhost" if old_hosts else "newhost"
         host = t.node(name, mount=True)
@@ -571,6 +593,49 @@ def history(t):
     assert {"gone.txt", "history.txt", "folder/a.txt", "folder/sub/c.txt"} <= pool_wide, pool_wide
     assert "changed" in a.cli("history") or "deleted" in a.cli("history")
     t.ok("history of the whole pool lists what was changed and deleted")
+
+
+def past_ids(node, path):
+    """Ids and times of the replaced versions a device lists for a file."""
+    versions = json.loads(node.cli("history", path, "--json"))["versions"]
+    return [(v["version"], v["replaced"]) for v in versions if not v.get("current")]
+
+
+def restore_often(node, path, times):
+    """Lengthen a file's history. A restore is a change that needs no scan."""
+    for _ in range(times):
+        node.cli("restore", path)
+
+
+def long_history(t):
+    """History has no limit on the number of versions, on any device, and survives a restart."""
+    a = t.node("alice")
+    (a.work / "busy.txt").write_text("the first version")
+    a.create().start()
+    b = t.admit(a, t.node("bob"))
+    until("bob lists the file", lambda: b.cli("history", "busy.txt"))
+    until("alice has shared the first version", lambda: a.status()["unindexed"] == 0)
+    (a.work / "busy.txt").write_text("the second version, longer")
+    until("there is a version to restore", lambda: past_ids(a, "busy.txt"))
+    until("the readable copy may give way", lambda: a.run("restore", "busy.txt").returncode == 0, 90)
+    # They take turns, so after an odd number the oldest version is not the current one.
+    restore_often(a, "busy.txt", 41)
+    expected = past_ids(a, "busy.txt")
+    assert len(expected) >= 41, len(expected)
+    until("bob lists all of it", lambda: past_ids(b, "busy.txt") == expected)
+    t.ok(f"{len(expected)} versions of one file reach another device")
+    c = t.admit(a, t.node("carol"))
+    until("carol lists all of it", lambda: past_ids(c, "busy.txt") == expected)
+    b.cli("restore", "busy.txt", expected[-1][0])
+    until("the oldest version is back", lambda: past_ids(c, "busy.txt")[1:] == expected)
+    t.ok("it reaches a new device, and its oldest version can be restored")
+    longest = past_ids(c, "busy.txt")
+    for n in (a, b, c):
+        n.stop()
+    # Alone, so that nobody can tell it again.
+    c.start()
+    until("carol still lists all of it", lambda: past_ids(c, "busy.txt") == longest)
+    t.ok("it survives a restart")
 
 
 # ---- storage members ----
@@ -2134,7 +2199,7 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, storage, repairing, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
