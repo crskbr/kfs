@@ -40,6 +40,12 @@ pub(crate) enum Change {
 }
 
 impl Change {
+    fn parent(&self) -> Option<&Id> {
+        match self {
+            Self::Create { parent, .. } | Self::Write { parent, .. } | Self::Move { parent, .. } => Some(parent),
+            Self::Delete { .. } => None,
+        }
+    }
     fn contents(&self) -> Option<&Contents> {
         match self {
             Self::Create { contents, .. } => contents.as_ref(),
@@ -214,7 +220,7 @@ impl Journal {
         let count: i64 = tx.query_row("SELECT count(*) FROM ops", [], |r| r.get(0)).map_err(sql)?;
         // The app has to take some first.
         if count + changes.len() as i64 > MOST { return Err(EngineError::Unavailable) }
-        let mut unused = Vec::new();
+        let (mut unused, mut dropped) = (Vec::new(), HashSet::new());
         let ops = self.read(&tx)?;
         for (id, change) in changes {
             let own = || ops.iter().filter(|op| op.id == id);
@@ -234,12 +240,15 @@ impl Journal {
                         continue;
                     }
                 }
-                // Other devices need not hear of a file that was never in the pool.
+                // Other devices need not hear of what was never in the pool. A folder that
+                // something else was moved into, or out of, has to be there for that.
                 Change::Delete { .. } if own().all(|op| op.state == State::Waiting)
-                    && own().any(|op| matches!(op.change, Change::Create { .. })) =>
+                    && own().any(|op| matches!(op.change, Change::Create { .. }))
+                    && !ops.iter().any(|op| op.change.parent() == Some(&id) && !dropped.contains(&op.id)) =>
                 {
                     unused.extend(own().filter_map(|op| op.change.contents()).map(|c| c.file));
                     tx.execute("DELETE FROM ops WHERE id=?", [id]).map_err(sql)?;
+                    dropped.insert(id);
                     continue;
                 }
                 _ => {}
@@ -469,10 +478,7 @@ impl Applier {
         for op in self.journal.ops()? {
             if stop() || made >= BATCH { break }
             if matches!(op.state, State::Done | State::Dropped) { continue }
-            let above = match &op.change {
-                Change::Create { parent, .. } | Change::Write { parent, .. } | Change::Move { parent, .. } => Some(*parent),
-                Change::Delete { .. } => None,
-            };
+            let above = op.change.parent().copied();
             // Where a file still is that should have been deleted, and folders around it.
             let path = target.path(&op.id);
             let new = target.place(&op.change);

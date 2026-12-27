@@ -304,6 +304,22 @@ fn random_changes(rounds: usize) {
     }
 }
 
+/// The folder has to be made after all, or the file in it stays in the way of the new one.
+#[test]
+fn a_new_folder_deleted_with_an_old_file_in_it() {
+    let (app, c) = ready(&[("a", b"old")]);
+    let a = c.item(shown(&c)["a"].0.clone()).unwrap();
+    let d = app.create_in(&c, "root", "d", None).unwrap();
+    app.create_in(&c, &d.id, "never", Some(b"x")).unwrap();
+    c.change(a.id, a.content, Some(d.id.clone()), None, 0, None).unwrap();
+    app.create_in(&c, "root", "a", Some(b"new")).unwrap();
+    c.remove(d.id, d.content, true).unwrap();
+    let p = app.start();
+    app.settled();
+    assert_eq!(pool_tree(&p), BTreeMap::from([("a".into(), Some(b"new".to_vec()))]));
+    app.stop();
+}
+
 #[test]
 fn waiting_changes_can_be_saved_or_dropped() {
     let (app, c) = ready(&[("a.txt", b"one")]);
