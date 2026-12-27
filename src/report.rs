@@ -73,9 +73,8 @@ impl Reporter {
 
 fn totals(s: &Status) -> String {
     let online = s.peers.iter().filter(|p| p.online).count();
-    let what = if s.role.as_deref() == Some("storage") { "blobs" } else { "files" };
     format!(
-        "{online} of {} other members online, {} {what} in the pool, holding {} of {}",
+        "{online} of {} other members online, {} files in the pool, holding {} of {}",
         s.peers.len(),
         s.files,
         human(s.cached),
@@ -135,7 +134,7 @@ mod tests {
         assert_eq!(r.changes(&s, t), ["alice (admin, a1) is offline"]);
 
         s.uptime = 20;
-        assert_eq!(r.changes(&s, t), ["0 of 1 other members online, 0 blobs in the pool, holding 0 B of 0 B"]);
+        assert_eq!(r.changes(&s, t), ["0 of 1 other members online, 0 files in the pool, holding 0 B of 0 B"]);
         s.files = 1;
         assert!(r.changes(&s, t + BUSY / 2).is_empty());
         assert_eq!(r.changes(&s, t + BUSY).len(), 1);
