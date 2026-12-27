@@ -71,6 +71,7 @@ impl ListCache {
 }
 
 /// Keeps sealed blobs protected from garbage collection until the index names the file.
+/// The tags are never read; they only need to live as long as this guard.
 pub(crate) struct SealGuard(#[allow(dead_code)] Vec<iroh_blobs::api::TempTag>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]

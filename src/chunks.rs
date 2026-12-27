@@ -343,9 +343,6 @@ pub struct SealedChunked {
     pub key: Key,
     /// BLAKE3 of the whole file's plaintext (`FileBody.plain`).
     pub plain: [u8; 32],
-    /// Plaintext size of the whole file (`FileBody::len()`).
-    #[allow(dead_code)]
-    pub file_size: u64,
     /// Sealed chunk list bytes, matching `hash` and `crypto::sealed_size(size)`.
     pub list: Vec<u8>,
 }
@@ -485,7 +482,6 @@ fn seal_chunked_with(
         size: list_size,
         key,
         plain: file_plain,
-        file_size,
         list,
     })
 }
@@ -825,7 +821,7 @@ mod tests {
 
         // Roundtrip back to all zeros.
         let list_plain = crypto::open_range(&sealed.key, sealed.size, 0..sealed.size, &sealed.list).unwrap();
-        let list = decode(&list_plain, sealed.file_size).unwrap();
+        let list = decode(&list_plain, size as u64).unwrap();
         let mut total = 0usize;
         for c in list.chunks() {
             let plain = crypto::open_range(&c.key, c.size, 0..c.size, &blobs[&c.hash]).unwrap();
