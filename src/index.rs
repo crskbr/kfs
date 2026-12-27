@@ -89,6 +89,33 @@ pub struct FileBody {
     pub exec: bool,
 }
 
+/// The longest target of a symbolic link. macOS takes no longer ones.
+pub const LINK_MAX: u64 = 1023;
+
+impl FileBody {
+    /// Whether it is a symbolic link, with its target as contents.
+    pub fn is_link(&self) -> bool {
+        (1..=LINK_MAX).contains(&self.size) && crypto::is_link_key(&self.key, &self.plain)
+    }
+}
+
+/// Whether a link at `path` can only lead to something in the pool, whichever other links are
+/// on the way. The system follows a link on this computer, and somebody else may have made it.
+/// So "..", which takes it up, may only come first: after a name that is a link itself, it
+/// would go up from somewhere else.
+pub fn link_stays(path: &str, target: &str) -> bool {
+    let mut parts = target.split('/').filter(|p| !p.is_empty() && *p != ".").peekable();
+    let mut up = 0;
+    while parts.next_if_eq(&"..").is_some() {
+        up += 1;
+    }
+    (1..=LINK_MAX as usize).contains(&target.len())
+        && !target.starts_with('/')
+        && !target.contains('\0')
+        && up <= path.matches('/').count()
+        && parts.all(|p| p != "..")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Body {
     File(FileBody),
@@ -222,7 +249,7 @@ fn absorb(into: &mut Record, from: Record) {
 
 fn same_body(a: &Body, b: &Body) -> bool {
     match (a, b) {
-        (Body::File(x), Body::File(y)) => x.plain == y.plain && x.exec == y.exec,
+        (Body::File(x), Body::File(y)) => x.plain == y.plain && x.exec == y.exec && x.is_link() == y.is_link(),
         (Body::Dir, Body::Dir) | (Body::Deleted, Body::Deleted) => true,
         _ => false,
     }
@@ -1033,6 +1060,19 @@ mod tests {
         }
         canon(&mut rec);
         rec
+    }
+
+    #[test]
+    fn links_cannot_lead_out_of_the_pool() {
+        for (path, target) in [("a", "b"), ("a", "b/c"), ("a", "./b"), ("a", "."), ("d/a", "../b"), ("d/e/a", "../../b/"), ("d/a", ".."), ("a", "..b")] {
+            assert!(link_stays(path, target), "{path} -> {target}");
+        }
+        let long = "x".repeat(LINK_MAX as usize + 1);
+        for (path, target) in [("a", ""), ("a", "/etc/passwd"), ("a", ".."), ("d/a", "../../b"), ("d/a", ".././../b"),
+            // `link` may lead to the top, and then this leads above it.
+            ("a", "d/link/../../b"), ("d/a", "../e/../b"), ("a", "b\0c"), ("a", &long)] {
+            assert!(!link_stays(path, target), "{path} -> {target}");
+        }
     }
 
     #[test]

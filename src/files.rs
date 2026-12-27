@@ -13,7 +13,7 @@ use std::{
 
 use crate::{
     crypto,
-    index::{FileBody, Kind, Tree, conflict_name, path_ok},
+    index::{FileBody, Kind, LINK_MAX, Tree, conflict_name, link_stays, path_ok},
     node::{Core, deletes::Deleted, storage::hidden},
 };
 
@@ -109,10 +109,20 @@ pub struct Backup {
     pub backed_up: usize,
 }
 
+/// The kinds of things that a folder shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Type { File, Dir, Link }
+
+impl Type {
+    fn of(body: &FileBody) -> Self {
+        if body.is_link() { Self::Link } else { Self::File }
+    }
+}
+
 /// What is at a path.
 pub(crate) enum Item {
     Dir { mtime: u64 },
-    /// A file in the work folder.
+    /// A file in the work folder, or a link under a private name.
     Local {
         path: PathBuf,
         #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -124,6 +134,15 @@ pub(crate) enum Item {
 impl Item {
     pub(crate) fn is_dir(&self) -> bool {
         matches!(self, Self::Dir { .. })
+    }
+
+    pub(crate) fn kind(&self) -> Type {
+        match self {
+            Self::Dir { .. } => Type::Dir,
+            Self::Local { meta, .. } if meta.is_symlink() => Type::Link,
+            Self::Local { .. } => Type::File,
+            Self::Remote { body, .. } => Type::of(body),
+        }
     }
 }
 
@@ -141,7 +160,8 @@ impl Files {
     }
 
     /// The file or folder with exactly this name in the work folder. The disk may
-    /// ignore case where the pool does not. Links are never followed or shown.
+    /// ignore case where the pool does not. Links are never followed, and shown only under
+    /// private names: a shared one is in the index and never here.
     fn local(&self, path: &str) -> Result<Option<(PathBuf, fs::Metadata)>> {
         let full = self.work(path);
         let meta = match fs::symlink_metadata(&full) {
@@ -149,6 +169,11 @@ impl Files {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        if meta.is_symlink() && hidden(path) {
+            // Its own name has to be looked up: asking for the real path would follow it.
+            let mut names = fs::read_dir(full.parent().ok_or(Error::BadName)?)?.flatten().map(|e| e.file_name());
+            return Ok(names.any(|n| Some(n.as_os_str()) == full.file_name()).then_some((full, meta)));
+        }
         if !(meta.is_file() || meta.is_dir()) {
             return Ok(None);
         }
@@ -179,7 +204,7 @@ impl Files {
         }
         let remote = self.core.with_tree(|tree| Self::tree_item(tree, path));
         Ok(match (self.local(path)?, remote) {
-            (Some((path, meta)), _) if meta.is_file() => Some(Item::Local { path, meta }),
+            (Some((path, meta)), _) if !meta.is_dir() => Some(Item::Local { path, meta }),
             (Some((_, meta)), Some(Item::Dir { mtime })) => Some(Item::Dir { mtime: mtime.max(mtime_ms(&meta)) }),
             (Some((_, meta)), _) => Some(Item::Dir { mtime: mtime_ms(&meta) }),
             (None, Some(item)) => Some(item),
@@ -187,12 +212,16 @@ impl Files {
         })
     }
 
-    /// Names in a folder, and whether each is a folder.
-    pub(crate) fn children(&self, path: &str) -> Result<BTreeMap<String, bool>> {
+    /// Names in a folder, and what each is.
+    pub(crate) fn children(&self, path: &str) -> Result<BTreeMap<String, Type>> {
         let shown = |tree: &Tree| match tree.find(path).map(|n| &n.kind) {
             Some(Kind::Dir(children)) => children
                 .iter()
-                .map(|(name, id)| (name.clone(), matches!(tree.nodes.get(id).map(|n| &n.kind), Some(Kind::Dir(_)))))
+                .map(|(name, id)| (name.clone(), match tree.nodes.get(id).map(|n| &n.kind) {
+                    Some(Kind::Dir(_)) => Type::Dir,
+                    Some(Kind::File(f)) => Type::of(f),
+                    None => Type::File,
+                }))
                 .collect(),
             _ => BTreeMap::new(),
         };
@@ -205,8 +234,15 @@ impl Files {
                 let entry = entry?;
                 let Ok(name) = entry.file_name().into_string() else { continue };
                 let ty = entry.file_type()?;
-                if (ty.is_file() || ty.is_dir()) && crate::index::path_ok(&name) {
-                    out.insert(name, ty.is_dir());
+                if !crate::index::path_ok(&name) {
+                    continue;
+                }
+                if ty.is_dir() {
+                    out.insert(name, Type::Dir);
+                } else if ty.is_file() {
+                    out.insert(name, Type::File);
+                } else if ty.is_symlink() && (hidden(path) || hidden(&name)) {
+                    out.insert(name, Type::Link);
                 }
             }
         }
@@ -258,6 +294,41 @@ impl Files {
         Ok(())
     }
 
+    /// Whether a link at `path` may lead to `target`. One under a private name is only here,
+    /// and made here, so it may lead anywhere. For that reason no shared link may lead to one.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn link_ok(&self, path: &str, target: &str) -> bool {
+        hidden(path) || link_stays(path, target) && !hidden(target)
+    }
+
+    /// Encrypt a new link's target. None if the link is to stay on this device. The guard
+    /// keeps the copy until it is in the index.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) async fn seal_link(&self, path: &str, target: &str) -> Result<Option<(FileBody, impl Sized + use<>)>> {
+        if target.len() as u64 > LINK_MAX || !self.link_ok(path, target) {
+            return Err(Error::Io(io::ErrorKind::PermissionDenied.into()));
+        }
+        if hidden(path) {
+            return Ok(None);
+        }
+        let (tmp, mut file) = Temp::create(self.core.temp("link"))?;
+        file.write_all(target.as_bytes())?;
+        Ok(Some(self.core.seal_link(&tmp.0).await.map_err(Error::from_engine)?))
+    }
+
+    /// The caller holds the mount gate.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn add_link(&self, path: &str, target: &str, body: Option<FileBody>) -> Result<()> {
+        if self.look(path)?.is_some() {
+            return Err(Error::Exists);
+        }
+        match body {
+            Some(body) => self.core.put_link(path, body),
+            None => std::os::unix::fs::symlink(target, self.make_way(path)?)?,
+        }
+        Ok(())
+    }
+
     fn may_delete(&self, path: &str) -> Result<Option<Deleted>> {
         let (record, plain) = self.core.seen(path);
         self.admit_delete(record, plain)
@@ -294,6 +365,10 @@ impl Files {
 
     /// Rename one file. Returns a version that has to be fetched first, if any.
     fn move_file(&self, from: &str, to: &str, item: Item) -> Result<Option<(FileBody, u64)>> {
+        if item.kind() == Type::Link && hidden(from) != hidden(to) {
+            // The two are kept in different ways. Programs then make a new link.
+            return Err(Error::CrossDevice);
+        }
         // Moving a file to a private folder, such as a trash, deletes it for everybody else.
         let away = to.rsplit_once('/').is_some_and(|(dir, _)| hidden(dir));
         // A move into the trash can first request staging, then retry the
@@ -332,6 +407,9 @@ impl Files {
     fn move_folder(&self, from: &str, to: &str) -> Result<()> {
         if !hidden(from) && hidden(to) {
             // Everything in it would have to be fetched. Programs then copy instead.
+            return Err(Error::CrossDevice);
+        }
+        if hidden(from) && !hidden(to) && has_links(&self.work(from))? {
             return Err(Error::CrossDevice);
         }
         // Let rename replace an empty directory atomically. A disk failure must
@@ -375,6 +453,17 @@ impl Files {
             self.move_file(from, to, item)
         }
     }
+}
+
+fn has_links(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        if ty.is_symlink() || ty.is_dir() && has_links(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Files {
