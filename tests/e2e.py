@@ -718,6 +718,8 @@ def storage(t):
 
 def open_files(t):
     """A file that is written to all the time is shared anyway, without filling the history."""
+    if not knows("KFS_TEST_BUSY_SECS"):
+        raise Skip("needs a debug build, or it would take five minutes for each version")
     a, b, guest = t.node("alice"), t.node("bob", flags=[]), t.node("guest")
     a.extra_env = {"KFS_TEST_BUSY_SECS": "3"}
     a.create().start()
@@ -2316,7 +2318,7 @@ if __name__ == "__main__":
         sys.exit(f"FAILED: {', '.join(failed)}; logs kept in {TMP}")
     shutil.rmtree(TMP, ignore_errors=True)
     if skipped:
-        print(f"no failures: {passed} passed, {len(skipped)} skipped (needs the KFS file system extension: "
+        print(f"no failures: {passed} passed, {len(skipped)} skipped ("
               f"{', '.join(skipped)}), 0 failed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
     else:
         print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
