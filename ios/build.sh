@@ -48,4 +48,5 @@ xcrun simctl bootstatus "$KFS_SIMULATOR" -b >/dev/null
 xcodebuild -project KFS.xcodeproj -scheme KFS -derivedDataPath build/DerivedData \
     -destination "platform=iOS Simulator,id=$KFS_SIMULATOR" -parallel-testing-enabled NO \
     ENABLE_DEBUG_DYLIB=NO KFS_SIM_ENTITLEMENTS="-Wl,-sectcreate,__TEXT,__entitlements,App/Simulator.entitlements" \
+    KFS_SIM_FILES_ENTITLEMENTS="-Wl,-sectcreate,__TEXT,__entitlements,Files/Simulator.entitlements" \
     CODE_SIGNING_ALLOWED=NO test $tests

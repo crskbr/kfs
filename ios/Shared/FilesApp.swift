@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MPL-2.0
+import FileProvider
+
+/// Tells iOS which pools the Files app shows, and when to look at them again.
+actor FilesApp {
+    static let shared = FilesApp()
+    private var anchors: [String: Data] = [:]
+
+    /// Make the places in the Files app match the pools turned on. Removing one also
+    /// removes the readable copies that iOS kept of its files.
+    func match(_ base: String) async throws {
+        let wanted = try filesPools(base: base)
+        let shown = try await NSFileProviderManager.domains()
+        for domain in shown where !wanted.contains(where: { $0.id == domain.identifier.rawValue }) {
+            try await NSFileProviderManager.remove(domain)
+            anchors[domain.identifier.rawValue] = nil
+        }
+        for pool in wanted where !shown.contains(where: { $0.identifier.rawValue == pool.id }) {
+            try await NSFileProviderManager.add(Self.domain(pool))
+        }
+    }
+
+    /// Call when a list may have changed.
+    func changed(_ base: String) async {
+        for pool in (try? filesPools(base: base)) ?? [] {
+            guard let catalog = try? Catalog.open(base: base, pool: pool.id, keys: KeychainStore(service: keyService)),
+                  let anchor = try? catalog.anchor(), anchors[pool.id] != anchor,
+                  let manager = NSFileProviderManager(for: Self.domain(pool)) else { continue }
+            do {
+                try await manager.signalEnumerator(for: .workingSet)
+                anchors[pool.id] = anchor
+            } catch {}
+        }
+    }
+
+    /// The pools are free again, so what the extension could not do meanwhile can go on.
+    func released(_ base: String) async {
+        for pool in (try? filesPools(base: base)) ?? [] {
+            try? await NSFileProviderManager(for: Self.domain(pool))?
+                .signalErrorResolved(NSFileProviderError(.serverUnreachable))
+        }
+    }
+
+    private static func domain(_ pool: FilesPool) -> NSFileProviderDomain {
+        NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(pool.id), displayName: pool.name)
+    }
+}

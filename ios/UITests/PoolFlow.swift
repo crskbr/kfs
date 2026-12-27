@@ -67,5 +67,52 @@ import XCTest
         tap("Done")
         XCTAssertTrue(file.waitForExistence(timeout: 5))
     }
+
+    /// Reads a pool's file in the Files app, while KFS is in the background.
+    func testFilesApp() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-files-pool"]
+        app.launch()
+        func tap(_ element: XCUIElement, _ what: String) {
+            XCTAssertTrue(element.waitForExistence(timeout: 15), what)
+            element.tap()
+        }
+        func labelled(_ app: XCUIApplication, _ text: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", text)).firstMatch
+        }
+        let name = "Trip\(Int.random(in: 1000...9999))"
+        // Pools from an earlier run in the same simulator stay.
+        if !app.buttons["Create a pool"].firstMatch.waitForExistence(timeout: 8) { app.buttons["Add pool"].firstMatch.tap() }
+        tap(app.buttons["Create a pool"].firstMatch, "create")
+        tap(app.textFields["Pool name"], "name")
+        app.textFields["Pool name"].typeText(name)
+        tap(app.buttons["Create"].firstMatch, "create it")
+        tap(app.buttons["I’ve saved the code"], "saved")
+        tap(app.secureTextFields.firstMatch, "answer")
+        app.secureTextFields.firstMatch.typeText("DEMO")
+        tap(app.buttons["Done"].firstMatch, "done")
+        tap(labelled(app, name), "pool")
+        tap(app.buttons["Add"].firstMatch, "add")
+        tap(app.buttons["Add sample file"], "sample")
+        XCTAssertTrue(labelled(app, "Welcome.txt").waitForExistence(timeout: 20))
+        tap(app.buttons["Pool details"], "details")
+        let shown = app.switches["Show in Files app"].firstMatch
+        XCTAssertTrue(shown.waitForExistence(timeout: 10))
+        shown.switches.firstMatch.tap()
+        let on = expectation(for: NSPredicate(format: "value == '1' AND isEnabled == YES"), evaluatedWith: shown)
+        wait(for: [on], timeout: 15)
+        XCUIDevice.shared.press(.home)
+
+        let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
+        files.launch()
+        tap(files.tabBars.buttons["Browse"], "browse")
+        if !labelled(files, name).waitForExistence(timeout: 5) { files.tabBars.buttons["Browse"].tap() }
+        _ = labelled(files, name).waitForExistence(timeout: 5)
+        tap(labelled(files, name), "the pool in Files")
+        tap(labelled(files, "Welcome"), "the file in Files")
+        XCTAssertTrue(files.staticTexts["Welcome to KFS."].waitForExistence(timeout: 20)
+            || files.buttons["Welcome, Actions Menu"].waitForExistence(timeout: 5))
+    }
 }
 #endif

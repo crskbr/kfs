@@ -10,6 +10,9 @@
 /* Begin PBXBuildFile section */
 		0DF74327089F39178231E37F /* KfsEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */; };
 		1184594FC490ABE342242257 /* kfs_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* kfs_engine.swift */; };
+		F11E50000000000000000007 /* KfsEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */; };
+		F11E50000000000000000008 /* kfs_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* kfs_engine.swift */; };
+		F11E50000000000000000009 /* KFSFiles.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000002 /* KFSFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -27,7 +30,28 @@
 			remoteGlobalIDString = 1A52F9592A2B5288095F8C02;
 			remoteInfo = KFS;
 		};
+		F11E5000000000000000000A /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 60CAD3B7866E9663C626CBC3 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F11E50000000000000000001;
+			remoteInfo = KFSFiles;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F11E50000000000000000006 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				F11E50000000000000000009 /* KFSFiles.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = KfsEngine.xcframework; path = build/KfsEngine.xcframework; sourceTree = "<group>"; };
@@ -35,6 +59,7 @@
 		92B71362294DC31A10874E93 /* KFSUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KFSUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DAC91D95D35CFB585D1E48BB /* KFS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KFS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EBC2E58065A43C5BB3E46A13 /* KFSTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KFSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F11E50000000000000000002 /* KFSFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = KFSFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -46,6 +71,15 @@
 				Simulator.entitlements,
 			);
 			target = 1A52F9592A2B5288095F8C02 /* KFS */;
+		};
+		F11E5000000000000000000E /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Files.entitlements,
+				Info.plist,
+				Simulator.entitlements,
+			);
+			target = F11E50000000000000000001 /* KFSFiles */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -90,6 +124,27 @@
 			path = App;
 			sourceTree = "<group>";
 		};
+		F11E5000000000000000000C /* Files */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				F11E5000000000000000000E /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+			);
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = Files;
+			sourceTree = "<group>";
+		};
+		F11E5000000000000000000D /* Common */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = Common;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -101,6 +156,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F11E50000000000000000004 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F11E50000000000000000007 /* KfsEngine.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -109,6 +172,8 @@
 			children = (
 				EE012887AC481EC92F3EA75D /* App */,
 				D2B19036F5BDCA5E168CDD3C /* build */,
+				F11E5000000000000000000D /* Common */,
+				F11E5000000000000000000C /* Files */,
 				30192906165703AE0F288002 /* Shared */,
 				B64337BBE93861E0A52A1EDF /* UITests */,
 				1A4D99BB0091FC483F88A719 /* Unit */,
@@ -121,6 +186,7 @@
 			isa = PBXGroup;
 			children = (
 				DAC91D95D35CFB585D1E48BB /* KFS.app */,
+				F11E50000000000000000002 /* KFSFiles.appex */,
 				EBC2E58065A43C5BB3E46A13 /* KFSTests.xctest */,
 				92B71362294DC31A10874E93 /* KFSUITests.xctest */,
 			);
@@ -153,13 +219,16 @@
 				4CABFEC3CBD6B8DFF3146F67 /* Sources */,
 				85BA148987B4ED2651C36C75 /* Resources */,
 				1F4372908C36CA2B094132D6 /* Frameworks */,
+				F11E50000000000000000006 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F11E5000000000000000000B /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				EE012887AC481EC92F3EA75D /* App */,
+				F11E5000000000000000000D /* Common */,
 				30192906165703AE0F288002 /* Shared */,
 			);
 			name = KFS;
@@ -213,6 +282,29 @@
 			productReference = EBC2E58065A43C5BB3E46A13 /* KFSTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		F11E50000000000000000001 /* KFSFiles */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F11E5000000000000000000F /* Build configuration list for PBXNativeTarget "KFSFiles" */;
+			buildPhases = (
+				F11E50000000000000000003 /* Sources */,
+				F11E50000000000000000005 /* Resources */,
+				F11E50000000000000000004 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				F11E5000000000000000000D /* Common */,
+				F11E5000000000000000000C /* Files */,
+			);
+			name = KFSFiles;
+			packageProductDependencies = (
+			);
+			productName = KFSFiles;
+			productReference = F11E50000000000000000002 /* KFSFiles.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -230,6 +322,10 @@
 						DevelopmentTeam = XLMQR95K98;
 						ProvisioningStyle = Automatic;
 						TestTargetID = 1A52F9592A2B5288095F8C02;
+					};
+					F11E50000000000000000001 = {
+						DevelopmentTeam = XLMQR95K98;
+						ProvisioningStyle = Automatic;
 					};
 					E7FE9BB78881E870B4FA580B = {
 						DevelopmentTeam = XLMQR95K98;
@@ -252,6 +348,7 @@
 			projectRoot = "";
 			targets = (
 				1A52F9592A2B5288095F8C02 /* KFS */,
+				F11E50000000000000000001 /* KFSFiles */,
 				E7FE9BB78881E870B4FA580B /* KFSTests */,
 				1C657057F251DF91C095CE5D /* KFSUITests */,
 			);
@@ -274,6 +371,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		85BA148987B4ED2651C36C75 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F11E50000000000000000005 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -305,6 +409,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F11E50000000000000000003 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F11E50000000000000000008 /* kfs_engine.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -317,6 +429,11 @@
 			isa = PBXTargetDependency;
 			target = 1A52F9592A2B5288095F8C02 /* KFS */;
 			targetProxy = 0BC46B7CEA51DA7CDC399E43 /* PBXContainerItemProxy */;
+		};
+		F11E5000000000000000000B /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F11E50000000000000000001 /* KFSFiles */;
+			targetProxy = F11E5000000000000000000A /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -428,7 +545,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
 				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -567,9 +684,59 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
 				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
 				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F11E50000000000000000010 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Files/Files.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"build\"",
+				);
+				INFOPLIST_FILE = Files/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = KFS;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_FILES_ENTITLEMENTS)";
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.files;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F11E50000000000000000011 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Files/Files.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"build\"",
+				);
+				INFOPLIST_FILE = Files/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = KFS;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_FILES_ENTITLEMENTS)";
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.files;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
@@ -609,6 +776,15 @@
 			buildConfigurations = (
 				056BDE93B1162687642719AE /* Debug */,
 				795F812514402ED1D7ADAAFD /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F11E5000000000000000000F /* Build configuration list for PBXNativeTarget "KFSFiles" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F11E50000000000000000010 /* Debug */,
+				F11E50000000000000000011 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -12,7 +12,8 @@ private final class TestKeys: KeyStore, Sendable {
     func delete(id: String) throws { records.withLock { $0[id] = nil } }
 }
 
-let uiTesting = CommandLine.arguments.contains("-test-pool")
+let filesTesting = CommandLine.arguments.contains("-files-pool")
+let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 #endif
 
 @MainActor var deviceKind: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
@@ -20,12 +21,12 @@ let uiTesting = CommandLine.arguments.contains("-test-pool")
 @MainActor @Observable final class Model {
     let owner = EngineOwner {
         #if DEBUG && targetEnvironment(simulator)
-        if uiTesting {
+        if uiTesting, !filesTesting {
             let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
             return (try Storage(root: root, temporary: root), TestKeys(), "none")
         }
         #endif
-        return (try Storage.live(), KeychainStore(service: "io.kmbr.kfs.ios"), "default")
+        return (try Storage.live(), KeychainStore(service: keyService), relays)
     }
     private var life = Lifecycle()
     private var assertion = UIBackgroundTaskIdentifier.invalid
@@ -86,13 +87,28 @@ let uiTesting = CommandLine.arguments.contains("-test-pool")
             if ready {
                 await refresh()
                 watch()
+                await matchFiles()
             }
         }
     }
 
+    /// After a pool was left, or an earlier attempt was interrupted.
+    func matchFiles() async {
+        guard let base = try? await owner.filesBase() else { return }
+        do { try await FilesApp.shared.match(base) } catch { notice = "The Files app couldn’t be updated. KFS tries again when you next open it." }
+        await FilesApp.shared.changed(base)
+    }
+
+    private func updateFiles() async {
+        if let base = try? await owner.filesBase() { await FilesApp.shared.changed(base) }
+    }
+
     private func open() async throws {
         try await owner.open(observer: Observer { [weak self] in
-            Task { @MainActor in self?.invalidate() }
+            Task { @MainActor in
+                self?.invalidate()
+                await self?.updateFiles()
+            }
         })
     }
 

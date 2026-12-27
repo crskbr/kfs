@@ -43,6 +43,7 @@ struct PoolDetails: View {
                         }
                     }
                 }
+                if let on = row.inFiles, !row.waiting { FilesToggle(pool: row.id, on: on) }
                 LeaveButton(row: row)
             }
             .navigationTitle(row.id).navigationBarTitleDisplayMode(.inline)
@@ -71,6 +72,31 @@ struct PoolDetails: View {
         case .editor: "Editor"
         case .reader: "Reader"
         case .storage: "Storage"
+        }
+    }
+}
+
+struct FilesToggle: View {
+    @Environment(Model.self) private var model
+    let pool: String
+    let on: Bool
+    @State private var busy = false
+
+    var body: some View {
+        Section {
+            Toggle("Show in Files app", isOn: Binding(get: { on }, set: { set($0) }))
+                .disabled(busy || !model.ready)
+        } footer: {
+            Text("Open this pool’s files from the Files app and from other apps, for reading. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
+        }
+    }
+
+    private func set(_ value: Bool) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await model.owner.setFiles(pool, value) } catch { model.report(error) }
+            await model.refresh()
         }
     }
 }
@@ -112,6 +138,7 @@ struct LeaveButton: View {
             do {
                 let saved = try await model.owner.leave(row.id, force: force)
                 await model.refresh()
+                await model.matchFiles()
                 if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → KFS." }
             } catch let error as EngineError {
                 if case .UnsafeLeave = error { risks = message(error) }
@@ -137,6 +164,7 @@ struct ForgetButton: View {
                         do {
                             let saved = try await model.owner.forget(pool)
                             await model.refresh()
+                            await model.matchFiles()
                             if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → KFS." }
                         } catch EngineError.NotRunning {
                             model.notice = "The keys are available again, so the pool wasn’t removed."
