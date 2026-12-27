@@ -114,14 +114,18 @@ import XCTest
         // Files opens the file and the folder it showed last.
         let preview = files.buttons["QLOverlayDoneButtonAccessibilityIdentifier"]
         if preview.waitForExistence(timeout: 3) { preview.tap() }
-        tap(files.tabBars.buttons["Browse"], "browse")
-        let back = files.buttons["BackButton"]
-        if back.waitForExistence(timeout: 3) { back.tap() }
-        // A single pool is listed as KFS, without its name.
-        let named = labelled(files, name)
-        tap(named.waitForExistence(timeout: 5) ? named : files.cells["DOC.sidebar.item.KFS"], "the pool in Files")
-        // iOS asks once for each app, and lets nobody change its files before that.
-        if files.alerts.buttons["Turn On"].waitForExistence(timeout: 5) { files.alerts.buttons["Turn On"].tap() }
+        // The first tap may only show the last folder. The next one leaves it for the list.
+        let browse = files.tabBars.buttons["Browse"]
+        tap(browse, "browse")
+        let places = files.cells["DOC.sidebar.header.Locations"]
+        if !places.waitForExistence(timeout: 3) { browse.tap() }
+        XCTAssertTrue(places.waitForExistence(timeout: 5), "the list of places")
+        // iOS gives an app's only place the name of the app.
+        let pool = labelled(files, name)
+        tap(pool.waitForExistence(timeout: 5) ? pool : files.cells["DOC.sidebar.item.KFS"], "the pool in Files")
+        // iOS asks once for each place.
+        let turnOn = files.buttons["Turn On"]
+        if turnOn.waitForExistence(timeout: 5) { turnOn.tap() }
         tap(labelled(files, "Welcome"), "the file in Files")
         XCTAssertTrue(files.staticTexts["Welcome to KFS."].waitForExistence(timeout: 20)
             || files.buttons["Welcome, Actions Menu"].waitForExistence(timeout: 5))
