@@ -435,7 +435,10 @@ closes its open connections.
   which blobs. People on the network can see traffic between addresses.
 - **Anyone with the pool key can check for a known file.** The same contents always
   encrypt to the same bytes.
-- **Names that start with a dot stay on the device.** Symbolic links, owners and
+- **Names that start with a dot stay on the device.** This includes everything in a folder with
+  such a name, for example `.git`. `kfs status`, `kfs info` and the Mac app count these files, apart
+  from those that systems make for themselves, such as `.DS_Store`. macOS keeps tags and other
+  extra data in files that start with `._`; those stay here too. Symbolic links, owners and
   permissions other than the executable bit are not shared.
 - **A removed device keeps what it had.** Removal stops its access to new changes, but
   cannot take back files it already copied. A device that leaves on its own does not

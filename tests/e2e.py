@@ -716,6 +716,21 @@ def storage(t):
     t.ok("verification detects a damaged storage copy and leaves it alone")
 
 
+def dot_names(t):
+    """Files with dot names are never shared, and the status says that they are only here."""
+    a = t.node("alice")
+    (a.work / "code/.git").mkdir(parents=True)
+    for name in ("code/main.c", "code/.git/HEAD", "code/.env", "code/.DS_Store"):
+        (a.work / name).write_text(name)
+    b = t.admit(a.create().start(), t.node("bob", flags=[]))
+    until("bob holds the shared file", lambda: a.status()["only_here"] == a.status()["unindexed"] == 0 and a.status()["shared"] == 1, 60)
+    assert a.status()["private"] == 2 and b.status()["private"] == 0
+    shown = a.cli("status")
+    assert "All your shared files have a copy" in shown and "2 files are only on this device" in shown, shown
+    assert "2 more files" in json.loads(a.cli("info", "code", "--json"))["detail"]
+    t.ok("files with dot names are counted as being only on this device")
+
+
 def repairing(t):
     """A damaged copy is replaced by a good one from another device, and never thrown away before."""
     a, box = t.node("alice"), t.node("box", flags=[])
@@ -2206,7 +2221,7 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":

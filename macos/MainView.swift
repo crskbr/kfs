@@ -227,6 +227,12 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(safety.color)
             }
+            if let hidden = pool.status?.private, hidden > 0 {
+                Label("\(count(hidden, "file")) with a dot name \(hidden == 1 ? "is" : "are") only on this Mac", systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .help("KFS does not share files whose name, or whose folder's name, starts with a dot. Keep another copy of them.")
+            }
             if let last = pool.status?.lastCopies, last > 0 {
                 Label("Last copy of \(count(last, "file")) from other members", systemImage: "exclamationmark.circle")
                     .font(.callout)
@@ -331,7 +337,8 @@ struct PoolRow: View {
               status.shared > 0 || unindexed > 0
         else { return nil }
         if status.shared > 0 && onlyHere == 0 && unindexed == 0 {
-            return ("All your files have a copy on another device", "checkmark.circle", .secondary)
+            let which = (status.private ?? 0) > 0 ? "All your shared files" : "All your files"
+            return ("\(which) have a copy on another device", "checkmark.circle", .secondary)
         }
         if onlyHere == 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
         let text = "\(count(onlyHere, "file")) \(onlyHere == 1 ? "exists" : "exist") only on this device"
