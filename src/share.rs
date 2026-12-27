@@ -20,11 +20,23 @@ pub const MAX_PEERS: usize = 4;
 pub const MAX_ADDRS: usize = 8;
 const PREFIX: &str = "kfs://share/";
 const VERSION: u8 = 1;
+const VERSION_CHUNKED: u8 = 2;
 /// Far beyond any real file, and small enough for sums with it not to overflow.
 #[cfg(any(feature = "cli", test))]
 const MAX_SIZE: u64 = 1 << 50;
 
 pub type LinkId = [u8; 8];
+
+/// BLAKE3 commitment over the chunk count and ordered chunk hashes (repeats included),
+/// signed as the hash in a chunked link's second grant.
+pub fn chunk_commitment(hashes: &[Hash]) -> Hash {
+    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 share chunks");
+    h.update(&(hashes.len() as u64).to_le_bytes());
+    for hash in hashes {
+        h.update(hash.as_bytes());
+    }
+    Hash::from_bytes(*h.finalize().as_bytes())
+}
 
 /// Permission to fetch one encrypted file. It says nothing about what the file is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,10 +53,13 @@ impl Grant {
         [b"kfs-share-v1".as_slice(), pool.as_bytes(), hash.as_bytes(), id, &expires.to_le_bytes()].concat()
     }
 
-    pub fn new(key: &SecretKey, pool: &EndpointId, hash: Hash, expires: u64) -> Self {
-        let id = rand::random();
+    pub fn with_id(key: &SecretKey, pool: &EndpointId, hash: Hash, id: LinkId, expires: u64) -> Self {
         let sig = key.sign(&Self::message(pool, &hash, &id, expires)).to_bytes().to_vec();
         Self { hash, by: key.public(), id, expires, sig }
+    }
+
+    pub fn new(key: &SecretKey, pool: &EndpointId, hash: Hash, expires: u64) -> Self {
+        Self::with_id(key, pool, hash, rand::random(), expires)
     }
 
     /// Whether to serve the file. `role` is that of the device that made the link, and
@@ -102,20 +117,112 @@ impl Refusal {
     }
 }
 
+/// Extra fields carried by a version 2 link for a chunked file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChunkedLink {
+    /// Real plaintext size of the file.
+    pub size: u64,
+    /// BLAKE3 hash of the readable file.
+    pub plain: [u8; 32],
+    /// Second grant with the same id, maker and expiry, whose hash commits to the chunks.
+    pub grant: Grant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub pool: EndpointId,
     pub grant: Grant,
     pub key: Key,
-    /// Of the readable file.
+    /// Plaintext size of the blob named by `grant` (the file itself, or its chunk list).
     pub size: u64,
     pub name: String,
     pub peers: Vec<EndpointAddr>,
+    pub chunked: Option<ChunkedLink>,
+}
+
+#[derive(Serialize)]
+struct LinkV1Ref<'a> {
+    pool: &'a EndpointId,
+    grant: &'a Grant,
+    key: &'a Key,
+    size: u64,
+    name: &'a str,
+    peers: &'a [EndpointAddr],
+}
+
+#[cfg(any(feature = "cli", test))]
+#[derive(Deserialize)]
+struct LinkV1 {
+    pool: EndpointId,
+    grant: Grant,
+    key: Key,
+    size: u64,
+    name: String,
+    peers: Vec<EndpointAddr>,
+}
+
+#[derive(Serialize)]
+struct LinkV2Ref<'a> {
+    pool: &'a EndpointId,
+    grant: &'a Grant,
+    key: &'a Key,
+    size: u64,
+    name: &'a str,
+    peers: &'a [EndpointAddr],
+    file_size: u64,
+    plain: &'a [u8; 32],
+    chunks_grant: &'a Grant,
+}
+
+#[cfg(any(feature = "cli", test))]
+#[derive(Deserialize)]
+struct LinkV2 {
+    pool: EndpointId,
+    grant: Grant,
+    key: Key,
+    size: u64,
+    name: String,
+    peers: Vec<EndpointAddr>,
+    file_size: u64,
+    plain: [u8; 32],
+    chunks_grant: Grant,
 }
 
 impl Link {
+    /// Real plaintext size of the file this link downloads.
+    #[cfg(any(feature = "cli", test))]
+    pub fn file_size(&self) -> u64 {
+        self.chunked.as_ref().map_or(self.size, |c| c.size)
+    }
+
     pub fn encode(&self) -> String {
-        let bytes = postcard::to_stdvec(&(VERSION, self)).expect("link serializes");
+        let bytes = match &self.chunked {
+            None => {
+                let v1 = LinkV1Ref {
+                    pool: &self.pool,
+                    grant: &self.grant,
+                    key: &self.key,
+                    size: self.size,
+                    name: &self.name,
+                    peers: &self.peers,
+                };
+                postcard::to_stdvec(&(VERSION, v1)).expect("link serializes")
+            }
+            Some(c) => {
+                let v2 = LinkV2Ref {
+                    pool: &self.pool,
+                    grant: &self.grant,
+                    key: &self.key,
+                    size: self.size,
+                    name: &self.name,
+                    peers: &self.peers,
+                    file_size: c.size,
+                    plain: &c.plain,
+                    chunks_grant: &c.grant,
+                };
+                postcard::to_stdvec(&(VERSION_CHUNKED, v2)).expect("link serializes")
+            }
+        };
         format!("{PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&bytes))
     }
 
@@ -124,8 +231,49 @@ impl Link {
     pub fn decode(s: &str) -> Result<Self> {
         let body = s.trim().strip_prefix(PREFIX).context("not a link to a file (it should start with \"kfs://share/\")")?;
         let bytes = data_encoding::BASE64URL_NOPAD.decode(body.as_bytes()).ok().context("the link is damaged or incomplete")?;
-        ensure!(bytes.first() == Some(&VERSION), "this link needs a newer kfs");
-        let link: Self = postcard::from_bytes(&bytes[1..]).ok().context("the link is damaged or incomplete")?;
+        let version = *bytes.first().context("the link is damaged or incomplete")?;
+        let link = match version {
+            VERSION => {
+                let (v1, rest) = postcard::take_from_bytes::<LinkV1>(&bytes[1..]).ok().context("the link is damaged or incomplete")?;
+                ensure!(rest.is_empty(), "the link is damaged or incomplete");
+                Self {
+                    pool: v1.pool,
+                    grant: v1.grant,
+                    key: v1.key,
+                    size: v1.size,
+                    name: v1.name,
+                    peers: v1.peers,
+                    chunked: None,
+                }
+            }
+            VERSION_CHUNKED => {
+                let (v2, rest) = postcard::take_from_bytes::<LinkV2>(&bytes[1..]).ok().context("the link is damaged or incomplete")?;
+                ensure!(rest.is_empty(), "the link is damaged or incomplete");
+                ensure!(
+                    v2.size <= crate::chunks::LIST_MAX
+                        && v2.file_size > crate::chunks::THRESHOLD
+                        && v2.file_size <= MAX_SIZE,
+                    "the link is damaged"
+                );
+                ensure!(
+                    v2.chunks_grant.id == v2.grant.id
+                        && v2.chunks_grant.by == v2.grant.by
+                        && v2.chunks_grant.expires == v2.grant.expires,
+                    "the link is damaged"
+                );
+                Self {
+                    pool: v2.pool,
+                    grant: v2.grant,
+                    key: v2.key,
+                    size: v2.size,
+                    name: v2.name,
+                    peers: v2.peers,
+                    chunked: Some(ChunkedLink { size: v2.file_size, plain: v2.plain, grant: v2.chunks_grant }),
+                }
+            }
+            v if v > VERSION_CHUNKED => anyhow::bail!("this link needs a newer kfs"),
+            _ => anyhow::bail!("the link is damaged or incomplete"),
+        };
         let name = &link.name;
         ensure!(
             !name.is_empty() && name.len() <= 255 && !name.starts_with('.') && !name.contains('/') && !name.chars().any(char::is_control),
@@ -190,22 +338,85 @@ mod tests {
     #[test]
     fn links_survive_a_round_trip_and_bad_ones_are_refused() {
         let key = SecretKey::generate();
+        let grant = Grant::new(&key, &key.public(), Hash::new("file"), NOW);
+        let peers = vec![EndpointAddr::new(key.public())];
         let link = Link {
             pool: key.public(),
-            grant: Grant::new(&key, &key.public(), Hash::new("file"), NOW),
+            grant: grant.clone(),
             key: [7; 32],
             size: 5,
             name: "café.txt".into(),
-            peers: vec![EndpointAddr::new(key.public())],
+            peers: peers.clone(),
+            chunked: None,
         };
         let text = link.encode();
+        // Version 1 link encoding must stay byte for byte identical to the original layout.
+        let legacy_bytes = postcard::to_stdvec(&(1u8, &link.pool, &link.grant, &link.key, link.size, &link.name, &link.peers)).unwrap();
+        let legacy_text = format!("{PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&legacy_bytes));
+        assert_eq!(text, legacy_text);
         assert_eq!(Link::decode(&format!(" {text}\n")).unwrap(), link);
+        assert_eq!(link.file_size(), 5);
         assert!(Link::decode(&text[..text.len() - 8]).is_err());
         assert!(Link::decode("kfs2abc").is_err());
         for name in ["", ".", "..", "../x", "/etc/passwd", "a/b", ".zshrc", "a\nb", &"x".repeat(256)] {
             assert!(Link::decode(&Link { name: name.into(), ..link.clone() }.encode()).is_err(), "{name:?}");
         }
-        assert!(Link::decode(&Link { size: u64::MAX, ..link }.encode()).is_err());
+        assert!(Link::decode(&Link { size: u64::MAX, ..link.clone() }.encode()).is_err());
+
+        // Version 2 link for a chunked file: starts with version byte 2, so older `kfs get`
+        // refuses it with "this link needs a newer kfs".
+        let commitment = chunk_commitment(&[Hash::new("c1"), Hash::new("c2")]);
+        let chunks_grant = Grant::with_id(&key, &key.public(), commitment, grant.id, NOW);
+        let chunked = Link {
+            size: 256,
+            chunked: Some(ChunkedLink { size: crate::chunks::THRESHOLD + 100, plain: [9; 32], grant: chunks_grant.clone() }),
+            ..link.clone()
+        };
+        let text2 = chunked.encode();
+        let raw2 = data_encoding::BASE64URL_NOPAD.decode(text2.strip_prefix(PREFIX).unwrap().as_bytes()).unwrap();
+        assert_eq!(raw2[0], VERSION_CHUNKED);
+        assert_eq!(Link::decode(&text2).unwrap(), chunked);
+        assert_eq!(chunked.file_size(), crate::chunks::THRESHOLD + 100);
+
+        // Mismatched second grant (id, maker or expiry) or bad sizes are refused.
+        let bad_id = Link {
+            chunked: Some(ChunkedLink {
+                grant: Grant::new(&key, &key.public(), commitment, NOW),
+                ..chunked.chunked.clone().unwrap()
+            }),
+            ..chunked.clone()
+        };
+        assert!(Link::decode(&bad_id.encode()).is_err());
+        let bad_exp = Link {
+            chunked: Some(ChunkedLink {
+                grant: Grant::with_id(&key, &key.public(), commitment, grant.id, NOW + 1),
+                ..chunked.chunked.clone().unwrap()
+            }),
+            ..chunked.clone()
+        };
+        assert!(Link::decode(&bad_exp.encode()).is_err());
+        let too_small = Link {
+            chunked: Some(ChunkedLink { size: crate::chunks::THRESHOLD, ..chunked.chunked.clone().unwrap() }),
+            ..chunked.clone()
+        };
+        assert!(Link::decode(&too_small.encode()).is_err());
+        let huge_list = Link { size: crate::chunks::LIST_MAX + 1, ..chunked };
+        assert!(Link::decode(&huge_list.encode()).is_err());
+
+        // Future version produces the upgrade message.
+        let future = format!("{PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&[VERSION_CHUNKED + 1, 0]));
+        assert!(Link::decode(&future).unwrap_err().to_string().contains("newer kfs"));
+    }
+
+    #[test]
+    fn commitment_depends_on_count_order_and_repeats() {
+        let (a, b) = (Hash::new("a"), Hash::new("b"));
+        let ab = chunk_commitment(&[a, b]);
+        assert_ne!(ab, chunk_commitment(&[b, a]));
+        assert_ne!(ab, chunk_commitment(&[a]));
+        assert_ne!(ab, chunk_commitment(&[a, b, b]));
+        assert_ne!(ab, chunk_commitment(&[a, b, a]));
+        assert_eq!(ab, chunk_commitment(&[a, b]));
     }
 
     #[test]

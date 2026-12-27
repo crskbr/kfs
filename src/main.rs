@@ -726,10 +726,11 @@ async fn get(link: &str, to: Option<PathBuf>, relay: RelayMode, discovery: node:
     let dest = if to.is_dir() { to.join(&link.name) } else { to };
     let shown = std::io::stderr().is_terminal();
     let last = std::cell::Cell::new(None);
+    let total = link.file_size();
     let progress = |done: u64| {
-        let percent = done * 100 / link.size.max(1);
+        let percent = done * 100 / total.max(1);
         if shown && last.replace(Some(percent)) != Some(percent) {
-            eprint!("\r{percent}% of {}", human(link.size));
+            eprint!("\r{percent}% of {}", human(total));
         }
     };
     let result = tokio::select! {
