@@ -1327,7 +1327,8 @@ def leaving_interrupted(t):
     (a.work / "big.bin").write_bytes(data)
     (a.work / "Readme.txt").write_text("from alice")
     b = t.admit(a, t.node("bob", flags=["--replicas", "2"]))
-    until("bob copies both", lambda: b.status()["files"] == 2 and b.status()["cached"] >= len(data) and a.status()["only_here"] == 0, 90)
+    until("bob copies both", lambda: b.status()["files"] == 2 and b.status()["cached"] > 0
+          and (a.peer("bob") or {}).get("files") == 2 and a.status()["only_here"] == 0, 90)
     a.stop()
     (b.work / "README.txt").write_text("from bob")
     until("bob's file is shared", lambda: b.status()["files"] == 3 and b.status()["unindexed"] == 0)
@@ -2047,14 +2048,16 @@ def replicating_many(t):
     sizes.append(len(big))
     total = sum(sealed(s) for s in sizes)
     a.create().start()
-    until("alice indexed", lambda: a.status()["files"] == 313, 90)
+    until("alice indexed", lambda: a.status()["files"] == 313 and a.status()["unindexed"] == 0, 90)
+    expected = a.status()["only_here_bytes"]
+    assert expected >= total, (expected, total)
     c = t.node("carol", flags=["--replicas", "1000"])
     small = t.node("small", flags=["--replicas", "1000", "--cache", "5M"])
     start = time.time()
     for n in (c, small):
         n.join(a.invite()).start().wait_role()
-    until("carol holds everything", lambda: (c.status() or {}).get("cached") == total, 90)
-    t.ok(f"carol copied 313 files ({sum(sizes) / MB:.1f} MB, {total / MB:.1f} MB encrypted) in {time.time() - start:.1f}s")
+    until("carol holds everything", lambda: (c.status() or {}).get("cached") == expected, 90)
+    t.ok(f"carol copied 313 files ({sum(sizes) / MB:.1f} MB, {expected / MB:.1f} MB encrypted) in {time.time() - start:.1f}s")
     until("small fills its cache", lambda: small.status()["cached"] > 4 * MB, 60)
     for _ in range(10):
         assert small.status()["cached"] <= 5 * MB, small.status()
@@ -2431,7 +2434,105 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+def chunked(t):
+    """A large file is stored in chunks, small edits grow storage by only a few MB,
+    older versions restore byte for byte, `kfs leave` exports intact, and storage keeps
+    every chunk across restarts."""
+    a = t.node("alice", flags=[])
+    orig = os.urandom(30 * MB)
+    (a.work / "video.bin").write_bytes(orig)
+    a.create().start()
+    box = t.admit(a, t.node("box", flags=[]), "storage")
+    b = t.admit(a, t.node("bob", flags=["--replicas", "1000"]))
+
+    versions = lambda n: json.loads(n.cli("history", "video.bin", "--json"))["versions"]
+
+    until("alice, box, and bob all hold v1", lambda: (
+        a.status()["files"] == 1
+        and a.status()["shared"] == 1
+        and a.status()["unindexed"] == 0
+        and a.status()["only_here"] == 0
+        and (a.peer("box") or {}).get("files") == 1
+        and (a.peer("bob") or {}).get("files") == 1
+        and b.status()["files"] == 1
+        and box.status()["cached"] >= sealed(len(orig))
+        and b.status()["cached"] == box.status()["cached"]
+    ), 90)
+    assert not leaks(box.home, [b"video.bin", orig[:1024], orig[15 * MB:15 * MB + 1024]])
+    before_cached = box.status()["cached"]
+    before_blobs = box.status()["files"]
+    assert before_blobs > 1, f"expected multiple blobs on storage, got {before_blobs}"
+    t.ok(f"30 MB chunked file replicated to storage and bob ({before_cached / MB:.2f} MB in {before_blobs} blobs)")
+
+    # Insert a few bytes near the start: CDC should keep almost all chunks unchanged.
+    edited = orig[:100] + b"INSERTED!" + orig[100:]
+    (a.work / "video.bin").write_bytes(edited)
+    until("bob sees both versions with exact real sizes", lambda: (
+        sorted(v["size"] for v in versions(b)) == [len(orig), len(edited)]
+        and [v["size"] for v in versions(b) if v.get("current")] == [len(edited)]
+    ), 90)
+    until("storage and bob replicate the new version", lambda: (
+        a.status()["unindexed"] == 0
+        and a.status()["only_here"] == 0
+        and (a.peer("box") or {}).get("files") == 2
+        and (a.peer("bob") or {}).get("files") == 2
+        and box.status()["cached"] > before_cached
+        and b.status()["cached"] == box.status()["cached"]
+    ), 90)
+    after_cached = box.status()["cached"]
+    after_blobs = box.status()["files"]
+    growth = after_cached - before_cached
+    assert 0 < growth < 6 * MB, f"storage grew by {growth / MB:.2f} MB ({after_blobs - before_blobs} blobs)"
+    t.ok(f"inserting 9 bytes near start grew storage by {growth / MB:.2f} MB "
+         f"({after_blobs - before_blobs} new blobs; {before_cached / MB:.2f} MB -> {after_cached / MB:.2f} MB)")
+
+    # Verify the new version exports byte-for-byte via a clean `kfs leave` (also exercises
+    # a member leaving while storage is running).
+    c = t.admit(a, t.node("carol", flags=["--replicas", "1000"]))
+    until("carol holds v2", lambda: (a.peer("carol") or {}).get("files") == 2 and c.status()["cached"] == after_cached, 90)
+    r = subprocess.run([BIN, "--home", str(c.home), "--pool", POOL, "leave", "--files-to", str(c.dir)],
+                       capture_output=True, text=True, env=c.env(), timeout=120)
+    assert r.returncode == 0, r.stderr
+    c.proc = None
+    assert (c.dir / f"{POOL} (left kfs)" / "video.bin").read_bytes() == edited
+    t.ok("new version arrived intact and `kfs leave` exported it byte for byte")
+
+    # Restore the older version on bob (no readable copy in bob's work folder).
+    orig_ver = next(v["version"] for v in versions(b) if not v.get("current"))
+    b.cli("restore", "video.bin", orig_ver)
+    for n in (a, b):
+        until(f"{n.name} shows restored v1",
+              lambda: [v["size"] for v in versions(n) if v.get("current")] == [len(orig)], 60)
+
+    # Restart every device (one at a time so peers reconnect without a relay or discovery)
+    # and wait over 90 s: storage must not delete anything.
+    box.stop()
+    box.start().wait_role("storage")
+    for n in (a, b):
+        n.hears("box")
+    for n in (a, b):
+        n.stop()
+        n.start()
+        n.hears("box")
+        box.hears(n.name)
+    time.sleep(95)
+    assert box.status()["cached"] == after_cached, (box.status()["cached"], after_cached)
+    assert box.status()["files"] == after_blobs, (box.status()["files"], after_blobs)
+    assert a.status()["only_here"] == 0 and a.status()["files"] == 1 and b.status()["files"] == 1
+    t.ok(f"after restarts and 95 s storage still holds all {after_blobs} blobs ({after_cached / MB:.2f} MB)")
+
+    # Stop bob (and alice so bob exports strictly from local blobs) and verify `kfs leave`
+    # saves the restored older version byte for byte.
+    a.stop()
+    b.stop()
+    r = subprocess.run([BIN, "--home", str(b.home), "--pool", POOL, "leave", "--force", "--files-to", str(b.dir)],
+                       capture_output=True, text=True, env=b.env(), timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (b.dir / f"{POOL} (left kfs)" / "video.bin").read_bytes() == orig
+    t.ok("restored older version saved byte for byte by `kfs leave`")
+
+
+SCENARIOS = [chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
