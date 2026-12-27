@@ -65,6 +65,11 @@ pub use storage::export;
 const WITHHELD: &str = "the invite this device used had expired, was cancelled, or was used by others too, so it gets no \
     access to the files; leave this pool and join again with a new invite";
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How long after a device first announces that its copies do not count it may drop one.
+/// By the end of the first `OFFLINE_AFTER` every member has heard that, or takes the device
+/// for offline. A member that dropped a copy just before then has announced so by the end
+/// of the second, or is offline to this device.
+const NOT_COUNTED_AFTER: Duration = Duration::from_secs(2 * wire::OFFLINE_AFTER.as_secs() + HEARTBEAT.as_secs());
 /// How much one member may make others fetch and keep, for its list of files and for each
 /// list of blobs. Enough for several million files.
 const MAX_INDEX: u64 = 4 << 30;
@@ -131,10 +136,24 @@ impl Settings {
 
     /// Copies to keep of every file across the pool. Zero turns copying off.
     pub fn replicas(&self) -> usize {
+        // Copies made here would not count, so there would be no end to making them.
+        if self.offload() { return 0 }
         let default = if self.transient { 0 }
             else if self.storage.load(Ordering::Relaxed) { EVERYTHING }
             else { settings::DEFAULT_REPLICAS };
         self.flags.replicas.or(self.saved.read().unwrap().replicas).unwrap_or(default)
+    }
+
+    /// Whether copies leave this device as soon as an ordinary member has them. A storage
+    /// device exists to keep copies, so it ignores the setting.
+    pub fn offload(&self) -> bool {
+        !self.storage.load(Ordering::Relaxed)
+            && self.flags.offload.or(self.saved.read().unwrap().offload).unwrap_or(false)
+    }
+
+    /// Whether to tell other members not to count on the copies here.
+    pub fn uncounted(&self) -> bool {
+        self.transient || self.offload()
     }
 
     /// Pick up changes made by `kfs set`. A missing file means the defaults. A damaged
@@ -268,6 +287,8 @@ pub struct Core {
     skip: Mutex<HashMap<Hash, Instant>>,
     /// Blobs being copied, with their size. Eviction leaves these alone.
     inflight: Mutex<HashMap<Hash, u64>>,
+    /// When this run first announced that its copies do not count. None while they do.
+    uncounted_since: Mutex<Option<Instant>>,
     dirty: Notify,
     publish: Notify,
     /// Index generations whose pointer and blobs are durable.
@@ -539,6 +560,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         staging: Default::default(),
         pins: Default::default(),
         skip: Default::default(),
+        uncounted_since: Default::default(),
         inflight: Default::default(),
         dirty: Notify::new(),
         publish: Notify::new(),
@@ -806,7 +828,7 @@ impl Core {
                     && a.seq == newest
                     && let Some(p) = st.peers.get_mut(&id)
                 {
-                    if !p.online() && self.set.transient {
+                    if !p.online() && self.set.uncounted() {
                         self.publish.notify_one();
                     }
                     p.last_seen = heard;
@@ -827,7 +849,7 @@ impl Core {
                     }
                 }
                 let confirmed = st.confirmed(id, a.seq);
-                if self.set.transient && (changed || confirmed || live && !was_online) {
+                if self.set.uncounted() && (changed || confirmed || live && !was_online) {
                     self.publish.notify_one();
                 }
                 self.lookup.add_endpoint_info(a.addr);
@@ -836,13 +858,13 @@ impl Core {
             // A new holds root may withdraw the very copy a phone relies on.
             // Invalidate before starting I/O, including when all load slots are busy.
             // Ordinary pools keep using the last loaded listing as before.
-            if (self.set.transient || a.transient) && self.gate.allows(&id)
+            if (self.set.uncounted() || a.transient) && self.gate.allows(&id)
                 && (st.unconfirmed.contains_key(&id)
                     || st.peers.get(&id).is_none_or(|p| p.ann.holds != a.holds || p.ann.transient != a.transient))
             {
                 let seq = st.unconfirmed.entry(id).or_default();
                 *seq = (*seq).max(a.seq);
-                if self.set.transient {
+                if self.set.uncounted() {
                     self.publish.notify_one();
                 }
             }
@@ -890,7 +912,7 @@ impl Core {
                             };
                             st.confirmed(id, seq);
                             st.peers.insert(id, peer);
-                            if this.set.transient {
+                            if this.set.uncounted() {
                                 this.publish.notify_one();
                             }
                         }
@@ -1174,10 +1196,16 @@ impl Core {
         let log = self.store_own(log, &mut used).await?;
 
         let leaving = self.leaving.load(Ordering::Relaxed);
+        // Read before the list of copies, so that a copy evicted under this setting is
+        // never in a list that others may count on.
+        let uncounted = self.set.uncounted();
+        if !uncounted {
+            *self.uncounted_since.lock().unwrap() = None;
+        }
         let key = self.pool_key();
         let (complete, partial, index) = {
             let st = self.state.read().unwrap();
-            let list = |h: &Hash| !leaving && (!self.set.transient || st.list_blob(h, deadline.is_some()));
+            let list = |h: &Hash| !leaving && (!uncounted || st.list_blob(h, deadline.is_some()));
             let complete: BTreeMap<Hash, ()> =
                 st.blobs.iter().filter(|(h, b)| b.complete && list(h)).map(|(h, _)| (*h, ())).collect();
             let mut partial: Vec<Hash> =
@@ -1234,7 +1262,7 @@ impl Core {
             ann.index = last.index.filter(|i| Some(i.1) == current).map(|(_, id, hash)| (id, hash));
             ann.wanted = last.wanted.as_ref().map(|w| w.1);
         }
-        ann.transient = self.set.transient;
+        ann.transient = uncounted;
         ann.free = self.free();
         ann.cancelled = Some(self.cancelled());
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
@@ -1253,6 +1281,10 @@ impl Core {
             },
         }
 
+        if uncounted {
+            self.uncounted_since.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+
         // Drop what this announcement no longer refers to, one announcement later, so
         // that peers still fetching the previous one can finish.
         let mut now: HashSet<Hash> = [Some(log), Some(holds), last.index.map(|i| i.2), last.wanted.as_ref().map(|w| w.1)]
@@ -1266,6 +1298,19 @@ impl Core {
         used.retain(|h| now.contains(h) || last.current.contains(h));
         last.own = used;
         last.current = now;
+        Ok(())
+    }
+
+    /// Whether everyone has stopped counting on the copies here, so that this device may
+    /// drop one because another member has it. A phone's copies never counted.
+    fn may_rely_on_others(&self) -> bool {
+        self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > NOT_COUNTED_AFTER)
+    }
+
+    pub(crate) fn set_offload(&self, on: bool) -> Result<()> {
+        settings::save(&self.set.home, settings::Saved { offload: Some(on), ..Default::default() })?;
+        self.set.reload();
+        self.publish.notify_one();
         Ok(())
     }
 
@@ -1334,7 +1379,7 @@ impl Core {
                 let st = self.state.read().unwrap();
                 (st.peers.iter().filter(|(_, p)| p.online()).map(|(id, _)| *id).collect(), st.generation)
             };
-            if self.set.transient && now_online != online {
+            if self.set.uncounted() && now_online != online {
                 self.publish.notify_one();
             }
             let incomplete = !self.state.read().unwrap().wanted_known;
@@ -1474,7 +1519,7 @@ impl Core {
         let elsewhere = |h: &Hash| st.copies(others.iter().copied(), h).next().is_some();
         let alone = |h: &Hash| {
             st.blobs.get(h).is_some_and(|b| b.complete)
-                && (st.wanted.contains_key(h) || self.set.transient && st.mine.contains(h))
+                && (st.wanted.contains_key(h) || self.set.uncounted() && st.mine.contains(h))
                 && !elsewhere(h)
         };
         let lonely: Vec<&Hash> = st.mine.iter().filter(|h| alone(h)).collect();
@@ -1507,6 +1552,7 @@ impl Core {
             cached: self.cache_used(&st),
             cache_limit: self.set.cache_limit(),
             replicas: self.set.replicas(),
+            offload: self.set.offload(),
             history_days: m.view.keep().days(),
             deletes_paused,
             peers,
@@ -1586,6 +1632,9 @@ pub struct Status {
     pub cached: u64,
     pub cache_limit: u64,
     pub replicas: usize,
+    /// Copies leave this device once an ordinary member has them.
+    #[serde(default)]
+    pub offload: bool,
     /// Days the pool keeps old versions. None means forever.
     pub history_days: Option<u32>,
     /// How many files were deleted here before kfs stopped to ask. None if it did not.

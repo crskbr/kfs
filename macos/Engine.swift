@@ -104,6 +104,8 @@ struct PoolStatus: Decodable {
     let unavailable: Int?
     let replicas: Int?
     let cacheLimit: Int?
+    /// Files leave this Mac once another device has them.
+    let offload: Bool?
     /// Days old versions are kept in this pool. Nil means forever.
     let historyDays: Int?
     /// Files deleted on this Mac before kfs stopped to ask. Nil while it has not.
@@ -431,10 +433,11 @@ final class Engine: ObservableObject {
 
     /// Saves pool settings. A nil value leaves that setting as it is.
     /// `history` is a day count or "forever".
-    func configure(_ pool: Pool, cache: Int?, replicas: Int?, history: String?) async throws {
+    func configure(_ pool: Pool, cache: Int?, replicas: Int?, offload: Bool?, history: String?) async throws {
         var arguments = ["--pool=\(pool.name)", "set"]
         if let cache { arguments += ["--cache", String(cache)] }
         if let replicas { arguments += ["--replicas", String(replicas)] }
+        if let offload { arguments += ["--offload", offload ? "on" : "off"] }
         if let history { arguments += ["--history", history] }
         guard arguments.count > 2 else { return }
         _ = try await run(arguments)

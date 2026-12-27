@@ -183,6 +183,8 @@ impl Session {
         Ok(self.core.restore(&self.core.spelled(path), version).await?.len())
     }
     pub async fn keep(&self, path: &str, stop: bool) -> Result<()> { self.core.mark(path, stop).await.map(drop) }
+    /// Remove copies from this device once an ordinary member has them.
+    pub fn set_offload(&self, on: bool) -> Result<()> { self.core.set_offload(on) }
     pub fn deletes(&self) -> (bool, usize) { self.core.deletion_state() }
     pub async fn undo(&self) -> Result<(usize, usize)> { self.core.undo_recent().await }
     pub fn allow(&self) -> Result<()> { self.core.allow_deletes() }

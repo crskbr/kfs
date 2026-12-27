@@ -1653,6 +1653,45 @@ def phone(t):
         both_macs("previous-", str(TMP / "bin/previous"))
 
 
+def offloading(t):
+    """Files leave devices set to offload, but only once a device without the setting has them."""
+    a = t.node("alice", flags=[])
+    b = t.node("bob", flags=[])
+    data = {"photo": os.urandom(2 * MB), "kept": os.urandom(MB)}
+    for path, contents in data.items():
+        (a.work / path).write_bytes(contents)
+    a.create().start()
+    t.admit(a, b)
+    total = sum(sealed(len(v)) for v in data.values())
+    until("both devices hold every file", lambda: b.status()["cached"] == total and b.status()["files"] == 2, 60)
+    a.cli("keep", "kept")
+    # At the same moment, so each could take the other's copy for a safe one.
+    for n in (a, b):
+        n.cli("set", "--offload", "on")
+    on = time.time()
+    until("both offload", lambda: all(n.status()["offload"] and n.status()["replicas"] == 0 for n in (a, b)))
+    # Long enough for a file to settle, and for each to stop waiting for the other.
+    while time.time() - on < 95:
+        assert a.status()["cached"] == b.status()["cached"] == total, (a.status(), b.status())
+        time.sleep(1)
+    t.ok("two offloading devices never rely on each other")
+
+    c = t.admit(a, t.node("server", flags=[]), "storage")
+    c.refusal("set", "--offload", "on", contains="storage device")
+    until("the server holds every file", lambda: c.status()["cached"] == total, 60)
+    until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
+    until("bob keeps nothing", lambda: b.status()["cached"] == 0, 60)
+    assert a.status()["files"] == b.status()["files"] == 2 and a.status()["only_here"] == 0
+    t.ok("both free their space once a storage device has the files")
+
+    b.cli("keep", "photo")
+    until("photo is back", lambda: b.status()["cached"] == sealed(len(data["photo"])))
+    assert json.loads(b.cli("verify", "--json"))["verified"] == 1
+    a.cli("set", "--offload", "off")
+    until("alice copies files again", lambda: json.loads(a.cli("verify", "--json"))["verified"] == 2, 60)
+    t.ok("a file downloads again, and turning the setting off brings the copies back")
+
+
 def replicating_many(t):
     """Many small files copy in parallel; one big file must not block them, and a small cache is kept."""
     a = t.node("alice")
@@ -2041,7 +2080,7 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [phone, keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
