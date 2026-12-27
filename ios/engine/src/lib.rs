@@ -3,11 +3,13 @@
 //! runtime. A Pool refers to exactly one start, even after a later restart.
 mod catalog;
 mod db;
+mod journal;
 mod light;
 mod types;
 mod operations;
 pub use types::*;
 pub use catalog::{Catalog, files_pools};
+pub use journal::FilesWaiting;
 pub use light::LightPool;
 pub use operations::Transfer;
 
@@ -80,12 +82,15 @@ pub struct Pool {
     callback: Arc<Mutex<()>>,
     /// Present while the pool is shown in the Files app.
     files: Mutex<Option<FilesTask>>,
+    /// Why changes from the Files app wait, if there is a reason.
+    held: Arc<Mutex<Option<EngineError>>>,
     listed: watch::Sender<u64>,
 }
 
 /// Keeps the catalog in step with the pool, on its own thread.
 struct FilesTask {
     writer: Arc<Mutex<catalog::Writer>>,
+    applier: Arc<journal::Applier>,
     renames: catalog::Renames,
     stop: watch::Sender<bool>,
     thread: thread::JoinHandle<()>,
@@ -152,7 +157,7 @@ impl Engine {
             runtime: self.runtime.clone(), session: RwLock::default(), stop: watch::Sender::new(false),
             ready: AtomicBool::new(false), failed: AtomicBool::new(false),
             observer: Mutex::default(), callback: Arc::default(),
-            files: Mutex::default(), listed: watch::Sender::new(0),
+            files: Mutex::default(), held: Arc::default(), listed: watch::Sender::new(0),
         });
         // Publish the slot before opening keys or files. A racing stop signals
         // startup and then waits for this exclusive guard to be released.
@@ -198,8 +203,39 @@ impl Engine {
                 if let Some(pool) = pool { pool.start_files(&self.base, &id, &self.keys)? }
                 return Ok(());
             }
+            if journal::Journal::open(&self.base, &id, &*self.keys.0)?.map_or(Ok(0), |j| j.count())? > 0 { return Err(EngineError::Waiting) }
             if let Some(pool) = pool { pool.stop_files()? }
             catalog::disable(&self.base, &id, &self.keys)
+        })
+    }
+
+    /// Changes made in the Files app that are not in the pool yet.
+    pub fn files_waiting(&self, name: String) -> Result<FilesWaiting> {
+        let name = embedded::nfc(&name);
+        guarded(|| {
+            let changes = self.waiting(&name)?.map_or(Ok(0), |j| j.count())?;
+            let problem = self.sessions.lock().unwrap().get(&name).and_then(|p| p.held.lock().unwrap().clone());
+            Ok(FilesWaiting { changes, problem: problem.filter(|_| changes > 0) })
+        })
+    }
+
+    /// Readable copies of files that were added or edited in the Files app and are not in
+    /// the pool, in a folder that exists. Returns how many.
+    pub fn save_files_waiting(&self, name: String, destination: String) -> Result<u64> {
+        guarded(|| self.waiting(&embedded::nfc(&name))?.map_or(Ok(0), |j| j.save(Path::new(&destination))))
+    }
+
+    /// Give up on the changes that wait. Save them first.
+    pub fn drop_files_waiting(&self, name: String) -> Result<()> {
+        let name = embedded::nfc(&name);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let id = embedded::pool_id(&self.base, &name)?;
+            let pool = self.sessions.lock().unwrap().get(&name).cloned();
+            if let Some(pool) = &pool { pool.stop_files()? }
+            if let Some(journal) = journal::Journal::open(&self.base, &id, &*self.keys.0)? { journal.give_up()? }
+            if let Some(pool) = pool && catalog::enabled(&self.base, &id) { pool.start_files(&self.base, &id, &self.keys)? }
+            Ok(())
         })
     }
 
@@ -231,6 +267,9 @@ impl Engine {
     pub fn leave(&self, name: String, destination: String, force: bool) -> Result<Option<String>> {
         let name = embedded::nfc(&name);
         let pool = self.sessions.lock().unwrap().get(&name).cloned();
+        if !force && let Ok(Some(journal)) = self.waiting(&name) && let n @ 1.. = journal.count()? {
+            return Err(EngineError::UnsafeLeave { only_here: 0, last_copies: 0, unindexed: n });
+        }
         if let Some(pool) = pool {
             pool.guard(|| {
                 let slot = pool.session.write().unwrap();
@@ -253,6 +292,10 @@ impl Engine {
 }
 
 impl Engine {
+    fn waiting(&self, name: &str) -> Result<Option<journal::Journal>> {
+        journal::Journal::open(&self.base, &embedded::pool_id(&self.base, name)?, &*self.keys.0)
+    }
+
     /// For a pool that is about to go. After an interruption its ID may be gone already,
     /// and then so is its catalog.
     fn drop_files(&self, name: &str) -> Result<()> {
@@ -367,6 +410,8 @@ impl Pool {
         let stop = watch::Sender::new(false);
         let (weak, runtime, work) = (Arc::downgrade(self), self.runtime.clone(), writer.clone());
         let (mut ended, mut closing) = (stop.subscribe(), self.stop.subscribe());
+        let applier = Arc::new(journal::Applier::new(journal::Journal::create(base, id, keys)?, self.held.clone()));
+        let apply = applier.clone();
         let mut changes = self.call(|s| Ok(s.changes()))?;
         let thread = thread::Builder::new().name("kfs-files".into()).spawn(move || {
             loop {
@@ -375,13 +420,16 @@ impl Pool {
                 let stopped = || *ended.borrow() || *closing.borrow();
                 let result = pool.call(|s| {
                     let mut writer = work.lock().unwrap();
-                    Ok((writer.update(s, &stopped)?, writer.waiting()))
+                    let (changed, more) = apply.run(&pool, s, &mut writer, &stopped)?;
+                    Ok((changed, more))
                 });
                 if let Ok((true, _)) = result { pool.listed.send_modify(|n| *n += 1) }
                 if stopped() { return }
                 drop(pool);
-                // Whether other devices have a file can change without a change to the list.
-                let again = if matches!(result, Ok((_, false))) { Duration::from_secs(3600) } else { Duration::from_secs(5) };
+                if matches!(result, Ok((_, true))) { continue }
+                // Whether other devices have a file can change without a change to the list,
+                // and the Files extension cannot say that it added something.
+                let quiet = result.is_ok() && !work.lock().unwrap().waiting();
                 let go_on = runtime.block_on(async {
                     let mut stop = std::pin::pin!(async {
                         tokio::select! { _ = ended.wait_for(|s| *s) => {}, _ = closing.wait_for(|s| *s) => {} }
@@ -390,7 +438,12 @@ impl Pool {
                         biased;
                         _ = &mut stop => return false,
                         r = changes.changed() => if r.is_err() { return false },
-                        _ = tokio::time::sleep(again) => {}
+                        _ = async {
+                            loop {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                if !quiet || !apply.idle() { return }
+                            }
+                        } => {}
                     }
                     // Changes come in bursts.
                     tokio::time::timeout(Duration::from_millis(500), stop).await.is_err()
@@ -398,7 +451,7 @@ impl Pool {
                 if !go_on { return }
             }
         }).map_err(|_| EngineError::other("Cannot start the Files app's list"))?;
-        *slot = Some(FilesTask { writer, renames, stop, thread });
+        *slot = Some(FilesTask { writer, applier, renames, stop, thread });
         Ok(())
     }
 
@@ -423,7 +476,7 @@ impl Pool {
                 // The last changes, so that the Files app does not show an older list.
                 if let Some(files) = &*self.files.lock().unwrap() {
                     let end = Instant::now() + LAST_LIST;
-                    let _ = files.writer.lock().unwrap().update(session, &|| Instant::now() > end);
+                    let _ = files.applier.settle(session, &mut files.writer.lock().unwrap(), &|| Instant::now() > end);
                 }
             }
             *slot = None;

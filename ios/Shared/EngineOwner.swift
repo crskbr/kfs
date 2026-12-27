@@ -9,6 +9,7 @@ struct Summary: Identifiable, Equatable, Sendable {
     var missingKeys = false
     /// Shown in the Files app. Nil where that is not possible.
     var inFiles: Bool?
+    var filesWaiting: FilesWaiting?
     var leaving = false
     var pending: [Pending] = []
 
@@ -108,7 +109,10 @@ final class EngineOwner: @unchecked Sendable {
                         handles[info.name] = try start(info.name, engine)
                     }
                     let status = try handles[info.name]?.status()
-                    if storage.files != nil { row.inFiles = try? engine.filesEnabled(name: info.name) }
+                    if storage.files != nil {
+                        row.inFiles = try? engine.filesEnabled(name: info.name)
+                        row.filesWaiting = try? engine.filesWaiting(name: info.name)
+                    }
                     row.status = status
                     row.pending = pending.filter { $0.device == status?.importID }
                 } catch {
@@ -139,6 +143,22 @@ final class EngineOwner: @unchecked Sendable {
     func setFiles(_ name: String, _ on: Bool) async throws {
         try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
         if let base = try await filesBase() { try await FilesApp.shared.match(base) }
+    }
+
+    /// In a folder of their own, next to files saved from other pools.
+    func saveFilesWaiting(_ name: String) async throws -> UInt64 {
+        try await run { engine, _ in
+            let time = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeSeparator(.omitted))
+            let folder = URL.documentsDirectory.appending(component: "\(name) from Files \(time)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let saved = try engine.saveFilesWaiting(name: name, destination: folder.path)
+            if saved == 0 { try? FileManager.default.removeItem(at: folder) }
+            return saved
+        }
+    }
+
+    func dropFilesWaiting(_ name: String) async throws {
+        try await run { engine, _ in try engine.dropFilesWaiting(name: name) }
     }
 
     func create(_ name: String, device: String) async throws -> String {

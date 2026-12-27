@@ -2,12 +2,14 @@
 use kfs::{embedded::Problem, files};
 use std::fmt;
 
-#[derive(Debug, PartialEq, uniffi::Error)]
+#[derive(Debug, Clone, PartialEq, uniffi::Error)]
 pub enum EngineError {
     NotFound, Exists, IsFolder, NotFolder, NotEmpty, ReadOnly, DeletesPaused,
     Unavailable, NoSpace, BadName, AlreadyRunning, NotRunning, BadInvite,
     ExpiredInvite, StorageInvite, KeysMissing, Cancelled, Failed,
     NotMember, Damaged,
+    /// Changes from the Files app are not in the pool yet.
+    Waiting,
     UnsafeLeave { only_here: u64, last_copies: u64, unindexed: u64 },
     Other { message: String },
 }

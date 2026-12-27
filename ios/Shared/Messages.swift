@@ -32,6 +32,7 @@ func message(_ error: Error) -> String {
     case .NotMember: return "This device is no longer in this pool."
     case .Damaged: return "This file is damaged and can’t be opened."
     case .Cancelled: return "Cancelled."
+    case .Waiting: return "Changes made in the Files app are not in the pool yet. Wait for them, or discard them in the pool’s details."
     case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
     case let .UnsafeLeave(only, last, pending):
         var warnings: [String] = []

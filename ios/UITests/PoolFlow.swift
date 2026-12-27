@@ -113,9 +113,26 @@ import XCTest
         let back = files.buttons["BackButton"]
         if back.waitForExistence(timeout: 3) { back.tap() }
         tap(labelled(files, name), "the pool in Files")
+        // iOS asks once for each app, and lets nobody change its files before that.
+        if files.alerts.buttons["Turn On"].waitForExistence(timeout: 5) { files.alerts.buttons["Turn On"].tap() }
         tap(labelled(files, "Welcome"), "the file in Files")
         XCTAssertTrue(files.staticTexts["Welcome to KFS."].waitForExistence(timeout: 20)
             || files.buttons["Welcome, Actions Menu"].waitForExistence(timeout: 5))
+
+        app.activate()
+        tap(app.buttons["Edit as another app"], "edit")
+        XCUIDevice.shared.press(.home)
+        sleep(20)
+        app.activate()
+        XCTAssertTrue(labelled(app, "Edited").waitForExistence(timeout: 60), app.debugDescription)
+        app.alerts.buttons.firstMatch.tap()
+        if app.buttons["Done"].firstMatch.waitForExistence(timeout: 3) { app.buttons["Done"].firstMatch.tap() }
+        for item in ["Renamed", "moved.txt, 6 bytes", "Welcome.txt, 16 bytes"] { XCTAssertTrue(labelled(app, item).waitForExistence(timeout: 30), item) }
+        XCTAssertFalse(labelled(app, "gone.txt").exists || labelled(app, "Folder").exists)
+        XCUIDevice.shared.press(.home)
+        files.activate()
+        if preview.waitForExistence(timeout: 3) { preview.tap() }
+        XCTAssertTrue(labelled(files, "Renamed").waitForExistence(timeout: 15) && labelled(files, "moved").exists)
     }
 }
 #endif

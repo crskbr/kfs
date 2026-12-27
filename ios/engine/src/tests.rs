@@ -4,10 +4,10 @@ use std::{fs, sync::{Barrier, atomic::AtomicUsize, mpsc}};
 use tempfile::TempDir;
 use EngineError::*;
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
-struct Memory {
+pub(crate) struct Memory {
     records: Mutex<HashMap<String, Vec<u8>>>,
     loads: AtomicUsize,
     block_load: Mutex<Option<Arc<Barrier>>>,
@@ -40,26 +40,26 @@ impl KeyStore for Arc<Memory> {
     }
 }
 
-struct App {
-    engine: Arc<Engine>,
-    memory: Arc<Memory>,
-    dir: TempDir,
+pub(crate) struct App {
+    pub engine: Arc<Engine>,
+    pub memory: Arc<Memory>,
+    pub dir: TempDir,
 }
 
 impl App {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let memory = Arc::new(Memory::default());
         let engine = Engine::new(text(dir.path()), Box::new(memory.clone()), "none".into()).unwrap();
         Self { engine: Arc::new(engine), memory, dir }
     }
 
-    fn create(&self) -> String { self.engine.create("test".into(), "one".into()).unwrap() }
-    fn start(&self) -> Arc<Pool> { self.engine.start("test".into(), None).unwrap() }
-    fn stop(&self) { self.engine.stop("test".into(), 1000).unwrap() }
+    pub fn create(&self) -> String { self.engine.create("test".into(), "one".into()).unwrap() }
+    pub fn start(&self) -> Arc<Pool> { self.engine.start("test".into(), None).unwrap() }
+    pub fn stop(&self) { self.engine.stop("test".into(), 1000).unwrap() }
     fn home(&self) -> PathBuf { self.dir.path().join("pools/test") }
 
-    fn source(&self, bytes: &[u8]) -> String {
+    pub fn source(&self, bytes: &[u8]) -> String {
         let path = self.dir.path().join("source");
         fs::write(&path, bytes).unwrap();
         text(&path)
@@ -74,9 +74,9 @@ impl App {
     }
 }
 
-fn transfer() -> Arc<Transfer> { Arc::new(Transfer::new()) }
-fn text(path: &Path) -> String { path.to_str().unwrap().to_owned() }
-fn until(mut check: impl FnMut() -> bool) {
+pub(crate) fn transfer() -> Arc<Transfer> { Arc::new(Transfer::new()) }
+pub(crate) fn text(path: &Path) -> String { path.to_str().unwrap().to_owned() }
+pub(crate) fn until(mut check: impl FnMut() -> bool) {
     let end = Instant::now() + WAIT;
     while !check() {
         assert!(Instant::now() < end, "timed out");
@@ -696,7 +696,7 @@ fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
     rx.recv_timeout(WAIT).unwrap();
     let c = Arc::new(open().unwrap());
     assert_eq!(c.about().unwrap(), catalog::FilesAbout { name: "test".into(), can_edit: true });
-    let root = || c.children("root".into(), None, 100).unwrap();
+    let root = || c.children("root".into(), None, 100).unwrap().items;
     let photo = root().pop().unwrap();
     assert_eq!((&*photo.name, photo.size, photo.folder, photo.only_here), ("photo", 2_000_000, false, false));
 

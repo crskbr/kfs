@@ -9,7 +9,7 @@ use crate::{Config, Discovery, Files, KeyStore, Role, Status, config, crypto, de
 pub use crate::node::control::{History, Revision};
 pub use crate::layout::nfc;
 pub use crate::index::FileBody;
-pub use crate::crypto::{open_bytes, seal_bytes};
+pub use crate::crypto::{open_bytes, open_file, seal_bytes, seal_file};
 use crate::index::{Kind, ROOT};
 
 #[derive(Debug)]
@@ -104,6 +104,12 @@ pub async fn recover(base: &Path, address: &str, code: &str, device: String, rel
     cfg.peers = ticket.peers;
     node::recover(&cfg, &dir, &root, relay, Discovery::default()).await?;
     Ok(cfg.name)
+}
+
+/// Bytes an app may still write on the disk with this folder.
+pub fn free_space(dir: &Path) -> Result<u64> {
+    let v = rustix::fs::statvfs(dir)?;
+    Ok(v.f_bavail.saturating_mul(v.f_frsize))
 }
 
 /// The ID of a pool, without its keys.
