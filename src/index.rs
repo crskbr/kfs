@@ -355,6 +355,18 @@ impl Index {
         canon(rec);
     }
 
+    /// Like `write_over`, where the version `over` was only written here to share a file
+    /// still being written. It does not go into the history, or a file that is busy for
+    /// days would fill it with copies of itself.
+    pub fn write_over_interim(&mut self, path: &str, over: Key, me: EndpointId, body: Body, mtime: u64, now: u64) {
+        let before = self.records.get(path).map_or(vec![], |r| r.past.clone());
+        self.write_over(path, Some(over), me, body, mtime, now);
+        if let Some(rec) = self.records.get_mut(path) {
+            // What somebody else wrote stays, even with the same contents.
+            rec.past.retain(|p| p.body.plain != over || p.author != me || before.contains(p));
+        }
+    }
+
     /// Number of buckets to split the index into when saving or sending it.
     pub fn buckets(&self) -> usize {
         let n = self.records.len();
@@ -1195,6 +1207,41 @@ mod tests {
             .collect();
         union.sort_by_key(|p| (Reverse(p.replaced), p.body.hash));
         assert_eq!(rec.past, union[..PAST_MAX].to_vec());
+    }
+
+    #[test]
+    fn versions_of_a_file_still_being_written_replace_each_other() {
+        let plain = |s: &str| match fbody(s) {
+            Body::File(f) => f.plain,
+            _ => unreachable!(),
+        };
+        let names = |i: &Index| i.records["f"].past.iter().map(|p| p.body.plain).collect::<Vec<_>>();
+        let mut a = Index::default();
+        a.write_over("f", None, id(1), fbody("good"), 1, 1);
+        a.write_over("f", Some(plain("good")), id(1), fbody("part 1"), 2, 2);
+        let mut b = a.clone();
+        a.write_over_interim("f", plain("part 1"), id(1), fbody("part 2"), 3, 3);
+        a.write_over_interim("f", plain("part 2"), id(1), fbody("done"), 4, 4);
+        assert_eq!(names(&a), [plain("good")]);
+        // A device that had the first part only ends up with the same.
+        merge_all(&mut b, &a);
+        assert_eq!(a, b);
+        // An edit made on top of a part keeps that part, on both.
+        let mut c = Index::default();
+        c.write_over("f", None, id(1), fbody("part"), 1, 1);
+        let mut d = c.clone();
+        d.write_over("f", Some(plain("part")), id(2), fbody("theirs"), 2, 2);
+        c.write_over_interim("f", plain("part"), id(1), fbody("mine"), 2, 2);
+        merge_all(&mut c, &d);
+        merge_all(&mut d, &c);
+        assert_eq!(c, d);
+        assert_eq!(c.records["f"].heads.len(), 2);
+        assert_eq!(names(&c), [plain("part")]);
+        // The same contents from somebody else are a version of their own.
+        let mut e = Index::default();
+        e.write_over("f", None, id(2), fbody("same"), 1, 1);
+        e.write_over_interim("f", plain("same"), id(1), fbody("next"), 2, 2);
+        assert_eq!(names(&e), [plain("same")]);
     }
 
     #[test]

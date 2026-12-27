@@ -140,6 +140,11 @@ answer is online, and keeps retrying if the member has not heard of the invite y
 
 ## Editing, deleting and conflicts
 
+A changed file is shared when it has stayed the same for a few seconds. One that never
+stops changing, such as a recording or a log, is shared as it is every five minutes, and
+less often from about 75 MB. What others get then may be unfinished. Only the finished file goes
+into the history, along with what was there before.
+
 Any admin or editor can add, change, rename or delete any file in the pool, including
 files another member added. Readers can see changes but cannot make them.
 
