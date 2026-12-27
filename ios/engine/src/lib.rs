@@ -168,6 +168,18 @@ impl Engine {
         Ok(())
     }
 
+    /// Remove a pool whose keys are gone (`KeysMissing` from start). Everything it stores
+    /// is lost to this device; only files whose import had not finished are saved.
+    pub fn forget(&self, name: String, destination: String) -> Result<Option<String>> {
+        let name = embedded::nfc(&name);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let _runtime = self.runtime.enter();
+            Ok(embedded::forget(&self.base, &name, Path::new(&destination), self.keys.clone())?
+                .map(|p| p.to_string_lossy().into_owned()))
+        })
+    }
+
     /// Start before leaving. After interruption call leave again without starting.
     pub fn leave(&self, name: String, destination: String, force: bool) -> Result<Option<String>> {
         let name = embedded::nfc(&name);
@@ -186,7 +198,7 @@ impl Engine {
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let _runtime = self.runtime.enter();
-            Ok(embedded::finish_leave(&self.base, &name, self.keys.clone())?
+            Ok(embedded::finish_leave(&self.base, &name, Path::new(&destination), self.keys.clone())?
                 .map(|p| p.to_string_lossy().into_owned()))
         })
     }

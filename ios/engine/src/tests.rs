@@ -446,3 +446,65 @@ fn leave_empty_pool_without_force() {
     assert!(matches!(p.status(), Err(NotRunning)));
     assert!(app.engine.pools().unwrap().is_empty());
 }
+
+#[test]
+fn forgets_a_pool_only_without_its_keys() {
+    let app = App::new();
+    app.create();
+    let pool = app.start();
+    app.import(&pool, b"stored");
+    drop(pool);
+    app.stop();
+    let root = text(app.dir.path());
+    let forget = || app.engine.forget("test".into(), root.clone());
+    assert_eq!(forget(), Err(NotRunning));
+    assert!(app.home().join("config.json").is_file());
+
+    fs::create_dir_all(app.home().join("work")).unwrap();
+    fs::write(app.home().join("work/draft"), b"not shared yet").unwrap();
+    app.memory.records.lock().unwrap().clear();
+    assert!(matches!(app.engine.start("test".into(), None), Err(KeysMissing)));
+    let folder = forget().unwrap().unwrap();
+    assert_eq!(fs::read(Path::new(&folder).join("draft")).unwrap(), b"not shared yet");
+    assert!(app.engine.pools().unwrap().is_empty());
+    assert!(!app.home().exists());
+    app.create();
+}
+
+/// iOS may give the app's folders another path between two tries.
+#[test]
+fn leaving_continues_after_the_folders_moved() {
+    for made in [true, false] {
+        let app = App::new();
+        app.create();
+        let pool = app.start();
+        app.import(&pool, b"only copy");
+        drop(pool);
+        app.stop();
+        let marker = app.home().join("leaving");
+        fs::write(&marker, "/gone/Documents/test (left kfs) 2").unwrap();
+        let now = app.dir.path().join("Documents");
+        fs::create_dir(&now).unwrap();
+        let dest = now.join("test (left kfs) 2");
+        if made {
+            fs::create_dir(&dest).unwrap();
+            fs::write(dest.join("moved before"), b"kept").unwrap();
+        }
+        let folder = app.engine.leave("test".into(), text(&now), true).unwrap().unwrap();
+        assert_eq!(Path::new(&folder), dest.canonicalize().unwrap());
+        assert_eq!(fs::read(dest.join("photo")).unwrap(), b"only copy");
+        assert_eq!(dest.join("moved before").exists(), made);
+        assert!(app.engine.pools().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_damaged_pool_does_not_stop_joining_another() {
+    let (a, b) = (App::new(), App::new());
+    a.create();
+    let invite = a.start().invite(Role::Editor, 1, 1).unwrap();
+    let broken = b.dir.path().join("pools/broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("config.json"), b"{").unwrap();
+    assert_eq!(b.engine.join(invite, "two".into()).unwrap(), "test");
+}
