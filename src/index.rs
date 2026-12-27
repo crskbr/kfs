@@ -197,12 +197,21 @@ fn canon(rec: &mut Record) {
         .cloned()
         .collect();
     canon_past(&mut rec.past);
+    rec.heads = exact(std::mem::take(&mut rec.heads));
+}
+
+/// Keep the allocation proportional to the live entries. `shrink_to_fit` is allowed to
+/// retain excess capacity; going through a boxed slice gives these persistent vectors an
+/// exact allocation.
+fn exact<T>(items: Vec<T>) -> Vec<T> {
+    items.into_boxed_slice().into_vec()
 }
 
 /// Newest replacement first. The derived order breaks ties, so the split in `encode` is total.
 fn canon_past(past: &mut Vec<Past>) {
     past.sort_by(|a, b| b.replaced.cmp(&a.replaced).then_with(|| a.cmp(b)));
     past.dedup();
+    *past = exact(std::mem::take(past));
 }
 
 /// When a change to `rec` was made, by a clock that may be wrong. Never before what it
