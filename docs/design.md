@@ -89,6 +89,12 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
+- A file that keeps changing is shared every five minutes anyway, or it would be on one
+  device for as long as a program writes to it. Large files wait longer, one second for each
+  256 KiB, because all of it is sent again. kfs encrypts a copy made in one moment, as
+  contents must not change while they are encrypted. On Linux, changes through the mount do
+  not wait for the copy of a file over 64 MB, so it can mix two moments. The next such version
+  replaces the last one without putting it in the history, unless another device edited it.
 - The readable copy normally goes away about a minute after the last change. This spares
   editors that save often from encrypting and decrypting each time. When kfs stops,
   it removes unused copies without waiting for that minute. An edit stays until

@@ -25,7 +25,7 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time, traceback
+import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
@@ -714,6 +714,69 @@ def storage(t):
     assert report["issues"] == [{"hash": blob.stem, "status": "corrupt"}]
     assert blob.read_bytes() == damaged
     t.ok("verification detects a damaged storage copy and leaves it alone")
+
+
+def open_files(t):
+    """A file that is written to all the time is shared anyway, without filling the history."""
+    if not knows("KFS_TEST_BUSY_SECS"):
+        raise Skip("needs a debug build, or it would take five minutes for each version")
+    a, b, guest = t.node("alice"), t.node("bob", flags=[]), t.node("guest")
+    a.extra_env = {"KFS_TEST_BUSY_SECS": "3"}
+    a.create().start()
+    t.admit(a, b)
+    log = a.work / "recording.raw"
+    log.write_bytes(b"before")
+    versions = lambda n: json.loads(n.cli("history", "recording.raw", "--json"))["versions"]
+    until("bob has the first version", lambda: [v["size"] for v in versions(b)] == [6])
+
+    def read(name):
+        out = guest.dir / name
+        guest.cli("get", b.cli("share", "recording.raw"), "--to", str(out), "--relay", "none", "--no-discovery")
+        return out.read_bytes()
+
+    content, sizes, done = bytearray(b"before"), [], threading.Event()
+
+    def write():
+        with open(log, "ab", buffering=0) as f:
+            while not done.wait(0.2):
+                piece = os.urandom(64 << 10)
+                content.extend(piece)
+                f.write(piece)
+
+    def grown():
+        size = next(v["size"] for v in versions(b) if v.get("current"))
+        if size != 6 and size not in sizes:
+            sizes.append(size)
+        return len(sizes) >= 4
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        until("bob sees it grow", grown, 90)
+        part = read("part")
+        assert len(part) > 6 and bytes(content).startswith(part), "bob has something that was never in the file"
+        # kfs may be killed at any moment of this.
+        a.stop(signal.SIGKILL)
+        a.start()
+        size = max(sizes)
+        until("it goes on after a restart", lambda: grown() and max(sizes) > size, 90)
+    finally:
+        done.set()
+        writer.join()
+    t.ok("bob gets a file that never stops changing, also after alice was killed")
+
+    until("bob has all of it", lambda: next(v["size"] for v in versions(b) if v.get("current")) == len(content), 60)
+    assert read("whole") == bytes(content)
+    for n in (a, b):
+        past = [v["size"] for v in versions(n) if not v.get("current")]
+        # The kill can leave one part behind.
+        assert 6 in past and len(past) <= 2, past
+    t.ok("the finished file arrives, and the parts are not in its history")
+
+    size = sealed(len(content))
+    for n in (a, b):
+        until(f"{n.name} removes the parts", lambda: sum(f.stat().st_size for f in (n.home / "blobs/data").glob("*.data")) < 2 * size, 240)
+    t.ok("the parts do not stay on disk")
 
 
 def dot_names(t):
@@ -2221,7 +2284,7 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":
@@ -2255,7 +2318,7 @@ if __name__ == "__main__":
         sys.exit(f"FAILED: {', '.join(failed)}; logs kept in {TMP}")
     shutil.rmtree(TMP, ignore_errors=True)
     if skipped:
-        print(f"no failures: {passed} passed, {len(skipped)} skipped (needs the KFS file system extension: "
+        print(f"no failures: {passed} passed, {len(skipped)} skipped ("
               f"{', '.join(skipped)}), 0 failed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
     else:
         print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")

@@ -20,6 +20,12 @@ const RECENT: Duration = Duration::from_secs(60);
 /// How long an unchanged file stays in the work folder, to spare editors that save
 /// often from encrypting and decrypting each time.
 const SETTLE: Duration = Duration::from_secs(60);
+/// A file that never stops changing is shared as it is after this long.
+const BUSY: Duration = Duration::from_secs(5 * 60);
+/// Large ones less often, so that sending them again takes at most this much per second.
+const BUSY_RATE: u64 = 256 << 10;
+/// Changes through the mount can wait while a file up to this size is copied.
+const QUICK: u64 = 64 << 20;
 /// Copies in flight share this many units, one unit per piece (see `units`).
 const BUDGET: u64 = 32;
 /// Candidates looked up in one pass over the wanted list.
@@ -50,6 +56,9 @@ pub struct Staged {
     /// Until index.json commits, a restart may need to replay this edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<Pending>,
+    /// A version published while the file was still being written. The next one replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interim: Option<Key>,
     /// The index generation that includes it.
     #[serde(skip)]
     generation: u64,
@@ -88,6 +97,16 @@ fn units(size: u64) -> u64 {
 /// Names starting with a dot stay on this device.
 pub fn hidden(path: &str) -> bool {
     path.split('/').any(|c| c.starts_with('.'))
+}
+
+/// How long a file of this size may keep changing before it is shared as it is.
+fn patience(size: u64) -> Duration {
+    // Lets tests see it happen.
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("KFS_TEST_BUSY_SECS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_secs(secs);
+    }
+    BUSY.max(Duration::from_secs(size / BUSY_RATE))
 }
 
 /// Names that systems make for themselves. Nobody misses them on another device.
@@ -523,7 +542,7 @@ impl Core {
 
     /// Note that a new file in the work folder replaces what is shown at that path.
     pub fn staged_new(&self, path: &str, base: Option<Key>) {
-        let staged = Staged { base, clean: None, pending: None, since: Instant::now(), generation: 0 };
+        let staged = Staged { base, clean: None, pending: None, interim: None, since: Instant::now(), generation: 0 };
         self.state.write().unwrap().staged.insert(path.to_string(), staged);
     }
 
@@ -739,6 +758,8 @@ impl Core {
 
     pub(super) async fn scan_loop(self: Arc<Self>) {
         let mut previous = HashMap::new();
+        // Since when files have been changing without a pause long enough to share them.
+        let mut busy: HashMap<String, Instant> = HashMap::new();
         let mut counted: Option<Instant> = None;
         while !self.tasks.stopping() {
             // Less often than the scan: a folder like `.git` can hold very many files.
@@ -756,6 +777,7 @@ impl Core {
                 match self.tasks.blocking(move || scan(&work)).await {
                     Ok(Ok(found)) => {
                         self.import(&found, &previous).await;
+                        self.import_busy(&found, &mut busy).await;
                         self.unindexed.store(self.count_unindexed(&found), Ordering::Relaxed);
                         self.settle(&found, false).await;
                         previous = found;
@@ -827,6 +849,72 @@ impl Core {
         Ok(())
     }
 
+    /// Share files that have been changing for long. Otherwise a recording or a log would be
+    /// on this device only for as long as something writes to it.
+    async fn import_busy(&self, found: &HashMap<String, Meta>, busy: &mut HashMap<String, Instant>) {
+        let due: Vec<String> = {
+            let st = self.state.read().unwrap();
+            let dirty = |p: &String| found.get(p).filter(|m| st.staged.get(p).is_none_or(|s| s.clean != Some(**m)));
+            busy.retain(|p, _| dirty(p).is_some());
+            for path in found.keys().filter(|p| dirty(p).is_some()) {
+                busy.entry(path.clone()).or_insert_with(Instant::now);
+            }
+            busy.iter().filter(|(p, since)| since.elapsed() > patience(found[*p].0)).map(|(p, _)| p.clone()).collect()
+        };
+        for path in due {
+            if self.tasks.stopping() {
+                return;
+            }
+            // Also after a failure, so as not to try every two seconds.
+            busy.insert(path.clone(), Instant::now());
+            if let Err(e) = self.import_interim(&path).await
+                && !self.tasks.stopping()
+            {
+                tracing::warn!(path, "cannot share a file that is still being written: {e:#}");
+            }
+        }
+    }
+
+    /// Publish what a file holds at this moment, while it goes on changing. It stays in
+    /// the work folder as changed, so the finished file is published in the usual way.
+    async fn import_interim(&self, path: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let full = self.set.work.join(path);
+        let size = std::fs::symlink_metadata(&full)?.len();
+        ensure!(size < disk_budget(self.disk_available()) / 3, "not enough disk space");
+        // The two passes of `seal` need contents that stand still.
+        let still = crate::files::Temp(self.temp("busy"));
+        let (meta, base) = {
+            // Without writes in between, unless that would hold them up for long. On file
+            // systems that share blocks the copy takes no time.
+            let _gate = if size <= QUICK || cfg!(target_vendor = "apple") { Some(self.mount_gate.write().await) } else { None };
+            let meta = std::fs::symlink_metadata(&full)?;
+            ensure!(meta.is_file(), "not a file any more");
+            let (from, to) = (full.clone(), still.0.clone());
+            self.tasks.blocking(move || std::fs::copy(from, to)).await??;
+            (meta, self.state.read().unwrap().staged.get(path).and_then(|s| s.base))
+        };
+        let (f, _guard) = self.seal(&still.0).await?;
+        let _gate = self.mount_gate.write().await;
+        let same = std::fs::symlink_metadata(&full).is_ok_and(|now| now.ino() == meta.ino());
+        let based = self.state.read().unwrap().staged.get(path).and_then(|s| s.base) == base;
+        // A copy kept because of a conflict becomes a file of its own when it is finished.
+        if !same || !based || !self.edits() || self.shown(path).0 != path || base == Some(f.plain) {
+            return Ok(());
+        }
+        // Contents that already are a version of the file are not to be taken for a part.
+        let interim = (!self.has_version(path, f.plain)).then_some(f.plain);
+        self.import_one(path, &meta, f, false);
+        {
+            let mut st = self.state.write().unwrap();
+            let staged = st.staged.get_mut(path).context("no longer in the work folder")?;
+            staged.clean = None;
+            staged.interim = interim;
+        }
+        self.save_staged();
+        Ok(())
+    }
+
     fn already_imported(&self, path: &str, meta: Meta) -> bool {
         self.state.read().unwrap().staged.get(path).is_some_and(|s| s.clean == Some(meta))
     }
@@ -878,10 +966,12 @@ impl Core {
         let f = FileBody { exec: now.permissions().mode() & 0o100 != 0, ..f };
         let mtime = (meta.1 / 1_000_000) as u64;
         let (record, _) = self.shown(path);
-        let base = self.state.read().unwrap().staged.get(path).and_then(|s| s.base);
+        let (base, interim) = self.state.read().unwrap().staged.get(path).map_or((None, None), |s| (s.base, s.interim));
         self.edit(|index, me, now| {
             Self::put_dirs(index, path, me, now);
-            if record == path {
+            if record == path && let Some(over) = base.filter(|_| base == interim) {
+                index.write_over_interim(path, over, me, Body::File(f.clone()), mtime, now);
+            } else if record == path {
                 index.write_over(path, base, me, Body::File(f.clone()), mtime, now);
             } else {
                 // An edited conflict copy becomes a file of its own.
@@ -899,6 +989,8 @@ impl Core {
             base: Some(f.plain),
             clean: Some(meta),
             pending: Some(Pending { previous, exec: f.exec }),
+            // Finished with the same contents, it is still a version that only stood in.
+            interim: None,
             since: Instant::now(),
             generation,
         };
@@ -1480,6 +1572,7 @@ mod tests {
             clean: Some(meta),
             pending: Some(Pending { previous: Some([1; 32]), exec: true }),
             since: Instant::now(),
+            interim: None,
             generation: 5,
         };
         let bytes = serde_json::to_vec(&staged).unwrap();
