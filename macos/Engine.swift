@@ -199,7 +199,7 @@ enum OffloadMode: String, CaseIterable, Identifiable {
     var detail: String {
         switch self {
         case .off:
-            return "Files you add or open stay on this Mac."
+            return "Your own files stay on this Mac. Copies of other members’ files stay while they fit in the space below."
         case .recent:
             return "Least recently used files leave this Mac when space is needed, once an online storage device has a full copy. They download again when you open them, while that device is online. Other computers don’t count. Files marked “Keep on this Mac” stay."
         case .on:
@@ -231,23 +231,6 @@ struct PoolSettings: Equatable {
     var offload: OffloadMode
     var history: Int
 
-    init(gb: Double, limitSpace: Bool, copies: Int, offload: OffloadMode, history: Int) {
-        self.gb = gb
-        self.limitSpace = limitSpace
-        self.copies = copies
-        self.offload = offload
-        self.history = history
-    }
-
-    init(status: PoolStatus?) {
-        let mode = status?.offloadMode ?? .off
-        gb = Double(status?.cacheLimit ?? 0) / Self.gigabyte
-        limitSpace = mode == .recent && (status?.cacheLimited ?? false)
-        copies = status?.replicas ?? 0
-        offload = mode
-        history = status?.historyDays ?? 0
-    }
-
     /// True when saving `self` over `original` sends `--cache <bytes>` using `gb`.
     func sendsCacheBytes(from original: PoolSettings) -> Bool {
         if offload == .recent {
@@ -265,25 +248,27 @@ struct PoolSettings: Equatable {
     }
 }
 
-/// `kfs set` arguments for explicit setting changes, or empty when all are nil.
-func configureArguments(pool: String, cache: CacheSetting?, replicas: Int?, offload: OffloadMode?, history: String?) -> [String] {
-    var arguments = ["--pool=\(pool)", "set"]
-    if let cache { arguments += ["--cache", cache.argument] }
-    if let replicas { arguments += ["--replicas", String(replicas)] }
-    if let offload { arguments += ["--offload", offload.rawValue] }
-    if let history { arguments += ["--history", history] }
-    return arguments.count > 2 ? arguments : []
+extension PoolSettings {
+    init(status: PoolStatus?) {
+        let mode = status?.offloadMode ?? .off
+        gb = Double(status?.cacheLimit ?? 0) / Self.gigabyte
+        limitSpace = mode == .recent && (status?.cacheLimited ?? false)
+        copies = status?.replicas ?? 0
+        offload = mode
+        history = status?.historyDays ?? 0
+    }
 }
 
-/// `kfs set` arguments for the settings that changed between `original` and `updated`.
+/// Arguments of `kfs set` that change `original` into `updated`. Empty when nothing changed.
 func settingsArguments(pool: String, from original: PoolSettings, to updated: PoolSettings) -> [String] {
-    configureArguments(
-        pool: pool,
-        cache: updated.cacheChange(from: original),
-        replicas: updated.copies == original.copies ? nil : updated.copies,
-        offload: updated.offload == original.offload ? nil : updated.offload,
-        history: updated.history == original.history ? nil : (updated.history == 0 ? "forever" : "\(updated.history)")
-    )
+    var changes: [String] = []
+    if let cache = updated.cacheChange(from: original) { changes += ["--cache", cache.argument] }
+    if updated.copies != original.copies { changes += ["--replicas", String(updated.copies)] }
+    if updated.offload != original.offload { changes += ["--offload", updated.offload.rawValue] }
+    if updated.history != original.history {
+        changes += ["--history", updated.history == 0 ? "forever" : String(updated.history)]
+    }
+    return changes.isEmpty ? [] : ["--pool=\(pool)", "set"] + changes
 }
 
 /// "Editor" for "editor", and "waiting" while a device has no role yet.
@@ -547,10 +532,9 @@ final class Engine: ObservableObject {
         await refresh()
     }
 
-    /// Saves pool settings. A nil value leaves that setting as it is.
-    /// `history` is a day count or "forever".
-    func configure(_ pool: Pool, cache: CacheSetting?, replicas: Int?, offload: OffloadMode?, history: String?) async throws {
-        let arguments = configureArguments(pool: pool.name, cache: cache, replicas: replicas, offload: offload, history: history)
+    /// Sends only what changed, so an untouched limit is never rounded.
+    func configure(_ pool: Pool, from original: PoolSettings, to updated: PoolSettings) async throws {
+        let arguments = settingsArguments(pool: pool.name, from: original, to: updated)
         guard !arguments.isEmpty else { return }
         _ = try await run(arguments)
         await refresh()

@@ -535,15 +535,10 @@ struct SettingsSheet: View {
             error = "Space must be between 1 and 1,000,000 GB."
             return
         }
-        // Send only what the user changed, so an untouched limit is never rounded.
-        let cache = updated.cacheChange(from: original)
-        let replicas = copies == original.copies ? nil : copies
-        let mode = offload == original.offload ? nil : offload
-        let keep: String? = history == original.history ? nil : (history == 0 ? "forever" : "\(history)")
         busy = true
         Task {
             do {
-                try await engine.configure(pool, cache: cache, replicas: replicas, offload: mode, history: keep)
+                try await engine.configure(pool, from: original, to: updated)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription
