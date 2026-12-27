@@ -440,11 +440,15 @@ closes its open connections.
   which blobs. People on the network can see traffic between addresses.
 - **Anyone with the pool key can check for a known file.** The same contents always
   encrypt to the same bytes.
-- **Names that start with a dot stay on the device.** This includes everything in a folder with
-  such a name, for example `.git`. `kfs status`, `kfs info` and the Mac app count these files, apart
-  from those that systems make for themselves, such as `.DS_Store`. macOS keeps tags and other
-  extra data in files that start with `._`; those stay here too. Symbolic links, owners and
-  permissions other than the executable bit are not shared.
+- **Files with dot names are shared too,** such as `.env`, which often holds passwords, and
+  everything in `.git`. Let two people work in one git repository at the same time only
+  through a copy each: kfs keeps both versions of a file, and git expects one.
+- **Programs may run what is in a shared folder.** Git runs the hooks in `.git`, and some
+  editors run tasks from a project's settings. Any editor of the pool can change those files.
+- **Files that systems make for themselves stay on the device,** such as `.DS_Store` and
+  trash folders. macOS keeps tags and other extra data in files that start with `._`; those
+  stay too. Symbolic links, owners and permissions other than the executable bit are not
+  shared.
 - **A removed device keeps what it had.** Removal stops its access to new changes, but
   cannot take back files it already copied. A device that leaves on its own does not
   change the pool key, so it keeps that key. Removing another device does change it.

@@ -197,7 +197,10 @@ impl Core {
     pub(super) async fn share(&self, path: &str, days: u32) -> Result<Value> {
         ensure!(self.edits(), "only admins and editors can share files outside the pool");
         ensure!((1..=MAX_DAYS).contains(&days), "a link lasts 1–{MAX_DAYS} days");
-        ensure!(!storage::hidden(path), "names that start with a dot stay on this device and are not shared");
+        ensure!(!storage::hidden(path), "this is a system file, which stays on this device and is not shared");
+        // Whoever opens a link must not end up with a file that they cannot see, or that
+        // their shell runs, so `kfs get` refuses these names.
+        ensure!(!path.rsplit('/').next().is_some_and(|n| n.starts_with('.')), "a link cannot be made for a file whose name starts with a dot");
         let path = self.spelled(path);
         let snapshot = self.checkout();
         if snapshot.is_none() {

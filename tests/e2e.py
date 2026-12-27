@@ -354,7 +354,8 @@ def sharing(t):
     src = a.dir / "outside.txt"
     src.write_text("copied with cp")
     subprocess.run(["/bin/cp", str(src), str(m / "copied.txt")], check=True)
-    (m / ".private").write_text("only mine")
+    (m / ".env").write_text("hidden, not private")
+    (m / ".DS_Store").write_text("only mine")
     (m / "run.sh").write_text("#!/bin/sh\necho hi\n")
     os.chmod(m / "run.sh", 0o755)
     try:
@@ -384,17 +385,19 @@ def sharing(t):
     until("bob receives a same-size edit with restored mtime",
           lambda: (b.mnt / "copied.txt").read_text() == "edited with cp")
     t.ok("mode-only changes and same-size edits with restored timestamps arrive")
-    assert (m / ".private").read_text() == "only mine"
-    assert gone(b.mnt / ".private") and gone(c.mnt / ".private"), "a dotfile was shared"
+    for n in (b, c):
+        until(f"{n.name} has the dotfile", lambda: (n.mnt / ".env").read_text() == "hidden, not private")
+        assert gone(n.mnt / ".DS_Store"), "a system file was shared"
+    assert (m / ".DS_Store").read_text() == "only mine"
     if links:
         assert gone(b.mnt / "link") and gone(c.mnt / "link"), "a symlink was shared"
-    t.ok("dotfiles are visible only on their own mount" + ("; symlinks stay private" if links else "; links are refused"))
+    t.ok("dotfiles arrive, and system files stay on their own mount" + ("; symlinks stay private" if links else "; links are refused"))
     a.stop()
     assert not os.path.ismount(a.mnt) and a.proc.returncode == 0, "shutdown did not unmount"
     a.start().wait_mounted()
     until("alice's view survives a remount", lambda: shared <= listing(a.mnt)
           and (a.mnt / "big.bin").read_bytes() == big)
-    assert (a.mnt / ".private").read_text() == "only mine"
+    assert (a.mnt / ".DS_Store").read_text() == "only mine"
     t.ok("a remount keeps everything, and a clean shutdown unmounts")
 
 
@@ -442,6 +445,26 @@ def editing(t):
     reads(b, "papers/renamed.txt", "atomic save")
     assert gone(b.mnt / "papers/.renamed.txt.swp"), "a temporary dotfile was shared"
     t.ok("atomic save (temporary dotfile, then rename over the document) arrives intact")
+
+    def git(n, *args):
+        return subprocess.run(["git", "-c", "safe.directory=*", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                               "-C", str(n.mnt / "repo"), *args], check=True, capture_output=True, text=True, env=n.env()).stdout.strip()
+
+    (a.mnt / "repo").mkdir()
+    git(a, "init", "-q")
+    for i in range(3):
+        (a.mnt / "repo/code.txt").write_text(f"version {i}")
+        git(a, "add", ".")
+        git(a, "commit", "-qm", f"commit {i}")
+    head = git(a, "rev-parse", "HEAD")
+    until("bob has the repository", lambda: git(b, "rev-parse", "HEAD") == head and not git(b, "status", "--porcelain")
+          and git(b, "fsck", "--full") is not None, 60)
+    (b.mnt / "repo/code.txt").write_text("by bob")
+    git(b, "commit", "-qam", "from bob")
+    head = git(b, "rev-parse", "HEAD")
+    until("alice has bob's commit", lambda: git(a, "rev-parse", "HEAD") == head and not git(a, "status", "--porcelain")
+          and git(a, "fsck", "--full") is not None, 60)
+    t.ok("a git repository works on both sides")
 
     os.truncate(b.mnt / "papers/renamed.txt", 6)
     reads(a, "papers/renamed.txt", "atomic")
@@ -773,18 +796,32 @@ def open_files(t):
 
 
 def dot_names(t):
-    """Files with dot names are never shared, and the status says that they are only here."""
-    a = t.node("alice")
-    (a.work / "code/.git").mkdir(parents=True)
-    for name in ("code/main.c", "code/.git/HEAD", "code/.env", "code/.DS_Store"):
+    """Files with dot names are shared like any other, except what a system makes for itself."""
+    a, b = t.node("alice"), t.node("bob", flags=[])
+    # As an older kfs leaves them: on disk, and in no index.
+    (a.work / "code/.git/refs/tags").mkdir(parents=True)
+    for name in ("code/main.c", "code/.git/HEAD", "code/.env", "code/.DS_Store", "code/._main.c", ".Trash-1000/x"):
+        (a.work / name).parent.mkdir(exist_ok=True)
         (a.work / name).write_text(name)
-    b = t.admit(a.create().start(), t.node("bob", flags=[]))
-    until("bob holds the shared file", lambda: a.status()["only_here"] == a.status()["unindexed"] == 0 and a.status()["shared"] == 1, 60)
-    assert a.status()["private"] == 2 and b.status()["private"] == 0
-    shown = a.cli("status")
-    assert "All your shared files have a copy" in shown and "2 files are only on this device" in shown, shown
-    assert "2 more files" in json.loads(a.cli("info", "code", "--json"))["detail"]
-    t.ok("files with dot names are counted as being only on this device")
+    (b.work / "code").mkdir(parents=True)
+    (b.work / "code/.env").write_text("bob had another one")
+    t.admit(a.create().start(), b)
+    paths = lambda n: {f["path"] for f in json.loads(n.cli("history", "--json"))["files"]}
+    until("both have all versions", lambda: all(n.status()["files"] == 4 and n.status()["unindexed"] == 0 for n in (a, b)), 60)
+    until("bob holds them", lambda: a.status()["only_here"] == 0, 60)
+    sizes = lambda n, path: [v["size"] for v in json.loads(n.cli("history", path, "--json"))["versions"]]
+    for n in (a, b):
+        assert sizes(n, "code/.git/HEAD") == [len("code/.git/HEAD")]
+        assert sorted(sizes(n, "code/.env")) == [len("code/.env"), len("bob had another one")], sizes(n, "code/.env")
+    a.refusal("info", "code/.DS_Store", contains="system file")
+    a.refusal("share", "code/.env", contains="starts with a dot")
+    t.ok("dotfiles that were only on one device are shared, and different ones are both kept")
+    b.stop()
+    out = subprocess.run([BIN, "--home", str(b.home), "leave", "--force"], capture_output=True, text=True, env=b.env(), timeout=60)
+    assert out.returncode == 0, out.stderr
+    left = next(p.parent for p in b.dir.rglob("tags") if p.is_dir() and p.parent.name == "refs")
+    assert (left.parent / "HEAD").read_text() == "code/.git/HEAD"
+    t.ok("an empty folder in .git arrives too")
 
 
 def repairing(t):
@@ -1138,7 +1175,7 @@ def leaving(t):
         until("both pools mounted", lambda: os.path.ismount(mnt / "e2e") and os.path.ismount(mnt / "other"))
         (mnt / "other/mine.txt").write_text("only in other")
         until("alice's note", lambda: (mnt / "e2e/note.txt").read_text() == "from alice")
-        until("bob's files are shared", lambda: b.status()["only_here"] == 3)
+        until("bob's files are shared", lambda: b.status()["only_here"] == 4)
 
         b.cli("--pool", "e2e", "keep", "bobs.txt")
         assert (b.home / "keep.json").exists()

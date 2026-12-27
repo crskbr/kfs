@@ -94,9 +94,16 @@ fn units(size: u64) -> u64 {
     size.div_ceil(PIECE).clamp(2, BUDGET)
 }
 
-/// Names starting with a dot stay on this device.
+/// Whether a path stays on this device: it is, or is in, something that a system makes for
+/// its own use on one computer. A trash is one, so that moving a file there deletes it.
 pub fn hidden(path: &str) -> bool {
-    path.split('/').any(|c| c.starts_with('.'))
+    path.split('/').any(|name| {
+        [
+            ".DS_Store", ".localized", ".apdisk", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
+            ".TemporaryItems", ".DocumentRevisions-V100", ".directory",
+        ].contains(&name)
+            || ["._", ".Trash-", ".fuse_hidden", ".nfs"].iter().any(|p| name.starts_with(p))
+    })
 }
 
 /// How long a file of this size may keep changing before it is shared as it is.
@@ -109,40 +116,33 @@ fn patience(size: u64) -> Duration {
     BUSY.max(Duration::from_secs(size / BUSY_RATE))
 }
 
-/// Names that systems make for themselves. Nobody misses them on another device.
-fn litter(name: &str) -> bool {
-    const NAMES: &[&str] = &[
-        ".DS_Store", ".localized", ".apdisk", ".Trashes", ".Spotlight-V100", ".fseventsd", ".TemporaryItems",
-        ".DocumentRevisions-V100", ".directory",
-    ];
-    NAMES.contains(&name) || ["._", ".Trash-", ".fuse_hidden", ".nfs"].iter().any(|p| name.starts_with(p))
-}
-
-/// How many files below `dir` stay on this device because of a dot name.
-pub(super) fn count_private(dir: &Path, inside: bool) -> usize {
-    let Ok(list) = std::fs::read_dir(dir) else { return 0 };
-    list.flatten()
-        .map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let private = inside || name.starts_with('.');
-            match entry.file_type() {
-                _ if litter(&name) => 0,
-                Ok(t) if t.is_dir() => count_private(&entry.path(), private),
-                Ok(t) => usize::from(private && t.is_file()),
-                Err(_) => 0,
-            }
-        })
-        .sum()
-}
-
 fn stat(m: &std::fs::Metadata) -> Meta {
     use std::os::unix::fs::MetadataExt;
     let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
     Meta(m.len(), t.unwrap_or_default().as_nanos(), Some((m.ino(), m.ctime(), m.ctime_nsec(), m.mode())))
 }
 
-/// List regular files. Hidden files and symlinks are skipped, so a link inside the
+/// Folders that no record mentions. A kfs that did not share dot names left them only here,
+/// and git does not know a repository without its empty folders.
+fn unknown_folders(root: &Path, known: impl Fn(&str) -> bool) -> Vec<String> {
+    let (mut out, mut todo) = (vec![], vec![String::new()]);
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(root.join(&dir)).into_iter().flatten().flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let path = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) || hidden(&path) || !crate::index::path_ok(&path) {
+                continue;
+            }
+            if !known(&path) {
+                out.push(path.clone());
+            }
+            todo.push(path);
+        }
+    }
+    out
+}
+
+/// List regular files. Private names and symlinks are skipped, so a link inside the
 /// folder can never expose something outside it.
 fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
     let mut out = HashMap::new();
@@ -155,7 +155,7 @@ fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
         };
         for entry in list {
             let entry = entry?;
-            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+            if entry.file_name().to_str().is_some_and(hidden) {
                 continue;
             }
             let meta = match std::fs::symlink_metadata(entry.path()) {
@@ -758,21 +758,16 @@ impl Core {
 
     pub(super) async fn scan_loop(self: Arc<Self>) {
         let mut previous = HashMap::new();
+        let mut adopted = false;
         // Since when files have been changing without a pause long enough to share them.
         let mut busy: HashMap<String, Instant> = HashMap::new();
-        let mut counted: Option<Instant> = None;
         while !self.tasks.stopping() {
-            // Less often than the scan: a folder like `.git` can hold very many files.
-            if counted.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
-                let work = self.set.work.clone();
-                if let Ok(n) = self.tasks.blocking(move || count_private(&work, false)).await {
-                    self.private.store(n, Ordering::Relaxed);
-                }
-                counted = Some(Instant::now());
-            }
             // Only editors publish. A storage member has no key, and a reader's files
             // would be ignored by everyone.
             if self.edits() && self.pool_key().is_some() {
+                if !std::mem::replace(&mut adopted, true) {
+                    self.adopt_folders().await;
+                }
                 let work = self.set.work.clone();
                 match self.tasks.blocking(move || scan(&work)).await {
                     Ok(Ok(found)) => {
@@ -787,6 +782,17 @@ impl Core {
                 }
             }
             self.tasks.until_stop(tokio::time::sleep(Duration::from_secs(2))).await;
+        }
+    }
+
+    async fn adopt_folders(&self) {
+        let _gate = self.mount_gate.write().await;
+        let found = {
+            let st = self.state.read().unwrap();
+            unknown_folders(&self.set.work, |path| st.index.records.contains_key(path))
+        };
+        for dir in found {
+            self.make_dir(&dir);
         }
     }
 
@@ -1596,11 +1602,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kfs-scan-{}", rand::random::<u64>()));
         let work = dir.join("work");
         fs::create_dir(&dir).unwrap();
-        fs::create_dir_all(work.join("docs/.private")).unwrap();
+        fs::create_dir_all(work.join("docs/.Trash")).unwrap();
         fs::create_dir(dir.join("outside")).unwrap();
         fs::write(dir.join("outside/secret"), b"secret").unwrap();
-        fs::write(work.join("docs/.private/secret"), b"secret").unwrap();
-        fs::write(work.join("docs/.swap"), b"draft").unwrap();
+        fs::write(work.join("docs/.Trash/secret"), b"secret").unwrap();
+        fs::write(work.join("docs/.DS_Store"), b"draft").unwrap();
         fs::write(work.join("docs/public"), b"share").unwrap();
         symlink(dir.join("outside"), work.join("folder-link")).unwrap();
         symlink(dir.join("outside/secret"), work.join("docs/file-link")).unwrap();
@@ -1810,17 +1816,20 @@ mod tests {
     }
 
     #[test]
-    fn dot_names_are_hidden_at_any_depth() {
-        assert!(hidden(".git/config") && hidden("a/.DS_Store"));
-        assert!(!hidden("a/b.txt"));
-        let dir = std::env::temp_dir().join(format!("kfs-private-{}", rand::random::<u64>()));
-        for path in ["a/b.txt", "a/.env", "a/.DS_Store", "a/._b.txt", ".git/refs/main", ".git/HEAD", ".Trashes/501/x"] {
-            let path = dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "x").unwrap();
+    fn only_what_systems_make_is_private() {
+        for path in [".DS_Store", "a/._b.txt", ".Trash/x", ".Trash-1000/files/x", "a/.fseventsd/y"] {
+            assert!(hidden(path), "{path}");
         }
-        assert_eq!(count_private(&dir, false), 3);
-        assert_eq!(count_private(&dir.join("a"), false), 1);
+        for path in ["a/b.txt", ".git/HEAD", "a/.env", ".gitignore", ".Trash.txt", "..."] {
+            assert!(!hidden(path), "{path}");
+        }
+        let dir = std::env::temp_dir().join(format!("kfs-folders-{}", rand::random::<u64>()));
+        for path in ["a/.git/refs/tags", ".Trashes/501", "known/.x"] {
+            std::fs::create_dir_all(dir.join(path)).unwrap();
+        }
+        let mut found = unknown_folders(&dir, |p| ["a", "known"].contains(&p));
+        found.sort();
+        assert_eq!(found, ["a/.git", "a/.git/refs", "a/.git/refs/tags", "known/.x"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

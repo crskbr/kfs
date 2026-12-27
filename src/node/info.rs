@@ -145,7 +145,7 @@ impl Core {
     }
 
     pub(super) async fn info(&self, path: &str) -> Result<Value> {
-        ensure!(!storage::hidden(path), "names that start with a dot stay on this device and are not shared");
+        ensure!(!storage::hidden(path), "this is a system file, which stays on this device and is not shared");
         // A snapshot hides files being edited.
         let snapshot = self.checkout();
         let unsaved = if snapshot.is_some() || !self.edits() { HashMap::new() } else { self.unsaved().await? };
@@ -188,18 +188,11 @@ impl Core {
                 _ if stored == total => format!("All {total} files are on a storage device"),
                 _ => format!("{stored} of {total} files are on a storage device"),
             };
-            let private = if snapshot.is_some() { 0 } else { storage::count_private(&self.set.work.join(path), false) };
-            let private = match private {
-                0 => String::new(),
-                1 => "1 more file has a name that starts with a dot, and is only on this device. ".into(),
-                n => format!("{n} more files have names that start with a dot, and are only on this device. "),
-            };
             let detail = match (boxes.is_empty(), stored == total) {
                 (true, _) => "This pool has no storage device.",
                 (_, true) => "",
                 _ => "Not there yet:",
             };
-            let detail = format!("{private}{detail}").trim_end().to_string();
             return Ok(json!({
                 "path": path, "folder": true, "files": total, "stored": stored, "summary": summary, "detail": detail,
                 "state": if stored == total { "stored" } else { "missing" },
