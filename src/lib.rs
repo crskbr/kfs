@@ -16,6 +16,8 @@ mod node;
 mod report;
 mod settings;
 mod share;
+#[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
+mod store_flush;
 #[cfg(feature = "cli")]
 mod supervisor;
 mod swarm;
