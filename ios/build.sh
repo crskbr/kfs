@@ -28,11 +28,15 @@ if [ ! -d build/KfsEngine.xcframework ] || [ ! -s build/kfs_engine.swift ]; then
     exit 1
 fi
 if [ -z "${KFS_SIMULATOR:-}" ]; then
+    # Some runtimes are for one device only, and can share an identifier with another one.
     runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
-available = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"]
-             and ".iOS-" in r["identifier"] and int(r["version"].split(".")[0]) >= 26]
-if not available: sys.exit("Install an iOS 26 or later simulator runtime in Xcode.")
+runtimes = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"]
+            and ".iOS-" in r["identifier"] and int(r["version"].split(".")[0]) >= 26]
+names = [r["identifier"] for r in runtimes]
+available = [r for r in runtimes if names.count(r["identifier"]) == 1
+             and any(d["identifier"].endswith(".iPhone-17-Pro") for d in r["supportedDeviceTypes"])]
+if not available: sys.exit("Install an iOS 26 or later simulator runtime for iPhone 17 Pro in Xcode.")
 print(max(available, key=lambda r: list(map(int, r["version"].split("."))))["identifier"])')
     KFS_SIMULATOR=$(xcrun simctl create "KFS-$(uuidgen)" com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro "$runtime")
     trap 'xcrun simctl shutdown "$KFS_SIMULATOR" || :; xcrun simctl delete "$KFS_SIMULATOR"' EXIT
