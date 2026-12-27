@@ -265,11 +265,16 @@ struct PoolRow: View {
             }
             if let status = pool.status {
                 DisclosureGroup("Devices", isExpanded: $showPeers) {
-                    deviceLine("\(status.device) (this device)", kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
-                    ForEach(status.peers) { peer in
-                        deviceLine(peer.withheld == true ? "\(peer.name) (no access: remove it and invite it again)" : peer.name, kfs: peer.kfs, role: peer.role, online: peer.online, files: peer.files,
-                                   remove: peer.removable ? { removing = peer } : nil)
+                    VStack(spacing: 0) {
+                        deviceLine(status.device, thisDevice: true, kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
+                        ForEach(status.peers) { peer in
+                            Divider().padding(.leading, 26)
+                            deviceLine(peer.name, withheld: peer.withheld == true, kfs: peer.kfs, role: peer.role, online: peer.online, files: peer.files,
+                                       remove: peer.removable ? { removing = peer } : nil)
+                        }
                     }
+                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.top, 6)
                 }
                 .font(.callout)
             }
@@ -285,28 +290,36 @@ struct PoolRow: View {
         }
     }
 
-    private func deviceLine(_ name: String, kfs: KfsStatus?, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
-        HStack {
-            Circle().fill(online ? .green : .gray).frame(width: 8, height: 8)
-            VStack(alignment: .leading) {
-                Text(name)
-                if let kfs {
-                    Text(kfs.description).font(.caption).foregroundStyle(.secondary)
+    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, kfs: KfsStatus?, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
+        var facts = [roleTitle(role)]
+        if role != nil { facts.append(online ? "Online" : "Offline") }
+        if let files { facts.append(count(files, "file")) }
+        return HStack(spacing: 10) {
+            // The dot sits beside the name. The words below say the same for VoiceOver.
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle().fill(online ? .green : .gray).frame(width: 8, height: 8).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(Text(name).fontWeight(.medium))\(Text(thisDevice ? " (this device)" : "").foregroundStyle(.secondary))")
+                    Text(facts.joined(separator: " · ")).foregroundStyle(.secondary)
+                    if withheld {
+                        Text("No access: remove it and invite it again").foregroundStyle(.orange)
+                    }
+                    if let kfs {
+                        Text(kfs.description).font(.caption).foregroundStyle(.secondary)
+                    }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
             }
-            Text(roleTitle(role)).foregroundStyle(.secondary)
-            if role != nil {
-                Text(online ? "online" : "offline").foregroundStyle(.secondary)
-            }
-            Spacer()
-            if let files {
-                Text(count(files, "file")).foregroundStyle(.secondary)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             if let remove {
-                Button("Remove…", role: .destructive, action: remove).controlSize(.small)
+                Button("Remove…", role: .destructive, action: remove)
+                    .controlSize(.small)
+                    .accessibilityLabel("Remove \(name)…")
             }
         }
-        .padding(.vertical, 2)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
     private func answerDeletes(undo: Bool) {
