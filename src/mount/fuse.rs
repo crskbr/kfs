@@ -23,7 +23,7 @@ use fuser::{
     RequestId, SecurityContext, SetAttr, TimeOrNow, WriteFlags,
 };
 use nfs3_server::{
-    nfs3_types::nfs3::{fattr3, filename3, ftype3, nfsstat3, sattr3, set_mode3},
+    nfs3_types::nfs3::{fattr3, filename3, ftype3, nfspath3, nfsstat3, sattr3, set_mode3},
     vfs::{NfsFileSystem, NfsReadFileSystem},
 };
 use nfsstat3::*;
@@ -94,7 +94,11 @@ fn attr(a: &fattr3) -> FileAttr {
         mtime: time,
         ctime: time,
         crtime: time,
-        kind: if matches!(a.type_, ftype3::NF3DIR) { FileType::Directory } else { FileType::RegularFile },
+        kind: match a.type_ {
+            ftype3::NF3DIR => FileType::Directory,
+            ftype3::NF3LNK => FileType::Symlink,
+            _ => FileType::RegularFile,
+        },
         perm: a.mode as u16,
         nlink: a.nlink,
         uid: a.uid,
@@ -143,8 +147,8 @@ impl State {
         let dots = [(".".to_string(), ino.0), ("..".to_string(), fs.parent_id(&folder))];
         let children = fs.children(&folder)?;
         let mut ids = fs.ids.lock().unwrap();
-        let entries = children.into_iter().map(|(name, is_dir)| {
-            let id = ids.id(is_dir, &super::join(&folder, &name));
+        let entries = children.into_iter().map(|(name, kind)| {
+            let id = ids.id(kind, &super::join(&folder, &name));
             (name, id)
         });
         let list = Arc::new(dots.into_iter().chain(entries).collect::<Vec<_>>());
@@ -269,6 +273,33 @@ impl Filesystem for Fuse {
         let name = name3(name);
         self.entry(reply, async move {
             s.files.fs.mkdir(&id(parent.0), &name, sattr3::default()).await.map(|(_, a)| attr(&a))
+        });
+    }
+
+    fn symlink(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        target: &Path,
+        _: Owner,
+        _: &[SecurityContext<'_>],
+        reply: ReplyEntry,
+    ) {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        let (name, target) = (name3(name), nfspath3::from(target.as_os_str().as_bytes().to_vec()));
+        self.entry(reply, async move {
+            s.files.fs.symlink(&id(parent.0), &name, &target, &sattr3::default()).await.map(|(_, a)| attr(&a))
+        });
+    }
+
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        let Some(s) = self.active() else { return reply.error(Errno::EIO) };
+        self.spawn(async move {
+            match s.files.readlink(ino.0).await {
+                Ok(target) => reply.data(&target),
+                Err(e) => reply.error(errno(e)),
+            }
         });
     }
 

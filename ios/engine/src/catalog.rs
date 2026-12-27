@@ -137,14 +137,23 @@ fn head(db: &Connection) -> Try<Head> {
 
 /// The pool as it is now.
 pub(crate) trait Source {
-    fn walk(&self, visit: &mut dyn FnMut(Place));
-    fn shows(&self, path: &str) -> bool;
+    /// Calls `look` once. The pool does not change until it returns.
+    fn view(&self, look: &mut dyn FnMut(&dyn View));
     fn about(&self) -> About;
 }
 
+pub(crate) trait View {
+    fn walk(&self, visit: &mut dyn FnMut(Place));
+    fn shows(&self, path: &str) -> bool;
+}
+
+impl View for embedded::View<'_> {
+    fn walk(&self, visit: &mut dyn FnMut(Place)) { embedded::View::walk(self, visit) }
+    fn shows(&self, path: &str) -> bool { embedded::View::shows(self, path) }
+}
+
 impl Source for Session {
-    fn walk(&self, visit: &mut dyn FnMut(Place)) { Session::walk(self, visit) }
-    fn shows(&self, path: &str) -> bool { Session::shows(self, path) }
+    fn view(&self, look: &mut dyn FnMut(&dyn View)) { Session::view(self, |v| look(v)) }
     fn about(&self) -> About {
         About { name: self.status().pool, can_edit: self.role().is_some_and(kfs::Role::edits) }
     }
@@ -164,7 +173,13 @@ struct Mirror {
 /// Where items were put, by ID.
 pub(crate) type Placed = HashMap<Id, (Id, String)>;
 
-struct Rename { from: String, to: String, since: Instant }
+struct Rename {
+    from: String,
+    to: String,
+    since: Instant,
+    /// Taken into account or given up, and dropped once the catalog is written.
+    over: bool,
+}
 
 pub(crate) struct Writer {
     dir: PathBuf,
@@ -182,7 +197,7 @@ pub(crate) struct Renames(Arc<Mutex<Vec<Rename>>>);
 impl Renames {
     /// Call before the rename, or an update in between would see a deletion.
     pub fn add(&self, from: &str, to: &str) {
-        self.0.lock().unwrap().push(Rename { from: embedded::nfc(from), to: embedded::nfc(to), since: Instant::now() });
+        self.0.lock().unwrap().push(Rename { from: embedded::nfc(from), to: embedded::nfc(to), since: Instant::now(), over: false });
     }
 }
 
@@ -284,16 +299,27 @@ impl Writer {
         }
         let mirror = self.mirror.as_mut().unwrap();
         self.pass += 1;
-        let (mut changed, mut gone) = compare(mirror, pool, self.pass, &mut self.renames.lock().unwrap(), placed);
+        let (mut changed, mut gone) = {
+            // Held until the pool has been seen, so that no rename is made unnoticed before that.
+            let mut renames = self.renames.lock().unwrap();
+            let mut result = Default::default();
+            pool.view(&mut |view| result = compare(mirror, view, self.pass, &mut renames, placed));
+            result
+        };
         let about = pool.about();
         // iOS keeps what may be done with each item, and only asks about those that changed.
         if mirror.about.as_ref().is_some_and(|a| a.can_edit != about.can_edit) { changed.extend(mirror.nodes.keys()) }
         touch(mirror, touched, &mut changed, &mut gone);
-        if changed.is_empty() && gone.is_empty() && mirror.about.as_ref() == Some(&about) { return Ok(false) }
+        if changed.is_empty() && gone.is_empty() && mirror.about.as_ref() == Some(&about) {
+            self.renames.lock().unwrap().retain(|r| !r.over);
+            return Ok(false)
+        }
 
         let tx = db.transaction()?;
         write(&tx, key, mirror, &changed, &gone, &about, stop)?;
         tx.commit()?;
+        // Not before: an update that was stopped is made again, and needs them again.
+        self.renames.lock().unwrap().retain(|r| !r.over);
         mirror.about = Some(about);
         Ok(true)
     }
@@ -337,7 +363,7 @@ fn load(db: &Connection, key: &Key, now: &Head) -> Try<Mirror> {
 }
 
 /// Rows to write, parents first, and rows to mark as deleted.
-fn compare(m: &mut Mirror, pool: &dyn Source, pass: u64, renames: &mut Vec<Rename>, placed: &Placed) -> (Vec<Id>, Vec<Id>) {
+fn compare(m: &mut Mirror, pool: &dyn View, pass: u64, renames: &mut [Rename], placed: &Placed) -> (Vec<Id>, Vec<Id>) {
     let mut changed = Vec::new();
     // All leave their places before any takes its new one, as two may have swapped.
     for id in placed.keys() {
@@ -365,13 +391,11 @@ fn compare(m: &mut Mirror, pool: &dyn Source, pass: u64, renames: &mut Vec<Renam
         let to = rest[1..].iter().fold(rest[0].to.clone(), |at, r| through(&at, &r.from, &r.to).unwrap_or(at));
         (from, to)
     }).collect();
-    let mut ends = ends.into_iter();
-    renames.retain(|r| {
-        let (from, to) = ends.next().unwrap();
+    for (r, (from, to)) in renames.iter_mut().zip(ends) {
         let done = !pool.shows(&from) && pool.shows(&to);
         if done && let Some(id) = m.find(&from) { moves.insert(to, id); }
-        !done && r.since.elapsed() < RENAME
-    });
+        r.over = done || r.since.elapsed() >= RENAME;
+    }
     let mut path: Vec<String> = Vec::new();
     let mut above: Vec<Id> = vec![ROOT];
     pool.walk(&mut |p: Place| {

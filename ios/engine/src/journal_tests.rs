@@ -348,7 +348,7 @@ fn nothing_is_added_to_a_list_that_was_turned_off() {
     let add = || journal.add(random(), Change::Create { parent: ROOT, name: "d".into(), mtime: 0, contents: None });
     assert_eq!(add(), Err(EngineError::Unavailable));
     on(true).unwrap();
-    until(|| app.try_catalog().is_ok_and(|c| shown(&c).len() == 3));
+    until(|| app.try_catalog().is_ok_and(|c| c.about().is_ok() && shown(&c).len() == 3));
     assert_eq!(add(), Err(EngineError::KeysMissing));
     app.create_in(&app.try_catalog().unwrap(), "root", "d", None).unwrap();
     app.settled();

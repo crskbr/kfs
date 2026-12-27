@@ -57,6 +57,9 @@ impl Kfs {
         for _ in 0..5 {
             let guard = self.mutation().await?;
             let (path, item) = self.node(id)?;
+            if item.kind() == Type::Link {
+                return Err(NFS3ERR_INVAL);
+            }
             let (body, mtime) = match item {
                 Item::Dir { .. } => return Err(NFS3ERR_ISDIR),
                 Item::Local { path, .. } => return Ok((path, guard)),
@@ -95,6 +98,10 @@ impl Kfs {
 impl NfsFileSystem for Kfs {
     async fn setattr(&self, id: &Handle, attr: sattr3) -> Res<fattr3> {
         let ino = id.as_u64();
+        // A link has no mode of its own, and its time is that of when it was made.
+        if matches!(attr.size, set_size3::None) && self.node(ino)?.1.kind() == Type::Link {
+            return self.getattr(id).await;
+        }
         if let set_size3::Some(len) = attr.size {
             let (path, _guard) = self.edit(ino, len == 0).await?;
             fs::File::options().write(true).open(path).and_then(|f| f.set_len(len)).map_err(error)?;
@@ -136,7 +143,7 @@ impl NfsFileSystem for Kfs {
 
     async fn commit(&self, id: &Handle, _: u64, _: u32) -> Res<()> {
         match self.node(id.as_u64())?.1 {
-            Item::Local { path, .. } => sync(&fs::File::open(path).map_err(error)?),
+            Item::Local { path, meta } if meta.is_file() => sync(&fs::File::open(path).map_err(error)?),
             // Shared already, so it is on disk.
             _ => Ok(()),
         }
@@ -181,11 +188,33 @@ impl NfsFileSystem for Kfs {
 
     async fn symlink<'a>(
         &self,
-        _: &Handle,
-        _: &filename3<'a>,
-        _: &nfspath3<'a>,
+        dir: &Handle,
+        name: &filename3<'a>,
+        target: &nfspath3<'a>,
         _: &sattr3,
     ) -> Res<(Handle, fattr3)> {
-        Err(NFS3ERR_NOTSUPP)
+        let target = std::str::from_utf8(target.0.as_ref()).map_err(|_| NFS3ERR_INVAL)?;
+        if target.len() as u64 > crate::index::LINK_MAX {
+            return Err(NFS3ERR_NAMETOOLONG);
+        }
+        let place = || {
+            let path = self.child(dir, name)?;
+            if self.look(&path)?.is_some() { Err(NFS3ERR_EXIST) } else { Ok(path) }
+        };
+        let path = {
+            let _guard = self.mutation().await?;
+            place()?
+        };
+        // Encrypting takes a moment, and must not hold up everything else.
+        let (body, _keep) = self.files.seal_link(&path, target).await?.unzip();
+        let _guard = self.namespace_change().await?;
+        if place()? != path {
+            return Err(NFS3ERR_STALE);
+        }
+        self.files.add_link(&path, target, body)?;
+        self.ids.lock().unwrap().remove(&path);
+        let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
+        let id = self.id_of(&path, &item);
+        Ok((Handle::new(id), self.attr(id, &item)))
     }
 }

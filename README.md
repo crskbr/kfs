@@ -463,8 +463,10 @@ closes its open connections.
   editors run tasks from a project's settings. Any editor of the pool can change those files.
 - **Files that systems make for themselves stay on the device,** such as `.DS_Store` and
   trash folders. macOS keeps tags and other extra data in files that start with `._`; those
-  stay too. Symbolic links, owners and permissions other than the executable bit are not
-  shared.
+  stay too. Owners and permissions other than the executable bit are not shared.
+- **Symbolic links only work within the pool.** One that leads elsewhere, or that starts with
+  `/`, is refused, because it would lead to something else on another computer. On an iPhone,
+  and with an older kfs, a link is a small file that holds the path.
 - **A removed device keeps what it had.** Removal stops its access to new changes, but
   cannot take back files it already copied. A device that leaves on its own does not
   change the pool key, so it keeps that key. Removing another device does change it.

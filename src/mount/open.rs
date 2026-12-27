@@ -18,7 +18,7 @@ use nfs3_server::{
 };
 use nfsstat3::*;
 
-use super::{Item, Kfs, Res, error, read_at};
+use super::{Item, Kfs, Res, Type, error, read_at};
 use crate::index::FileBody;
 
 struct Open {
@@ -97,6 +97,7 @@ impl Files {
         }
         let what = match self.fs.node(ino)?.1 {
             Item::Dir { .. } => return Err(NFS3ERR_ISDIR),
+            item if item.kind() == Type::Link => return Err(NFS3ERR_INVAL),
             Item::Local { path, .. } => self.open_local(&path)?,
             Item::Remote { body, mtime } => Opened::Remote(body, mtime),
         };
@@ -135,6 +136,16 @@ impl Files {
                 Err(NFS3ERR_JUKEBOX) => {}
                 r => return r,
             }
+        }
+    }
+
+    /// Where a link leads. Unlike a read, it gives up when that takes long: every program that
+    /// only looks at the folder waits for it.
+    pub async fn readlink(&self, ino: u64) -> Res<Vec<u8>> {
+        match self.fs.readlink(&id(ino)).await {
+            Ok(target) => Ok(target.0.as_ref().to_vec()),
+            Err(NFS3ERR_JUKEBOX) => Err(NFS3ERR_IO),
+            Err(e) => Err(e),
         }
     }
 

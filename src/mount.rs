@@ -37,7 +37,7 @@ use nfs3_server::{
 use nfsstat3::*;
 
 use crate::{
-    files::{Error as FileError, Files, Item, mtime_ms},
+    files::{Error as FileError, Files, Item, Type, mtime_ms},
     index::{FileBody, ROOT, ino},
     node::Core,
 };
@@ -60,12 +60,13 @@ struct Ids {
     versions: HashMap<u64, (crate::crypto::Key, u32)>,
 }
 
-/// A path, and whether it is a folder.
-type Place = (String, bool);
+/// A path and what is there. A file and a link of the same name never share an id: the system
+/// does not let one turn into the other.
+type Place = (String, Type);
 
 impl Ids {
     fn new() -> Self {
-        let root = (String::new(), true);
+        let root = (String::new(), Type::Dir);
         Self {
             paths: HashMap::from([(ROOT, Some(root.clone()))]),
             ids: BTreeMap::from([(root, ROOT)]),
@@ -73,12 +74,12 @@ impl Ids {
         }
     }
 
-    fn id(&mut self, dir: bool, path: &str) -> u64 {
-        let key = (path.to_string(), dir);
+    fn id(&mut self, kind: Type, path: &str) -> u64 {
+        let key = (path.to_string(), kind);
         if let Some(id) = self.ids.get(&key) {
             return *id;
         }
-        let mut id = ino(if dir { "d" } else { "f" }, path);
+        let mut id = ino(match kind { Type::Dir => "d", Type::File => "f", Type::Link => "l" }, path);
         while self.paths.contains_key(&id) {
             id = rand::random::<u64>().max(16);
         }
@@ -105,9 +106,9 @@ impl Ids {
 
     /// Everything at or below a path that is known by an id.
     fn below(&self, path: &str) -> Vec<Place> {
-        let exact = [false, true].map(|dir| (path.to_string(), dir));
+        let exact = [Type::File, Type::Dir, Type::Link].map(|kind| (path.to_string(), kind));
         let prefix = format!("{path}/");
-        let inside = self.ids.range((prefix.clone(), false)..).map(|(k, _)| k).take_while(|k| k.0.starts_with(&prefix));
+        let inside = self.ids.range((prefix.clone(), Type::File)..).map(|(k, _)| k).take_while(|k| k.0.starts_with(&prefix));
         exact.into_iter().filter(|k| self.ids.contains_key(k)).chain(inside.cloned()).collect()
     }
 
@@ -185,8 +186,8 @@ impl Kfs {
 
     /// The path behind a handle, and what is there now.
     fn node(&self, id: u64) -> Res<(String, Item)> {
-        let (path, dir) = self.ids.lock().unwrap().path(id).ok_or(NFS3ERR_STALE)?;
-        let item = self.look(&path)?.filter(|i| i.is_dir() == dir).ok_or(NFS3ERR_STALE)?;
+        let (path, kind) = self.ids.lock().unwrap().path(id).ok_or(NFS3ERR_STALE)?;
+        let item = self.look(&path)?.filter(|i| i.kind() == kind).ok_or(NFS3ERR_STALE)?;
         Ok((path, item))
     }
 
@@ -198,14 +199,14 @@ impl Kfs {
     }
 
     fn id_of(&self, path: &str, item: &Item) -> u64 {
-        self.ids.lock().unwrap().id(item.is_dir(), path)
+        self.ids.lock().unwrap().id(item.kind(), path)
     }
 
     fn parent_id(&self, path: &str) -> u64 {
-        self.ids.lock().unwrap().id(true, path.rsplit_once('/').map_or("", |(dir, _)| dir))
+        self.ids.lock().unwrap().id(Type::Dir, path.rsplit_once('/').map_or("", |(dir, _)| dir))
     }
 
-    fn children(&self, path: &str) -> Res<BTreeMap<String, bool>> {
+    fn children(&self, path: &str) -> Res<BTreeMap<String, Type>> {
         Ok(self.files.children(path)?)
     }
 
@@ -223,6 +224,7 @@ impl Kfs {
                 (ftype3::NF3REG, if body.exec { 0o755 } else { 0o644 }, 1, body.size, *mtime)
             }
         };
+        let (type_, mode) = if item.kind() == Type::Link { (ftype3::NF3LNK, 0o777) } else { (type_, mode) };
         let secs = u32::try_from(mtime / 1000).unwrap_or(u32::MAX);
         let sub_ms = match item {
             Item::Remote { body, .. } if cfg!(target_os = "macos") => self.ids.lock().unwrap().sub_ms(id, &body.plain),
@@ -317,6 +319,7 @@ impl NfsReadFileSystem for Kfs {
         let (_, item) = self.node(id.as_u64())?;
         match item {
             Item::Dir { .. } => Err(NFS3ERR_ISDIR),
+            item if item.kind() == Type::Link => Err(NFS3ERR_INVAL),
             Item::Local { path, .. } => match fs::File::open(&path) {
                 Ok(f) => {
                     let data = read_at(&f, offset, count)?;
@@ -351,7 +354,7 @@ impl NfsReadFileSystem for Kfs {
         let mut ids: Vec<_> = {
             let children = self.children(&folder)?;
             let mut table = self.ids.lock().unwrap();
-            children.into_iter().map(|(name, is_dir)| (table.id(is_dir, &join(&folder, &name)), name)).collect()
+            children.into_iter().map(|(name, kind)| (table.id(kind, &join(&folder, &name)), name)).collect()
         };
         ids.retain(|(id, _)| *id > cookie);
         ids.sort_unstable();
@@ -369,8 +372,29 @@ impl NfsReadFileSystem for Kfs {
         Ok(DirIter(entries.into_iter()))
     }
 
-    async fn readlink(&self, _: &FileHandleU64) -> Result<nfspath3<'_>, nfsstat3> {
-        Err(NFS3ERR_NOTSUPP)
+    async fn readlink(&self, id: &FileHandleU64) -> Result<nfspath3<'_>, nfsstat3> {
+        let gate = self.core.mount_gate.read().await;
+        let (path, item) = self.node(id.as_u64())?;
+        if item.kind() != Type::Link {
+            return Err(NFS3ERR_INVAL);
+        }
+        let target = match item {
+            Item::Remote { body, .. } => {
+                drop(gate);
+                // Listing a folder reads all links in it, so do not wait in vain for each.
+                if !self.core.reachable(&body.hash) {
+                    return Err(NFS3ERR_IO);
+                }
+                self.fetch(&body, 0..body.size).await?.to_vec()
+            }
+            Item::Local { path, .. } => fs::read_link(path).map_err(error)?.into_os_string().into_encoded_bytes(),
+            Item::Dir { .. } => return Err(NFS3ERR_INVAL),
+        };
+        // It may come from another device, or have been moved since.
+        if !std::str::from_utf8(&target).is_ok_and(|t| self.files.link_ok(&path, t)) {
+            return Err(NFS3ERR_ACCES);
+        }
+        Ok(nfspath3::from(target))
     }
 
     async fn fsinfo(&self, root: &FileHandleU64) -> Result<FSINFO3resok, nfsstat3> {
@@ -441,7 +465,7 @@ mod tests {
     #[test]
     fn version_wrap_never_uses_the_local_timestamp() {
         let mut ids = Ids::new();
-        let id = ids.id(false, "file");
+        let id = ids.id(Type::File, "file");
         ids.versions.insert(id, ([1; 32], 999_999));
         assert_eq!(ids.sub_ms(id, &[2; 32]), 1);
         assert_eq!(ids.sub_ms(id, &[2; 32]), 1);
@@ -451,7 +475,7 @@ mod tests {
     #[test]
     fn distinguishes_successive_versions_with_the_same_mtime() {
         let mut ids = Ids::new();
-        let id = ids.id(false, "a");
+        let id = ids.id(Type::File, "a");
         let first = ids.sub_ms(id, &[1; 32]);
         assert_eq!(first, ids.sub_ms(id, &[1; 32]));
         ids.rename("a", "b");
@@ -466,19 +490,25 @@ mod tests {
     #[test]
     fn ids_follow_renames_and_are_never_reused() {
         let mut ids = Ids::new();
-        let (dir, a) = (ids.id(true, "d"), ids.id(false, "d/a"));
-        assert_eq!(ids.id(false, "d/a"), a);
+        let (dir, a) = (ids.id(Type::Dir, "d"), ids.id(Type::File, "d/a"));
+        assert_eq!(ids.id(Type::File, "d/a"), a);
         ids.rename("d", "e");
-        assert_eq!((ids.path(dir), ids.path(a)), (Some(("e".into(), true)), Some(("e/a".into(), false))));
+        assert_eq!((ids.path(dir), ids.path(a)), (Some(("e".into(), Type::Dir)), Some(("e/a".into(), Type::File))));
         // A new file at the old path is another file.
-        let new = ids.id(false, "d/a");
+        let new = ids.id(Type::File, "d/a");
         assert_ne!(new, a);
         // Replacing a file by renaming over it leaves the old id dead.
         ids.rename("d/a", "e/a");
-        assert_eq!((ids.path(new), ids.path(a)), (Some(("e/a".into(), false)), None));
+        assert_eq!((ids.path(new), ids.path(a)), (Some(("e/a".into(), Type::File)), None));
+        // A link in place of a file is something else, and goes along with its folder too.
+        let link = ids.id(Type::Link, "e/a");
+        assert_ne!(link, new);
+        ids.rename("e", "g");
+        assert_eq!(ids.path(link), Some(("g/a".into(), Type::Link)));
+        ids.rename("g", "e");
         // A name that merely starts the same is not below it.
-        let other = ids.id(false, "ex");
+        let other = ids.id(Type::File, "ex");
         ids.remove("e");
-        assert_eq!((ids.path(new), ids.path(other)), (None, Some(("ex".into(), false))));
+        assert_eq!((ids.path(new), ids.path(other)), (None, Some(("ex".into(), Type::File))));
     }
 }

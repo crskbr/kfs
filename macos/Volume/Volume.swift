@@ -80,7 +80,8 @@ final class FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 /// Everything mutable is guarded by the volume's lock.
 final class Item: FSItem {
     let id: UInt64
-    let isDir: Bool
+    let kind: Kind
+    var isDir: Bool { kind == .folder }
     var attr: Attr
     var removed = false
     /// OPENs that kfs has answered and no CLOSE has undone.
@@ -90,7 +91,7 @@ final class Item: FSItem {
 
     init(_ attr: Attr) {
         id = attr.id
-        isDir = attr.dir
+        kind = attr.kind
         self.attr = attr
         super.init()
     }
@@ -102,10 +103,18 @@ private func identify(_ id: UInt64) -> FSItem.Identifier {
     id == wireRoot ? .rootDirectory : FSItem.Identifier(rawValue: id) ?? .invalid
 }
 
+private func type(_ kind: Kind) -> FSItem.ItemType {
+    switch kind {
+    case .file: .file
+    case .folder: .directory
+    case .link: .symlink
+    }
+}
+
 private func describe(_ a: Attr, removed: Bool = false) -> FSItem.Attributes {
     let out = FSItem.Attributes()
-    out.type = a.dir ? .directory : .file
-    out.mode = (a.dir ? UInt32(S_IFDIR) : UInt32(S_IFREG)) | (a.mode & 0o7777)
+    out.type = type(a.kind)
+    out.mode = UInt32(a.dir ? S_IFDIR : a.kind == .link ? S_IFLNK : S_IFREG) | (a.mode & 0o7777)
     out.linkCount = removed ? 0 : a.dir ? 2 : 1
     out.uid = a.uid
     out.gid = a.gid
@@ -155,7 +164,7 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
 
     /// The one Item for this id while the kernel holds it. Call with the lock held.
     private func adopt(_ attr: Attr) -> Item {
-        if let item = items[attr.id], item.isDir == attr.dir {
+        if let item = items[attr.id], item.kind == attr.kind {
             item.attr = attr
             return item
         }
@@ -213,6 +222,7 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
         c.supports64BitObjectIDs = true
         c.supports2TBFiles = true
         c.supportsFastStatFS = true
+        c.supportsSymbolicLinks = true
         c.caseFormat = .sensitive
         return c
     }
@@ -376,13 +386,32 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
     }
 
     func createSymbolicLink(named name: FSFileName, in directory: FSItem, attributes: FSItem.SetAttributesRequest, linkContents: FSFileName, context: FSContext, replyHandler reply: @escaping (FSCreateSymlinkResult?, (any Error)?) -> Void) {
-        reply(nil, posix(ENOTSUP))
+        guard let directory = directory as? Item, let text = name.string, let target = linkContents.string else { return reply(nil, posix(EINVAL)) }
+        attributes.consumedAttributes = []
+        client.send(.symlink(directory.id, text, to: target)) { [self] result in
+            switch result {
+            case .failure(let failure): reply(nil, posix(failure))
+            case .success(let made):
+                let parent = update(directory, made.dir)
+                locked {
+                    let item = adopt(made.item)
+                    reply(FSCreateSymlinkResult(newItem: item, newItemName: name, newItemAttributes: describe(made.item), directoryAttributes: parent, freeSpace: nil), nil)
+                }
+            }
+        }
     }
     func createLink(to item: FSItem, named name: FSFileName, in directory: FSItem, context: FSContext, replyHandler reply: @escaping (FSCreateLinkResult?, (any Error)?) -> Void) {
         reply(nil, posix(ENOTSUP))
     }
     func readSymbolicLink(_ item: FSItem, context: FSContext, replyHandler reply: @escaping (FSReadSymlinkResult?, (any Error)?) -> Void) {
-        reply(nil, posix(ENOTSUP))
+        guard let item = item as? Item else { return reply(nil, posix(EINVAL)) }
+        client.send(.readlink(item.id)) { [self] result in
+            switch result {
+            case .failure(let failure): reply(nil, posix(failure))
+            case .success(let link):
+                reply(FSReadSymlinkResult(contents: FSFileName(string: link.target), symlinkAttributes: update(item, link.attr)), nil)
+            }
+        }
     }
 
     func renameItem(_ item: FSItem, inDirectory source: FSItem, named name: FSFileName, to newName: FSFileName, inDirectory destination: FSItem, overItem: FSItem?, context: FSContext, replyHandler reply: @escaping (FSRenameItemResult?, (any Error)?) -> Void) {
@@ -441,7 +470,7 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
             change.mode = new.mode & 0o7777
             consumed.insert(.mode)
         }
-        if new.isValid(.size), !item.isDir {
+        if new.isValid(.size), item.kind == .file {
             change.size = new.size
             consumed.insert(.size)
         }
@@ -481,7 +510,7 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
                 case .failure(let failure): reply(nil, posix(failure))
                 case .success(let list):
                     for entry in list.entries {
-                        if !packer.packEntry(name: FSFileName(string: entry.name), itemType: entry.attr.dir ? .directory : .file,
+                        if !packer.packEntry(name: FSFileName(string: entry.name), itemType: type(entry.attr.kind),
                                              itemID: identify(entry.attr.id), nextCookie: FSDirectoryCookie(entry.attr.id),
                                              attributes: wanted == nil ? nil : describe(entry.attr)) { return done() }
                     }
