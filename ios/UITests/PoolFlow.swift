@@ -106,9 +106,12 @@ import XCTest
 
         let files = XCUIApplication(bundleIdentifier: "com.apple.DocumentsApp")
         files.launch()
+        // Files opens the file and the folder it showed last.
+        let preview = files.buttons["QLOverlayDoneButtonAccessibilityIdentifier"]
+        if preview.waitForExistence(timeout: 3) { preview.tap() }
         tap(files.tabBars.buttons["Browse"], "browse")
-        if !labelled(files, name).waitForExistence(timeout: 5) { files.tabBars.buttons["Browse"].tap() }
-        _ = labelled(files, name).waitForExistence(timeout: 5)
+        let back = files.buttons["BackButton"]
+        if back.waitForExistence(timeout: 3) { back.tap() }
         tap(labelled(files, name), "the pool in Files")
         tap(labelled(files, "Welcome"), "the file in Files")
         XCTAssertTrue(files.staticTexts["Welcome to KFS."].waitForExistence(timeout: 20)
