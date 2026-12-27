@@ -59,7 +59,7 @@ A change often works in one place and is missing in another. Check each of these
 
 ## Build and test
 
-    cargo test                                        # unit tests, seconds
+    cargo test --workspace                            # unit tests, seconds
     cargo build && python3 tests/e2e.py sharing       # only the scenarios you name
     python3 tests/random_pool.py --seed 1 --steps 10  # one random pool after cargo build
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini

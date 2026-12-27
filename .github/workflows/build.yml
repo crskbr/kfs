@@ -76,7 +76,7 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: python3 tests/release.py
       - if: steps.changes.outputs.code == 'true'
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'
@@ -114,7 +114,7 @@ jobs:
       - name: Check the engine for iOS Simulator
         run: |
           rustup target add aarch64-apple-ios-sim
-          cargo check --lib --no-default-features --target aarch64-apple-ios-sim --locked
+          cargo check --workspace --lib --no-default-features --target aarch64-apple-ios-sim --locked
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.event_name == 'push'
