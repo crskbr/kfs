@@ -365,11 +365,12 @@ change. Turning it on takes about a minute and a half to have an effect. Then:
 `recent` keeps the files this device used lately, and removes the least recently used ones
 only when space is needed. Space is needed when a `--cache` limit has been set and the cache
 is over it, or when the disk has less than 5% of its size free. That threshold stays between
-2 GB and 20 GB. Without a `--cache` limit, only a low disk removes files. Removing a copy does
-not always free the space at once (snapshots of the disk, such as Time Machine's, hold it), so kfs removes only what it needs, waits 90 seconds, and
-if the disk did not get back half of what was removed, waits an hour before it removes
-more, then two hours, and up to a day. Copies of old versions go before current ones. Files used in the last minute stay.
-When kfs restarts it forgets when each file was used, so the order starts again then.
+2 GB and 20 GB. Without a `--cache` limit, only a low disk removes files. Removing a copy
+does not always free the space at once (snapshots of the disk, such as Time Machine's, hold
+it), so kfs removes only what it needs, waits 90 seconds, and if the disk did not get back
+half of what was removed, waits an hour before it removes more, then two hours, and up to a
+day. Copies of old versions go before current ones. Files used in the last minute stay. When
+kfs restarts it forgets when each file was used, so the order starts again then.
 
     kfs set --cache 2G       # a limit for recent mode
     kfs set --cache default  # removes the saved limit: 5G in the other modes, none in recent
