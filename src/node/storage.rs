@@ -1876,7 +1876,8 @@ impl Core {
         };
         for h in open {
             let b = self.store.blobs().observe(h).await?;
-            if let Some(c) = self.state.write().unwrap().blobs.get_mut(&h) {
+            // The look was taken before the await. A copy that finished meanwhile stays complete.
+            if let Some(c) = self.state.write().unwrap().blobs.get_mut(&h).filter(|c| !c.complete) {
                 c.bytes = b.total_bytes();
                 c.complete = b.is_complete();
                 if c.complete {
