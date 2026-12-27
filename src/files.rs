@@ -560,7 +560,16 @@ impl Files {
         self.run(self.rename_now(from, to)).await
     }
 
+    /// Rename an item, or fail with `Exists` rather than replace anything.
+    pub async fn rename_new(&self, from: &str, to: &str) -> Result<()> {
+        self.run(self.rename_with(from, to, false)).await
+    }
+
     async fn rename_now(&self, from: &str, to: &str) -> Result<()> {
+        self.rename_with(from, to, true).await
+    }
+
+    async fn rename_with(&self, from: &str, to: &str, replace: bool) -> Result<()> {
         validate(from, false)?;
         validate(to, false)?;
         let _gate = self.core.mount_gate.write().await;
@@ -569,6 +578,9 @@ impl Files {
         self.indexed(from).ok_or(Error::NotFound)?;
         if from == to {
             return Ok(());
+        }
+        if !replace && (self.look(to)?.is_some()) {
+            return Err(Error::Exists);
         }
         self.check_work_parents(from)?;
         self.check_work_parents(to)?;
@@ -754,6 +766,9 @@ impl Files {
         self.core.read(body, range.start..end).await.map_err(|_| Error::Unavailable)
     }
 }
+
+/// Whether something can have this path in a pool.
+pub fn check_path(path: &str) -> Result<()> { validate(path, false) }
 
 fn validate(path: &str, root: bool) -> Result<()> {
     if (root && path.is_empty()) || (path_ok(path) && !hidden(path)) {
@@ -994,6 +1009,8 @@ mod tests {
         let conflict = files.list("", None, 10).await.unwrap().into_iter().find(|item| item.is_conflict).unwrap();
         assert_eq!(conflict.version, Some(incoming));
         import_bytes(&files, &home, "target", b"old target", None).await;
+        assert!(matches!(files.rename_new(&conflict.path, "target").await, Err(Error::Exists)));
+        assert_eq!(files.read("target", 0..100).await.unwrap(), b"old target");
         files.rename(&conflict.path, "target").await.unwrap();
         assert_eq!(files.read("target", 0..100).await.unwrap(), b"incoming");
         assert!(matches!(files.stat(&conflict.path).await, Err(Error::NotFound)));

@@ -9,7 +9,7 @@ use crate::{Config, Discovery, Files, KeyStore, Role, Status, config, crypto, de
 pub use crate::node::control::{History, Revision};
 pub use crate::layout::nfc;
 pub use crate::index::FileBody;
-pub use crate::crypto::{open_bytes, seal_bytes};
+pub use crate::crypto::{open_bytes, open_file, seal_bytes, seal_file};
 use crate::index::{Kind, ROOT};
 
 #[derive(Debug)]
@@ -106,6 +106,12 @@ pub async fn recover(base: &Path, address: &str, code: &str, device: String, rel
     Ok(cfg.name)
 }
 
+/// Bytes an app may still write on the disk with this folder.
+pub fn free_space(dir: &Path) -> Result<u64> {
+    let v = rustix::fs::statvfs(dir)?;
+    Ok(v.f_bavail.saturating_mul(v.f_frsize))
+}
+
 /// The ID of a pool, without its keys.
 pub fn pool_id(base: &Path, name: &str) -> Result<String> {
     Ok(data_encoding::HEXLOWER.encode(config::metadata(&home(base, name)?)?.pool.as_bytes()))
@@ -170,6 +176,8 @@ impl Session {
     }
 
     pub fn shows(&self, path: &str) -> bool { self.core.with_tree(|tree| tree.find(path).is_some()) }
+    /// Wait until every change made here so far would survive a crash. False if it takes too long.
+    pub async fn saved(&self) -> bool { self.core.saved().await }
     pub fn changes(&self) -> watch::Receiver<u64> { self.core.changes.subscribe() }
     pub fn status(&self) -> Status { self.core.status() }
     pub fn role(&self) -> Option<Role> { self.core.role() }

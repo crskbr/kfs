@@ -20,6 +20,17 @@ actor FilesApp {
         }
     }
 
+    /// Give iOS a moment to pass on edits that it still has.
+    func handOver(_ base: String, _ name: String) async {
+        guard let pool = (try? filesPools(base: base))?.first(where: { $0.name == name }),
+              let manager = NSFileProviderManager(for: Self.domain(pool)) else { return }
+        // Waiting for iOS cannot be cancelled, so leave it behind when time is up.
+        let (first, end) = AsyncStream.makeStream(of: Void.self)
+        Task { try? await manager.waitForChanges(below: .rootContainer); end.finish() }
+        Task { try? await Task.sleep(for: .seconds(5)); end.finish() }
+        for await _ in first {}
+    }
+
     /// Call when a list may have changed.
     func changed(_ base: String) async {
         for pool in (try? filesPools(base: base)) ?? [] {

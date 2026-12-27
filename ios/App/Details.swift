@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
+import FileProvider
 import SwiftUI
 
 private func memoryUsed() -> UInt64? {
@@ -46,6 +47,7 @@ struct PoolDetails: View {
                         }
                     }
                 }
+                if let waiting = row.filesWaiting, waiting.changes > 0 { FilesWaitingView(pool: row.id, waiting: waiting) }
                 if let on = row.inFiles, !row.waiting { FilesToggle(pool: row.id, on: on) }
                 LeaveButton(row: row)
             }
@@ -79,6 +81,41 @@ struct PoolDetails: View {
     }
 }
 
+#if DEBUG && targetEnvironment(simulator)
+/// What other apps do with files: through the file system, which iOS passes on to the extension.
+/// Waits until KFS is not in front, as it is then.
+@MainActor private func editAsAnotherApp(_ name: String) async throws {
+    let time = UIApplication.shared.beginBackgroundTask()
+    defer { UIApplication.shared.endBackgroundTask(time) }
+    while UIApplication.shared.applicationState != .background { try await Task.sleep(for: .milliseconds(100)) }
+    try await Task.sleep(for: .seconds(1))
+    let domains = try await NSFileProviderManager.domains()
+    guard let domain = domains.first(where: { $0.displayName == name }), let manager = NSFileProviderManager(for: domain)
+    else { throw CocoaError(.fileNoSuchFile) }
+    let root = try await manager.getUserVisibleURL(for: .rootContainer)
+    let files = FileManager.default
+    _ = root.startAccessingSecurityScopedResource()
+    defer { root.stopAccessingSecurityScopedResource() }
+    let (folder, new, edited) = (root.appending(component: "Folder"), root.appending(components: "Folder", "new.txt"), root.appending(component: "Welcome.txt"))
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    try Data("first".utf8).write(to: new)
+    try Data("unwanted".utf8).write(to: root.appending(component: "gone.txt"))
+    var problem: NSError?
+    var result = Result<Void, Error>.success(())
+    NSFileCoordinator().coordinate(writingItemAt: edited, options: .forMerging, error: &problem) { url in
+        result = Result { try Data("Edited in Files.".utf8).write(to: url) }
+    }
+    if let problem { throw problem }
+    try result.get()
+    try await manager.waitForChanges(below: .rootContainer)
+    try Data("second".utf8).write(to: new)
+    try files.moveItem(at: new, to: root.appending(component: "moved.txt"))
+    try files.removeItem(at: root.appending(component: "gone.txt"))
+    try files.moveItem(at: folder, to: root.appending(component: "Renamed"))
+    try await manager.waitForChanges(below: .rootContainer)
+}
+#endif
+
 struct FilesToggle: View {
     @Environment(Model.self) private var model
     let pool: String
@@ -89,8 +126,15 @@ struct FilesToggle: View {
         Section {
             Toggle("Show in Files app", isOn: Binding(get: { on }, set: { set($0) }))
                 .disabled(busy || !model.ready)
+            #if DEBUG && targetEnvironment(simulator)
+            if filesTesting && on {
+                Button("Edit as another app") {
+                    Task { do { try await editAsAnotherApp(pool); model.notice = "Edited" } catch { model.notice = "\(error)" } }
+                }
+            }
+            #endif
         } footer: {
-            Text("Open this pool’s files from the Files app and from other apps, for reading. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
+            Text("Use this pool’s files in the Files app and in other apps. Changes you make there reach your other devices when you open KFS. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
         }
     }
 
@@ -99,6 +143,52 @@ struct FilesToggle: View {
         Task {
             defer { busy = false }
             do { try await model.owner.setFiles(pool, value) } catch { model.report(error) }
+            await model.refresh()
+        }
+    }
+}
+
+/// Changes from the Files app that are not in the pool yet. Mostly gone within seconds.
+struct FilesWaitingView: View {
+    @Environment(Model.self) private var model
+    let pool: String
+    let waiting: FilesWaiting
+    @State private var confirm = false
+    @State private var busy = false
+
+    var body: some View {
+        Section {
+            LabeledContent("Changes waiting", value: waiting.changes.formatted())
+            if let problem = waiting.problem {
+                Text(message(problem)).foregroundStyle(.red)
+                Button("Save copies of these files") {
+                    act {
+                        let saved = try await model.owner.saveFilesWaiting(pool)
+                        model.notice = saved == 0 ? "There are no new contents to save."
+                            : "Saved \(fileCount(saved)). Find \(saved == 1 ? "it" : "them") in Files under On My \(deviceKind) → KFS."
+                    }
+                }
+                Button("Discard these changes", role: .destructive) { confirm = true }
+            }
+        } header: {
+            Text("Changes from the Files app")
+        } footer: {
+            if waiting.problem == nil { Text("Being added to the pool. Keep KFS open until they are.") }
+        }
+        .disabled(busy || !model.ready)
+        .alert("Discard these changes?", isPresented: $confirm) {
+            Button("Discard", role: .destructive) { act { try await model.owner.dropFilesWaiting(pool) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Files you added or edited in the Files app since then are lost, unless you saved copies.")
+        }
+    }
+
+    private func act(_ work: @escaping () async throws -> Void) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await work() } catch { model.report(error) }
             await model.refresh()
         }
     }
