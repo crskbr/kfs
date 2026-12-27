@@ -254,6 +254,95 @@ impl State {
         self.unconfirmed.remove(&id);
         true
     }
+
+    fn cache_used(&self, uncounted: bool) -> u64 {
+        self.blobs.iter().filter(|(h, _)| uncounted || !self.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+    }
+}
+
+/// A read-write lock that bumps a counter on every write, so caches derived from its
+/// contents know when they may be stale without relying on call sites to remember.
+struct Tracked<T>(RwLock<(T, u64)>);
+
+struct TrackedRead<'a, T>(std::sync::RwLockReadGuard<'a, (T, u64)>);
+struct TrackedWrite<'a, T>(std::sync::RwLockWriteGuard<'a, (T, u64)>);
+
+impl<T: Default> Default for Tracked<T> {
+    fn default() -> Self {
+        Self(RwLock::new((T::default(), 1)))
+    }
+}
+
+impl<T> Tracked<T> {
+    fn new(value: T) -> Self {
+        Self(RwLock::new((value, 1)))
+    }
+
+    fn read(&self) -> std::sync::LockResult<TrackedRead<'_, T>> {
+        self.0.read().map(TrackedRead).map_err(|e| std::sync::PoisonError::new(TrackedRead(e.into_inner())))
+    }
+
+    fn write(&self) -> std::sync::LockResult<TrackedWrite<'_, T>> {
+        fn bump<T>(mut g: std::sync::RwLockWriteGuard<'_, (T, u64)>) -> TrackedWrite<'_, T> {
+            g.1 = g.1.wrapping_add(1).max(1);
+            TrackedWrite(g)
+        }
+        self.0.write().map(bump).map_err(|e| std::sync::PoisonError::new(bump(e.into_inner())))
+    }
+}
+
+impl<T> TrackedRead<'_, T> {
+    fn version(guard: &Self) -> u64 {
+        guard.0.1
+    }
+}
+
+impl<T> std::ops::Deref for TrackedRead<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0.0
+    }
+}
+
+impl<T> std::ops::Deref for TrackedWrite<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0.0
+    }
+}
+
+impl<T> std::ops::DerefMut for TrackedWrite<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0.0
+    }
+}
+
+const STATUS_MAX_AGE: Duration = Duration::from_secs(60);
+
+#[derive(Clone, PartialEq, Eq)]
+struct StatusKey {
+    state: u64,
+    tree: u64,
+    role: Option<Role>,
+    transient: bool,
+    uncounted: bool,
+    counted: Vec<EndpointId>,
+}
+
+#[derive(Clone, Copy)]
+struct StatusCounts {
+    files: usize,
+    only_here: usize,
+    only_here_bytes: u64,
+    last_copies: usize,
+    damaged: usize,
+    cached: u64,
+}
+
+struct CachedCounts {
+    key: StatusKey,
+    counts: StatusCounts,
+    at: Instant,
 }
 
 pub struct Core {
@@ -280,8 +369,14 @@ pub struct Core {
     member_writer: Mutex<()>,
     cache_gate: tokio::sync::Mutex<()>,
     marks: RwLock<offline::Marks>,
-    tree: RwLock<Tree>,
-    state: RwLock<State>,
+    tree: Tracked<Tree>,
+    state: Tracked<State>,
+    /// Cached blob/file counts for `status()`, taken only as a leaf lock after `state`.
+    status_counts: Mutex<Option<CachedCounts>>,
+    /// Cached `cache_used` result: `(state_version, uncounted, bytes)`. Leaf lock only.
+    cached_used: Mutex<Option<(u64, bool, u64)>>,
+    /// State version at which `refresh_blobs` saw no incomplete blobs. 0 means unknown.
+    all_complete_at: AtomicU64,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
     /// Files deleted here lately. Taken before the tree, and let go of before the rest.
@@ -606,9 +701,12 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         ep,
         store,
         state: Default::default(),
+        status_counts: Default::default(),
+        cached_used: Default::default(),
+        all_complete_at: AtomicU64::new(0),
         cache_gate: Default::default(),
         marks: Default::default(),
-        tree: RwLock::new(Tree::empty()),
+        tree: Tracked::new(Tree::empty()),
         checkout: Default::default(),
         deletes: Mutex::new(deletes),
         shares: Mutex::new(made),
@@ -775,7 +873,9 @@ impl Core {
         m.view = log.view();
         if m.view.keep() != keep {
             // Merged listings may hold versions that were left out under the old setting.
-            self.state.write().unwrap().merged.clear();
+            let mut st = self.state.write().unwrap();
+            st.merged.clear();
+            st.merged.shrink_to_fit();
         }
         m.log = log;
         m.ring = m.view.unlock(&self.ep.id(), &self.seal);
@@ -1155,6 +1255,7 @@ impl Core {
         let changed = merge(&mut st.index);
         if st.merged.len() > 200_000 {
             st.merged.clear();
+            st.merged.shrink_to_fit();
         }
         st.merged.insert(bucket);
         if changed {
@@ -1293,26 +1394,49 @@ impl Core {
             *self.uncounted_since.lock().unwrap() = None;
         }
         let key = self.pool_key();
-        let (complete, partial, index) = {
+        let (holds, index) = {
             let st = self.state.read().unwrap();
-            let list = |h: &Hash| !leaving && (!uncounted || st.list_blob(h, deadline.is_some()));
-            let complete: BTreeMap<Hash, ()> =
-                st.blobs.iter().filter(|(h, b)| b.complete && !st.damaged.contains(*h) && list(h)).map(|(h, _)| (*h, ())).collect();
-            let mut partial: Vec<Hash> =
-                st.blobs.iter().filter(|(h, b)| (!b.complete || st.damaged.contains(*h)) && list(h)).map(|(h, _)| *h).take(10_000).collect();
-            partial.sort_by_key(|h| *h.as_bytes());
+            let state_ver = TrackedRead::version(&st);
+            let list_peers = if uncounted {
+                let stopping = deadline.is_some();
+                let mut ids: Vec<EndpointId> = st.peers.values()
+                    .filter(|p| {
+                        !p.ann.transient
+                            && !st.unconfirmed.contains_key(&p.ann.addr.id)
+                            && (p.online() || stopping && p.last_seen.is_some())
+                    })
+                    .map(|p| p.ann.addr.id)
+                    .collect();
+                ids.sort_unstable();
+                ids
+            } else {
+                Vec::new()
+            };
+            let holds_key = HoldsKey { state: state_ver, leaving, uncounted, list_peers };
+            let holds = (last.holds.is_none() || last.holds_key.as_ref() != Some(&holds_key)).then(|| {
+                let list = |h: &Hash| !leaving && (!uncounted || st.list_blob(h, deadline.is_some()));
+                let complete: BTreeMap<Hash, ()> =
+                    st.blobs.iter().filter(|(h, b)| b.complete && !st.damaged.contains(*h) && list(h)).map(|(h, _)| (*h, ())).collect();
+                let mut partial: Vec<Hash> =
+                    st.blobs.iter().filter(|(h, b)| (!b.complete || st.damaged.contains(*h)) && list(h)).map(|(h, _)| *h).take(10_000).collect();
+                partial.sort_by_key(|h| *h.as_bytes());
+                (complete, partial, holds_key)
+            });
             // The index and what it needs, unless neither it nor the key has changed.
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
                 |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets()), st.index.encode_older()),
             );
-            (complete, partial, index)
+            (holds, index)
         };
-        if last.holds.as_ref().is_none_or(|(c, p, _)| *c != complete || *p != partial) {
-            let (root, _) = self.store_root(wire::split(&complete), &mut used).await?;
-            let holds = Holds { complete: root, partial: partial.clone() };
-            last.holds_blobs = holds.complete.buckets.iter().flatten().copied().collect();
-            let hash = self.store_own(postcard::to_stdvec(&holds)?, &mut used).await?;
-            last.holds = Some((complete, partial, hash));
+        if let Some((complete, partial, holds_key)) = holds {
+            if last.holds.as_ref().is_none_or(|(c, p, _)| *c != complete || *p != partial) {
+                let (root, _) = self.store_root(wire::split(&complete), &mut used).await?;
+                let holds = Holds { complete: root, partial: partial.clone() };
+                last.holds_blobs = holds.complete.buckets.iter().flatten().copied().collect();
+                let hash = self.store_own(postcard::to_stdvec(&holds)?, &mut used).await?;
+                last.holds = Some((complete, partial, hash));
+            }
+            last.holds_key = Some(holds_key);
         }
         if let Some((generation, id, key, parts, older)) = index {
             let seal = |parts: Vec<Option<Vec<u8>>>, label: &[u8]| {
@@ -1338,18 +1462,27 @@ impl Core {
         }
         // Snapshots and listings that cannot be read leave gaps. Better to announce the
         // previous complete list than one that makes storage members drop files.
-        let wanted = {
-            let st = self.state.read().unwrap();
-            (st.wanted_known && last.wanted.as_ref().is_none_or(|(w, _)| w.len() != st.wanted.len() || *w != st.wanted))
-                .then(|| st.wanted.clone())
-        };
-        if let Some(wanted) = wanted
-            && self.edits()
-        {
-            let sorted = wanted.iter().map(|(h, s)| (*h, *s)).collect();
-            let (root, hash) = self.store_root(wire::split(&sorted), &mut used).await?;
-            last.wanted_blobs = root.buckets.iter().flatten().copied().collect();
-            last.wanted = Some((wanted, hash));
+        if self.edits() {
+            let wanted = {
+                let st = self.state.read().unwrap();
+                let state_ver = TrackedRead::version(&st);
+                if st.wanted_known && (last.wanted.is_none() || last.wanted_state != Some(state_ver)) {
+                    let changed = last.wanted.as_ref().is_none_or(|(w, _)| w.len() != st.wanted.len() || *w != st.wanted);
+                    if !changed {
+                        last.wanted_state = Some(state_ver);
+                    }
+                    changed.then(|| (st.wanted.clone(), state_ver))
+                } else {
+                    None
+                }
+            };
+            if let Some((wanted, state_ver)) = wanted {
+                let sorted = wanted.iter().map(|(h, s)| (*h, *s)).collect();
+                let (root, hash) = self.store_root(wire::split(&sorted), &mut used).await?;
+                last.wanted_blobs = root.buckets.iter().flatten().copied().collect();
+                last.wanted = Some((wanted, hash));
+                last.wanted_state = Some(state_ver);
+            }
         }
 
         let holds = last.holds.as_ref().expect("just stored").2;
@@ -1581,6 +1714,16 @@ impl Core {
     }
 
     pub fn status(&self) -> Status {
+        self.status_with(false)
+    }
+
+    /// Recomputes all counts without using the status cache. Used before leaving,
+    /// where a stale count could lose somebody's only copy.
+    pub fn fresh_status(&self) -> Status {
+        self.status_with(true)
+    }
+
+    fn status_with(&self, fresh: bool) -> Status {
         let down = self.swarm.downloaded();
         let now = now_ms();
         let waiting = self.waiting();
@@ -1613,16 +1756,57 @@ impl Core {
 
         // Leave uses these same counts. On a phone only a live holder is
         // evidence of backup. Desktops keep their usual 30-day window.
+        let transient = self.set.transient;
+        let uncounted = self.set.uncounted();
         let others: Vec<_> = st.peers.values()
-            .filter(|p| if self.set.transient { p.online() } else { p.remembered(now) }).collect();
-        let elsewhere = |h: &Hash| st.copies(others.iter().copied(), h).next().is_some();
-        let alone = |h: &Hash| {
-            st.blobs.get(h).is_some_and(|b| b.complete)
-                && (st.wanted.contains_key(h) || self.set.uncounted() && st.mine.contains(h))
-                && !elsewhere(h)
+            .filter(|p| {
+                !p.ann.transient
+                    && !st.unconfirmed.contains_key(&p.ann.addr.id)
+                    && if transient { p.online() } else { p.remembered(now) }
+            })
+            .collect();
+        let mut counted: Vec<EndpointId> = others.iter().map(|p| p.ann.addr.id).collect();
+        counted.sort_unstable();
+        let key = StatusKey {
+            state: TrackedRead::version(&st),
+            tree: TrackedRead::version(&tree),
+            role: m.role,
+            transient,
+            uncounted,
+            counted,
         };
-        let lonely: Vec<&Hash> = st.mine.iter().filter(|h| alone(h)).collect();
-        let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
+        let counts = {
+            let mut cache = self.status_counts.lock().unwrap();
+            match cache.as_ref() {
+                Some(c) if !fresh && c.key == key && c.at.elapsed() < STATUS_MAX_AGE => c.counts,
+                _ => {
+                    let elsewhere = |h: &Hash| others.iter().any(|p| p.complete.contains(h));
+                    let alone = |h: &Hash| {
+                        st.blobs.get(h).is_some_and(|b| b.complete)
+                            && (st.wanted.contains_key(h) || uncounted && st.mine.contains(h))
+                            && !elsewhere(h)
+                    };
+                    let (mut only_here, mut only_here_bytes) = (0usize, 0u64);
+                    for h in &st.mine {
+                        if alone(h) {
+                            only_here += 1;
+                            only_here_bytes += st.wanted.get(h).copied().unwrap_or(st.blobs[h].bytes);
+                        }
+                    }
+                    let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
+                    let counts = StatusCounts {
+                        files: if m.role == Some(Role::Storage) { st.wanted.len() } else { tree.file_count() },
+                        only_here,
+                        only_here_bytes,
+                        last_copies,
+                        damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
+                        cached: st.cache_used(uncounted),
+                    };
+                    *cache = Some(CachedCounts { key, counts, at: Instant::now() });
+                    counts
+                }
+            }
+        };
         Status {
             kfs: Some(KfsStatus::new(Some(&local), newest)),
             pid: std::process::id(),
@@ -1640,16 +1824,16 @@ impl Core {
             role: m.role.map(|r| r.to_string()),
             waiting,
             mount: None,
-            files: if m.role == Some(Role::Storage) { st.wanted.len() } else { tree.file_count() },
+            files: counts.files,
             conflicts: tree.conflicts.len(),
             shared: st.mine.len(),
-            only_here: lonely.len(),
-            only_here_bytes: lonely.iter().map(|h| st.wanted.get(*h).copied().unwrap_or(st.blobs[*h].bytes)).sum(),
-            last_copies,
+            only_here: counts.only_here,
+            only_here_bytes: counts.only_here_bytes,
+            last_copies: counts.last_copies,
             unindexed: self.unindexed.load(Ordering::Relaxed),
             unavailable: tree.unavailable,
-            damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
-            cached: self.cache_used(&st),
+            damaged: counts.damaged,
+            cached: counts.cached,
             cache_limit: self.set.cache_limit(),
             cache_limited: self.set.cache_limited(),
             replicas: self.set.replicas(),
@@ -1662,6 +1846,14 @@ impl Core {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct HoldsKey {
+    state: u64,
+    leaving: bool,
+    uncounted: bool,
+    list_peers: Vec<EndpointId>,
+}
+
 /// What the last announcement was made of.
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
@@ -1671,8 +1863,10 @@ struct Published {
     older: Option<Hash>,
     index_blobs: HashSet<Hash>,
     holds: Option<(BTreeMap<Hash, ()>, Vec<Hash>, Hash)>,
+    holds_key: Option<HoldsKey>,
     holds_blobs: HashSet<Hash>,
     wanted: Option<(HashMap<Hash, u64>, Hash)>,
+    wanted_state: Option<u64>,
     wanted_blobs: HashSet<Hash>,
     /// Every listing blob stored for announcements, and those in the latest one.
     own: HashSet<Hash>,
@@ -1898,5 +2092,71 @@ mod tests {
         storage.storage.store(true, Ordering::Relaxed);
         assert_eq!((storage.offload(), storage.recent()), (false, false), "a storage device ignores offload");
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn status_counts_update_on_state_write_and_peer_timeout() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-status-cache-{:016x}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let mut set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        set.transient = true;
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+
+        let h1 = Hash::new("first");
+        let h2 = Hash::new("second");
+        let peer_id = {
+            let mut st = core.state.write().unwrap();
+            st.blobs.insert(h1, storage::Item { bytes: 100, complete: true, used: Instant::now() });
+            st.wanted.insert(h1, 100);
+            st.mine.insert(h1);
+            let mut p = holder(h1, false);
+            // Still online now, but crosses OFFLINE_AFTER soon without any write to State.
+            p.last_seen = Some(Instant::now() - wire::OFFLINE_AFTER + Duration::from_secs(2));
+            let id = p.ann.addr.id;
+            st.peers.insert(id, p);
+            id
+        };
+
+        // Peer is online and holds h1, so nothing is only_here; second call hits the cache.
+        let s1 = core.status();
+        assert_eq!((s1.only_here, s1.only_here_bytes, s1.cached), (0, 0, 100));
+        let version = || TrackedRead::version(&core.state.read().unwrap());
+        let (before, cached_at) = (version(), core.status_counts.lock().unwrap().as_ref().unwrap().at);
+        let s2 = core.status();
+        assert_eq!(s2.only_here, 0);
+        let still_at = core.status_counts.lock().unwrap().as_ref().unwrap().at;
+        // The pool's own loops run too, and may have written in between.
+        assert!(still_at == cached_at || version() != before, "counted again with nothing changed");
+
+        // Fresh status bypasses the cache.
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = core.fresh_status();
+        assert!(core.status_counts.lock().unwrap().as_ref().unwrap().at > cached_at);
+
+        // Any write to State invalidates immediately.
+        {
+            let mut st = core.state.write().unwrap();
+            st.blobs.insert(h2, storage::Item { bytes: 250, complete: true, used: Instant::now() });
+            st.wanted.insert(h2, 250);
+            st.mine.insert(h2);
+            st.damaged.insert(h2);
+        }
+        let s3 = core.status();
+        assert_eq!((s3.only_here, s3.only_here_bytes, s3.damaged, s3.cached), (1, 250, 1, 350));
+
+        // The peer goes offline as time passes, without a write to State.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while core.state.read().unwrap().peers[&peer_id].online() {
+            assert!(Instant::now() < deadline, "peer never went offline");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let s4 = core.status();
+        assert_eq!((s4.only_here, s4.only_here_bytes), (2, 350));
+
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
     }
 }

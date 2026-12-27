@@ -874,7 +874,7 @@ fn entry(tree: &Tree, node: &crate::index::Node) -> Entry {
     // An import beside a busy work file uses the standard conflict spelling as
     // its record name. Index conflicts also have an explicit mapping in the tree.
     let is_conflict = !is_dir && (tree.conflicts.contains_key(&node.path)
-        || node.name.rsplit_once(" (conflict ").is_some_and(|(_, suffix)| {
+        || node.name().rsplit_once(" (conflict ").is_some_and(|(_, suffix)| {
             suffix.split_once(')').is_some_and(|(hex, tail)| hex.len() == 8
                 && hex.bytes().all(|b| b.is_ascii_hexdigit()) && (tail.is_empty() || tail.starts_with('.')))
         }));

@@ -15,6 +15,13 @@ use crate::{
 
 /// Larger sizes in a listing can only be nonsense.
 pub(super) const MAX_FILE: u64 = 1 << 50;
+/// Release excess table memory after a burst (such as a large import) drains a map.
+fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 64 && map.len() * 4 < map.capacity() {
+        map.shrink_to_fit();
+    }
+}
+
 /// Blobs used this recently are never evicted.
 const RECENT: Duration = Duration::from_secs(60);
 /// How long an unchanged file stays in the work folder, to spare editors that save
@@ -503,6 +510,7 @@ impl Core {
             wanted.extend(st.index.wanted());
             let live: HashSet<Hash> = manifests.iter().map(|f| f.hash).collect();
             st.snapshots.retain(|h, _| live.contains(h));
+            shrink_map(&mut st.snapshots);
             wanted.extend(st.snapshots.values().flatten().copied());
         }
         wanted.retain(|_, size| *size <= MAX_FILE);
@@ -634,6 +642,7 @@ impl Core {
         let mut staging = self.staging.lock().unwrap();
         if Arc::strong_count(&lock) == 2 {
             staging.remove(path);
+            shrink_map(&mut staging);
         }
         result
     }
@@ -669,7 +678,9 @@ impl Core {
 
     /// Forget a file that left the work folder by deletion or renaming.
     pub fn unstage(&self, path: &str) {
-        self.state.write().unwrap().staged.remove(path);
+        let mut st = self.state.write().unwrap();
+        st.staged.remove(path);
+        shrink_map(&mut st.staged);
     }
 
     /// Files being edited moved along with their folder.
@@ -1005,6 +1016,7 @@ impl Core {
             let st = self.state.read().unwrap();
             let dirty = |p: &String| found.get(p).filter(|m| st.staged.get(p).is_none_or(|s| s.clean != Some(**m)));
             busy.retain(|p, _| dirty(p).is_some());
+            shrink_map(busy);
             for path in found.keys().filter(|p| dirty(p).is_some()) {
                 busy.entry(path.clone()).or_insert_with(Instant::now);
             }
@@ -1233,6 +1245,7 @@ impl Core {
         }
         // No change can be made through the mount while this is held.
         let _gate = self.mount_gate.write().await;
+        let mut removed = false;
         for (path, meta) in done {
             use std::os::unix::fs::MetadataExt;
             let full = self.set.work.join(&path);
@@ -1259,7 +1272,12 @@ impl Core {
                 self.prune_work(&full);
                 // What the pool holds is shown now, which may be another version.
                 self.changed();
+                removed = true;
             }
+        }
+        if removed {
+            let mut st = self.state.write().unwrap();
+            shrink_map(&mut st.staged);
         }
         self.save_staged();
     }
@@ -1270,7 +1288,16 @@ impl Core {
     pub(super) async fn refresh_blobs(&self) -> Result<()> {
         let open: Vec<Hash> = {
             let st = self.state.read().unwrap();
-            st.blobs.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect()
+            let ver = TrackedRead::version(&st);
+            if self.all_complete_at.load(Ordering::Relaxed) == ver {
+                return Ok(());
+            }
+            let open: Vec<Hash> = st.blobs.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect();
+            if open.is_empty() {
+                self.all_complete_at.store(ver, Ordering::Relaxed);
+                return Ok(());
+            }
+            open
         };
         for h in open {
             let b = self.store.blobs().observe(h).await?;
@@ -1286,9 +1313,18 @@ impl Core {
     }
 
     /// A device that may evict its own uploads budgets for them too, even while they stay.
-    pub(super) fn cache_used(&self, st: &State) -> u64 {
+    pub(super) fn cache_used(&self, st: &TrackedRead<'_, State>) -> u64 {
+        let ver = TrackedRead::version(st);
         let uncounted = self.set.uncounted();
-        st.blobs.iter().filter(|(h, _)| uncounted || !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+        let mut cache = self.cached_used.lock().unwrap();
+        if let Some((v, u, bytes)) = *cache
+            && v == ver && u == uncounted
+        {
+            return bytes;
+        }
+        let bytes = st.cache_used(uncounted);
+        *cache = Some((ver, uncounted, bytes));
+        bytes
     }
 
     // Leave room for the database, filesystem overhead and other applications.
@@ -1525,6 +1561,7 @@ impl Core {
         let skip = {
             let mut skip = self.skip.lock().unwrap();
             skip.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+            shrink_map(&mut skip);
             skip.clone()
         };
         let st = self.state.read().unwrap();
