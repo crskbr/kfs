@@ -62,6 +62,9 @@ index pointer, keys and member log are each written to a private file and synced
 rename, then the directory is synced. If a sync fails, the publication failed and is tried
 again. The old and the new index both point to committed blobs.
 
+In that mode the store flushes the whole volume when it opens, which iOS does not allow an
+app to do. There, `src/store_flush.rs` answers the call and syncs each of the store's files.
+
 ## The mounted folder
 
 The mount shows the pool's tree with the `work` folder on top. A file being written or edited
