@@ -1242,11 +1242,8 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("cancelled"), "{err:#}");
 
-        // Deterministic halfway expiry: grant expires 150 ms from now; open stream, wait past
+        // Deterministic halfway expiry: connect, make a grant for 2 s, wait past
         // expiry while reading slowly, then confirm server stops halfway before sending all bytes.
-        let soon = now_ms() + 150;
-        let short_grant = Grant::new(&alice.key, &alice.pool, commitment, soon);
-        alice.shares.lock().unwrap().push(Made { id: short_grant.id, path: "big.bin".into(), expires: soon, cancelled: false });
         {
             // Set a tiny receive window on the client so the server cannot push all 5 MiB into QUIC
             // buffers before the grant expires!
@@ -1255,6 +1252,10 @@ mod tests {
                 .bind()
                 .await?;
             let conn = ep.connect(alice.addr(), &alpn(&alice.pool, "share")).await?;
+            // Made once connected: a busy machine must not use up the time before the request.
+            let soon = now_ms() + 2000;
+            let short_grant = Grant::new(&alice.key, &alice.pool, commitment, soon);
+            alice.shares.lock().unwrap().push(Made { id: short_grant.id, path: "big.bin".into(), expires: soon, cancelled: false });
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&postcard::to_stdvec(&Ask { grant: short_grant.clone(), from: 0 })?).await?;
             send.write_all(&(hashes.len() as u32).to_le_bytes()).await?;
@@ -1265,7 +1266,7 @@ mod tests {
             let mut status = [0u8; 1];
             recv.read_exact(&mut status).await?;
             assert_eq!(status[0], 0);
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            tokio::time::sleep(Duration::from_millis(soon.saturating_sub(now_ms()) + 100)).await;
             let mut received = 0u64;
             let mut buf = [0u8; 64 * 1024];
             while let Ok(Some(n)) = recv.read(&mut buf).await {
