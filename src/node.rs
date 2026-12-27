@@ -188,6 +188,15 @@ struct Membership {
     role: Option<Role>,
 }
 
+/// Blobs referenced by one decoded snapshot manifest.
+#[derive(Default)]
+struct Snapshot {
+    /// Every `(blob hash, sealed size)` directly named by the manifest.
+    blobs: Vec<(Hash, u64)>,
+    /// Chunked files in the snapshot, so their chunk lists are fetched and kept wanted.
+    chunked: Vec<FileBody>,
+}
+
 #[derive(Default)]
 struct State {
     index: Index,
@@ -210,9 +219,16 @@ struct State {
     damaged: HashSet<Hash>,
     staged: HashMap<String, storage::Staged>,
     /// Blobs named by each snapshot manifest read so far.
-    snapshots: HashMap<Hash, Vec<(Hash, u64)>>,
+    snapshots: HashMap<Hash, Snapshot>,
     /// Unique `(chunk hash, sealed size)` pairs named by each chunk list read so far.
     chunks: HashMap<Hash, Vec<(Hash, u64)>>,
+    /// Wanted blobs of editors who left or were removed, kept on storage devices for at
+    /// least 30 days and while any remaining editor might not understand chunked files.
+    departed_wanted: HashMap<Hash, u64>,
+    /// Timestamp (local `now_ms`) of the most recent captured departure.
+    departed_since: u64,
+    /// True if `departed.bin` was damaged on disk, so storage must never evict.
+    departed_damaged: bool,
     peers: HashMap<EndpointId, Peer>,
     /// A newer signed claim invalidated a listing we might otherwise rely on. Keep
     /// the sequence even if loading fails or an older fetch finishes out of order.
@@ -294,13 +310,11 @@ impl State {
     }
 
     /// Whether every blob of `f` has a complete copy on some online, non-transient peer.
-    #[allow(dead_code)] // Used by step 3 for backup, only_here and status.
     fn file_backed_up(&self, f: &FileBody) -> bool {
         self.all_blobs(f, |h| self.backed_up(h))
     }
 
     /// Whether every blob of `f` is complete here or on some online peer.
-    #[allow(dead_code)] // Used by step 3 for Tree::build's missing set.
     fn file_available(&self, f: &FileBody) -> bool {
         self.all_blobs(f, |h| {
             self.blobs.get(h).is_some_and(|b| b.complete)
@@ -378,19 +392,21 @@ struct StatusKey {
     counted: Vec<EndpointId>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StatusCounts {
     files: usize,
+    shared: usize,
     only_here: usize,
     only_here_bytes: u64,
     last_copies: usize,
     damaged: usize,
     cached: u64,
+    peer_files: HashMap<EndpointId, usize>,
 }
 
 struct CachedCounts {
     key: StatusKey,
-    counts: StatusCounts,
+    counts: Arc<StatusCounts>,
     at: Instant,
 }
 
@@ -431,7 +447,6 @@ pub struct Core {
     /// Sequential read-ahead state per chunked file `(next_offset, window_bytes)`. Leaf lock only.
     chunk_reads: Mutex<HashMap<Hash, (u64, u64)>>,
     /// Chunk lists that recently failed to fetch or decode, so one bad list does not spin. Leaf lock only.
-    #[allow(dead_code)] // Used in step 3 by refresh_wanted.
     list_skip: Mutex<HashMap<Hash, Instant>>,
     /// State version at which `refresh_blobs` saw no incomplete blobs. 0 means unknown.
     all_complete_at: AtomicU64,
@@ -581,6 +596,120 @@ async fn save_index(store: &Store, home: &std::path::Path, id: KeyId, hash: Hash
         return Err(e).context("removing history.json");
     }
     Ok(())
+}
+
+async fn save_wanted(store: &Store, home: &std::path::Path, hash: Hash) -> Result<()> {
+    store.sync_db().await.context("committing the blob store")?;
+    write_durable(&home.join("wanted.json"), &serde_json::to_vec(&hash)?)
+}
+
+/// Reload the last published `wanted` listing from the local store, so an editor restarting
+/// while some chunk list is unreadable never publishes a smaller wanted list.
+async fn load_wanted(store: &Store, home: &std::path::Path) -> Option<(HashMap<Hash, u64>, Hash, HashSet<Hash>)> {
+    let raw = match std::fs::read(home.join("wanted.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("reading wanted.json: {e}");
+            return None;
+        }
+    };
+    let read = async {
+        let root_hash: Hash = serde_json::from_slice(&raw).context("damaged wanted.json")?;
+        let root: Root = wire::read(&store.blobs().get_bytes(root_hash).await?)?;
+        ensure!(root.valid(), "malformed saved wanted listing");
+        let mut wanted = HashMap::new();
+        let mut blobs = HashSet::new();
+        for hash in root.buckets.into_iter().flatten() {
+            let bytes = store.blobs().get_bytes(hash).await?;
+            wanted.extend(wire::read::<Vec<(Hash, u64)>>(&bytes)?);
+            blobs.insert(hash);
+        }
+        anyhow::Ok((wanted, root_hash, blobs))
+    };
+    match read.await {
+        Ok(loaded) => Some(loaded),
+        Err(e) => {
+            tracing::warn!("last published wanted list unavailable: {e:#}");
+            None
+        }
+    }
+}
+
+/// Keep a departed editor's wanted list on storage for at least 30 days, so remaining
+/// editors have time to merge its last index and fetch its chunk lists.
+pub(super) const DEPARTED_KEEP_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+#[derive(Serialize, Deserialize)]
+struct Departed {
+    since: u64,
+    damaged: bool,
+    wanted: Vec<(Hash, u64)>,
+}
+
+/// Persist the wanted blobs of departed editors on a storage device, checksummed with BLAKE3.
+pub(super) fn save_departed_wanted(
+    home: &std::path::Path,
+    map: &HashMap<Hash, u64>,
+    since: u64,
+    damaged: bool,
+) -> Result<()> {
+    let path = home.join("departed.bin");
+    if map.is_empty() && !damaged {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).context("removing departed.bin"),
+        }
+        return std::fs::File::open(home)?.sync_all().map_err(Into::into);
+    }
+    let mut wanted: Vec<(Hash, u64)> = map.iter().map(|(h, s)| (*h, *s)).collect();
+    wanted.sort_unstable_by_key(|(h, _)| *h.as_bytes());
+    let mut bytes = postcard::to_stdvec(&Departed { since, damaged, wanted })?;
+    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    write_durable(&path, &bytes)
+}
+
+/// Reload persisted wanted blobs of departed editors on startup.
+pub(super) fn load_departed_wanted(home: &std::path::Path) -> Result<(HashMap<Hash, u64>, u64, bool)> {
+    use std::io::Read;
+    let file = match std::fs::File::open(home.join("departed.bin")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((HashMap::new(), 0, false)),
+        Err(e) => return Err(e.into()),
+    };
+    let max = MAX_LIST.saturating_mul(4).saturating_add(64);
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() >= 32 && (bytes.len() as u64) <= max, "bad departed wanted list size");
+    let (body, digest) = bytes.split_at(bytes.len() - 32);
+    ensure!(blake3::hash(body).as_bytes() == digest, "damaged departed wanted list");
+    let (data, rest): (Departed, _) = postcard::take_from_bytes(body)?;
+    ensure!(rest.is_empty(), "trailing bytes after departed wanted list");
+    Ok((data.wanted.into_iter().collect(), data.since, data.damaged))
+}
+
+/// Whether a storage device must keep departed editors' wanted lists: true for at least
+/// 30 days after the last departure (a clock jumping backwards keeps it longer, never
+/// shorter), while there are no remaining editors, or while any remaining editor has not
+/// announced a chunk-aware version with a wanted list.
+pub(super) fn keep_departed_wanted(
+    view: &View,
+    pool: &EndpointId,
+    peers: &HashMap<EndpointId, Peer>,
+    since: u64,
+    now: u64,
+) -> bool {
+    if now.saturating_sub(since) < DEPARTED_KEEP_MS {
+        return true;
+    }
+    let mut editors = view.members.iter().filter(|(id, m)| **id != *pool && m.role.edits()).peekable();
+    if editors.peek().is_none() {
+        return true;
+    }
+    editors.any(|(id, _)| {
+        peers.get(id).is_none_or(|p| !p.ann.knows_chunks() || p.ann.wanted.is_none())
+    })
 }
 
 /// Where the last published index is, and the key it is encrypted with.
@@ -805,6 +934,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         result = async {
             core.load_marks()?;
             core.load_storage().await?;
+            core.load_persisted_wanted().await;
             core.refresh_wanted().await;
             core.rebuild();
             core.restore_checkout().await;
@@ -949,16 +1079,40 @@ impl Core {
     }
 
     fn role_changed(&self) {
-        let (members, role, removed) = {
+        let (members, role, removed, view_copy) = {
             let m = self.members.read().unwrap();
             let members: HashSet<EndpointId> = m.view.members.keys().copied().collect();
-            (members, m.role, m.view.removed.contains(&self.ep.id()))
+            (members, m.role, m.view.removed.contains(&self.ep.id()), (m.role == Some(Role::Storage)).then(|| m.view.clone()))
         };
         self.set.storage.store(role == Some(Role::Storage), Ordering::Relaxed);
-        {
-            let mut st = self.state.write().unwrap();
+        let save_departed = {
+            let mut st_guard = self.state.write().unwrap();
+            let st = &mut *st_guard;
+            let mut departed_any = false;
+            if view_copy.is_some() {
+                // Capture every departing editor's wanted list so blobs survive for at least
+                // 30 days and while any remaining editor might not understand chunked files.
+                for (id, peer) in &st.peers {
+                    if !members.contains(id) && !peer.wanted.is_empty() {
+                        departed_any = true;
+                        for (&h, &s) in &peer.wanted {
+                            st.departed_wanted.insert(h, s);
+                        }
+                    }
+                }
+                if departed_any {
+                    // Never move the departure time backwards if the local clock stepped back.
+                    st.departed_since = st.departed_since.max(now_ms());
+                }
+            }
             st.peers.retain(|id, _| members.contains(id));
             st.unconfirmed.retain(|id, _| members.contains(id));
+            departed_any.then(|| (st.departed_wanted.clone(), st.departed_since, st.departed_damaged))
+        };
+        if let Some((departed, since, damaged)) = save_departed
+            && let Err(e) = save_departed_wanted(&self.set.home, &departed, since, damaged)
+        {
+            tracing::warn!("saving departed wanted list: {e:#}");
         }
         self.gate.set(members);
         if removed {
@@ -1065,13 +1219,16 @@ impl Core {
             {
                 let was_online = p.online();
                 let changed = p.ann.transient != a.transient;
+                let chunks_changed = p.ann.knows_chunks() != a.knows_chunks();
                 p.ann = a.clone();
                 p.signed = s;
                 if live {
                     p.last_seen = heard;
-                    if !was_online {
+                    if !was_online || chunks_changed {
                         self.dirty.notify_one();
                     }
+                } else if chunks_changed {
+                    self.dirty.notify_one();
                 }
                 let confirmed = st.confirmed(id, a.seq);
                 if self.set.uncounted() && (changed || confirmed || live && !was_online) {
@@ -1403,6 +1560,14 @@ impl Core {
 
     // ---- announcing ----
 
+    async fn load_persisted_wanted(&self) {
+        if let Some((wanted, hash, blobs)) = load_wanted(&self.store, &self.set.home).await {
+            let mut last = self.last.lock().await;
+            last.wanted = Some((wanted, hash));
+            last.wanted_blobs = blobs;
+        }
+    }
+
     async fn publish_loop(&self) {
         let mut last = self.last.lock().await;
         last.own = self.tagged("own/").await;
@@ -1523,25 +1688,40 @@ impl Core {
             last.index = Some((generation, id, hash));
             self.mark_published(generation, &last.index_blobs).await;
         }
-        // Snapshots and listings that cannot be read leave gaps. Better to announce the
-        // previous complete list than one that makes storage members drop files.
+        // Snapshots and chunk lists that cannot be read leave gaps. Never publish a smaller
+        // wanted list than the last one: union the last published list with everything known
+        // now so new files still reach storage, or publish none if the last list is unavailable.
         if self.edits() {
             let wanted = {
                 let st = self.state.read().unwrap();
                 let state_ver = TrackedRead::version(&st);
-                if st.wanted_known && (last.wanted.is_none() || last.wanted_state != Some(state_ver)) {
+                if last.wanted_state == Some(state_ver) {
+                    None
+                } else if st.wanted_known {
                     let changed = last.wanted.as_ref().is_none_or(|(w, _)| w.len() != st.wanted.len() || *w != st.wanted);
                     if !changed {
                         last.wanted_state = Some(state_ver);
                     }
                     changed.then(|| (st.wanted.clone(), state_ver))
+                } else if let Some((prev, _)) = &last.wanted {
+                    let has_new = st.wanted.iter().any(|(h, s)| prev.get(h) != Some(s));
+                    if has_new {
+                        let mut union = prev.clone();
+                        union.extend(st.wanted.iter().map(|(h, s)| (*h, *s)));
+                        Some((union, state_ver))
+                    } else {
+                        last.wanted_state = Some(state_ver);
+                        None
+                    }
                 } else {
+                    last.wanted_state = Some(state_ver);
                     None
                 }
             };
             if let Some((wanted, state_ver)) = wanted {
                 let sorted = wanted.iter().map(|(h, s)| (*h, *s)).collect();
                 let (root, hash) = self.store_root(wire::split(&sorted), &mut used).await?;
+                save_wanted(&self.store, &self.set.home, hash).await?;
                 last.wanted_blobs = root.buckets.iter().flatten().copied().collect();
                 last.wanted = Some((wanted, hash));
                 last.wanted_state = Some(state_ver);
@@ -1677,10 +1857,21 @@ impl Core {
             if self.set.uncounted() && now_online != online {
                 self.publish.notify_one();
             }
-            let incomplete = !self.state.read().unwrap().wanted_known;
-            if forced || now_online != online || generation != now_generation || incomplete {
-                self.refresh_wanted().await;
-                if forced || now_online != online || generation != now_generation {
+            if now_online != online {
+                self.list_skip.lock().unwrap().clear();
+            }
+            let (incomplete, departed_expired) = {
+                let m = self.members.read().unwrap();
+                let st = self.state.read().unwrap();
+                let expired = m.role == Some(Role::Storage)
+                    && !st.departed_wanted.is_empty()
+                    && !st.departed_damaged
+                    && !keep_departed_wanted(&m.view, &self.pool, &st.peers, st.departed_since, now_ms());
+                (!st.wanted_known, expired)
+            };
+            if forced || now_online != online || generation != now_generation || incomplete || departed_expired {
+                let loaded = self.refresh_wanted().await;
+                if forced || now_online != online || generation != now_generation || loaded {
                     self.rebuild();
                 }
                 (online, generation) = (now_online, now_generation);
@@ -1719,10 +1910,7 @@ impl Core {
         let mut out = HashSet::new();
         for record in st.index.records.values() {
             for head in &record.heads {
-                if let Body::File(f) = &head.body
-                    && !st.blobs.get(&f.hash).is_some_and(|b| b.complete)
-                    && !st.peers.values().any(|p| p.online() && p.complete.contains(&f.hash))
-                {
+                if let Body::File(f) = &head.body && !st.file_available(f) {
                     out.insert(f.hash);
                 }
             }
@@ -1738,7 +1926,7 @@ impl Core {
         let missing = Self::missing(&st);
         let records = st.index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
         let next = Tree::build(records, &missing, &tree, now_ms());
-        self.marks.write().unwrap().refresh(&next, st.generation);
+        self.marks.write().unwrap().refresh(&next, &st);
         *tree = next;
         drop((st, tree));
         self.changed();
@@ -1755,7 +1943,7 @@ impl Core {
         st.index.records.values().flat_map(|r| &r.heads)
             .filter(|h| h.author == me)
             .filter_map(|h| match &h.body {
-                Body::File(f) if !st.backed_up(&f.hash) => Some(f.hash),
+                Body::File(f) if !st.file_backed_up(f) => Some(f.hash),
                 _ => None,
             })
             .collect()
@@ -1798,25 +1986,6 @@ impl Core {
         let newest = m.view.members.keys()
             .filter_map(|id| st.peers.get(id)?.ann.kfs.as_ref().map(|k| k.build))
             .fold(local.build, u64::max);
-        let mut peers: Vec<_> = m
-            .view
-            .members
-            .iter()
-            .filter(|(id, _)| **id != self.ep.id() && **id != self.pool)
-            .map(|(id, member)| PeerStatus {
-                id: id.fmt_short().to_string(),
-                name: member.device.name.clone(),
-                role: member.role.to_string(),
-                kfs: st.peers.get(id).map(|p| KfsStatus::new(p.ann.kfs.as_ref(), newest)),
-                online: st.peers.get(id).is_some_and(Peer::online),
-                removable: m.view.may_remove(&self.ep.id(), id),
-                withheld: m.view.withheld(id, now),
-                files: st.peers.get(id).map_or(0, |p| p.complete.len()),
-                downloaded: down.get(id).copied().unwrap_or(0),
-            })
-            .collect();
-        peers.sort_by(|a, b| (!a.online, &a.name, &a.id).cmp(&(!b.online, &b.name, &b.id)));
-
         // Leave uses these same counts. On a phone only a live holder is
         // evidence of backup. Desktops keep their usual 30-day window.
         let transient = self.set.transient;
@@ -1841,35 +2010,146 @@ impl Core {
         let counts = {
             let mut cache = self.status_counts.lock().unwrap();
             match cache.as_ref() {
-                Some(c) if !fresh && c.key == key && c.at.elapsed() < STATUS_MAX_AGE => c.counts,
+                Some(c) if !fresh && c.key == key && c.at.elapsed() < STATUS_MAX_AGE => c.counts.clone(),
                 _ => {
+                    let storage = m.role == Some(Role::Storage);
                     let elsewhere = |h: &Hash| others.iter().any(|p| p.complete.contains(h));
                     let alone = |h: &Hash| {
                         st.blobs.get(h).is_some_and(|b| b.complete)
                             && (st.wanted.contains_key(h) || uncounted && st.mine.contains(h))
                             && !elsewhere(h)
                     };
-                    let (mut only_here, mut only_here_bytes) = (0usize, 0u64);
-                    for h in &st.mine {
-                        if alone(h) {
-                            only_here += 1;
-                            only_here_bytes += st.wanted.get(h).copied().unwrap_or(st.blobs[h].bytes);
+                    let (shared, only_here, only_here_bytes, last_copies, peer_files) = if storage {
+                        let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
+                        let peer_files = st.peers.iter().map(|(id, p)| (*id, p.complete.len())).collect();
+                        (0, 0, 0, last_copies, peer_files)
+                    } else {
+                        let me = self.ep.id();
+                        let mut shared = 0usize;
+                        let mut only_here = 0usize;
+                        let mut seen_mine = HashSet::new();
+                        let mut covered_mine = HashSet::new();
+                        let mut only_here_blobs = HashSet::new();
+                        for h in st.index.records.values().flat_map(|r| &r.heads).filter(|h| h.author == me) {
+                            let Body::File(f) = &h.body else { continue };
+                            if !seen_mine.insert(f.hash) { continue }
+                            shared += 1;
+                            let mut file_alone = false;
+                            st.for_file_blobs(f, |bh, _| {
+                                covered_mine.insert(bh);
+                                if alone(&bh) {
+                                    file_alone = true;
+                                    only_here_blobs.insert(bh);
+                                }
+                            });
+                            if file_alone {
+                                only_here += 1;
+                            }
                         }
-                    }
-                    let last_copies = st.blobs.keys().filter(|h| !st.mine.contains(*h) && alone(h)).count();
-                    let counts = StatusCounts {
-                        files: if m.role == Some(Role::Storage) { st.wanted.len() } else { tree.file_count() },
+                        // Blobs in `mine` without an index record (e.g. direct unit tests).
+                        for h in &st.mine {
+                            if !covered_mine.contains(h) {
+                                shared += 1;
+                                if alone(h) {
+                                    only_here += 1;
+                                    only_here_blobs.insert(*h);
+                                }
+                            }
+                        }
+                        let only_here_bytes = only_here_blobs.iter()
+                            .map(|h| st.wanted.get(h).copied().unwrap_or_else(|| st.blobs[h].bytes))
+                            .sum();
+
+                        // Count last copies per file across other members' heads, history and snapshots.
+                        let mut last_copies = 0usize;
+                        let mut seen_other = HashSet::new();
+                        let mut covered_other = HashSet::new();
+                        let mut check_other = |f: &FileBody| {
+                            if seen_mine.contains(&f.hash) || !seen_other.insert(f.hash) { return }
+                            let mut file_last = false;
+                            st.for_file_blobs(f, |bh, _| {
+                                covered_other.insert(bh);
+                                if !st.mine.contains(&bh) && alone(&bh) {
+                                    file_last = true;
+                                }
+                            });
+                            if file_last {
+                                last_copies += 1;
+                            }
+                        };
+                        for rec in st.index.records.values() {
+                            for h in &rec.heads {
+                                if h.author != me && let Body::File(f) = &h.body {
+                                    check_other(f);
+                                }
+                            }
+                            for p in &rec.past {
+                                check_other(&p.body);
+                            }
+                        }
+                        for snap in st.snapshots.values() {
+                            for f in &snap.chunked {
+                                check_other(f);
+                            }
+                        }
+                        for h in st.blobs.keys() {
+                            if !st.mine.contains(h) && !covered_other.contains(h) && alone(h) {
+                                last_copies += 1;
+                            }
+                        }
+
+                        // Count complete files per peer across live and historical index files.
+                        let mut distinct = HashMap::<Hash, &FileBody>::new();
+                        for (path, rec) in &st.index.records {
+                            if path.starts_with(TAG_PREFIX) { continue }
+                            for f in rec.heads.iter().filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
+                                .chain(rec.past.iter().map(|p| &p.body))
+                            {
+                                distinct.entry(f.hash).or_insert(f);
+                            }
+                        }
+                        let mut peer_files = HashMap::with_capacity(st.peers.len());
+                        for (&id, peer) in &st.peers {
+                            let n = distinct.values()
+                                .filter(|f| st.all_blobs(f, |h| peer.complete.contains(h)))
+                                .count();
+                            peer_files.insert(id, n);
+                        }
+                        (shared, only_here, only_here_bytes, last_copies, peer_files)
+                    };
+                    let counts = Arc::new(StatusCounts {
+                        files: if storage { st.wanted.len() } else { tree.file_count() },
+                        shared,
                         only_here,
                         only_here_bytes,
                         last_copies,
                         damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
                         cached: st.cache_used(uncounted),
-                    };
-                    *cache = Some(CachedCounts { key, counts, at: Instant::now() });
+                        peer_files,
+                    });
+                    *cache = Some(CachedCounts { key, counts: counts.clone(), at: Instant::now() });
                     counts
                 }
             }
         };
+        let mut peers: Vec<_> = m
+            .view
+            .members
+            .iter()
+            .filter(|(id, _)| **id != self.ep.id() && **id != self.pool)
+            .map(|(id, member)| PeerStatus {
+                id: id.fmt_short().to_string(),
+                name: member.device.name.clone(),
+                role: member.role.to_string(),
+                kfs: st.peers.get(id).map(|p| KfsStatus::new(p.ann.kfs.as_ref(), newest)),
+                online: st.peers.get(id).is_some_and(Peer::online),
+                removable: m.view.may_remove(&self.ep.id(), id),
+                withheld: m.view.withheld(id, now),
+                files: counts.peer_files.get(id).copied().unwrap_or(0),
+                downloaded: down.get(id).copied().unwrap_or(0),
+            })
+            .collect();
+        peers.sort_by(|a, b| (!a.online, &a.name, &a.id).cmp(&(!b.online, &b.name, &b.id)));
         Status {
             kfs: Some(KfsStatus::new(Some(&local), newest)),
             pid: std::process::id(),
@@ -1889,7 +2169,7 @@ impl Core {
             mount: None,
             files: counts.files,
             conflicts: tree.conflicts.len(),
-            shared: st.mine.len(),
+            shared: counts.shared,
             only_here: counts.only_here,
             only_here_bytes: counts.only_here_bytes,
             last_copies: counts.last_copies,
@@ -2217,6 +2497,277 @@ mod tests {
         }
         let s4 = core.status();
         assert_eq!((s4.only_here, s4.only_here_bytes), (2, 350));
+
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_keeps_departed_editor_wanted_while_older_editor_remains() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-4b-storage-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let alice = Config::new(root.public(), "test".into(), "alice".into());
+        let bob = Config::new(root.public(), "test".into(), "bob".into());
+        let box_cfg = Config::new(root.public(), "test".into(), "box".into());
+        let now = now_ms();
+        let (mut log, key) = Log::create(&root, alice.as_device(), now)?;
+        let ring = Ring::from([(crate::members::key_id(&key), key)]);
+        log.add(&root, bob.as_device(), Role::Editor, now + 1)?;
+        log.grant(&root, bob.key().public(), &ring, now + 2)?;
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 3)?;
+        box_cfg.init(&home, &log)?;
+
+        let open_box = |home: &PathBuf| {
+            let home = home.clone();
+            async move {
+                let work = crate::layout::work(&home)?;
+                let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+                let (_tx, mut stop) = watch::channel(false);
+                start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+            }
+        };
+
+        let make_peer = |cfg: &Config, version: u8, wanted_root: Option<Hash>, wanted: HashMap<Hash, u64>| {
+            let k = cfg.key();
+            let mut ann = Announcement::new(EndpointAddr::new(k.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
+            ann.version = version;
+            ann.wanted = wanted_root;
+            Peer {
+                signed: Signed::new(&ann, &k, &root.public()),
+                ann,
+                complete: HashSet::new(),
+                partial: HashSet::new(),
+                wanted,
+                last_seen: Some(Instant::now()),
+            }
+        };
+
+        let (list_h, chunk1, chunk2) = (Hash::new("list"), Hash::new("chunk1"), Hash::new("chunk2"));
+        let alice_wanted = HashMap::from([(list_h, 200), (chunk1, 1 << 20), (chunk2, 1 << 20)]);
+        let bob_old_wanted = HashMap::from([(list_h, 200)]);
+
+        let core = open_box(&home).await?;
+        assert_eq!(core.role(), Some(Role::Storage));
+        for h in [list_h, chunk1, chunk2] {
+            core.store.tags().set(storage::blob_tag(&h), raw(h)).await?;
+            core.state.write().unwrap().blobs.insert(h, storage::Item {
+                bytes: 100, complete: true, used: Instant::now() - Duration::from_secs(600),
+            });
+        }
+        {
+            let mut st = core.state.write().unwrap();
+            st.peers.insert(alice.key().public(), make_peer(&alice, wire::CHUNKS_VERSION, Some(Hash::new("aw")), alice_wanted.clone()));
+            st.peers.insert(bob.key().public(), make_peer(&bob, 2, Some(Hash::new("bw2")), bob_old_wanted.clone()));
+        }
+        core.refresh_wanted().await;
+        assert_eq!(core.state.read().unwrap().wanted, alice_wanted);
+
+        // Alice leaves/is removed while Bob (older v2 kfs) remains.
+        core.change_members(|log, _| {
+            let root_ring = join::root_ring(&log.view(), &root);
+            log.remove(&root, alice.key().public(), &root_ring, now_ms())
+        })?;
+        assert!(home.join("departed.bin").is_file());
+        core.refresh_wanted().await;
+        {
+            let st = core.state.read().unwrap();
+            assert!(!st.peers.contains_key(&alice.key().public()));
+            assert_eq!(st.departed_wanted, alice_wanted);
+            assert!(st.departed_since > 0);
+            assert!(st.wanted.contains_key(&chunk1) && st.wanted.contains_key(&chunk2));
+        }
+        core.evict().await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&chunk1));
+        assert!(core.state.read().unwrap().blobs.contains_key(&chunk2));
+
+        // Restart storage: departed.bin keeps Alice's chunks alive while Bob is still on v2.
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        let core = open_box(&home).await?;
+        {
+            let mut st = core.state.write().unwrap();
+            assert_eq!(st.departed_wanted, alice_wanted);
+            assert!(st.departed_since > 0);
+            st.peers.insert(bob.key().public(), make_peer(&bob, 2, Some(Hash::new("bw2")), bob_old_wanted.clone()));
+            for b in st.blobs.values_mut() {
+                b.used = Instant::now() - Duration::from_secs(600);
+            }
+        }
+        core.refresh_wanted().await;
+        assert!(core.state.read().unwrap().wanted.contains_key(&chunk2));
+        core.evict().await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&chunk2), "must keep departed wanted across restart");
+
+        // Bob upgrades to v3 and publishes a wanted list lacking chunk2 while the departed
+        // list is fresh (< 30 days): storage MUST still keep Alice's chunks!
+        let bob_new_wanted = HashMap::from([(list_h, 200), (chunk1, 1 << 20)]);
+        core.state.write().unwrap().peers.insert(
+            bob.key().public(),
+            make_peer(&bob, wire::CHUNKS_VERSION, Some(Hash::new("bw3")), bob_new_wanted.clone()),
+        );
+        core.refresh_wanted().await;
+        {
+            let st = core.state.read().unwrap();
+            assert_eq!(st.departed_wanted, alice_wanted, "fresh departed list must stay even with v3 editor");
+            assert!(st.wanted.contains_key(&chunk2));
+        }
+        core.evict().await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&chunk2), "fresh departed chunk must not be evicted");
+
+        // A clock that jumps backwards (departed_since in the future) keeps it longer, never shorter.
+        {
+            let mut st = core.state.write().unwrap();
+            st.departed_since = now_ms() + DEPARTED_KEEP_MS;
+        }
+        core.refresh_wanted().await;
+        assert!(!core.state.read().unwrap().departed_wanted.is_empty(), "backwards clock must keep departed list");
+        core.evict().await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&chunk2));
+
+        // After 30 days, if Bob is still on v2 (or v3 without wanted), storage STILL keeps it.
+        {
+            let mut st = core.state.write().unwrap();
+            st.departed_since = now_ms().saturating_sub(DEPARTED_KEEP_MS);
+            st.peers.insert(bob.key().public(), make_peer(&bob, 2, Some(Hash::new("bw2")), bob_old_wanted.clone()));
+        }
+        core.refresh_wanted().await;
+        assert!(!core.state.read().unwrap().departed_wanted.is_empty(), "must keep past 30d while v2 editor remains");
+        core.state.write().unwrap().peers.insert(
+            bob.key().public(),
+            make_peer(&bob, wire::CHUNKS_VERSION, None, bob_old_wanted.clone()),
+        );
+        core.refresh_wanted().await;
+        assert!(!core.state.read().unwrap().departed_wanted.is_empty(), "must keep past 30d while v3 editor lacks wanted");
+
+        // After 30 days, once all remaining editors announce v3 with wanted, storage drops it.
+        core.state.write().unwrap().peers.insert(
+            bob.key().public(),
+            make_peer(&bob, wire::CHUNKS_VERSION, Some(Hash::new("bw3")), bob_new_wanted.clone()),
+        );
+        core.refresh_wanted().await;
+        {
+            let st = core.state.read().unwrap();
+            assert!(st.departed_wanted.is_empty(), "departed wanted should drop after 30d once all editors know chunks");
+            assert!(!home.join("departed.bin").exists());
+            assert_eq!(st.wanted, bob_new_wanted);
+        }
+        core.evict().await?;
+        {
+            let st = core.state.read().unwrap();
+            assert!(st.blobs.contains_key(&chunk1));
+            assert!(!st.blobs.contains_key(&chunk2), "dropped departed chunk can now be evicted");
+        }
+
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_never_evicts_when_departed_file_is_damaged_even_after_new_departure() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-4b-damaged-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let alice = Config::new(root.public(), "test".into(), "alice".into());
+        let bob = Config::new(root.public(), "test".into(), "bob".into());
+        let box_cfg = Config::new(root.public(), "test".into(), "box".into());
+        let now = now_ms();
+        let (mut log, key) = Log::create(&root, alice.as_device(), now)?;
+        let ring = Ring::from([(crate::members::key_id(&key), key)]);
+        log.add(&root, bob.as_device(), Role::Editor, now + 1)?;
+        log.grant(&root, bob.key().public(), &ring, now + 2)?;
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 3)?;
+        box_cfg.init(&home, &log)?;
+        // Corrupt departed.bin before startup.
+        std::fs::write(home.join("departed.bin"), b"corrupted-departed-data-not-valid-at-all")?;
+
+        let open_box = |home: &PathBuf| {
+            let home = home.clone();
+            async move {
+                let work = crate::layout::work(&home)?;
+                let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(),
+                    settings::Saved { cache: Some(1), ..Default::default() });
+                let (_tx, mut stop) = watch::channel(false);
+                start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+            }
+        };
+
+        let make_peer = |cfg: &Config, wanted: HashMap<Hash, u64>| {
+            let k = cfg.key();
+            let mut ann = Announcement::new(EndpointAddr::new(k.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
+            ann.version = wire::CHUNKS_VERSION;
+            ann.wanted = Some(Hash::new("w"));
+            Peer {
+                signed: Signed::new(&ann, &k, &root.public()),
+                ann,
+                complete: HashSet::new(),
+                partial: HashSet::new(),
+                wanted,
+                last_seen: Some(Instant::now()),
+            }
+        };
+
+        let orphan = Hash::new("from-damaged-departed");
+        let alice_blob = Hash::new("from-alice-departure");
+        let bob_blob = Hash::new("from-bob-live");
+
+        let core = open_box(&home).await?;
+        assert!(core.state.read().unwrap().departed_damaged);
+        for h in [orphan, alice_blob, bob_blob] {
+            core.store.tags().set(storage::blob_tag(&h), raw(h)).await?;
+            core.state.write().unwrap().blobs.insert(h, storage::Item {
+                bytes: 500, complete: true, used: Instant::now() - Duration::from_secs(600),
+            });
+        }
+        {
+            let mut st = core.state.write().unwrap();
+            let mut alice_peer = make_peer(&alice, HashMap::from([(alice_blob, 500)]));
+            let mut bob_peer = make_peer(&bob, HashMap::from([(bob_blob, 500)]));
+            // Even with two other holders (so `spare` is true) and cache limit 1 byte,
+            // damaged departed.bin blocks eviction completely.
+            alice_peer.complete.insert(orphan);
+            bob_peer.complete.insert(orphan);
+            bob_peer.complete.insert(bob_blob);
+            st.peers.insert(alice.key().public(), alice_peer);
+            st.peers.insert(bob.key().public(), bob_peer);
+        }
+        core.refresh_wanted().await;
+        assert!(!core.state.read().unwrap().wanted_known);
+        core.evict().await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&orphan), "must not evict while departed_damaged");
+
+        // Now Alice departs: departed.bin is rewritten and must keep BOTH damaged=true AND Alice's list!
+        core.change_members(|log, _| {
+            let root_ring = join::root_ring(&log.view(), &root);
+            log.remove(&root, alice.key().public(), &root_ring, now_ms())
+        })?;
+        assert!(core.state.read().unwrap().departed_damaged);
+        assert!(core.state.read().unwrap().departed_wanted.contains_key(&alice_blob));
+
+        // Restart storage and verify both the damaged flag and Alice's list survived!
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        let core = open_box(&home).await?;
+        {
+            let mut st = core.state.write().unwrap();
+            assert!(st.departed_damaged, "damaged flag must survive rewrite and restart");
+            assert!(st.departed_wanted.contains_key(&alice_blob), "new departed list must survive restart");
+            st.departed_since = now_ms().saturating_sub(DEPARTED_KEEP_MS);
+            st.peers.insert(bob.key().public(), make_peer(&bob, HashMap::from([(bob_blob, 500)])));
+            for b in st.blobs.values_mut() {
+                b.used = Instant::now() - Duration::from_secs(600);
+            }
+        }
+        core.refresh_wanted().await;
+        {
+            let st = core.state.read().unwrap();
+            assert!(st.departed_damaged);
+            assert!(!st.wanted_known);
+            assert!(st.departed_wanted.contains_key(&alice_blob));
+        }
+        core.evict().await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&orphan), "must still not evict after restart");
+        assert!(core.state.read().unwrap().blobs.contains_key(&alice_blob));
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home).ok();

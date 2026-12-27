@@ -136,7 +136,7 @@ impl Core {
         let mut result = crate::files::Backup::default();
         for (name, file, _) in tree.files_under(path) {
             result.files += 1;
-            if pending.remove(&name).is_none() && st.backed_up(&file.hash) {
+            if pending.remove(&name).is_none() && st.file_backed_up(file) {
                 result.backed_up += 1;
             }
         }

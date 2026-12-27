@@ -38,26 +38,35 @@ impl Progress {
 }
 
 /// Reuse the set across download batches. After an index change or a new
-/// mark, eviction waits until the live tree has caught up.
+/// mark, eviction waits until the live tree and chunk lists have caught up.
 #[derive(Default)]
 pub(super) struct Marks {
     paths: BTreeSet<String>,
     generation: Option<u64>,
+    complete: bool,
     pub(super) blobs: HashSet<Hash>,
 }
 
 impl Marks {
     pub(super) fn current(&self, generation: u64) -> bool {
-        self.paths.is_empty() || self.generation == Some(generation)
+        self.paths.is_empty() || (self.generation == Some(generation) && self.complete)
     }
 
-    pub(super) fn refresh(&mut self, tree: &Tree, generation: u64) {
-        if self.current(generation) { return }
-        self.blobs = tree.nodes.values().filter_map(|node| {
-            let Kind::File(f) = &node.kind else { return None };
-            ancestors(&nfc(&node.path)).any(|p| self.paths.contains(p)).then_some(f.hash)
-        }).collect();
-        self.generation = Some(generation);
+    pub(super) fn refresh(&mut self, tree: &Tree, st: &State) {
+        if self.current(st.generation) { return }
+        let mut blobs = HashSet::new();
+        let mut complete = true;
+        for node in tree.nodes.values() {
+            let Kind::File(f) = &node.kind else { continue };
+            if ancestors(&nfc(&node.path)).any(|p| self.paths.contains(p))
+                && !st.for_file_blobs(f, |h, _| { blobs.insert(h); })
+            {
+                complete = false;
+            }
+        }
+        self.blobs = blobs;
+        self.generation = Some(st.generation);
+        self.complete = complete;
     }
 }
 
@@ -147,12 +156,18 @@ impl Core {
             for key in ancestors(&path) {
                 let Some(p) = rows.get_mut(key) else { continue };
                 p.total += 1;
-                if st.blobs.get(&f.hash).is_some_and(|b| b.complete) {
+                if st.has_file(f) {
                     p.here += 1;
-                } else if !flight.contains_key(&f.hash)
-                    && storage::remaining(&st, &f.hash, f.sealed()) > space
-                {
-                    p.short = true;
+                } else {
+                    let mut needed = 0u64;
+                    st.for_file_blobs(f, |h, s| {
+                        if !flight.contains_key(&h) && !st.blobs.get(&h).is_some_and(|b| b.complete) {
+                            needed = needed.saturating_add(storage::remaining(&st, &h, s));
+                        }
+                    });
+                    if needed > space {
+                        p.short = true;
+                    }
                 }
             }
         }
@@ -168,16 +183,34 @@ mod tests {
         let mut tree = Tree::empty();
         let file = |data: &str| crate::index::FileBody::new(Hash::new(data), 1, [0; 32], [0; 32], false);
         let mut marks = Marks { paths: BTreeSet::from(["docs".into()]), ..Default::default() };
+        let mut st = State { generation: 1, ..Default::default() };
         tree.put_file("docs/file", file("a"), 1, 1);
         tree.put_file("docs2/file", file("b"), 1, 1);
-        marks.refresh(&tree, 1);
+        marks.refresh(&tree, &st);
         assert_eq!(marks.blobs, HashSet::from([file("a").hash]));
         tree.put_file("docs/file", file("c"), 2, 2);
+        st.generation = 2;
         assert!(!marks.current(2));
-        marks.refresh(&tree, 2);
+        marks.refresh(&tree, &st);
         assert_eq!(marks.blobs, HashSet::from([file("c").hash]));
-        tree.remove("docs", 3);
-        marks.refresh(&tree, 3);
+        // A chunked file under the mark protects its list and chunks once loaded, and waits until then.
+        let secret = [5; 32];
+        let plain = [7; 32];
+        let list_plain = [8; 32];
+        let ckey = crypto::chunk_list_key(&secret, &list_plain, 200, &plain, 10 << 20);
+        let chunked = crate::index::FileBody::new(Hash::new("list"), 200, ckey, plain, false);
+        let (c1, c2) = (Hash::new("c1"), Hash::new("c2"));
+        tree.put_file("docs/big", chunked.clone(), 3, 3);
+        st.generation = 3;
+        marks.refresh(&tree, &st);
+        assert!(!marks.current(3), "missing chunk list keeps marks incomplete");
+        st.chunks.insert(chunked.hash, vec![(c1, 100), (c2, 200)]);
+        marks.refresh(&tree, &st);
+        assert!(marks.current(3));
+        assert_eq!(marks.blobs, HashSet::from([file("c").hash, chunked.hash, c1, c2]));
+        tree.remove("docs", 4);
+        st.generation = 4;
+        marks.refresh(&tree, &st);
         assert!(marks.blobs.is_empty());
     }
 

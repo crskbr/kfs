@@ -34,6 +34,8 @@ pub const OWN_FILES: &[&str] = &[
     "members.bin",
     "index.json",
     "history.json",
+    "wanted.json",
+    "departed.bin",
     "work.json",
     "peers.bin",
     "checked.json",
@@ -244,8 +246,8 @@ impl Risks {
     fn describe(&self, storage: bool) -> Vec<String> {
         let mut out = Vec::new();
         if self.last_copies > 0 {
-            let fate = if storage { "LOST" } else { "gone from the pool" };
-            out.push(format!("{} from other members would be {fate}: this is their last copy", plural(self.last_copies, "file")));
+            let (what, fate) = if storage { ("blob", "LOST") } else { ("file", "gone from the pool") };
+            out.push(format!("{} from other members would be {fate}: this is their last copy", plural(self.last_copies, what)));
         }
         if self.only_here > 0 {
             let verb = if self.only_here == 1 { "exists" } else { "exist" };

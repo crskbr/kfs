@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{members::KeyId, share::LinkId};
 
-const VERSION: u8 = 2;
+/// Oldest announcement version accepted.
+const MIN_VERSION: u8 = 2;
+/// Announcement version sent by builds that understand chunked files.
+pub const CHUNKS_VERSION: u8 = 3;
 pub const OFFLINE_AFTER: Duration = Duration::from_secs(35);
 /// Members silent for longer than this no longer count as holding copies.
 const KNOWN_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -77,7 +80,12 @@ impl Kfs {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()), transient: false, older: None }
+        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()), transient: false, older: None }
+    }
+
+    /// Whether the sender's build knows chunked files and includes their chunks in `wanted`.
+    pub fn knows_chunks(&self) -> bool {
+        self.version >= CHUNKS_VERSION
     }
 }
 
@@ -112,7 +120,7 @@ impl Signed {
     pub fn open(&self, pool: &EndpointId) -> Result<Announcement> {
         let (mut a, rest): (Announcement, _) = postcard::take_from_bytes(&self.body)?;
         let sig: [u8; 64] = self.sig.as_slice().try_into()?;
-        ensure!(a.version >= VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
+        ensure!(a.version >= MIN_VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
         a.addr
             .id
             .verify(&Self::message(pool, &self.body), &Signature::from_bytes(&sig))
@@ -261,7 +269,7 @@ mod tests {
     fn old_open(s: &Signed, pool: &EndpointId) -> Result<Announcement> {
         let (mut a, rest): (Announcement, _) = postcard::take_from_bytes(&s.body)?;
         let sig: [u8; 64] = s.sig.as_slice().try_into()?;
-        ensure!(a.version >= VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
+        ensure!(a.version >= MIN_VERSION && a.addr.addrs.len() <= 32, "unacceptable announcement");
         a.addr
             .id
             .verify(&Signed::message(pool, &s.body), &Signature::from_bytes(&sig))
@@ -282,7 +290,7 @@ mod tests {
         let links = vec![[3u8; 8]];
         ann.cancelled = Some(links.clone());
         type Original = (u8, EndpointAddr, u64, Hash, Hash, Option<(KeyId, Hash)>, Option<Hash>, u64);
-        let original: Original = (VERSION, ann.addr.clone(), 1, ann.log, ann.holds, None, None, 42);
+        let original: Original = (MIN_VERSION, ann.addr.clone(), 1, ann.log, ann.holds, None, None, 42);
         let prefix = postcard::to_stdvec(&original).unwrap();
         let mut with_links = prefix.clone();
         with_links.extend(postcard::to_stdvec(&links).unwrap());
@@ -292,9 +300,18 @@ mod tests {
         };
         let mut version = with_links.clone();
         version.extend(postcard::to_stdvec(&Kfs::local()).unwrap());
+        ann.version = MIN_VERSION;
         ann.transient = true;
-        let latest = Signed::new(&ann, &alice, &pool);
-        assert_eq!(latest.body, [&version[..], &[1]].concat());
+        let latest_v2 = Signed::new(&ann, &alice, &pool);
+        assert_eq!(latest_v2.body, [&version[..], &[1]].concat());
+        // Current builds send CHUNKS_VERSION; older readers accept it and read the same fields.
+        ann.version = CHUNKS_VERSION;
+        let latest_v3 = Signed::new(&ann, &alice, &pool);
+        assert!(latest_v3.open(&pool).unwrap().knows_chunks());
+        assert!(!latest_v2.open(&pool).unwrap().knows_chunks());
+        assert_eq!(old_open(&latest_v3, &pool).unwrap().cancelled, Some(links.clone()));
+        assert_eq!(old_open(&latest_v3, &pool).unwrap().free, 42);
+        let latest = latest_v2;
         for end in 0..latest.body.len() {
             // Truncating a required field or the link list can reject the message.
             let truncated = sign(latest.body[..end].to_vec());

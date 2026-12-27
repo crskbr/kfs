@@ -237,7 +237,7 @@ impl Core {
         out
     }
 
-    async fn tag(&self, name: String) -> Result<Value> {
+    pub(super) async fn tag(&self, name: String) -> Result<Value> {
         self.must_edit()?;
         crate::layout::validate(&name)?;
         ensure!(!name.eq_ignore_ascii_case("HEAD"), "HEAD is the name of the live pool");
