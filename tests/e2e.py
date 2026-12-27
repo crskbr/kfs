@@ -2437,7 +2437,7 @@ def mac_volume(t):
 def chunked(t):
     """A large file is stored in chunks, small edits grow storage by only a few MB,
     older versions restore byte for byte, `kfs leave` exports intact, and storage keeps
-    every chunk across restarts."""
+    every chunk across restarts, and a link to the file downloads from storage alone."""
     a = t.node("alice", flags=[])
     orig = os.urandom(30 * MB)
     (a.work / "video.bin").write_bytes(orig)
@@ -2460,8 +2460,9 @@ def chunked(t):
     ), 90)
     assert not leaks(box.home, [b"video.bin", orig[:1024], orig[15 * MB:15 * MB + 1024]])
     before_cached = box.status()["cached"]
-    assert box.status()["files"] == 1, box.status()
-    t.ok(f"30 MB chunked file replicated to storage and bob ({before_cached / MB:.2f} MB)")
+    before_blobs = box.status()["files"]
+    assert before_blobs > 1, f"expected multiple blobs on storage, got {before_blobs}"
+    t.ok(f"30 MB chunked file replicated to storage and bob ({before_cached / MB:.2f} MB in {before_blobs} blobs)")
 
     # Insert a few bytes near the start: CDC should keep almost all chunks unchanged.
     edited = orig[:100] + b"INSERTED!" + orig[100:]
@@ -2475,16 +2476,16 @@ def chunked(t):
         and a.status()["only_here"] == 0
         and (a.peer("box") or {}).get("files") == 2
         and (a.peer("bob") or {}).get("files") == 2
-        and box.status()["files"] == 2
         and box.status()["cached"] > before_cached
         and b.status()["cached"] == box.status()["cached"]
     ), 90)
     after_cached = box.status()["cached"]
+    after_blobs = box.status()["files"]
     growth = after_cached - before_cached
     # Only the parts that changed are new: most chunks are already here.
-    assert 0 < growth < 6 * MB, f"storage grew by {growth / MB:.2f} MB"
+    assert 0 < growth < 6 * MB, f"storage grew by {growth / MB:.2f} MB ({after_blobs - before_blobs} blobs)"
     t.ok(f"inserting 9 bytes near start grew storage by {growth / MB:.2f} MB "
-         f"({before_cached / MB:.2f} MB -> {after_cached / MB:.2f} MB)")
+         f"({after_blobs - before_blobs} new blobs; {before_cached / MB:.2f} MB -> {after_cached / MB:.2f} MB)")
 
     # Verify the new version exports byte-for-byte via a clean `kfs leave` (also exercises
     # a member leaving while storage is running).
@@ -2517,14 +2518,22 @@ def chunked(t):
         box.hears(n.name)
     time.sleep(95)
     assert box.status()["cached"] == after_cached, (box.status()["cached"], after_cached)
-    assert box.status()["files"] == 2, box.status()
+    assert box.status()["files"] == after_blobs, (box.status()["files"], after_blobs)
     assert a.status()["only_here"] == 0 and a.status()["files"] == 1 and b.status()["files"] == 1
-    t.ok(f"after restarts and 95 s storage still holds both versions ({after_cached / MB:.2f} MB)")
+    t.ok(f"after restarts and 95 s storage still holds all {after_blobs} blobs ({after_cached / MB:.2f} MB)")
 
-    # Stop bob (and alice so bob exports strictly from local blobs) and verify `kfs leave`
-    # saves the restored older version byte for byte.
+    # A link to the restored 30 MB file, taken while alice runs. Then stop alice and bob: a
+    # stranger downloads the file from storage alone, byte for byte.
+    link = a.cli("share", "video.bin")
     a.stop()
     b.stop()
+    guest = t.node("guest")
+    guest.cli("get", link, "--to", str(guest.dir / "video.bin"), "--relay", "none", "--no-discovery")
+    assert (guest.dir / "video.bin").read_bytes() == orig
+    t.ok("with alice and bob stopped, a link to the 30 MB file downloads it byte for byte from storage")
+
+    # With alice and bob stopped, bob's `kfs leave` saves the restored older version from its
+    # local blobs, byte for byte.
     r = subprocess.run([BIN, "--home", str(b.home), "--pool", POOL, "leave", "--force", "--files-to", str(b.dir)],
                        capture_output=True, text=True, env=b.env(), timeout=120)
     assert r.returncode == 0, r.stderr
