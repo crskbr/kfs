@@ -5,6 +5,7 @@ import Security
 struct Storage: Sendable {
     let pools: URL
     let inbox: URL
+    let staging: URL
     let previews: URL
     let uploads: URL
     static var picked: URL { URL.temporaryDirectory.appending(component: "Picked") }
@@ -20,11 +21,14 @@ struct Storage: Sendable {
     init(root: URL, temporary: URL) throws {
         pools = root.appending(component: "Pools")
         inbox = root.appending(component: "Imports")
+        staging = root.appending(component: "Staging")
         uploads = root.appending(component: "Uploads")
         previews = temporary.appending(component: "Previews")
         let files = FileManager.default
-        if files.fileExists(atPath: previews.path) { try files.removeItem(at: previews) }
-        try Self.prepare(previews, protection: .complete)
+        for dir in [previews, staging] {
+            if files.fileExists(atPath: dir.path) { try files.removeItem(at: dir) }
+            try Self.prepare(dir, protection: .complete)
+        }
         try Self.prepare(inbox, protection: .complete)
         try Self.prepare(uploads, protection: .completeUntilFirstUserAuthentication)
         try Self.prepare(pools, protection: .completeUntilFirstUserAuthentication)

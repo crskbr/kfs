@@ -11,9 +11,15 @@ final class StorageTests: XCTestCase {
         let original = try Storage(root: root, temporary: root)
         let stale = original.previews.appending(component: "old")
         try Data().write(to: stale)
+        let partial = original.staging.appending(component: "partial")
+        try Data([1]).write(to: partial)
+        let pending = try Pending.stage(partial, device: "test", folder: "", storage: original)
         let storage = try Storage(root: root, temporary: root)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertEqual(try Pending.all(storage).map(\.id), [pending.id])
+        XCTAssertEqual(try Data(contentsOf: pending.directory(storage).appending(path: "source")), Data([1]))
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
-        for dir in [storage.pools, storage.inbox, storage.previews] {
+        for dir in [storage.pools, storage.inbox, storage.previews, storage.staging] {
             XCTAssertEqual(try dir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
             if let protection = try Storage.protectionClass(dir) {
                 XCTAssertEqual(protection, dir == storage.pools ? .completeUntilFirstUserAuthentication : .complete)

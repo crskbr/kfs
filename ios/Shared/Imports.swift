@@ -12,8 +12,11 @@ extension PoolStatus {
 
 func childPath(_ folder: String, _ name: String) throws -> String {
     guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"),
-          !name.utf8.contains(0), name.utf8.count <= 255 else { throw EngineError.BadName }
-    return folder.isEmpty ? name : folder + "/" + name
+          !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
+          name.utf8.count <= 255 else { throw EngineError.BadName }
+    let path = folder.isEmpty ? name : folder + "/" + name
+    guard path.utf8.count <= 1024 else { throw EngineError.BadName }
+    return path
 }
 
 func copyName(_ name: String, number: Int) throws -> String {
@@ -39,6 +42,12 @@ struct Pending: Codable, Identifiable, Sendable {
 
     func directory(_ storage: Storage) -> URL { storage.inbox.appending(component: id.uuidString) }
 
+    func isLarge(_ storage: Storage) -> Bool {
+        let source = directory(storage).appending(path: "source")
+        let size = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        return (size ?? Int.max) > 100_000_000
+    }
+
     func save(_ storage: Storage) throws {
         try JSONEncoder().encode(self).write(to: directory(storage).appending(path: "request"),
                                             options: [.atomic, .completeFileProtection])
@@ -46,9 +55,8 @@ struct Pending: Codable, Identifiable, Sendable {
 
     static func all(_ storage: Storage) throws -> [Pending] {
         let dirs = try FileManager.default.contentsOfDirectory(at: storage.inbox, includingPropertiesForKeys: nil)
-        return try dirs.compactMap { dir in
+        return try dirs.map { dir in
             let request = dir.appending(path: "request")
-            guard FileManager.default.fileExists(atPath: request.path) else { return nil }
             let item = try JSONDecoder().decode(Self.self, from: Data(contentsOf: request))
             guard item.id.uuidString == dir.lastPathComponent else { throw StorageError.pending }
             return item
@@ -62,7 +70,9 @@ struct Pending: Codable, Identifiable, Sendable {
         let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
         _ = try childPath(folder, name)
         let item = Self(id: UUID(), device: device, folder: folder, name: name)
-        let dir = item.directory(storage)
+        // Only expose complete requests to readers. A crash during a provider
+        // copy leaves an incomplete file in staging, never in the retry list.
+        let dir = storage.staging.appending(component: item.id.uuidString)
         do {
             try Storage.prepare(dir, protection: .complete)
             let source = dir.appending(path: "source")
@@ -78,7 +88,9 @@ struct Pending: Codable, Identifiable, Sendable {
                 }
                 if let error = coordinationError ?? failure { throw error }
             }
-            try item.save(storage)
+            try JSONEncoder().encode(item).write(to: dir.appending(path: "request"),
+                                                options: [.atomic, .completeFileProtection])
+            try FileManager.default.moveItem(at: dir, to: item.directory(storage))
             return item
         } catch {
             try? FileManager.default.removeItem(at: dir)
@@ -183,8 +195,7 @@ final class ImportQueue: Sendable {
     private func run(_ item: Pending, pool: Pool, storage: Storage, control: TransferControl) throws {
         var pending = item
         defer { control.finish(item.id) }
-        let source = item.directory(storage).appending(path: "source")
-        let big = (try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) > 100_000_000
+        let big = item.isLarge(storage)
         if big { large.wait() }
         defer { if big { large.signal() } }
         do {
@@ -205,12 +216,18 @@ final class ImportQueue: Sendable {
             try metadata.withLock {
                 var added = try Uploads(storage, device: item.device)
                 try added.record(version)
-                try FileManager.default.removeItem(at: item.directory(storage))
+                let done = storage.staging.appending(component: item.id.uuidString)
+                try FileManager.default.moveItem(at: item.directory(storage), to: done)
+                try FileManager.default.removeItem(at: done)
             }
         } catch {
             pending.problem = error is CancellationError || (error as? EngineError) == .NotRunning
                 ? "Adding paused." : message(error)
-            try metadata.withLock { try pending.save(storage) }
+            try metadata.withLock {
+                if FileManager.default.fileExists(atPath: pending.directory(storage).path) {
+                    try pending.save(storage)
+                }
+            }
             throw error
         }
     }

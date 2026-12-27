@@ -121,42 +121,50 @@ extension Model {
         await transferring(total: files.count) { control in
             let (handle, storage, device) = try await owner.withPool(pool) { ($0, $1, try $0.status().importID) }
             let imports = owner.imports
-            // Only resolve another provider URL when an entire import finishes.
+            // Keep at most eight requests in flight, including the provider
+            // copy. Wait for a large file before asking for the next URL.
             var failures: [String] = []
-            await withTaskGroup(of: String?.self) { group in
-                var next = files.makeIterator()
-                func enqueue(_ file: Selection) {
-                    group.addTask {
-                        var staged = false
-                        var name = "Photo or video"
-                        do {
-                            let url = try await file.resolve()
-                            name = url.lastPathComponent
-                            defer {
-                                if case .photo = file { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
-                            }
-                            let pending = try await EngineOwner.files.perform {
-                                try Pending.stage(url, device: device, folder: folder, storage: storage,
-                                                  pickedPhoto: file.isPhoto)
-                            }
-                            staged = true
-                            try await imports.submit(pending, pool: handle, storage: storage, control: control)
-                            return nil
-                        } catch {
-                            if staged { return nil } // The inbox shows the individual error and Retry.
-                            control.finish(UUID())
-                            return name + " — " + message(error)
+            await withTaskGroup(of: Bool.self) { group in
+                var active = 0
+                for file in files {
+                    if active == ImportQueue.limit {
+                        _ = await group.next()
+                        active -= 1
+                        invalidate()
+                    }
+                    guard !control.cancelled else { break }
+                    var name = "Photo or video"
+                    do {
+                        let url = try await file.resolve()
+                        name = url.lastPathComponent
+                        defer {
+                            if file.isPhoto { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
                         }
+                        let (pending, large) = try await EngineOwner.files.perform {
+                            let item = try Pending.stage(url, device: device, folder: folder, storage: storage,
+                                                         pickedPhoto: file.isPhoto)
+                            return (item, item.isLarge(storage))
+                        }
+                        group.addTask {
+                            // Each failed request keeps its own explanation and retry copy.
+                            do { try await imports.submit(pending, pool: handle, storage: storage, control: control) }
+                            catch { /* ImportQueue recorded the outcome. */ }
+                            return large
+                        }
+                        active += 1
+                        if large {
+                            while let finishedLarge = await group.next() {
+                                active -= 1
+                                invalidate()
+                                if finishedLarge { break }
+                            }
+                        }
+                    } catch {
+                        control.finish(UUID())
+                        failures.append(name + " — " + message(error))
                     }
                 }
-                for _ in 0..<ImportQueue.limit {
-                    if let file = next.next() { enqueue(file) }
-                }
-                while let result = await group.next() {
-                    if let result { failures.append(result) }
-                    invalidate()
-                    if !control.cancelled, let file = next.next() { enqueue(file) }
-                }
+                while await group.next() != nil { invalidate() }
             }
             if !failures.isEmpty { notice = failures.joined(separator: "\n") }
             else if control.cancelled && control.completed < files.count {
