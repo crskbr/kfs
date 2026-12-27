@@ -873,7 +873,9 @@ impl Core {
         m.view = log.view();
         if m.view.keep() != keep {
             // Merged listings may hold versions that were left out under the old setting.
-            self.state.write().unwrap().merged.clear();
+            let mut st = self.state.write().unwrap();
+            st.merged.clear();
+            st.merged.shrink_to_fit();
         }
         m.log = log;
         m.ring = m.view.unlock(&self.ep.id(), &self.seal);
@@ -1253,6 +1255,7 @@ impl Core {
         let changed = merge(&mut st.index);
         if st.merged.len() > 200_000 {
             st.merged.clear();
+            st.merged.shrink_to_fit();
         }
         st.merged.insert(bucket);
         if changed {

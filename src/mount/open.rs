@@ -78,6 +78,9 @@ impl Files {
         *count = if more { *count + 1 } else { count.saturating_sub(1) };
         if *count == 0 {
             pins.remove(&meta.ino());
+            if pins.capacity() > 64 && pins.len() * 4 < pins.capacity() {
+                pins.shrink_to_fit();
+            }
         }
     }
 

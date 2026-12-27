@@ -124,7 +124,147 @@ pub enum Body {
 }
 
 /// Device counter by `short` id: which writes the author had seen.
-pub type Vv = BTreeMap<u64, u64>;
+/// Stored as a sorted, deduplicated vector to avoid the per-node overhead of a `BTreeMap`
+/// when most files have only one or two entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Vv(Vec<(u64, u64)>);
+
+impl Vv {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, k: &u64) -> Option<&u64> {
+        self.0.binary_search_by_key(k, |&(ek, _)| ek).ok().map(|i| &self.0[i].1)
+    }
+
+    pub fn insert(&mut self, k: u64, v: u64) -> Option<u64> {
+        match self.0.binary_search_by_key(&k, |&(ek, _)| ek) {
+            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, v)),
+            Err(i) => {
+                self.0.insert(i, (k, v));
+                None
+            }
+        }
+    }
+
+    fn bump(&mut self, k: u64, v: u64) {
+        match self.0.binary_search_by_key(&k, |&(ek, _)| ek) {
+            Ok(i) => self.0[i].1 = self.0[i].1.max(v),
+            Err(i) => self.0.insert(i, (k, v)),
+        }
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&u64, &mut u64) -> bool) {
+        self.0.retain_mut(|(k, v)| f(k, v));
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.0.shrink_to_fit();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&u64, &u64)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+impl<'a> IntoIterator for &'a Vv {
+    type Item = (&'a u64, &'a u64);
+    type IntoIter = std::iter::Map<std::slice::Iter<'a, (u64, u64)>, fn(&'a (u64, u64)) -> (&'a u64, &'a u64)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn split(p: &(u64, u64)) -> (&u64, &u64) {
+            (&p.0, &p.1)
+        }
+        self.0.iter().map(split)
+    }
+}
+
+impl<const N: usize> From<[(u64, u64); N]> for Vv {
+    fn from(items: [(u64, u64); N]) -> Self {
+        items.into_iter().collect()
+    }
+}
+
+impl FromIterator<(u64, u64)> for Vv {
+    fn from_iter<T: IntoIterator<Item = (u64, u64)>>(iter: T) -> Self {
+        let mut vv = Self::new();
+        for (k, v) in iter {
+            vv.insert(k, v);
+        }
+        vv.shrink_to_fit();
+        vv
+    }
+}
+
+impl Serialize for Vv {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Vv {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct VvVisitor;
+        impl<'de> serde::de::Visitor<'de> for VvVisitor {
+            type Value = Vv;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a version vector map")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> std::result::Result<Vv, A::Error> {
+                let cap = access.size_hint().unwrap_or(0).min(64);
+                let mut entries: Vec<(u64, u64)> = Vec::with_capacity(cap);
+                let mut unordered: Option<BTreeMap<u64, u64>> = None;
+                while let Some((k, v)) = access.next_entry::<u64, u64>()? {
+                    if let Some(map) = &mut unordered {
+                        if !map.contains_key(&k) && map.len() >= VV_MAX {
+                            return Err(serde::de::Error::custom("version vector too long"));
+                        }
+                        map.insert(k, v);
+                    } else if entries.last().is_none_or(|&(prev, _)| k > prev) {
+                        if entries.len() >= VV_MAX {
+                            return Err(serde::de::Error::custom("version vector too long"));
+                        }
+                        entries.push((k, v));
+                    } else {
+                        let mut map: BTreeMap<u64, u64> = entries.drain(..).collect();
+                        if !map.contains_key(&k) && map.len() >= VV_MAX {
+                            return Err(serde::de::Error::custom("version vector too long"));
+                        }
+                        map.insert(k, v);
+                        unordered = Some(map);
+                    }
+                }
+                if let Some(map) = unordered {
+                    entries = map.into_iter().collect();
+                }
+                entries.shrink_to_fit();
+                Ok(Vv(entries))
+            }
+        }
+        deserializer.deserialize_map(VvVisitor)
+    }
+}
 
 /// Stable 64-bit id of a device: its key in version vectors when it has no other.
 pub fn short(id: &EndpointId) -> u64 {
@@ -214,6 +354,7 @@ fn covers(a: &Vv, b: &Vv) -> bool {
 fn canon(rec: &mut Record) {
     for h in &mut rec.heads {
         h.vv.retain(|_, v| *v != 0);
+        h.vv.shrink_to_fit();
     }
     rec.heads.sort();
     rec.heads.dedup();
@@ -224,21 +365,14 @@ fn canon(rec: &mut Record) {
         .cloned()
         .collect();
     canon_past(&mut rec.past);
-    rec.heads = exact(std::mem::take(&mut rec.heads));
-}
-
-/// Keep the allocation proportional to the live entries. `shrink_to_fit` is allowed to
-/// retain excess capacity; going through a boxed slice gives these persistent vectors an
-/// exact allocation.
-fn exact<T>(items: Vec<T>) -> Vec<T> {
-    items.into_boxed_slice().into_vec()
+    rec.heads.shrink_to_fit();
 }
 
 /// Newest replacement first. The derived order breaks ties, so the split in `encode` is total.
 fn canon_past(past: &mut Vec<Past>) {
     past.sort_by(|a, b| b.replaced.cmp(&a.replaced).then_with(|| a.cmp(b)));
     past.dedup();
-    *past = exact(std::mem::take(past));
+    past.shrink_to_fit();
 }
 
 /// When a change to `rec` was made, by a clock that may be wrong. Never before what it
@@ -324,8 +458,7 @@ impl Index {
         let mut vv = Vv::new();
         for h in &rec.heads {
             for (k, v) in &h.vv {
-                let slot = vv.entry(*k).or_insert(0);
-                *slot = (*slot).max(*v);
+                vv.bump(*k, *v);
             }
         }
         let mine = self.slot.unwrap_or_else(|| short(&me));
@@ -376,8 +509,7 @@ impl Index {
         }
         let mut vv = Vv::new();
         for (k, v) in gone.iter().flat_map(|h| &h.vv) {
-            let slot = vv.entry(*k).or_insert(0);
-            *slot = (*slot).max(*v);
+            vv.bump(*k, *v);
         }
         let now = self.records.get(path).map_or(now, |r| stamp(r, now));
         let mine = self.slot.unwrap_or_else(|| short(&me));
@@ -418,6 +550,7 @@ impl Index {
         if let Some(rec) = self.records.get_mut(path) {
             // What somebody else wrote stays, even with the same contents.
             rec.past.retain(|p| p.body.plain != over || p.author != me || before.contains(p));
+            rec.past.shrink_to_fit();
         }
     }
 
@@ -531,7 +664,10 @@ impl Index {
         for rec in self.records.values_mut() {
             let before = rec.past.len();
             rec.past.retain(|p| p.kept(keep, now));
-            changed |= rec.past.len() != before;
+            if rec.past.len() != before {
+                rec.past.shrink_to_fit();
+                changed = true;
+            }
         }
         changed
     }
@@ -1891,5 +2027,138 @@ mod tests {
         merge_all(&mut a, &others);
         let shown: Vec<_> = a.records["f"].heads.iter().map(|h| h.body.clone()).collect();
         assert!(shown.len() == 2 && shown.contains(&fbody("precious")) && shown.contains(&fbody("v3")), "{shown:?}");
+    }
+
+    #[test]
+    fn vv_matches_btreemap_bytes_order_covers_and_decoding() {
+        struct RawMap<'a>(&'a [(u64, u64)]);
+        impl Serialize for RawMap<'_> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeMap;
+                let mut m = s.serialize_map(Some(self.0.len()))?;
+                for (k, v) in self.0 {
+                    m.serialize_entry(k, v)?;
+                }
+                m.end()
+            }
+        }
+        let btree_covers = |a: &BTreeMap<u64, u64>, b: &BTreeMap<u64, u64>| {
+            a != b && b.iter().all(|(k, v)| a.get(k).copied().unwrap_or(0) >= *v)
+        };
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut samples: Vec<(Vv, BTreeMap<u64, u64>)> = Vec::new();
+        for _ in 0..200 {
+            let n = rng.random_range(0..=16usize);
+            let mut pairs = Vec::with_capacity(n);
+            for _ in 0..n {
+                let k = match rng.random_range(0..10u8) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2..=7 => rng.random_range(0..8u64),
+                    _ => rng.random(),
+                };
+                let v = match rng.random_range(0..10u8) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    _ => rng.random_range(1..6u64),
+                };
+                pairs.push((k, v));
+            }
+            let map: BTreeMap<u64, u64> = pairs.iter().copied().collect();
+            let vv: Vv = pairs.iter().copied().collect();
+            assert_eq!(vv.capacity(), vv.len());
+
+            // Exact same postcard bytes as BTreeMap.
+            let map_bytes = postcard::to_stdvec(&map).unwrap();
+            let vv_bytes = postcard::to_stdvec(&vv).unwrap();
+            assert_eq!(vv_bytes, map_bytes);
+            let decoded: Vv = postcard::from_bytes(&map_bytes).unwrap();
+            assert_eq!(decoded, vv);
+            assert_eq!(decoded.capacity(), decoded.len());
+            let back_map: BTreeMap<u64, u64> = postcard::from_bytes(&vv_bytes).unwrap();
+            assert_eq!(back_map, map);
+
+            // Unsorted and repeated keys on the wire decode to the same result as BTreeMap.
+            let raw = postcard::to_stdvec(&RawMap(&pairs)).unwrap();
+            let from_raw_map: BTreeMap<u64, u64> = postcard::from_bytes(&raw).unwrap();
+            let from_raw_vv: Vv = postcard::from_bytes(&raw).unwrap();
+            assert_eq!(from_raw_vv.iter().map(|(&k, &v)| (k, v)).collect::<BTreeMap<_, _>>(), from_raw_map);
+            assert_eq!(from_raw_vv.capacity(), from_raw_vv.len());
+            samples.push((vv, map));
+        }
+
+        // Pairwise Eq, Ord, and covers() match BTreeMap.
+        for i in 0..samples.len() {
+            for j in 0..samples.len() {
+                let ((va, ma), (vb, mb)) = (&samples[i], &samples[j]);
+                assert_eq!(va == vb, ma == mb);
+                assert_eq!(va.cmp(vb), ma.cmp(mb));
+                assert_eq!(covers(va, vb), btree_covers(ma, mb));
+            }
+        }
+
+        // Repeated keys at the VV_MAX boundary stay within limits; VV_MAX + 1 unique keys fail.
+        let mut at_limit: Vec<(u64, u64)> = (0..VV_MAX as u64).rev().map(|k| (k, 1)).collect();
+        at_limit.push((0, 99));
+        at_limit.push((42, 77));
+        let raw_ok = postcard::to_stdvec(&RawMap(&at_limit)).unwrap();
+        let decoded: Vv = postcard::from_bytes(&raw_ok).unwrap();
+        assert_eq!(decoded.len(), VV_MAX);
+        assert_eq!(decoded.capacity(), VV_MAX);
+        assert_eq!(decoded.get(&0), Some(&99));
+        assert_eq!(decoded.get(&42), Some(&77));
+
+        at_limit.push((VV_MAX as u64, 1));
+        let raw_too_big = postcard::to_stdvec(&RawMap(&at_limit)).unwrap();
+        assert!(postcard::from_bytes::<Vv>(&raw_too_big).is_err());
+    }
+
+    #[test]
+    fn record_and_vv_allocations_are_exact() {
+        let check = |idx: &Index| {
+            for (path, rec) in &idx.records {
+                assert_eq!(rec.heads.capacity(), rec.heads.len(), "heads cap for {path}");
+                assert_eq!(rec.past.capacity(), rec.past.len(), "past cap for {path}");
+                for h in &rec.heads {
+                    assert_eq!(h.vv.capacity(), h.vv.len(), "vv cap for {path}");
+                }
+            }
+        };
+        let (a, b) = (id(1), id(2));
+        let mut idx = Index::default();
+        for i in 0..40u64 {
+            idx.write("f", a, fbody(&format!("v{i}")), i, i + 1);
+        }
+        check(&idx);
+        idx.write_over("f", None, b, fbody("conflict"), 50, 50);
+        check(&idx);
+        let Body::File(conflict) = fbody("conflict") else { unreachable!() };
+        idx.write_over_interim("f", conflict.plain, b, fbody("interim-done"), 51, 51);
+        check(&idx);
+
+        // Decode + merge + merge_past.
+        let mut other = Index::default();
+        for part in idx.encode(16).into_iter().flatten() {
+            for (path, rec) in Index::decode(&part).unwrap() {
+                assert_eq!(rec.heads.capacity(), rec.heads.len());
+                assert_eq!(rec.past.capacity(), rec.past.len());
+                for h in &rec.heads {
+                    assert_eq!(h.vv.capacity(), h.vv.len());
+                }
+                other.merge(&path, &rec);
+            }
+        }
+        check(&other);
+        for part in idx.encode_older().into_iter().flatten().flatten() {
+            for (path, past) in Index::decode_older(&part).unwrap() {
+                other.merge_past(&path, past);
+            }
+        }
+        check(&other);
+
+        // Prune drops history and shrinks capacity.
+        assert!(idx.prune(Keep::Days(1), 10 * DAY_MS));
+        assert!(idx.records["f"].past.is_empty());
+        check(&idx);
     }
 }
