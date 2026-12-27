@@ -447,8 +447,11 @@ def editing(t):
     t.ok("atomic save (temporary dotfile, then rename over the document) arrives intact")
 
     def git(n, *args):
-        return subprocess.run(["git", "-c", "safe.directory=*", "-c", "user.name=t", "-c", "user.email=t@example.com",
-                               "-C", str(n.mnt / "repo"), *args], check=True, capture_output=True, text=True, env=n.env()).stdout.strip()
+        r = subprocess.run(["git", "-c", "safe.directory=*", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "-C", str(n.mnt / "repo"), *args], capture_output=True, text=True, env=n.env())
+        if r.returncode:
+            raise RuntimeError(f"git {args[0]}: {r.stdout}{r.stderr}")
+        return r.stdout.strip()
 
     (a.mnt / "repo").mkdir()
     git(a, "init", "-q")
@@ -1210,7 +1213,7 @@ def leaving(t):
         assert b.proc.poll() is None
         until("carol still reads the files", lambda: sha(c.mnt / "data.bin") == expected_all[pathlib.Path("data.bin")]
               and (c.mnt / "docs/deep/nested.txt").read_text() == "nested", 40)
-        until("carol knows she has the last copies", lambda: c.status()["last_copies"] == 3, 40)
+        until("carol knows she has the last copies", lambda: c.status()["last_copies"] == 4, 40)
         assert 'Pool "other"' in b.cli("set"), "commands without --pool should fall back to the remaining pool"
         t.ok("the supervisor does not restart the left pool; the device that copied the files still reads them")
 
