@@ -63,6 +63,11 @@ def need_volume():
         raise Skip("needs the KFS file system extension")
 
 
+def knows(switch):
+    """Whether the kfs under test has a KFS_TEST_ variable. A release build has none that change what it does."""
+    return switch.encode() in pathlib.Path(BIN).read_bytes()
+
+
 def sealed(n):
     """Size of the encrypted copy of n plain bytes: 16 bytes per 64 KiB segment, at least one."""
     return n + 16 * max(1, -(-n // SEGMENT))
@@ -750,6 +755,8 @@ def storage(t):
 
 def open_files(t):
     """A file that is written to all the time is shared anyway, without filling the history."""
+    if not knows("KFS_TEST_BUSY_SECS"):
+        raise Skip("needs a debug build, or it would take five minutes for each version")
     a, b, guest = t.node("alice"), t.node("bob", flags=[]), t.node("guest")
     a.extra_env = {"KFS_TEST_BUSY_SECS": "3"}
     a.create().start()
@@ -880,6 +887,8 @@ def repairing(t):
         assert n.run("verify", "--repair").returncode, "there was no good copy to repair it from"
         assert paths[n].read_bytes() == damaged[n], "a damaged copy was changed without a good one"
     t.ok("without a good copy, the damaged ones stay as they are")
+    if not knows("KFS_TEST_CHECK_SOON"):
+        return  # it would take a month
 
     box.stop()
     paths[box].write_bytes(good)
@@ -2360,7 +2369,7 @@ if __name__ == "__main__":
         sys.exit(f"FAILED: {', '.join(failed)}; logs kept in {TMP}")
     shutil.rmtree(TMP, ignore_errors=True)
     if skipped:
-        print(f"no failures: {passed} passed, {len(skipped)} skipped (needs the KFS file system extension: "
+        print(f"no failures: {passed} passed, {len(skipped)} skipped ("
               f"{', '.join(skipped)}), 0 failed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
     else:
         print(f"all passed ({len(pools)} scenarios, {JOBS} at once, slow x{SLOW:g})")
