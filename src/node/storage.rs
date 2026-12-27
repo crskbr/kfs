@@ -90,6 +90,33 @@ pub fn hidden(path: &str) -> bool {
     path.split('/').any(|c| c.starts_with('.'))
 }
 
+/// Names that systems make for themselves. Nobody misses them on another device.
+fn litter(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        ".DS_Store", ".localized", ".apdisk", ".Trashes", ".Spotlight-V100", ".fseventsd", ".TemporaryItems",
+        ".DocumentRevisions-V100", ".directory",
+    ];
+    NAMES.contains(&name) || ["._", ".Trash-", ".fuse_hidden", ".nfs"].iter().any(|p| name.starts_with(p))
+}
+
+/// How many files below `dir` stay on this device because of a dot name.
+pub(super) fn count_private(dir: &Path, inside: bool) -> usize {
+    let Ok(list) = std::fs::read_dir(dir) else { return 0 };
+    list.flatten()
+        .map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let private = inside || name.starts_with('.');
+            match entry.file_type() {
+                _ if litter(&name) => 0,
+                Ok(t) if t.is_dir() => count_private(&entry.path(), private),
+                Ok(t) => usize::from(private && t.is_file()),
+                Err(_) => 0,
+            }
+        })
+        .sum()
+}
+
 fn stat(m: &std::fs::Metadata) -> Meta {
     use std::os::unix::fs::MetadataExt;
     let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
@@ -708,7 +735,16 @@ impl Core {
 
     pub(super) async fn scan_loop(self: Arc<Self>) {
         let mut previous = HashMap::new();
+        let mut counted: Option<Instant> = None;
         while !self.tasks.stopping() {
+            // Less often than the scan: a folder like `.git` can hold very many files.
+            if counted.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                let work = self.set.work.clone();
+                if let Ok(n) = self.tasks.blocking(move || count_private(&work, false)).await {
+                    self.private.store(n, Ordering::Relaxed);
+                }
+                counted = Some(Instant::now());
+            }
             // Only editors publish. A storage member has no key, and a reader's files
             // would be ignored by everyone.
             if self.edits() && self.pool_key().is_some() {
@@ -1679,6 +1715,15 @@ mod tests {
     fn dot_names_are_hidden_at_any_depth() {
         assert!(hidden(".git/config") && hidden("a/.DS_Store"));
         assert!(!hidden("a/b.txt"));
+        let dir = std::env::temp_dir().join(format!("kfs-private-{}", rand::random::<u64>()));
+        for path in ["a/b.txt", "a/.env", "a/.DS_Store", "a/._b.txt", ".git/refs/main", ".git/HEAD", ".Trashes/501/x"] {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        assert_eq!(count_private(&dir, false), 3);
+        assert_eq!(count_private(&dir.join("a"), false), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

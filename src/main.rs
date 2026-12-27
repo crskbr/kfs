@@ -787,11 +787,22 @@ fn next_step(base: &Path, name: &str) -> String {
     }
 }
 
+/// Warns of files that kfs never copies to another device.
+fn private_line(s: &node::Status) -> Option<String> {
+    match s.private {
+        0 => None,
+        1 => Some("1 file is only on this device, because its name or folder starts with a dot. kfs does not share it".into()),
+        n => Some(format!("{n} files are only on this device, because their names or folders start with a dot. kfs does not share them")),
+    }
+}
+
 /// Whether this device could be turned off without taking its own files away from
 /// the pool. None when there is nothing to say.
 fn copies_line(s: &node::Status) -> Option<String> {
     if s.only_here == 0 && s.unindexed == 0 {
-        return (s.shared > 0).then(|| "All your files have a copy on another device".into());
+        // Files with a dot name are the exception, and get a line of their own.
+        let which = if s.private > 0 { "All your shared files" } else { "All your files" };
+        return (s.shared > 0).then(|| format!("{which} have a copy on another device"));
     }
     if s.only_here == 0 {
         let files = if s.unindexed == 1 { "1 file".to_string() } else { format!("{} files", s.unindexed) };
@@ -825,6 +836,9 @@ fn print_status(s: &node::Status) {
     }
     println!("Added {} files", s.shared);
     if let Some(line) = copies_line(s) {
+        println!("{line}");
+    }
+    if let Some(line) = private_line(s) {
         println!("{line}");
     }
     match s.last_copies {
@@ -908,6 +922,10 @@ mod tests {
         };
         assert_eq!(copies_line(&status(0, 0, 0, 3)).unwrap(), "All your files have a copy on another device");
         assert_eq!(copies_line(&status(0, 0, 0, 0)), None);
+        let private = Status { private: 2, ..status(0, 0, 0, 3) };
+        assert_eq!(copies_line(&private).unwrap(), "All your shared files have a copy on another device");
+        assert!(super::private_line(&private).unwrap().starts_with("2 files are only on this device"));
+        assert_eq!(super::private_line(&status(0, 0, 0, 3)), None);
         assert_eq!(copies_line(&status(1, 2048, 0, 1)).unwrap(), "1 file (2.0 KB) exists only on this device");
         assert_eq!(copies_line(&status(2, 0, 0, 2)).unwrap(), "2 files (0 B) exist only on this device");
         assert_eq!(
