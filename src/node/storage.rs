@@ -233,15 +233,17 @@ const LOW_DISK_MIN: u64 = 2 << 30;
 const LOW_DISK_MAX: u64 = 20 << 30;
 /// Copies removed are not counted as free until the blob store collects them.
 const SETTLE_FOR: Duration = Duration::from_secs(90);
-/// When space did not come back after a round, the next one waits this long.
+/// When space did not come back after a round, the next one waits this long, and twice as
+/// long each time it happens again, up to a day. macOS keeps snapshots for about a day.
 const GIVE_UP_FOR: Duration = Duration::from_secs(60 * 60);
+const GIVE_UP_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How recent mode frees space when the disk runs low. Removing copies does not always
 /// give the space back: the blob store collects garbage only every 30 seconds, and
 /// snapshots or clones can keep it for good. So after a round that dropped something, no
 /// further round runs for 90 seconds. Then, if the disk did not recover at least half of
-/// what was dropped, rounds wait an hour. A device must never empty itself for space that
-/// does not come back.
+/// what was dropped, rounds wait an hour, then two, and so on. A device must never empty
+/// itself for space that does not come back.
 #[derive(Default)]
 pub struct Pressure {
     /// The last round that dropped something: when it ran, the free bytes before it, and
@@ -249,6 +251,8 @@ pub struct Pressure {
     round: Option<(Instant, u64, u64)>,
     /// No round before this time.
     hold: Option<Instant>,
+    /// Rounds in a row that brought no space back.
+    failed: u32,
 }
 
 impl Pressure {
@@ -265,7 +269,10 @@ impl Pressure {
             self.round = None;
             // Only space that came back shows that dropping copies helped.
             if available.saturating_sub(before) < dropped / 2 {
-                self.hold = Some(now + GIVE_UP_FOR);
+                self.hold = Some(now + GIVE_UP_MAX.min(GIVE_UP_FOR * (1 << self.failed.min(5))));
+                self.failed += 1;
+            } else {
+                self.failed = 0;
             }
         }
         if self.hold.is_some_and(|t| now < t) {
@@ -276,10 +283,11 @@ impl Pressure {
         low.saturating_sub(available)
     }
 
-    /// Record a round that started with `before` free bytes and dropped `dropped` bytes.
-    pub fn dropped(&mut self, now: Instant, before: u64, dropped: u64) {
-        if dropped > 0 {
-            self.round = Some((now, before, dropped));
+    /// Count a copy dropped in the round that started with `before` free bytes.
+    pub fn dropped(&mut self, now: Instant, before: u64, bytes: u64) {
+        if bytes > 0 {
+            let so_far = self.round.map_or(0, |(_, _, dropped)| dropped);
+            self.round = Some((now, before, so_far.saturating_add(bytes)));
         }
     }
 }
@@ -1408,7 +1416,8 @@ impl Core {
                 over.max(short)
             };
             // Recent mode: the heads of every record. Blobs that are not among them are old.
-            let heads: HashSet<Hash> = if recent {
+            // Without a need for space the order does not matter, so spare the walk.
+            let heads: HashSet<Hash> = if recent && need > 0 {
                 st.index.records.values().flat_map(|r| &r.heads).filter_map(|h| match &h.body {
                     Body::File(f) => Some(f.hash),
                     _ => None,
@@ -1437,7 +1446,6 @@ impl Core {
                 .map(|(h, _)| *h)
                 .collect()
         };
-        let mut dropped = 0u64;
         for h in drop {
             // Members before state. The storage devices may have changed since the list.
             let keepers = if uncounted { self.keepers(storage) } else { None };
@@ -1456,15 +1464,17 @@ impl Core {
                 if uncounted && (st.blobs[&h].used.elapsed() <= quiet || !st.evictable(&h, me, true, !relied_on, keepers.as_ref())) {
                     continue;
                 }
-                dropped = dropped.saturating_add(st.blobs.remove(&h).map_or(0, |b| b.bytes));
+                let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
+                // Before the deletion, which can fail: a pass cut short must count as a round too,
+                // or the next one would drop more at once.
+                if let Some(before) = low_disk {
+                    self.pressure.lock().unwrap().dropped(Instant::now(), before, bytes);
+                }
                 st.damaged.remove(&h);
             }
             self.store.tags().delete(blob_tag(&h)).await?;
             self.publish.notify_one();
             self.dirty.notify_one();
-        }
-        if let Some(before) = low_disk {
-            self.pressure.lock().unwrap().dropped(Instant::now(), before, dropped);
         }
         Ok(())
     }
@@ -2122,6 +2132,25 @@ mod tests {
         assert_eq!(p.need(at(90), 4 * GIB, total), 0, "the space did not come back");
         assert_eq!(p.need(at(90 + 3599), 4 * GIB, total), 0, "and the next round waits an hour");
         assert_eq!(p.need(at(90 + 3600), 4 * GIB, total), GIB);
+
+        // Each time it happens again the wait doubles, up to a day.
+        let mut now = 90 + 3600;
+        for hours in [2, 4, 8, 16, 24, 24] {
+            // Two copies in one round count together.
+            p.dropped(at(now), 4 * GIB, GIB / 2);
+            p.dropped(at(now), 4 * GIB, GIB / 2);
+            now += 90;
+            assert_eq!(p.need(at(now), 4 * GIB + GIB / 4, total), 0);
+            now += hours * 3600;
+            assert_eq!(p.need(at(now - 1), 4 * GIB, total), 0, "{hours} hours");
+            assert_eq!(p.need(at(now), 4 * GIB, total), GIB, "{hours} hours");
+        }
+        // Space that does come back ends that.
+        p.dropped(at(now), 4 * GIB, GIB);
+        assert_eq!(p.need(at(now + 90), 5 * GIB, total), 0);
+        p.dropped(at(now + 100), 4 * GIB, GIB);
+        assert_eq!(p.need(at(now + 190), 4 * GIB, total), 0);
+        assert_eq!(p.need(at(now + 190 + 3600), 4 * GIB, total), GIB, "an hour again");
     }
 
     #[test]

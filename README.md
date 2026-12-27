@@ -347,8 +347,8 @@ To keep little on this device, let files leave it once a storage device has them
     kfs --pool family set --offload recent     # keep recently used files, see below
     kfs --pool family set --offload off        # keep them, the default
 
-The Mac app has this in a pool's settings as "Remove files from this Mac once synced", and
-the iPhone app in the pool's details. It is off by default and belongs to one pool on one
+The Mac app has this in a pool's settings under "Files on this Mac", and the iPhone app,
+without `recent`, in the pool's details. It is off by default and belongs to one pool on one
 device. A file goes once an online storage device has a full copy and it has not been used
 here for a minute; one added on a computer first stays readable for a minute after its last
 change. Turning it on takes about a minute and a half to have an effect. Then:
@@ -366,9 +366,9 @@ change. Turning it on takes about a minute and a half to have an effect. Then:
 only when space is needed. Space is needed when a `--cache` limit has been set and the cache
 is over it, or when the disk has less than 5% of its size free. That threshold stays between
 2 GB and 20 GB. Without a `--cache` limit, only a low disk removes files. Removing a copy does
-not always free the space at once, so kfs removes only what it needs, waits 90 seconds, and
+not always free the space at once (snapshots of the disk, such as Time Machine's, hold it), so kfs removes only what it needs, waits 90 seconds, and
 if the disk did not get back half of what was removed, waits an hour before it removes
-more. Copies of old versions go before current ones. Files used in the last minute stay.
+more, then two hours, and up to a day. Copies of old versions go before current ones. Files used in the last minute stay.
 When kfs restarts it forgets when each file was used, so the order starts again then.
 
     kfs set --cache 2G       # a limit for recent mode

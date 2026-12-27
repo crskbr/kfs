@@ -297,7 +297,8 @@ cache is over a set limit, or when less than 5% of the volume is free, kept betw
 20 GB. The rounds that free space remove only the shortfall, copies of old versions before
 current ones, then least recently used first.
 After a round that removed something, no round runs for 90 seconds. If the disk did not get back
-half of what was removed by then, rounds wait an hour. The blob store collects garbage only every
+half of what was removed by then, rounds wait an hour, and twice as long each time that happens
+again, up to a day. The blob store collects garbage only every
 30 seconds, and snapshots or clones can keep the space for good, so without this a device could
 empty itself. The times when files were used are kept in memory only. A restart forgets them, and
 the order starts again there. Phones ignore `recent`.
