@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The kfs pool engine.
 mod config;
+pub mod embedded;
 mod crypto;
 mod enroll;
 pub mod files;
@@ -20,7 +21,7 @@ mod supervisor;
 mod swarm;
 mod wire;
 
-pub use config::KeyStore;
+pub use config::{KeyStore, MissingKeys};
 pub use enroll::join;
 pub use files::Files;
 #[cfg(feature = "cli")]

@@ -469,6 +469,7 @@ impl Files {
             file.write_all(&self.read_body(&body, offset..end).await?)?;
             offset = end;
             progress(offset, body.size);
+            tokio::task::yield_now().await;
         }
         file.sync_all()?;
         fs::hard_link(&tmp.0, destination)?;
@@ -481,10 +482,23 @@ impl Files {
     /// the imported hash after the index commit. If publication is delayed past
     /// the wait, `Unavailable` leaves the accepted copy queued for publication.
     pub async fn import(&self, source: &Path, path: &str, base: Option<Version>) -> Result<Version> {
-        self.run(self.import_now(source, path, base)).await
+        self.import_observed(source, path, base, |_, _| true, |_| {}).await
     }
 
-    async fn import_now(&self, source: &Path, path: &str, base: Option<Version>) -> Result<Version> {
+    /// Progress counts bytes copied from the source. Return false to stop copying.
+    /// Acceptance is synchronous with admission under the mount gate. Dropping the
+    /// future after that point cannot withdraw the edit, even before publication.
+    pub async fn import_observed(
+        &self, source: &Path, path: &str, base: Option<Version>,
+        progress: impl FnMut(u64, u64) -> bool + Send + 'static, accepted: impl FnOnce(Version),
+    ) -> Result<Version> {
+        self.run(self.import_now(source, path, base, progress, accepted)).await
+    }
+
+    async fn import_now(
+        &self, source: &Path, path: &str, base: Option<Version>,
+        progress: impl FnMut(u64, u64) -> bool + Send + 'static, accepted: impl FnOnce(Version),
+    ) -> Result<Version> {
         validate(path, false)?;
         {
             let _gate = self.core.mount_gate.read().await;
@@ -494,7 +508,7 @@ impl Files {
         let source = source.to_owned();
         let tmp = self.core.temp("file-import");
         let files = self.clone();
-        let (tmp, source_id) = self.core.tasks.blocking(move || files.copy_source(&source, tmp, || {}))
+        let (tmp, source_id) = self.core.tasks.blocking(move || files.copy_source(&source, tmp, progress, || {}))
             .await.map_err(|e| Error::Io(io::Error::other(e)))??;
         let (body, _tag) = self.core.seal(&tmp.0).await.map_err(Error::from_engine)?;
         let version = body.plain;
@@ -519,6 +533,7 @@ impl Files {
             self.make_way(&path)?;
             self.core.admit_import(&path, &tmp.0, base, body).map_err(Error::from_engine)?
         };
+        accepted(version);
         drop(turn);
         if !self.core.wait_for_import(generation).await {
             return Err(Error::Unavailable);
@@ -676,7 +691,7 @@ impl Files {
         Err(Error::Exists)
     }
 
-    fn copy_source(&self, source: &Path, target: PathBuf, after_copy: impl FnOnce()) -> Result<(Temp, (u64, u64))> {
+    fn copy_source(&self, source: &Path, target: PathBuf, mut progress: impl FnMut(u64, u64) -> bool, after_copy: impl FnOnce()) -> Result<(Temp, (u64, u64))> {
         let mut source_file = fs::File::options().read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(source)?;
         let before = source_file.metadata()?;
@@ -693,10 +708,18 @@ impl Files {
             return Err(Error::NoSpace);
         }
         let (tmp, mut file) = Temp::create(target)?;
-        let copied = io::copy(
-            &mut crypto::Until(io::Read::by_ref(&mut source_file), || self.core.tasks.stopping()).take(size.saturating_add(1)),
-            &mut file,
-        )?;
+        let mut input = io::Read::by_ref(&mut source_file).take(size.saturating_add(1));
+        let mut buffer = vec![0; 256 * 1024];
+        let mut copied = 0;
+        loop {
+            if self.core.tasks.stopping() || !progress(copied, size) {
+                return Err(Error::Unavailable);
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 { break }
+            file.write_all(&buffer[..count])?;
+            copied += count as u64;
+        }
         after_copy();
         if copied != size || !same_source(&before, &source_file.metadata()?)
             || !source.metadata().is_ok_and(|now| same_source(&before, &now))
@@ -760,7 +783,7 @@ fn same_source(a: &fs::Metadata, b: &fs::Metadata) -> bool {
         == (b.dev(), b.ino(), b.len(), b.mtime(), b.mtime_nsec(), b.ctime(), b.ctime_nsec())
 }
 
-struct Temp(PathBuf);
+pub(crate) struct Temp(pub PathBuf);
 
 impl Temp {
     fn create(path: PathBuf) -> io::Result<(Self, fs::File)> {
@@ -1006,7 +1029,7 @@ mod tests {
         assert!(matches!(files.rename("file", "dir").await, Err(Error::IsFolder)));
         let source = home.0.join("source");
         let tmp = home.0.join("tmp-copy");
-        let result = files.copy_source(&source, tmp.clone(), || fs::write(&source, b"EDIT").unwrap());
+        let result = files.copy_source(&source, tmp.clone(), |_, _| true, || fs::write(&source, b"EDIT").unwrap());
         assert!(matches!(result, Err(Error::Io(e)) if e.to_string() == "source changed during import"));
         assert!(!tmp.exists());
         assert_eq!(fs::read(&source).unwrap(), b"EDIT");

@@ -145,10 +145,14 @@ impl Core {
         }
     }
 
-    pub(super) fn show_deletes(&self) -> Value {
+    pub(crate) fn deletion_state(&self) -> (bool, usize) {
         let mut deletes = self.deletes.lock().unwrap();
         deletes.forget(Instant::now());
-        json!(match (deletes.paused, deletes.recent.len()) {
+        (deletes.paused, deletes.recent.len())
+    }
+
+    pub(super) fn show_deletes(&self) -> Value {
+        json!(match self.deletion_state() {
             (true, 0) => "Deleting is paused because the deletion list is damaged. Check history and run `kfs deletes allow` to continue".into(),
             (true, n) => format!("Deleting is paused: {n} files were deleted here in a short time. `kfs deletes undo` brings them back, `kfs deletes allow` lets you delete more"),
             (false, 0) => "No files were deleted on this device in the last 10 minutes".into(),
@@ -166,16 +170,15 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn allow_deletes(&self) -> Result<Value> {
+    pub(crate) fn allow_deletes(&self) -> Result<()> {
         self.must_edit()?;
         let mut next = Deletes::default();
         next.allow(Instant::now());
-        self.reset_deletes(next)?;
-        Ok(json!("You can delete any number of files on this device for the next 10 minutes"))
+        self.reset_deletes(next)
     }
 
     /// Brings back what was deleted here lately, except where there is a file again.
-    pub(super) async fn undo_deletes(&self) -> Result<Value> {
+    pub(crate) async fn undo_recent(&self) -> Result<(usize, usize)> {
         self.must_edit()?;
         let (keep, now) = (self.keep_history(), now_ms());
         let _gate = self.mount_gate.write().await;
@@ -200,12 +203,17 @@ impl Core {
         };
         self.bring_back(&chosen)?;
         self.reset_deletes(Deletes::default())?;
-        let mut text = match chosen.len() {
+        Ok((chosen.len(), files.len() - chosen.len()))
+    }
+
+    pub(super) async fn undo_deletes(&self) -> Result<Value> {
+        let (restored, skipped) = self.undo_recent().await?;
+        let mut text = match restored {
             1 => "Brought back 1 file".to_string(),
             n => format!("Brought back {n} files"),
         };
-        if chosen.len() < files.len() {
-            text += &format!(". {} were left, because there is a file with that name or no old version; see `kfs history`", files.len() - chosen.len());
+        if skipped > 0 {
+            text += &format!(". {} were left, because there is a file with that name or no old version; see `kfs history`", skipped);
         }
         Ok(json!(text))
     }

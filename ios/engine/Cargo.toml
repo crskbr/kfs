@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "kfs-engine"
+version = "0.0.1"
+edition = "2024"
+license = "MPL-2.0"
+publish = false
+
+[[bin]]
+name = "kfs-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+anyhow = "1"
+kfs = { path = "../..", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = "3"
+data-encoding = "2"
+iroh = "1.7"
+postcard = { version = "1", features = ["use-std"] }

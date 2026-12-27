@@ -7,14 +7,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
-
-#[cfg(any(feature = "cli", test))]
-use anyhow::{Context, bail};
+use anyhow::{Context, Result, bail};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 #[cfg(feature = "cli")]
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt, time::{Duration, Instant}};
+use std::time::{Duration, Instant};
+use crate::{config::{self, Config, KeyStore}, node::Status};
 #[cfg(feature = "cli")]
-use crate::{config::{self, Config, KeyStore}, layout, node::Status};
+use crate::layout;
 
 /// Present while a pool is being left. A running pool stops when it sees this file,
 /// and no kfs starts a pool that has it.
@@ -27,7 +26,6 @@ const SETTLED: u64 = 12;
 
 /// Names kfs creates inside a pool home: the only things `leave` deletes, besides the
 /// mount folder. `config.json` comes first on purpose.
-#[cfg(any(feature = "cli", test))]
 pub const OWN_FILES: &[&str] = &[
     "config.json",
     "settings.json",
@@ -57,7 +55,6 @@ pub const OWN_FILES: &[&str] = &[
     "status.tmp",
 ];
 /// By now `work` has been moved out, or was empty.
-#[cfg(any(feature = "cli", test))]
 pub const OWN_DIRS: &[&str] = &["blobs", "tmp"];
 
 pub fn marker(home: &Path) -> PathBuf {
@@ -104,8 +101,8 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
         match &running {
             None => bail!("start kfs first so it can check that your files are safe, or use --force"),
             Some(s) => {
-                let risks = risks(s, s.role.as_deref() == Some("storage"));
-                if !risks.is_empty() {
+                if let Some(risk) = risks(s) {
+                    let risks = risk.describe(s.role.as_deref() == Some("storage"));
                     bail!(
                         "Not leaving {name:?}: {}. Wait for the other members to copy them and for indexing to finish, or add --force to leave anyway",
                         risks.join("; ")
@@ -115,28 +112,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
         }
     }
     let mount = running.and_then(|s| s.mount);
-    // A marker from an interrupted leave may already name where the files went.
-    let previous = std::fs::read(marker(home))
-        .ok()
-        .filter(|b| !b.is_empty())
-        .map(|b| PathBuf::from(OsStr::from_bytes(&b)));
-    let resumed = previous.is_some();
-    // Before the pool is stopped, so that a folder that cannot be used changes nothing.
-    let dest = match previous {
-        Some(dest) => dest,
-        None => {
-            let dest = create_destination(files_to.unwrap_or(user), &name)?;
-            let ready = same_disk(home, &dest).and_then(|()| {
-                std::fs::write(marker(home), dest.as_os_str().as_bytes()).context("marking the pool as leaving")
-            });
-            if let Err(e) = ready {
-                unmark(home);
-                let _ = std::fs::remove_dir(&dest);
-                return Err(e);
-            }
-            dest
-        }
-    };
+    let (dest, resumed) = prepare(home, &name, files_to.unwrap_or(user))?;
     // A running pool sees the marker within a second and stops, releasing the lock.
     let lock = match acquire(home) {
         Ok(lock) => lock,
@@ -151,26 +127,10 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
-    let retired = config::retired_path(home);
-    let renamed = if store.is_some() && retired.try_exists()? {
-        0 // The files were already saved before the config was retired.
-    } else {
-        let cfg = Config::load_with(home, store.clone())?;
-        save_files(home, &dest, &cfg).with_context(|| {
-            format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
-        })?
-    };
-    config::delete_external_config(home, store.as_deref())?;
-    // Fails unless it is empty.
-    let dest = std::fs::remove_dir(&dest).is_err().then_some(dest);
-    delete_own(home)?;
+    let (dest, renamed) = finish(home, &name, dest, store)?;
     let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
     // Empty once unmounted. Anything else in it makes this fail, which is fine.
     let _ = std::fs::remove_dir(&mount);
-    if store.is_some() {
-        std::fs::remove_file(retired)?;
-    }
-    std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
     if home != base {
         let _ = std::fs::remove_dir(home);
     }
@@ -188,25 +148,92 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     })
 }
 
-/// Why leaving now would lose files or strand them, one phrase each.
+// A marker from an interrupted leave may already name where the files went.
+pub(crate) fn previous(home: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::read(marker(home)) {
+        Ok(b) => Ok((!b.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&b)))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn prepare(home: &Path, name: &str, parent: &Path) -> Result<(PathBuf, bool)> {
+    let previous = previous(home)?;
+    let resumed = previous.is_some();
+    // Before the pool is stopped, so that a folder that cannot be used changes nothing.
+    let dest = match previous {
+        Some(dest) => dest,
+        None => {
+            let dest = create_destination(parent, name)?;
+            let ready = same_disk(home, &dest).and_then(|()| {
+                config::write_durable(&marker(home), dest.as_os_str().as_bytes()).context("marking the pool as leaving")
+            });
+            if let Err(e) = ready {
+                unmark(home);
+                let _ = std::fs::remove_dir(&dest);
+                return Err(e);
+            }
+            dest
+        }
+    };
+    Ok((dest, resumed))
+}
+
+/// Caller owns pool.lock and the engine has stopped. Retiring config.json
+/// commits the export. From there on, retries need no keys.
+pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<(Option<PathBuf>, usize)> {
+    let retired = config::retired_path(home);
+    let renamed = if store.is_some() && retired.try_exists()? {
+        0 // The files were already saved before the config was retired.
+    } else {
+        let cfg = Config::load_with(home, store.clone())?;
+        save_files(home, &dest, &cfg).with_context(|| {
+            format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
+        })?
+    };
+    config::delete_external_config(home, store.as_deref())?;
+    // Fails unless it is empty.
+    let dest = std::fs::remove_dir(&dest).is_err().then_some(dest);
+    delete_own(home)?;
+    if store.is_some() {
+        std::fs::remove_file(retired)?;
+    }
+    std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
+    Ok((dest, renamed))
+}
+
+pub(crate) struct Risks {
+    pub only_here: usize,
+    pub last_copies: usize,
+    pub unindexed: usize,
+}
+
+pub(crate) fn risks(s: &Status) -> Option<Risks> {
+    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0).then_some(Risks {
+        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed,
+    })
+}
+
 #[cfg(feature = "cli")]
-fn risks(s: &Status, storage: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    if s.last_copies > 0 {
-        let fate = if storage { "LOST" } else { "gone from the pool" };
-        out.push(format!("{} from other members would be {fate}: this is their last copy", plural(s.last_copies, "file")));
+impl Risks {
+    fn describe(&self, storage: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.last_copies > 0 {
+            let fate = if storage { "LOST" } else { "gone from the pool" };
+            out.push(format!("{} from other members would be {fate}: this is their last copy", plural(self.last_copies, "file")));
+        }
+        if self.only_here > 0 {
+            let verb = if self.only_here == 1 { "exists" } else { "exist" };
+            out.push(format!(
+                "{} {verb} only on this device and would no longer be available to the pool",
+                plural(self.only_here, "file")
+            ));
+        }
+        if self.unindexed > 0 {
+            out.push(format!("{} still being indexed", plural(self.unindexed, "file")));
+        }
+        out
     }
-    if s.only_here > 0 {
-        let verb = if s.only_here == 1 { "exists" } else { "exist" };
-        out.push(format!(
-            "{} {verb} only on this device and would no longer be available to the pool",
-            plural(s.only_here, "file")
-        ));
-    }
-    if s.unindexed > 0 {
-        out.push(format!("{} still being indexed", plural(s.unindexed, "file")));
-    }
-    out
 }
 
 #[cfg(feature = "cli")]
@@ -229,14 +256,12 @@ fn acquire(home: &Path) -> Result<File> {
     }
 }
 
-#[cfg(feature = "cli")]
 fn unmark(home: &Path) {
     let _ = std::fs::remove_file(marker(home));
 }
 
 /// Move the files being edited to `dest`, then decrypt everything stored here next to
 /// them. Can be repeated: files already there are left alone.
-#[cfg(feature = "cli")]
 fn save_files(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let work = home.join("work");
     move_files(&work, dest)?;
@@ -245,7 +270,6 @@ fn save_files(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
 }
 
 /// Files being edited are moved, not copied, so that none can be lost halfway.
-#[cfg(feature = "cli")]
 fn same_disk(home: &Path, dest: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let empty = std::fs::read_dir(home.join("work")).map_or(true, |mut d| d.next().is_none());
@@ -256,7 +280,6 @@ fn same_disk(home: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Move everything in `files` into `dest`, which is ours and has nothing in the way.
-#[cfg(any(feature = "cli", test))]
 fn move_files(files: &Path, dest: &Path) -> Result<()> {
     let list = match std::fs::read_dir(files) {
         Ok(list) => list,
@@ -276,7 +299,6 @@ fn move_files(files: &Path, dest: &Path) -> Result<()> {
 
 /// Create a new empty folder `<name> (left kfs)`, or the same with " 2", " 3"... after it.
 /// An existing entry is never reused.
-#[cfg(any(feature = "cli", test))]
 fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
     let base = format!("{name} (left kfs)");
     for n in 1..10_000 {
@@ -291,7 +313,6 @@ fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Delete what kfs created in the pool home, `config.json` first. Never the home itself.
-#[cfg(any(feature = "cli", test))]
 fn delete_own(home: &Path) -> Result<()> {
     for name in OWN_FILES {
         let path = home.join(name);

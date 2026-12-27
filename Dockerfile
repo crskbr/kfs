@@ -4,6 +4,8 @@ WORKDIR /src
 # Set to a small number on machines with little memory.
 ARG CARGO_BUILD_JOBS=default
 COPY Cargo.toml Cargo.lock ./
+COPY ios/engine/Cargo.toml ios/engine/
+RUN mkdir -p ios/engine/src && touch ios/engine/src/lib.rs ios/engine/src/bindgen.rs
 # Build the dependencies in a layer of their own, which is reused until they change.
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked && rm -r src
 COPY src src

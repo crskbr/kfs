@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: MPL-2.0
+use kfs::{embedded::Problem, files};
+use std::fmt;
+
+#[derive(Debug, PartialEq, uniffi::Error)]
+pub enum EngineError {
+    NotFound, Exists, IsFolder, NotFolder, NotEmpty, ReadOnly, DeletesPaused,
+    Unavailable, NoSpace, BadName, AlreadyRunning, NotRunning, BadInvite,
+    ExpiredInvite, StorageInvite, KeysMissing, Cancelled, Failed,
+    UnsafeLeave { only_here: u64, last_copies: u64, unindexed: u64 },
+    Other { message: String },
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for EngineError {}
+
+pub(crate) type Result<T> = std::result::Result<T, EngineError>;
+
+impl EngineError {
+    pub(crate) fn other(message: &str) -> Self { Self::Other { message: message.into() } }
+}
+
+impl From<files::Error> for EngineError {
+    fn from(e: files::Error) -> Self {
+        use files::Error::*;
+        match e {
+            NotFound => Self::NotFound, Exists => Self::Exists, IsFolder => Self::IsFolder,
+            NotFolder => Self::NotFolder, NotEmpty => Self::NotEmpty, ReadOnly => Self::ReadOnly,
+            DeletesPaused => Self::DeletesPaused, Unavailable => Self::Unavailable,
+            NoSpace => Self::NoSpace, BadName => Self::BadName,
+            Io(_) | CrossDevice => Self::other("File operation failed"),
+        }
+    }
+}
+
+// Never include the underlying message, path, peer reply or callback error.
+impl From<anyhow::Error> for EngineError {
+    fn from(error: anyhow::Error) -> Self {
+        if error.is::<kfs::MissingKeys>() { return Self::KeysMissing }
+        if let Some(e) = error.downcast_ref::<Problem>() {
+            return match *e {
+                Problem::AlreadyRunning => Self::AlreadyRunning,
+                Problem::NotRunning => Self::NotRunning,
+                Problem::BadInvite => Self::BadInvite,
+                Problem::StorageInvite => Self::StorageInvite,
+                Problem::ExpiredInvite => Self::ExpiredInvite,
+                Problem::Exists => Self::Exists,
+                Problem::BadName => Self::BadName,
+                Problem::UnsafeLeave { only_here, last_copies, unindexed } => Self::UnsafeLeave {
+                    only_here: only_here as u64, last_copies: last_copies as u64, unindexed: unindexed as u64,
+                },
+            }
+        }
+        if let Ok(io) = error.downcast::<std::io::Error>() { return files::Error::from(io).into() }
+        Self::other("Pool operation failed")
+    }
+}
+
+#[derive(uniffi::Enum, PartialEq, Debug)]
+pub enum PoolState { Starting, Running, Stopping, Stopped, Leaving, Failed }
+
+#[derive(uniffi::Record)]
+pub struct PoolInfo {
+    pub name: String,
+    pub state: PoolState,
+}
+
+#[derive(uniffi::Enum, PartialEq, Debug, Copy, Clone)]
+pub enum Role { Admin, Editor, Reader, Storage }
+
+impl From<kfs::Role> for Role {
+    fn from(role: kfs::Role) -> Self {
+        match role {
+            kfs::Role::Admin => Self::Admin, kfs::Role::Editor => Self::Editor,
+            kfs::Role::Reader => Self::Reader, kfs::Role::Storage => Self::Storage,
+        }
+    }
+}
+
+impl From<Role> for kfs::Role {
+    fn from(role: Role) -> Self {
+        match role {
+            Role::Admin => Self::Admin, Role::Editor => Self::Editor,
+            Role::Reader => Self::Reader, Role::Storage => Self::Storage,
+        }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct PoolStatus {
+    pub name: String, pub device: String, pub id: String, pub role: Option<Role>,
+    pub waiting: bool, pub files: u64, pub conflicts: u64, pub shared: u64,
+    pub only_here: u64, pub only_here_bytes: u64, pub last_copies: u64, pub unindexed: u64,
+    pub unavailable: u64, pub cached: u64, pub cache_limit: u64, pub history_days: Option<u32>,
+    pub deletes_paused: Option<u64>, pub online_peers: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct Member {
+    pub id: String, pub name: String, pub role: Role, pub online: bool,
+    pub this_device: bool, pub removable: bool, pub withheld: bool, pub files: u64,
+}
+
+#[derive(uniffi::Record, Debug)]
+pub struct Entry {
+    pub path: String, pub folder: bool, pub size: u64, pub modified_ms: u64,
+    pub version: Option<Vec<u8>>, pub conflict: bool,
+}
+
+impl From<files::Entry> for Entry {
+    fn from(e: files::Entry) -> Self {
+        Self { path: e.path, folder: e.is_dir, size: e.size, modified_ms: e.modified_ms,
+            version: e.version.map(Vec::from), conflict: e.is_conflict }
+    }
+}
+
+#[derive(uniffi::Record)]
+pub struct Revision {
+    pub path: String, pub version: String, pub size: u64, pub modified_ms: u64, pub author: String,
+    pub current: bool, pub replaced_ms: Option<u64>, pub replaced_by: Option<String>, pub deleted: bool,
+}
+
+#[derive(uniffi::Record)]
+pub struct Backup { pub files: u64, pub backed_up: u64 }
+
+#[derive(uniffi::Record)]
+pub struct Deletions { pub paused: bool, pub count: u64 }
+
+#[derive(uniffi::Record)]
+pub struct UndoResult { pub restored: u64, pub skipped: u64 }
+
+#[derive(uniffi::Record, Clone, Default)]
+pub struct Progress { pub bytes: u64, pub total: u64 }
+
+#[derive(uniffi::Enum, Debug, PartialEq)]
+pub enum ImportResult {
+    Published { version: Vec<u8> },
+    Accepted { version: Vec<u8> },
+    Cancelled,
+}

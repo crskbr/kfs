@@ -130,8 +130,11 @@ impl Core {
             Request::Verify => return Ok(self.verify().await),
             Request::Address => return Ok(json!(self.ticket(None).encode())),
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
-            Request::Invite { role, uses, days } => return self.invite(role, uses, days),
-            Request::Remove { device, recovery } => return self.remove_member(&device, recovery),
+            Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),
+            Request::Remove { device, recovery } => {
+                let name = self.remove_member(&device, recovery)?;
+                return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")));
+            }
             Request::KeepHistory { keep } => {
                 self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
                 return Ok(json!(format!("Every device in the pool now keeps old versions {keep}")));
@@ -166,7 +169,11 @@ impl Core {
                 self.show(name.clone(), body).await?;
                 Ok(json!(format!("Showing snapshot {name:?}, read-only. `kfs checkout HEAD` returns to the live pool")))
             }
-            Request::History { path } => self.history(&self.spelled(path.trim_matches('/'))),
+            Request::History { path } => {
+                let mut history = self.history(&self.spelled(path.trim_matches('/')), 0, usize::MAX)?;
+                if let History::Folder { files, .. } = &mut history { files.truncate(MAX_LISTED) }
+                Ok(serde_json::to_value(history)?)
+            }
             Request::Keep { path, stop } => self.offline(path, stop).await,
             Request::Info { path } => {
                 let path = if path == "." { "" } else { path.trim_matches('/') };
@@ -178,9 +185,18 @@ impl Core {
             Request::Shares => Ok(self.made()),
             Request::CancelShare { id } => self.cancel(&id),
             Request::Deletes => Ok(self.show_deletes()),
-            Request::AllowDeletes => self.allow_deletes(),
+            Request::AllowDeletes => {
+                self.allow_deletes()?;
+                Ok(json!("You can delete any number of files on this device for the next 10 minutes"))
+            }
             Request::UndoDeletes => self.undo_deletes().await,
-            Request::Restore { path, version } => self.restore(&self.spelled(path.trim_matches('/')), version).await,
+            Request::Restore { path, version } => {
+                let paths = self.restore(&self.spelled(path.trim_matches('/')), version).await?;
+                Ok(json!(match paths.as_slice() {
+                    [p] => format!("Restored {p:?}"),
+                    many => format!("Restored {} files", many.len()),
+                }))
+            }
             _ => unreachable!("handled above"),
         }
     }
@@ -272,33 +288,32 @@ impl Core {
     // ---- history ----
 
     /// The versions of one file, or what was deleted or replaced below a folder.
-    fn history(&self, path: &str) -> Result<Value> {
+    pub(crate) fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
         let now = now_ms();
         let m = self.members.read().unwrap();
         let keep = m.view.keep();
         let st = self.state.read().unwrap();
         let versions = versions(&st.index, path, &m.view, now);
         if !versions.is_empty() {
-            return Ok(json!({ "path": path, "versions": versions }));
+            return Ok(History::File { path: path.into(), versions: versions.into_iter().skip(offset).take(limit).collect() });
         }
-        let mut files: Vec<(u64, Value)> = below(&st.index, path)
+        let mut files: Vec<Revision> = below(&st.index, path)
             .filter_map(|(p, r)| {
                 let newest = r.past.iter().find(|x| x.kept(keep, now))?;
                 let deleted = !r.heads.iter().any(|h| matches!(h.body, Body::File(_)));
                 let mut v = past(newest, &m.view);
-                v["path"] = json!(p);
-                v["deleted"] = json!(deleted);
-                Some((newest.replaced, v))
+                v.path = Some(p.clone());
+                v.deleted = Some(deleted);
+                Some(v)
             })
             .collect();
         ensure!(path.is_empty() || !files.is_empty() || below(&st.index, path).next().is_some(), "nothing is known about {path:?}");
-        files.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-        files.truncate(MAX_LISTED);
-        Ok(json!({ "path": path, "kept": keep.to_string(), "files": files.into_iter().map(|f| f.1).collect::<Vec<_>>() }))
+        files.sort_by_key(|v| std::cmp::Reverse(v.replaced));
+        Ok(History::Folder { path: path.into(), kept: keep.to_string(), files: files.into_iter().skip(offset).take(limit).collect() })
     }
 
     /// Bring back a version of a file, or every deleted file below a folder.
-    async fn restore(&self, path: &str, version: Option<String>) -> Result<Value> {
+    pub(crate) async fn restore(&self, path: &str, version: Option<String>) -> Result<Vec<String>> {
         self.must_edit()?;
         let (keep, now) = (self.keep_history(), now_ms());
         // No change may be made through the mount meanwhile.
@@ -325,10 +340,7 @@ impl Core {
         };
         ensure!(!chosen.is_empty(), "nothing to restore: no deleted files or older versions at {path:?} (this pool keeps them {keep})");
         self.bring_back(&chosen)?;
-        Ok(json!(match chosen.as_slice() {
-            [(p, ..)] => format!("Restored {p:?}"),
-            many => format!("Restored {} files", many.len()),
-        }))
+        Ok(chosen.into_iter().map(|(p, ..)| p).collect())
     }
 
     /// Makes these versions the current ones. The caller holds the mount gate.
@@ -349,7 +361,7 @@ impl Core {
     // ---- members ----
 
     /// Where to find the pool, and with an invite the right to join it.
-    fn ticket(&self, invite: Option<Invite>) -> Ticket {
+    pub(crate) fn ticket(&self, invite: Option<Invite>) -> Ticket {
         let st = self.state.read().unwrap();
         let online = st.peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).take(2);
         Ticket {
@@ -360,16 +372,16 @@ impl Core {
         }
     }
 
-    fn invite(&self, role: Role, uses: u32, days: u32) -> Result<Value> {
+    pub(crate) fn invite(&self, role: Role, uses: u32, days: u32) -> Result<String> {
         ensure!(self.role() == Some(Role::Admin), "only an admin can invite devices");
         ensure!((1..=1000).contains(&uses) && (1..=365).contains(&days), "an invite is for 1–1000 devices and 1–365 days");
         let now = now_ms();
         let expires = now + u64::from(days) * DAY;
         let seed = self.change_members(|log, _| log.invite(&self.key, role, uses, expires, now))?;
-        Ok(json!(self.ticket(Some(Invite { seed, role, expires })).encode()))
+        Ok(self.ticket(Some(Invite { seed, role, expires })).encode())
     }
 
-    fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<Value> {
+    pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<String> {
         let (id, name) = {
             let m = self.members.read().unwrap();
             let others = || m.view.members.iter().filter(|(id, _)| **id != self.pool);
@@ -397,7 +409,7 @@ impl Core {
             ensure!(may, "this device may not remove {name:?}; an admin who was there before it can, or use --recovery");
             self.change_members(|log, ring| log.remove(&self.key, id, ring, now_ms()))?;
         }
-        Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")))
+        Ok(name)
     }
 }
 
@@ -405,17 +417,42 @@ fn author(id: &EndpointId, view: &View) -> String {
     view.name(id).unwrap_or_else(|| id.fmt_short().to_string())
 }
 
-fn past(p: &Past, view: &View) -> Value {
-    json!({ "version": version_id(&p.body.plain), "size": p.body.size, "modified": p.mtime,
-            "by": author(&p.author, view), "replaced": p.replaced, "replaced_by": author(&p.by, view) })
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum History {
+    File { path: String, versions: Vec<Revision> },
+    Folder { path: String, kept: String, files: Vec<Revision> },
+}
+
+#[derive(Serialize, Default)]
+pub struct Revision {
+    pub version: String,
+    pub size: u64,
+    pub modified: u64,
+    pub by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<bool>,
+}
+
+fn past(p: &Past, view: &View) -> Revision {
+    Revision { version: version_id(&p.body.plain), size: p.body.size, modified: p.mtime,
+        by: author(&p.author, view), replaced: Some(p.replaced), replaced_by: Some(author(&p.by, view)), ..Default::default() }
 }
 
 /// Every version of one file that can still be had, the current one first.
-pub(super) fn versions(index: &Index, path: &str, view: &View, now: u64) -> Vec<Value> {
+pub(super) fn versions(index: &Index, path: &str, view: &View, now: u64) -> Vec<Revision> {
     let Some(r) = index.records.get(path) else { return vec![] };
     let current = r.heads.iter().filter_map(|h| match &h.body {
-        Body::File(f) => Some(json!({ "version": version_id(&f.plain), "size": f.size, "modified": h.mtime,
-                                      "by": author(&h.author, view), "current": true })),
+        Body::File(f) => Some(Revision { version: version_id(&f.plain), size: f.size, modified: h.mtime,
+            by: author(&h.author, view), current: Some(true), ..Default::default() }),
         _ => None,
     });
     current.chain(r.past.iter().filter(|p| p.kept(view.keep(), now)).map(|p| past(p, view))).collect()

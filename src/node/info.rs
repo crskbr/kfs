@@ -108,7 +108,7 @@ fn respell<'a>(path: &str, known: impl IntoIterator<Item = &'a str>) -> Option<&
 impl Core {
     /// The path as the pool spells it. Programs on macOS may write an accented letter in
     /// another way than the pool does, and it would not be found.
-    pub(super) fn spelled(&self, path: &str) -> String {
+    pub(crate) fn spelled(&self, path: &str) -> String {
         if path.is_ascii() {
             return path.to_string();
         }

@@ -12,7 +12,6 @@ use iroh::{
 use tokio::sync::Semaphore;
 
 use super::*;
-#[cfg(feature = "cli")]
 use crate::members::Device;
 use crate::{
     config::Invite,
@@ -201,7 +200,10 @@ impl Core {
                 Ok(Ok(bytes)) => {
                     let theirs = Log::decode(self.pool, &bytes)?;
                     let me = self.ep.id();
-                    ensure!(theirs.view().role(&me).is_some(), "the member list does not include this device");
+                    let role = theirs.view().role(&me).context("the member list does not include this device")?;
+                    // The invite text is untrusted. Check its signed role as well.
+                    ensure!(!cfg.external_keys() || !self.set.transient || role != Role::Storage,
+                        "a phone cannot join as storage");
                     return self.change_members(|log, _| {
                         log.merge(theirs.ops());
                         Ok(())
@@ -233,7 +235,6 @@ async fn ask(ep: &Endpoint, pool: &EndpointId, to: EndpointAddr, request: &Reque
 }
 
 /// Add this device to a pool with the recovery code. One member must be online.
-#[cfg(feature = "cli")]
 pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, relay: RelayMode, discovery: Discovery) -> Result<()> {
     let pool = root.public();
     ensure!(pool == cfg.pool, "that recovery code belongs to another pool");

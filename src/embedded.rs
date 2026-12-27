@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Direct, unmounted sessions for an application that owns the pool lifecycle.
+use std::{fs::{self, File}, path::{Path, PathBuf}, sync::Arc, time::Instant};
+use anyhow::{Result, ensure};
+use iroh::{RelayMode, SecretKey};
+use tokio::sync::watch;
+
+use crate::{Config, Discovery, Files, KeyStore, Role, Status, config, crypto, device_name, enroll, layout, leave, node};
+pub use crate::node::control::{History, Revision};
+pub use crate::layout::nfc;
+
+#[derive(Debug)]
+pub enum Problem {
+    AlreadyRunning, BadInvite, ExpiredInvite, StorageInvite, Exists, BadName, NotRunning,
+    UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize },
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{self:?}") }
+}
+impl std::error::Error for Problem {}
+
+pub fn relay(value: &str) -> Result<RelayMode> {
+    Ok(match value {
+        "none" => RelayMode::Disabled,
+        "default" => RelayMode::Default,
+        url => RelayMode::Custom(url.parse::<iroh::RelayUrl>()?.into()),
+    })
+}
+
+pub fn validate_name(name: &str) -> Result<()> {
+    layout::validate(name).map_err(|_| Problem::BadName.into())
+}
+
+// Every app pool has its own directory, including the first. This keeps the
+// name available even between removal of the retired config and the marker.
+fn home(base: &Path, name: &str) -> Result<PathBuf> {
+    let name = nfc(name);
+    validate_name(&name)?;
+    let dir = base.join("pools").join(name);
+    ensure!(!dir.is_symlink(), Problem::BadName);
+    Ok(dir)
+}
+
+pub fn pools(base: &Path) -> Result<Vec<(String, bool)>> {
+    let root = base.join("pools");
+    let mut out = Vec::new();
+    if root.try_exists()? {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() { continue }
+            let dir = entry.path();
+            let leaving = leave::is_leaving(&dir);
+            if leaving || dir.join("config.json").is_file() {
+                out.push((nfc(&entry.file_name().to_string_lossy()), leaving));
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn vacant(base: &Path, name: &str, device: &str, pool: Option<iroh::EndpointId>) -> Result<PathBuf> {
+    device_name(Some(device.into())).map_err(|_| Problem::BadName)?;
+    let dir = home(base, name)?;
+    ensure!(!dir.join("config.json").try_exists()? && !leave::is_leaving(&dir), Problem::Exists);
+    if let Some(id) = pool {
+        for other in crate::pool_homes(base)? {
+            ensure!(config::metadata(&other)?.pool != id, Problem::Exists);
+        }
+    }
+    Ok(dir)
+}
+
+pub fn create(base: &Path, name: &str, device: String, store: Arc<dyn KeyStore>) -> Result<String> {
+    let dir = vacant(base, name, &device, None)?;
+    Ok(crate::create_pool(&dir, Some(&nfc(name)), name, Some(device), Some(store))?.1)
+}
+
+pub fn join(base: &Path, ticket: &str, device: String, store: Arc<dyn KeyStore>) -> Result<String> {
+    ensure!(ticket.len() <= 64 * 1024, Problem::BadInvite);
+    let ticket = zeroize::Zeroizing::new(ticket.to_ascii_lowercase());
+    let (t, invite) = enroll::open(&ticket).map_err(|_| Problem::BadInvite)?;
+    ensure!(invite.role != Role::Storage, Problem::StorageInvite);
+    enroll::unexpired(&invite).map_err(|_| Problem::ExpiredInvite)?;
+    let dir = vacant(base, &t.name, &device, Some(t.pool))?;
+    let name = t.name.clone();
+    enroll::create(&dir, Some(&name), t, invite, Some(device), Some(store))?;
+    Ok(nfc(&name))
+}
+
+pub async fn recover(base: &Path, address: &str, code: &str, device: String, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
+    ensure!(address.len() <= 64 * 1024, Problem::BadInvite);
+    let ticket = config::Ticket::decode(address).map_err(|_| Problem::BadInvite)?;
+    let dir = vacant(base, &ticket.name, &device, Some(ticket.pool))?;
+    let root = SecretKey::from_bytes(&crypto::recovery_decode(code)?);
+    let mut cfg = Config::new(ticket.pool, nfc(&ticket.name), device_name(Some(device))?).with_store(Some(store));
+    cfg.peers = ticket.peers;
+    node::recover(&cfg, &dir, &root, relay, Discovery::default()).await?;
+    Ok(cfg.name)
+}
+
+/// Stop before dropping. The file lock outlives all engine work.
+pub struct Session {
+    core: Arc<node::Core>,
+    _lock: File,
+}
+
+fn lock(dir: &Path) -> Result<File> {
+    leave::try_lock(dir)?.ok_or_else(|| Problem::AlreadyRunning.into())
+}
+
+impl Session {
+    pub async fn start(base: &Path, name: &str, relay: RelayMode, store: Arc<dyn KeyStore>, mut stop: watch::Receiver<bool>) -> Result<Self> {
+        let dir = home(base, name)?;
+        let lock = lock(&dir)?;
+        ensure!(!leave::is_leaving(&dir), Problem::NotRunning);
+        let cfg = Config::load_with(&dir, Some(store))?;
+        ensure!(nfc(&cfg.name) == nfc(name), Problem::BadName);
+        ensure!(cfg.joining.as_ref().is_none_or(|invite| invite.role != Role::Storage), Problem::StorageInvite);
+        let work = layout::work(&dir)?;
+        let mut settings = node::Settings::new(dir, work, relay, Discovery::default(), Default::default());
+        settings.transient = true;
+        let core = node::start(cfg, settings, &mut stop).await?.ok_or(Problem::NotRunning)?;
+        Ok(Self { core, _lock: lock })
+    }
+
+    pub fn failed(&self) -> bool { self.core.tasks.failed() }
+    pub fn files(&self) -> Files { Files::new(self.core.clone()) }
+    pub fn changes(&self) -> watch::Receiver<u64> { self.core.changes.subscribe() }
+    pub fn status(&self) -> Status { self.core.status() }
+    pub fn role(&self) -> Option<Role> { self.core.role() }
+    pub fn address(&self) -> String { self.core.ticket(None).encode() }
+    pub fn invite(&self, role: Role, uses: u32, days: u32) -> Result<String> { self.core.invite(role, uses, days) }
+    pub fn remove(&self, device: &str, recovery: Option<String>) -> Result<String> { self.core.remove_member(device, recovery) }
+    pub fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
+        self.core.history(&self.core.spelled(path), offset, limit)
+    }
+    pub async fn restore(&self, path: &str, version: Option<String>) -> Result<usize> {
+        Ok(self.core.restore(&self.core.spelled(path), version).await?.len())
+    }
+    pub async fn keep(&self, path: &str, stop: bool) -> Result<()> { self.core.mark(path, stop).await.map(drop) }
+    pub fn deletes(&self) -> (bool, usize) { self.core.deletion_state() }
+    pub async fn undo(&self) -> Result<(usize, usize)> { self.core.undo_recent().await }
+    pub fn allow(&self) -> Result<()> { self.core.allow_deletes() }
+
+    pub async fn stop(&self, deadline: Instant) { self.core.stop(deadline).await; }
+
+    /// Called with exclusive access, so a later import cannot invalidate the check.
+    pub async fn prepare_leave(&self, parent: &Path, force: bool) -> Result<()> {
+        if !force {
+            let mut status = self.status();
+            status.unindexed = self.core.unshared().await?;
+            if let Some(risk) = leave::risks(&status) {
+                return Err(Problem::UnsafeLeave {
+                    only_here: risk.only_here, last_copies: risk.last_copies, unindexed: risk.unindexed,
+                }.into());
+            }
+        }
+        let parent = parent.canonicalize()?;
+        ensure!(!parent.starts_with(self.core.set.home.canonicalize()?), Problem::BadName);
+        leave::prepare(&self.core.set.home, &self.status().pool, &parent)?;
+        self.core.farewell().await;
+        Ok(())
+    }
+}
+
+/// Resume from the durable marker, even if the keys have already gone.
+pub fn finish_leave(base: &Path, name: &str, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
+    let dir = home(base, name)?;
+    ensure!(leave::is_leaving(&dir), Problem::NotRunning);
+    let _lock = lock(&dir)?;
+    let dest = leave::previous(&dir)?.ok_or(Problem::NotRunning)?;
+    let result = if !dir.join("config.json").try_exists()? && !config::retired_path(&dir).try_exists()? {
+        fs::remove_file(dir.join("pool.lock"))?;
+        fs::remove_file(leave::marker(&dir))?;
+        dest.exists().then_some(dest)
+    } else {
+        leave::finish(&dir, name, dest, Some(store))?.0
+    };
+    let _ = fs::remove_dir(dir);
+    Ok(result)
+}

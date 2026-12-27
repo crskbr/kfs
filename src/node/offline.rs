@@ -73,27 +73,7 @@ impl Core {
 
     pub(super) async fn offline(&self, path: Option<String>, stop: bool) -> Result<Value> {
         if let Some(path) = path {
-            // Serialize changes with eviction, including the deletion of the store tags.
-            let _gate = self.cache_gate.lock().await;
-            let path = nfc(path.trim_end_matches('/'));
-            let path = if path == "." { String::new() } else { path };
-            let mut marks = self.marks.read().unwrap().paths.clone();
-            if stop {
-                ensure!(marks.remove(&path), "no mark at {:?}; run `kfs keep` to see marked paths", display(&path));
-            } else {
-                ensure!(self.checkout().is_none(), "run `kfs checkout HEAD` to keep files from the live pool");
-                ensure!(path.is_empty() || crate::index::path_ok(&path) && !storage::hidden(&path), "invalid pool path");
-                let spelled = self.spelled(&path);
-                if !self.with_tree(|t| t.find(&spelled).is_some()) {
-                    // A new file can already be visible in work while it settles.
-                    self.info(&path).await?;
-                }
-                marks.insert(path.clone());
-            }
-            write_durable(&self.set.home.join("keep.json"), &serde_json::to_vec(&marks)?)?;
-            *self.marks.write().unwrap() = Marks { paths: marks, ..Default::default() };
-            self.dirty.notify_one();
-            self.publish.notify_one();
+            let path = self.mark(&path, stop).await?;
             if stop {
                 return Ok(json!(format!("Removed the mark at {:?}", display(&path))));
             }
@@ -106,6 +86,31 @@ impl Core {
             "path": display(&path), "files": p.total, "here": p.here, "message": p.message(),
             "complete": p.found && p.here == p.total, "short_space": p.short,
         })).collect()))
+    }
+
+    pub(crate) async fn mark(&self, path: &str, stop: bool) -> Result<String> {
+        // Serialize changes with eviction, including the deletion of the store tags.
+        let _gate = self.cache_gate.lock().await;
+        let path = nfc(path.trim_end_matches('/'));
+        let path = if path == "." { String::new() } else { path };
+        let mut marks = self.marks.read().unwrap().paths.clone();
+        if stop {
+            ensure!(marks.remove(&path), "no mark at {:?}; run `kfs keep` to see marked paths", display(&path));
+        } else {
+            ensure!(self.checkout().is_none(), "run `kfs checkout HEAD` to keep files from the live pool");
+            ensure!(path.is_empty() || crate::index::path_ok(&path) && !storage::hidden(&path), "invalid pool path");
+            let spelled = self.spelled(&path);
+            if !self.with_tree(|t| t.find(&spelled).is_some()) {
+                // A new file can already be visible in work while it settles.
+                self.info(&path).await?;
+            }
+            marks.insert(path.clone());
+        }
+        write_durable(&self.set.home.join("keep.json"), &serde_json::to_vec(&marks)?)?;
+        *self.marks.write().unwrap() = Marks { paths: marks, ..Default::default() };
+        self.dirty.notify_one();
+        self.publish.notify_one();
+        Ok(path)
     }
 
     pub(super) fn offline_info(&self, reply: &mut Value) {
