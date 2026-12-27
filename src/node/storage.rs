@@ -2052,7 +2052,9 @@ impl Core {
             }
             // Trusted devices always hold the list blobs of current, historical and snapshot
             // chunked files so they can compute wanted lists and seek without fetching lists.
-            let trusted_lists: HashSet<Hash> = if trusted {
+            // Telling which files are chunked costs a hash for each, so look only once
+            // something is about to go. Most passes drop nothing.
+            let trusted_lists = std::cell::LazyCell::new(|| if trusted {
                 let mut out: HashSet<Hash> = st.chunks.keys().copied().collect();
                 for rec in st.index.records.values() {
                     for f in rec.heads.iter().filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
@@ -2071,7 +2073,7 @@ impl Core {
                 out
             } else {
                 HashSet::new()
-            };
+            });
             let protected = if uncounted { &staged } else { &st.mine };
             // Bytes to free: all of them in plain offload, otherwise the excess over the limit
             // and what the disk is short of. Nothing while others may rely on the copies.
@@ -2108,7 +2110,7 @@ impl Core {
                 .blobs
                 .iter()
                 .filter(|(h, b)| {
-                    !protected.contains(*h) && !marks.blobs.contains(*h) && !trusted_lists.contains(*h)
+                    !protected.contains(*h) && !marks.blobs.contains(*h)
                         && !flight.contains_key(*h) && b.used.elapsed() > quiet
                 })
                 .collect();
@@ -2116,7 +2118,8 @@ impl Core {
             let mut freed = 0u64;
             idle.into_iter()
                 .filter(|(h, b)| {
-                    let go = st.evictable(h, me, uncounted, freed < need, keepers.as_ref());
+                    let go = st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
+                        && !trusted_lists.contains(*h);
                     if go {
                         freed = freed.saturating_add(b.bytes);
                     }
