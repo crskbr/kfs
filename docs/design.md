@@ -279,14 +279,28 @@ keep their own current files. The backup count includes unsaved edits as still w
 It can fall when a member goes offline. No device can prove that a peer kept what it listed.
 
 A computer can be set to offload (`offload` in `settings.json`). It then announces itself
-as transient and follows the phone's rules for its copies, and evicts them without waiting for
-the cache limit. Other members may have counted on its copies until then, and two devices must
-not each drop a file because the other has it. So a run evicts nothing for the first 80 seconds
-after it announces the change. By then each member has heard it or taken the device for offline,
-and any copy such a member dropped before that has been withdrawn, or the member is offline here.
-Automatic copying is off, since copies that do not count would be made and dropped forever. A
-storage device ignores the setting. Turning it off makes the copies count again with the next
-announcement. Evicting stops first.
+as transient, so its copies do not count for the others, and it evicts them. Its copies leave
+only while an online storage device holds a full copy. Another computer's copy is not enough,
+since two offloading computers could each rely on the other, and a pool without a storage device
+removes nothing. Phones keep the rule above. Other members may have counted on the copies until
+the announcement is heard, so a run evicts nothing for the first 80 seconds after it announces
+the change. By then each member has heard it or taken the device for offline, and any copy such
+a member dropped before that has been withdrawn, or the member is offline here. Automatic copying
+is off, since copies that do not count would be made and dropped forever. A storage device
+ignores the setting. Turning it off makes the copies count again with the next announcement.
+Evicting stops first.
+
+`recent` is a second key, read only together with `offload`, so `offload` stays a bool that
+older builds can read. With both, copies are kept until space is needed. A limit set with
+`--cache` applies as before, and without one there is no limit. Space is needed when the
+cache is over a set limit, or when less than 5% of the volume is free, kept between 2 GB and
+20 GB. The rounds that free space remove only the shortfall, copies of old versions before
+current ones, then least recently used first.
+After a round that removed something, no round runs for 90 seconds. If the disk did not get back
+half of what was removed by then, rounds wait an hour. The blob store collects garbage only every
+30 seconds, and snapshots or clones can keep the space for good, so without this a device could
+empty itself. The times when files were used are kept in memory only. A restart forgets them, and
+the order starts again there. Phones ignore `recent`.
 
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.
@@ -337,8 +351,11 @@ files can omit them, and the peer protocol and disk formats are independent of t
   to an old reader. This may postpone replication or permit eviction of the last ordinary
   copy. Upgrade all members to enforce the counting rule.
 - Members treat an offloading computer as they do a phone, so builds that do not know the
-  transient byte have the same limits with it. Older builds ignore `offload` in
-  `settings.json` and keep files as before.
+  transient byte have the same limits with it. Builds from before `offload` ignore it in
+  `settings.json` and keep files as before. A build with `offload` but not `recent` ignores
+  `recent`, so it treats `offload` as plain offload with the old rule: a copy leaves once any
+  ordinary member has a full copy. Until every member runs this version, that is what such a
+  device does, so upgrade them all before relying on the storage rule.
 - Running as a phone belongs to one run. Older builds and ordinary sessions ignore
   `deletes.bin`. It contains local paths and version hashes, so use a current build to
   leave a pool that has run in transient mode. Older builds leave the file behind.

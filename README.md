@@ -341,25 +341,40 @@ applies a change within seconds. `kfs set --history` is different: it changes th
 pool (see History and restore). A `--cache` or `--replicas` given to `kfs start` wins
 until that kfs stops. Lowering the cache never removes a copy used in the last minute.
 
-To keep little on this device, let files leave it once they are safe elsewhere:
+To keep little on this device, let files leave it once a storage device has them:
 
-    kfs --pool family set --offload on     # "off" goes back to keeping them
+    kfs --pool family set --offload on         # files leave once a storage device has them
+    kfs --pool family set --offload recent     # keep recently used files, see below
+    kfs --pool family set --offload off        # keep them, the default
 
 The Mac app has this in a pool's settings as "Remove files from this Mac once synced", and
 the iPhone app in the pool's details. It is off by default and belongs to one pool on one
-device. A file goes once another online device has a full copy and it has not been used here for
-a minute; one added on a computer first stays readable for a minute after its last change.
-Turning it on takes about a minute and a half to have an effect. Then:
+device. A file goes once an online storage device has a full copy and it has not been used
+here for a minute; one added on a computer first stays readable for a minute after its last
+change. Turning it on takes about a minute and a half to have an effect. Then:
 
 - Files still show, and download again when you open them. That needs a device with a copy
   to be online. Files marked with `kfs keep` stay.
-- Only computers and storage devices without this setting count as having a file. If every
-  device in the pool has it on, nothing is removed.
-- One such copy is enough for the file to leave. Keep a storage device or a second computer
-  in the pool if you do not want to depend on a single disk.
+- A computer removes a file only while an online storage device holds a full copy. A copy on
+  another computer is not enough. A pool without a storage device removes nothing, and
+  `kfs set` and `kfs status` say so.
+- A device with this setting does not count its copies for the other members. A phone never
+  counts. A phone's file can still leave once another computer holds a full copy.
 - This device makes no automatic copies for the pool, whatever `--replicas` says.
 
-A storage device cannot use this setting.
+`recent` keeps the files this device used lately, and removes the least recently used ones
+only when space is needed. Space is needed when a `--cache` limit has been set and the cache
+is over it, or when the disk has less than 5% of its size free. That threshold stays between
+2 GB and 20 GB. Without a `--cache` limit, only a low disk removes files. Removing a copy does
+not always free the space at once, so kfs removes only what it needs, waits 90 seconds, and
+if the disk did not get back half of what was removed, waits an hour before it removes
+more. Copies of old versions go before current ones. Files used in the last minute stay.
+When kfs restarts it forgets when each file was used, so the order starts again then.
+
+    kfs set --cache 2G       # a limit for recent mode
+    kfs set --cache default  # removes the saved limit: 5G in the other modes, none in recent
+
+A storage device cannot use this setting. A phone ignores `recent`.
 
 ## Leave a pool
 

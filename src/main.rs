@@ -209,20 +209,25 @@ enum Cmd {
     /// kfs stops.
     /// --history is for the whole pool.
     Set {
-        /// Disk space for other members' files, e.g. 500M or 20G [default: 5G]
-        #[arg(long, value_parser = parse_size)]
-        cache: Option<u64>,
+        /// Disk space for other members' files, e.g. 500M or 20G, or "default" [default: 5G]
+        ///
+        /// "default" removes the saved value. With `--offload recent` and no limit, files leave
+        /// only when the disk runs low.
+        #[arg(long, value_parser = parse_cache_arg)]
+        cache: Option<CacheArg>,
         /// Copies to keep of every file across the pool [default: 2, storage devices: all].
         /// 0 turns copying off
         #[arg(long)]
         replicas: Option<usize>,
-        /// "on" removes files from this device once another device has them [default: off]
+        /// "on" removes files from this device once a storage device has them, "recent" removes
+        /// only the least recently used ones, and only when space is needed [default: off]
         ///
-        /// They are downloaded again when opened. Files marked with `kfs keep` stay. Only a
-        /// device without this setting counts as having a file, and phones never do. While it
-        /// is on, this device makes no automatic copies of other members' files.
-        #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
-        offload: Option<bool>,
+        /// They are downloaded again when opened. Files marked with `kfs keep` stay. Copies here
+        /// do not count for other members while this is on, and phones never count. While it is
+        /// on, this device makes no automatic copies of other members' files. A pool without a
+        /// storage device removes nothing.
+        #[arg(long, value_name = "on|off|recent")]
+        offload: Option<settings::Offload>,
         /// Days every device in the pool keeps replaced and deleted versions, 1 to 3650, or
         /// "forever" [default: 90]. Admins only, while kfs is running
         ///
@@ -316,6 +321,20 @@ fn parse_relay(s: &str) -> Result<RelayMode, String> {
         "none" => RelayMode::Disabled,
         url => RelayMode::Custom(url.parse::<iroh::RelayUrl>().map_err(|e| format!("bad relay URL: {e}"))?.into()),
     })
+}
+
+/// What `kfs set --cache` takes: a size, or "default" to forget the saved one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheArg {
+    Bytes(u64),
+    Default,
+}
+
+fn parse_cache_arg(s: &str) -> Result<CacheArg, String> {
+    if s.trim().eq_ignore_ascii_case("default") {
+        return Ok(CacheArg::Default);
+    }
+    parse_size(s).map(CacheArg::Bytes)
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -555,21 +574,40 @@ async fn main() -> Result<()> {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
-            if offload == Some(true) && log.view().role(&cfg.key().public()) == Some(Role::Storage) {
+            if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent))
+                && log.view().role(&cfg.key().public()) == Some(Role::Storage)
+            {
                 bail!("a storage device is there to keep copies, so it cannot offload them");
             }
             // First, because it can be refused, and then nothing should have changed.
             if let Some(keep) = history {
                 say(request(&first, &Request::KeepHistory { keep }).await?);
             }
+            let mode = offload.map(|m| m.saved()).unwrap_or_default();
+            let changes = settings::Saved {
+                cache: match cache {
+                    Some(CacheArg::Bytes(bytes)) => Some(bytes),
+                    _ => None,
+                },
+                replicas,
+                ..mode
+            };
             let changing = cache.is_some() || replicas.is_some() || offload.is_some();
             if changing {
-                settings::save(&first, settings::Saved { cache, replicas, offload })?;
+                settings::save(&first, changes)?;
+            }
+            if cache == Some(CacheArg::Default) {
+                settings::forget(&first, "cache")?;
             }
             let saved = settings::load(&first)?;
+            let storage = log.view().members.values().any(|m| m.role == Role::Storage);
             println!("Pool {name:?}: {}", describe(saved));
             if saved.offload == Some(true) {
-                println!("Files leave this device once another device has them, and no automatic copies are made here (saved)");
+                let recent = saved.recent == Some(true);
+                println!("{}, and no automatic copies are made here (saved)", offloading(recent, saved.cache.is_some()));
+                if !storage {
+                    println!("Nothing leaves this device until the pool has a storage device");
+                }
             }
             // Read again, since --history changes it.
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
@@ -597,7 +635,7 @@ async fn main() -> Result<()> {
                 mount: (!args.no_mount).then_some(MountOptions { user, path: args.mount }),
                 relay: args.relay,
                 discovery: args.discovery,
-                settings: settings::Saved { cache: args.cache, replicas: args.replicas, offload: None },
+                settings: settings::Saved { cache: args.cache, replicas: args.replicas, ..Default::default() },
             };
             if all {
                 supervisor::run(base, options, args.join.as_deref(), stop, print_event).await?;
@@ -772,10 +810,21 @@ fn only_pool(base: &Path) -> Result<PathBuf> {
     }
 }
 
+/// What an offload mode does with this device's files, in one line.
+fn offloading(recent: bool, limited: bool) -> &'static str {
+    match (recent, limited) {
+        (true, true) => "Recently used files stay here. The least recently used leave when the cache is full or the disk runs low",
+        (true, false) => "Recently used files stay here. The least recently used leave only when the disk runs low",
+        (false, _) => "Files leave this device once a storage device has them",
+    }
+}
+
 /// Saved values, and where each comes from.
 fn describe(saved: settings::Saved) -> String {
+    let recent = saved.offload == Some(true) && saved.recent == Some(true);
     let cache = match saved.cache {
         Some(c) => format!("{} (saved)", human(c)),
+        None if recent => "no limit".into(),
         None => format!("{} (default)", human(settings::DEFAULT_CACHE)),
     };
     let replicas = match saved.replicas {
@@ -848,9 +897,18 @@ fn print_status(s: &node::Status) {
         1 => println!("1 file is unavailable until the device holding it comes online"),
         n => println!("{n} files are unavailable until the devices holding them come online"),
     }
-    println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
+    if s.cache_limited {
+        println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
+    } else {
+        println!("Holding {} for the pool", human(s.cached));
+    }
     if s.offload {
-        println!("Files leave this device once another device has them");
+        println!("{}", offloading(s.recent, s.cache_limited));
+        // Only a storage device in the pool lets files leave, whether it is online or not.
+        let storage = s.role.as_deref() == Some("storage") || s.peers.iter().any(|p| p.role == "storage");
+        if !storage {
+            println!("Nothing leaves this device until the pool has a storage device");
+        }
     }
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
