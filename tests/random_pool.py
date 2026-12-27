@@ -60,7 +60,6 @@ class Trial:
         if path in self.live:
             old, = self.live.pop(path)
             self.past[path].insert(0, old)
-            del self.past[path][30:]
         if heads:
             self.live[path] = heads
         self.changed.add(path)

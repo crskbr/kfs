@@ -1378,7 +1378,7 @@ mod tests {
             let mut root = Root { buckets: vec![None; 16] };
             root.buckets[slot] = Some(bucket.hash);
             let root = store.blobs().add_bytes(postcard::to_stdvec(&root)?).with_named_tag("root").await?;
-            save_index(&store, &home, id, root.hash).await?;
+            save_index(&store, &home, id, root.hash, None).await?;
             process::exit(0); // No shutdown or destructors.
         }
 
@@ -1400,7 +1400,7 @@ mod tests {
         store.shutdown().await?;
         // A failed database sync must leave the readable index in place.
         let saved = saved_index(&home)?;
-        assert!(save_index(&store, &home, id, Hash::new(b"other")).await.is_err());
+        assert!(save_index(&store, &home, id, Hash::new(b"other"), None).await.is_err());
         assert_eq!(saved_index(&home)?, saved);
         fs::remove_dir_all(home)?;
         Ok(())

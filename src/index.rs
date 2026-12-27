@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The shared index, format v2. Each path has a record: its concurrent versions
-//! ("heads") and a short history of replaced ones ("past"). Records merge as a
+//! ("heads") and a history of replaced ones ("past"). Records merge as a
 //! join (union, then drop what is covered), so every device ends up with the
 //! same bytes whatever order it heard things in.
 use std::cmp::Reverse;
@@ -19,6 +19,8 @@ use crate::crypto::{self, Key};
 pub const TAG_PREFIX: &str = "\0tag/";
 
 /// Limits on what a peer may send. Encoders never exceed them.
+/// Versions of kfs from before long histories reject a bucket with more replaced versions
+/// of one file than this. The older ones go in a listing of their own (`encode_older`).
 const PAST_MAX: usize = 30;
 const HEADS_MAX: usize = 1024;
 const VV_MAX: usize = 4096;
@@ -194,17 +196,19 @@ fn canon(rec: &mut Record) {
         .filter(|b| !all.iter().any(|a| covers(&a.vv, &b.vv)))
         .cloned()
         .collect();
-    // Newest replacement first; the derived order breaks ties, so the cut is total.
-    rec.past
-        .sort_by(|a, b| b.replaced.cmp(&a.replaced).then_with(|| a.cmp(b)));
-    rec.past.dedup();
-    rec.past.truncate(PAST_MAX);
+    canon_past(&mut rec.past);
+}
+
+/// Newest replacement first. The derived order breaks ties, so the split in `encode` is total.
+fn canon_past(past: &mut Vec<Past>) {
+    past.sort_by(|a, b| b.replaced.cmp(&a.replaced).then_with(|| a.cmp(b)));
+    past.dedup();
 }
 
 /// When a change to `rec` was made, by a clock that may be wrong. Never before what it
 /// replaces: a clock that is behind would date replaced versions so far back that every
-/// device drops them at once, and after a clock that was ahead, newer ones would be the
-/// first to go over the limit.
+/// device drops them at once, and after a clock that was ahead, newer ones would be
+/// listed behind older ones.
 fn stamp(rec: &Record, now: u64) -> u64 {
     let replaced = rec.past.iter().map(|p| p.replaced.saturating_add(1));
     rec.heads.iter().map(|h| h.time).chain(replaced).fold(now, u64::max)
@@ -238,6 +242,20 @@ fn bucket(path: &str, count: usize) -> usize {
             .expect("8 bytes"),
     );
     (h % count as u64) as usize
+}
+
+/// A record as `encode` writes it: the same bytes as a `Record` with a shorter `past`.
+#[derive(Serialize)]
+struct Listed<'a> {
+    heads: &'a [Head],
+    past: &'a [Past],
+}
+
+fn pack<T: Serialize>(groups: &[Vec<T>]) -> Vec<Option<Vec<u8>>> {
+    groups
+        .iter()
+        .map(|g| (!g.is_empty()).then(|| postcard::to_stdvec(g).expect("index bucket serializes")))
+        .collect()
 }
 
 impl Index {
@@ -367,19 +385,56 @@ impl Index {
         }
     }
 
-    /// One postcard `Vec<(path, record)>` per bucket, `None` for empty ones.
+    /// One postcard `Vec<(path, record)>` per bucket, `None` for empty ones. Of each file's
+    /// history it has the newest `PAST_MAX` versions; `encode_older` has the others.
     pub fn encode(&self, count: usize) -> Vec<Option<Vec<u8>>> {
         let count = count.max(1);
-        let mut groups: Vec<Vec<(&String, &Record)>> = vec![Vec::new(); count];
+        let mut groups: Vec<Vec<(&String, Listed)>> = (0..count).map(|_| Vec::new()).collect();
         for (path, rec) in &self.records {
-            groups[bucket(path, count)].push((path, rec));
+            let past = &rec.past[..rec.past.len().min(PAST_MAX)];
+            groups[bucket(path, count)].push((path, Listed { heads: &rec.heads, past }));
         }
-        groups
-            .iter()
-            .map(|g| {
-                (!g.is_empty()).then(|| postcard::to_stdvec(g).expect("index bucket serializes"))
-            })
-            .collect()
+        pack(&groups)
+    }
+
+    /// The replaced versions that `encode` leaves out, as one postcard `Vec<(path, versions)>`
+    /// per bucket. None if there are none. A file's versions are spread by the day they were
+    /// replaced, so a file that is saved often resends one day and not its whole history.
+    pub fn encode_older(&self) -> Option<Vec<Option<Vec<u8>>>> {
+        let long = || self.records.iter().filter(|(_, r)| r.past.len() > PAST_MAX);
+        let total: usize = long().map(|(_, r)| r.past.len() - PAST_MAX).sum();
+        if total == 0 {
+            return None;
+        }
+        let count = if total < 2_000 { 16 } else if total < 200_000 { 256 } else { 4096 };
+        let mut groups: Vec<Vec<(&String, &[Past])>> = vec![Vec::new(); count];
+        for (path, rec) in long() {
+            for day in rec.past[PAST_MAX..].chunk_by(|a, b| a.replaced / DAY_MS == b.replaced / DAY_MS) {
+                let name = format!("{path}\0{}", day[0].replaced / DAY_MS);
+                groups[bucket(&name, count)].push((path, day));
+            }
+        }
+        Some(pack(&groups))
+    }
+
+    /// Parses one bucket of `encode_older` from a peer.
+    pub fn decode_older(bytes: &[u8]) -> Result<Vec<(String, Vec<Past>)>> {
+        let (items, rest) = postcard::take_from_bytes::<Vec<(String, Vec<Past>)>>(bytes)?;
+        ensure!(rest.is_empty(), "trailing bytes after history bucket");
+        for (path, past) in &items {
+            ensure!(valid_name(path), "bad path in history bucket");
+            ensure!(past.iter().all(|p| p.body.size <= SIZE_MAX), "file larger than the limit");
+        }
+        Ok(items)
+    }
+
+    /// Adds replaced versions of a file already in the index. Returns true if any was new.
+    pub fn merge_past(&mut self, path: &str, past: Vec<Past>) -> bool {
+        let Some(rec) = self.records.get_mut(path) else { return false };
+        let before = rec.past.len();
+        rec.past.extend(past);
+        canon_past(&mut rec.past);
+        rec.past.len() != before
     }
 
     /// Parses one bucket from a peer. Rejects anything outside the limits; the result
@@ -883,7 +938,6 @@ mod tests {
             let before = dst.records.get(path).cloned().unwrap_or_default();
             changed |= dst.merge(path, rec);
             let after = dst.records.get(path).cloned().unwrap_or_default();
-            assert!(after.past.len() <= PAST_MAX);
             assert_antichain(&after);
             for h in before.heads.iter().chain(&rec.heads) {
                 assert!(
@@ -1167,34 +1221,99 @@ mod tests {
 
 
 
+    /// What another device makes of an index it is sent. An older kfs reads only the first part.
+    fn received(from: &Index, older: bool) -> Index {
+        let mut out = Index::default();
+        for part in from.encode(from.buckets()).into_iter().flatten() {
+            for (path, rec) in Index::decode(&part).unwrap() {
+                out.merge(&path, &rec);
+            }
+        }
+        if older {
+            for part in from.encode_older().into_iter().flatten().flatten() {
+                for (path, past) in Index::decode_older(&part).unwrap() {
+                    out.merge_past(&path, past);
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn history_is_capped_and_order_free() {
+    fn long_history_is_complete_and_order_free() {
         let (mut x, mut y) = (Index::default(), Index::default());
-        for i in 0..40u64 {
-            x.write("p", id(1), fbody(&format!("x{i}")), i, i + 1);
+        // Some are replaced at the same moment, and they span several days.
+        for i in 0..400u64 {
+            x.write("p", id(1), fbody(&format!("x{i}")), i, i / 3 * DAY_MS / 20);
+            y.write("p", id(2), fbody(&format!("y{i}")), i, i / 3 * DAY_MS / 20);
         }
-        let past = &x.records["p"].past;
-        assert_eq!(past.len(), PAST_MAX);
-        assert_eq!((past[0].replaced, past[PAST_MAX - 1].replaced), (40, 11));
-        for i in 0..40u64 {
-            y.write("p", id(2), fbody(&format!("y{i}")), i, 100 + i);
-        }
-        let mut xy = x.clone();
-        merge_all(&mut xy, &y);
-        let mut yx = y.clone();
-        merge_all(&mut yx, &x);
+        y.write("short", id(2), fbody("one"), 1, 1);
+        assert_eq!(x.records["p"].past.len(), 399);
+        let (mut xy, mut yx) = (x.clone(), y.clone());
+        merge_all(&mut xy, &received(&y, true));
+        merge_all(&mut yx, &received(&x, true));
         assert_eq!(xy, yx);
-        let rec = &xy.records["p"];
-        assert_eq!(rec.past.len(), PAST_MAX);
-        // The cap keeps exactly the newest entries of the union.
-        let mut union: Vec<Past> = x.records["p"]
-            .past
-            .iter()
-            .chain(&y.records["p"].past)
-            .cloned()
-            .collect();
-        union.sort_by_key(|p| (Reverse(p.replaced), p.body.hash));
-        assert_eq!(rec.past, union[..PAST_MAX].to_vec());
+        assert_eq!(xy.records["p"].past.len(), 798);
+        assert_eq!((xy.encode(16), xy.encode_older()), (yx.encode(16), yx.encode_older()));
+        assert_eq!(received(&xy, true), xy);
+        // Again, or in another order, changes nothing.
+        for part in x.encode_older().unwrap().into_iter().rev().flatten() {
+            for (path, past) in Index::decode_older(&part).unwrap() {
+                assert!(!xy.merge_past(&path, past));
+            }
+        }
+        assert!(!xy.merge_past("unknown", x.records["p"].past.clone()));
+        assert!(Index::default().encode_older().is_none());
+    }
+
+    #[test]
+    fn an_older_kfs_gets_the_newest_versions_and_takes_none_away() {
+        let mut new = Index::default();
+        for i in 0..100u64 {
+            new.write("p", id(1), fbody(&format!("v{i}")), i, i + 1);
+        }
+        let mut old = received(&new, false);
+        assert_eq!(old.records["p"].past, new.records["p"].past[..PAST_MAX]);
+        // It edits the file, forgets what is over its limit and sends that back.
+        old.write("p", id(2), fbody("theirs"), 200, 200);
+        old.records.get_mut("p").unwrap().past.truncate(PAST_MAX);
+        merge_all(&mut new, &received(&old, false));
+        assert_eq!(new.records["p"].heads, old.records["p"].heads);
+        assert_eq!(new.records["p"].past.len(), 100);
+        assert_eq!(new.records["p"].past[..PAST_MAX], old.records["p"].past);
+    }
+
+    #[test]
+    fn a_save_resends_little_of_a_long_history() {
+        let mut idx = Index::default();
+        for i in 0..5_000u64 {
+            idx.write("p", id(1), fbody(&format!("v{i}")), i, i * DAY_MS / 100);
+        }
+        let before = idx.encode_older().unwrap();
+        idx.write("p", id(1), fbody("last"), 1, 50 * DAY_MS);
+        let after = idx.encode_older().unwrap();
+        assert_eq!(before.iter().zip(&after).filter(|(a, b)| a != b).count(), 1);
+    }
+
+    #[test]
+    fn hostile_history_is_rejected() {
+        let mut idx = Index::default();
+        idx.write("p", id(1), fbody("a"), 1, 1);
+        idx.write("p", id(1), fbody("b"), 2, 2);
+        let past = idx.records["p"].past.clone();
+        let encode = |path: &str, past: &[Past]| postcard::to_stdvec(&[(path, past)][..]).unwrap();
+        assert!(Index::decode_older(&encode("p", &past)).is_ok());
+        for bad in ["", "../x", "/x", "a//b", "\0tag/"] {
+            assert!(Index::decode_older(&encode(bad, &past)).is_err(), "{bad:?}");
+        }
+        let mut huge = past.clone();
+        huge[0].body.size = SIZE_MAX + 1;
+        assert!(Index::decode_older(&encode("p", &huge)).is_err());
+        let good = encode("p", &past);
+        assert!(Index::decode_older(&[&good[..], &[0]].concat()).is_err());
+        for end in 0..good.len() {
+            assert!(Index::decode_older(&good[..end]).is_err());
+        }
     }
 
     #[test]
