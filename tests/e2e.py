@@ -2411,6 +2411,8 @@ def mac_volume(t):
             for name, target in (("in", "from-bob.txt"), ("sub", ".")):
                 err, _ = v.call(16, struct.pack(">Q", 1) + wire_str(name) + wire_str(target))
                 assert err == 0, f"symlink: errno {err}"
+            # The status is written once a second, so alice's may be from before she had the links.
+            until("alice shares the links", lambda: a.status()["shared"] == 2)
             until("bob has the links", lambda: b.status()["files"] == 3 and a.status()["only_here"] == 0, 60)
             b.stop()
             out = subprocess.run([BIN, "--home", str(b.home), "leave", "--force"], capture_output=True, text=True, env=b.env(), timeout=60)
