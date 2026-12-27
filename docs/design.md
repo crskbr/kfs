@@ -268,13 +268,13 @@ blob of its own.
 - **Wanted.** Editors list the list and every chunk, with its sealed size, in what the pool
   needs (`wanted`). Storage devices cannot read lists, so they keep what `wanted` names and
   count blobs. An editor publishes `wanted` only from lists it has read.
-- **A list that cannot be read.** An editor keeps its last complete list and adds any new
-  blobs to it, so storage never keeps less than before. If it has never had a complete list,
-  it publishes none. While a list is unread, the editor
-  drops nothing for being unwanted. It can still offload a copy that a storage device has. It retries a failed
-  read after 15 seconds. `kfs info` says that the chunk list has not been read on this device,
-  so it is not known whether a storage device has all of the file. A damaged local copy of a
-  list is repaired like any other damaged copy.
+- **A list that cannot be read.** An editor keeps its last complete list and adds any new blobs
+  to it, so storage never keeps less than before. If it has never had a complete list, it
+  publishes none. While a list is unread, the editor drops nothing for being unwanted. It can
+  still offload a copy that a storage device has. It retries a failed read after 15 seconds.
+  `kfs info` says that the chunk list has not been read on this device, so it is not known
+  whether a storage device has all of the file. A damaged local copy of a list is repaired like
+  any other damaged copy.
 - **Departed editors.** A storage device keeps a departed editor's `wanted` list for 30 days.
   After that it keeps it while a remaining editor does not know chunks or has not published
   `wanted`. The list is in `departed.bin`, with the time of the last departure and a checksum.
