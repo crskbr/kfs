@@ -99,6 +99,20 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
         std::thread::sleep(Duration::from_secs(1));
         running = crate::read_status(home).ok();
     }
+    if !force && let Some(prev) = &running {
+        let mount = prev.mount.clone();
+        let req = crate::node::control::request(home, &crate::node::control::Request::Status);
+        match tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(req)) {
+            Ok(value) => {
+                let mut fresh: Status = serde_json::from_value(value).context("reading status from running pool")?;
+                fresh.mount = mount;
+                running = Some(fresh);
+            }
+            // An older running daemon does not know Request::Status, and recomputes status.json each second.
+            Err(e) if format!("{e:#}").contains("unknown variant") => {}
+            Err(e) => return Err(e),
+        }
+    }
     // A device that was never let in, or was removed, has nothing the pool relies on.
     let outside = running.as_ref().is_some_and(|s| s.role.is_none());
     if !force && !outside {

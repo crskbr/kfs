@@ -1116,7 +1116,16 @@ impl Core {
     pub(super) async fn refresh_blobs(&self) -> Result<()> {
         let open: Vec<Hash> = {
             let st = self.state.read().unwrap();
-            st.blobs.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect()
+            let ver = TrackedRead::version(&st);
+            if self.all_complete_at.load(Ordering::Relaxed) == ver {
+                return Ok(());
+            }
+            let open: Vec<Hash> = st.blobs.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect();
+            if open.is_empty() {
+                self.all_complete_at.store(ver, Ordering::Relaxed);
+                return Ok(());
+            }
+            open
         };
         for h in open {
             let b = self.store.blobs().observe(h).await?;
@@ -1132,9 +1141,18 @@ impl Core {
     }
 
     /// A device that may evict its own uploads budgets for them too, even while they stay.
-    pub(super) fn cache_used(&self, st: &State) -> u64 {
+    pub(super) fn cache_used(&self, st: &TrackedRead<'_, State>) -> u64 {
+        let ver = TrackedRead::version(st);
         let uncounted = self.set.uncounted();
-        st.blobs.iter().filter(|(h, _)| uncounted || !st.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+        let mut cache = self.cached_used.lock().unwrap();
+        if let Some((v, u, bytes)) = *cache
+            && v == ver && u == uncounted
+        {
+            return bytes;
+        }
+        let bytes = st.cache_used(uncounted);
+        *cache = Some((ver, uncounted, bytes));
+        bytes
     }
 
     // Leave room for the database, filesystem overhead and other applications.

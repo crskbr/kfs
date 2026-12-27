@@ -202,7 +202,7 @@ impl Session {
     /// Called with exclusive access, so a later import cannot invalidate the check.
     pub async fn prepare_leave(&self, parent: &Path, force: bool) -> Result<()> {
         if !force {
-            let mut status = self.status();
+            let mut status = self.core.fresh_status();
             status.unindexed = self.core.unshared().await?;
             if let Some(risk) = leave::risks(&status) {
                 return Err(Problem::UnsafeLeave {
