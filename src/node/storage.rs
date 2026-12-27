@@ -162,7 +162,7 @@ fn owed(st: &State, flight: &HashMap<Hash, u64>) -> u64 {
     flight.iter().map(|(h, &size)| remaining(st, h, size)).sum()
 }
 
-fn disk_budget(available: u64) -> u64 {
+pub(super) fn disk_budget(available: u64) -> u64 {
     let room = available.saturating_sub(256 << 20);
     room - room / 100
 }
@@ -377,8 +377,12 @@ impl Core {
     pub async fn read(&self, f: &FileBody, range: Range<u64>) -> Result<Vec<u8>> {
         self.keep(f.hash).await?;
         let sealed = crypto::sealed_range(range.clone(), f.size);
-        let data = self.swarm.read(f.hash, crypto::sealed_size(f.size), sealed).await?;
-        crypto::open_range(&f.key, f.size, range, &data)
+        let data = self.swarm.read(f.hash, crypto::sealed_size(f.size), sealed).await;
+        let result = data.and_then(|data| crypto::open_range(&f.key, f.size, range, &data));
+        if result.is_err() {
+            self.suspect(f.hash);
+        }
+        result
     }
 
     /// The decrypted contents of a snapshot manifest.
@@ -1162,6 +1166,7 @@ impl Core {
                     continue;
                 }
                 st.blobs.remove(&h);
+                st.damaged.remove(&h);
             }
             self.store.tags().delete(blob_tag(&h)).await?;
             self.publish.notify_one();

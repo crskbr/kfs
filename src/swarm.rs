@@ -261,6 +261,28 @@ impl Swarm {
         Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
     }
 
+    /// Fetch a whole blob into another store. Every byte is checked against the hash as it
+    /// arrives, and our own store is neither asked nor changed.
+    pub async fn fetch_into(&self, into: &Store, hash: Hash, size: u64) -> Result<()> {
+        let (peers, _) = self.find.read().unwrap().clone()(&hash);
+        let patience = Duration::from_secs(60 + size / (64 << 10));
+        let mut last = anyhow!("no online device has a full copy");
+        for peer in peers {
+            let attempt = async {
+                let conn = self.connect(peer).await?;
+                into.remote().fetch(conn, hash).await?;
+                anyhow::Ok(())
+            };
+            match timeout(patience, attempt).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(e)) => last = e,
+                Err(_) => last = anyhow!("timed out"),
+            }
+            self.disconnect(peer);
+        }
+        Err(last)
+    }
+
     /// Call our own store, waiting for a turn and trying again while it is busy.
     async fn local<T, F: Future<Output = Result<T>>>(&self, call: impl Fn() -> F) -> Result<T> {
         again(|| async {

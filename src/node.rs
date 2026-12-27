@@ -194,6 +194,9 @@ struct State {
     mine: HashSet<Hash>,
     /// File blobs stored here, whole or in part.
     blobs: HashMap<Hash, storage::Item>,
+    /// Complete copies here that turned out to be unreadable or changed. Nobody is told
+    /// that they are complete, or others could drop a good copy because of one.
+    damaged: HashSet<Hash>,
     staged: HashMap<String, storage::Staged>,
     /// Blobs named by each snapshot manifest read so far.
     snapshots: HashMap<Hash, Vec<(Hash, u64)>>,
@@ -291,6 +294,10 @@ pub struct Core {
     uncounted_since: Mutex<Option<Instant>>,
     dirty: Notify,
     publish: Notify,
+    /// Wakes `check_loop` when reading a copy failed.
+    suspect: Notify,
+    /// One repair at a time: each needs room for a second copy.
+    mending: tokio::sync::Mutex<()>,
     /// Index generations whose pointer and blobs are durable.
     published: watch::Sender<u64>,
     /// Counts changes to what the mount shows, for a mount that has to tell the system.
@@ -605,6 +612,8 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         published: Default::default(),
         changes: Default::default(),
         unindexed: AtomicUsize::new(0),
+        suspect: Notify::new(),
+        mending: Default::default(),
         leaving: AtomicBool::new(false),
         waiting: Default::default(),
         clock: AtomicU64::new(0),
@@ -682,6 +691,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     spawn_loop(&core, |c| async move { c.storage_loop().await });
     spawn_loop(&core, |c| async move { c.evict_loop().await });
     spawn_loop(&core, |c| async move { c.keys_loop().await });
+    spawn_loop(&core, |c| async move { c.check_loop().await });
     Ok(Some(core))
 }
 
@@ -1273,9 +1283,9 @@ impl Core {
             let st = self.state.read().unwrap();
             let list = |h: &Hash| !leaving && (!uncounted || st.list_blob(h, deadline.is_some()));
             let complete: BTreeMap<Hash, ()> =
-                st.blobs.iter().filter(|(h, b)| b.complete && list(h)).map(|(h, _)| (*h, ())).collect();
+                st.blobs.iter().filter(|(h, b)| b.complete && !st.damaged.contains(*h) && list(h)).map(|(h, _)| (*h, ())).collect();
             let mut partial: Vec<Hash> =
-                st.blobs.iter().filter(|(h, b)| !b.complete && list(h)).map(|(h, _)| *h).take(10_000).collect();
+                st.blobs.iter().filter(|(h, b)| (!b.complete || st.damaged.contains(*h)) && list(h)).map(|(h, _)| *h).take(10_000).collect();
             partial.sort_by_key(|h| *h.as_bytes());
             // The index and what it needs, unless neither it nor the key has changed.
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
@@ -1624,6 +1634,7 @@ impl Core {
             last_copies,
             unindexed: self.unindexed.load(Ordering::Relaxed),
             unavailable: tree.unavailable,
+            damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
             cached: self.cache_used(&st),
             cache_limit: self.set.cache_limit(),
             replicas: self.set.replicas(),
@@ -1706,6 +1717,9 @@ pub struct Status {
     pub unindexed: usize,
     /// Files in the folder that no online member can serve right now.
     pub unavailable: usize,
+    /// Copies here that are damaged and wait for a good one from another device.
+    #[serde(default)]
+    pub damaged: usize,
     pub cached: u64,
     pub cache_limit: u64,
     pub replicas: usize,

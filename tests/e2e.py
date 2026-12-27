@@ -63,6 +63,11 @@ def need_volume():
         raise Skip("needs the KFS file system extension")
 
 
+def knows(switch):
+    """Whether the kfs under test has a KFS_TEST_ variable. A release build has none that change what it does."""
+    return switch.encode() in pathlib.Path(BIN).read_bytes()
+
+
 def sealed(n):
     """Size of the encrypted copy of n plain bytes: 16 bytes per 64 KiB segment, at least one."""
     return n + 16 * max(1, -(-n // SEGMENT))
@@ -709,6 +714,62 @@ def storage(t):
     assert report["issues"] == [{"hash": blob.stem, "status": "corrupt"}]
     assert blob.read_bytes() == damaged
     t.ok("verification detects a damaged storage copy and leaves it alone")
+
+
+def repairing(t):
+    """A damaged copy is replaced by a good one from another device, and never thrown away before."""
+    a, box = t.node("alice"), t.node("box", flags=[])
+    data = os.urandom(3 * MB + 5)
+    (a.work / "photo.raw").write_bytes(data)
+    a.create().start()
+    box.join(a.invite("storage")).start().wait_role("storage")
+    until("both have a copy", lambda: all(json.loads(n.cli("verify", "--json"))["verified"] == 1 for n in (a, box)), 60)
+    paths = {n: next(f for f in (n.home / "blobs/data").glob("*.data") if f.stat().st_size == sealed(len(data))) for n in (a, box)}
+    good = paths[box].read_bytes()
+
+    def damage(n, at):
+        with open(paths[n], "r+b") as f:
+            f.seek(at)
+            f.write(bytes([good[at] ^ 1]))
+        return paths[n].read_bytes()
+
+    damage(box, 2 * MB)
+    assert json.loads(box.run("verify", "--json").stdout)["corrupt"] == 1
+    until("the status says so", lambda: box.status()["damaged"] == 1 and "damaged" in box.cli("status"))
+    until("nobody is told that the damaged copy is complete", lambda: a.peer("box")["files"] == 0)
+    report = json.loads(box.cli("verify", "--repair", "--json"))
+    assert report["ok"] and report["repaired"] == report["verified"] == 1, report
+    assert paths[box].read_bytes() == good
+    until("the status is clean", lambda: box.status()["damaged"] == 0)
+    until("the copy counts again", lambda: a.peer("box")["files"] == 1)
+    t.ok("a damaged copy is not counted, and repaired from another device")
+
+    paths[box].unlink()
+    assert json.loads(box.run("verify", "--json").stdout)["ok"] is False
+    assert json.loads(box.cli("verify", "--repair", "--json"))["repaired"] == 1
+    assert paths[box].read_bytes() == good
+    t.ok("a missing file is brought back")
+
+    damaged = {n: damage(n, at) for n, at in ((a, 5), (box, MB))}
+    for n in (a, box):
+        assert json.loads(n.run("verify", "--json").stdout)["corrupt"] == 1
+    until("both know", lambda: a.peer("box")["files"] == box.peer("alice")["files"] == 0)
+    for n in (a, box):
+        assert n.run("verify", "--repair").returncode, "there was no good copy to repair it from"
+        assert paths[n].read_bytes() == damaged[n], "a damaged copy was changed without a good one"
+    t.ok("without a good copy, the damaged ones stay as they are")
+    if not knows("KFS_TEST_CHECK_SOON"):
+        return  # it would take a month
+
+    box.stop()
+    paths[box].write_bytes(good)
+    box.start()
+    until("alice sees the good copy", lambda: a.peer("box")["files"] == 1)
+    a.stop()
+    a.extra_env = {"KFS_TEST_CHECK_SOON": "1"}
+    a.start()
+    until("alice repairs hers by herself", lambda: paths[a].read_bytes() == good, 60)
+    t.ok("kfs finds and repairs damage without being asked")
 
 
 def file_info(t):
@@ -2145,7 +2206,7 @@ def mac_volume(t):
         shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, settings, mass_deletion]
 if sys.platform == "linux":

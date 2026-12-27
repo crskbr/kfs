@@ -36,6 +36,7 @@ pub const OWN_FILES: &[&str] = &[
     "history.json",
     "work.json",
     "peers.bin",
+    "checked.json",
     "checkout.json",
     "shares.json",
     "status.json",
@@ -53,6 +54,7 @@ pub const OWN_FILES: &[&str] = &[
     "history.tmp",
     "work.tmp",
     "peers.tmp",
+    "checked.tmp",
     "checkout.tmp",
     "status.tmp",
 ];

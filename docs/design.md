@@ -194,6 +194,12 @@ one before it by the same author.
   it again. It bypasses the swarm so a check cannot fetch data or refresh cache use.
   The daemon's inventory determines which copies to expect. A rename or restore can
   make this device the latest author without it ever having read the file.
+- **Every copy is checked about once a month,** at 20 MB/s at most, and at once when reading it
+  fails. `checked.json` holds how far the check got. Phones check only when asked. A damaged
+  copy is announced as a partial one, so nobody drops a good copy because of it. The
+  replacement is fetched into a separate store and checked there, then takes the place of the
+  damaged copy in one rename. Until there is one, the damaged copy stays: most of it may still
+  be readable. Deleting it first was rejected for that reason.
 - **Names, folders, dates and file keys** are in the index, encrypted with the pool key.
 - **The pool key** changes when a device that held it is removed. Only the index is encrypted
   again. Files keep their keys, because the removed device could already read them, so removal
