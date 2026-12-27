@@ -16,6 +16,10 @@ pub(crate) struct Memory {
     on_delete: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
+impl Memory {
+    pub fn all(&self) -> HashMap<String, Vec<u8>> { self.records.lock().unwrap().clone() }
+}
+
 impl KeyStore for Arc<Memory> {
     fn load(&self, id: String) -> Result<Option<Vec<u8>>> {
         self.loads.fetch_add(1, SeqCst);

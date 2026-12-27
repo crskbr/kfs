@@ -17,6 +17,8 @@ fn step() -> Result<()> { tests::step() }
 fn step() -> Result<()> { Ok(()) }
 
 const VERSION: i64 = 1;
+/// Takes no more changes, as it is about to be erased.
+const CLOSED: i64 = 2;
 /// The extension reads all of them on each call, with little memory.
 const MOST: i64 = 5000;
 /// Changes made between two updates of the catalog.
@@ -60,7 +62,7 @@ enum State {
     Waiting,
     /// The engine may have made it. The extension must not alter it any more.
     Begun,
-    /// In the pool, and not yet in the catalog.
+    /// In the pool, which has saved it, and not yet in the catalog.
     Done,
     /// The user gave it up.
     Dropped,
@@ -108,16 +110,70 @@ impl Journal {
         Ok(Some(Self { dir: folder(base, pool), key: key.try_into().map_err(|_| EngineError::KeysMissing)? }))
     }
 
-    /// For the app, before the extension can add anything.
+    /// For the app, before the extension can add anything. Opens one that was closed.
     pub fn create(base: &Path, pool: &str, keys: &Keys) -> Result<Self> {
-        if let Some(journal) = Self::open(base, pool, &*keys.0)? { return Ok(journal) }
-        keys.0.save(key_id(pool), random::<32>().to_vec())?;
-        Self::open(base, pool, &*keys.0)?.ok_or(EngineError::KeysMissing)
+        let journal = match Self::open(base, pool, &*keys.0)? {
+            Some(journal) => journal,
+            None => {
+                keys.0.save(key_id(pool), random::<32>().to_vec())?;
+                Self::open(base, pool, &*keys.0)?.ok_or(EngineError::KeysMissing)?
+            }
+        };
+        journal.prepare()?;
+        Ok(journal)
+    }
+
+    /// After all. Does nothing if it was erased.
+    pub fn reopen(&self) -> Result<()> {
+        if self.dir.join("journal.sqlite").exists() { self.prepare() } else { Ok(()) }
+    }
+
+    fn prepare(&self) -> Result<()> {
+        fs::create_dir_all(self.dir.join("changes")).map_err(disk)?;
+        let mut db = db::open(&self.dir.join("journal.sqlite"), true).map_err(sql)?;
+        Self::durable(&db)?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        // AUTOINCREMENT never uses a number again, so a sealed row fits one place only.
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL,
+            state INTEGER NOT NULL, sealed BLOB NOT NULL); CREATE TABLE IF NOT EXISTS head(sealed BLOB NOT NULL);").map_err(sql)?;
+        if !self.fits(&tx)? {
+            self.read(&tx)?;
+            tx.execute("DELETE FROM head", []).map_err(sql)?;
+            tx.execute("INSERT INTO head(sealed) VALUES(?)", [seal_bytes(&self.key, b"head", b"")]).map_err(sql)?;
+        }
+        tx.pragma_update(None, "user_version", VERSION).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        for dir in [&self.dir.join("changes"), &self.dir] {
+            fs::File::open(dir).and_then(|d| d.sync_all()).map_err(disk)?;
+        }
+        Ok(())
+    }
+
+    /// Whether it was made with this key. Changes under another could never be read.
+    fn fits(&self, db: &Connection) -> Result<bool> {
+        let sealed: Option<Vec<u8>> = db.query_row("SELECT sealed FROM head", [], |r| r.get(0)).optional().map_err(sql)?;
+        Ok(sealed.is_some_and(|b| open_bytes(&self.key, b"head", &b).is_ok()))
+    }
+
+    fn version(db: &Connection) -> Result<i64> { db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(sql) }
+
+    /// Take no more changes. False, and nothing happens, if some wait.
+    pub fn close(&self) -> Result<bool> {
+        let Some(mut db) = self.connect()? else { return Ok(true) };
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        if tx.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map_err(sql)? > 0 { return Ok(false) }
+        tx.pragma_update(None, "user_version", CLOSED).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(true)
     }
 
     /// Everything, including what is waiting.
     pub fn erase(base: &Path, pool: &str, keys: &Keys) -> Result<()> {
         let dir = folder(base, pool);
+        // The extension may have it open, and would go on in the erased file.
+        if dir.join("journal.sqlite").exists() && let Ok(db) = db::open(&dir.join("journal.sqlite"), false) {
+            let _ = db.pragma_update(None, "user_version", CLOSED);
+        }
         for name in ["journal.sqlite", "journal.sqlite-wal", "journal.sqlite-shm"] {
             match fs::remove_file(dir.join(name)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
@@ -139,11 +195,10 @@ impl Journal {
         if !path.exists() { return Ok(None) }
         let db = db::open(&path, false).map_err(sql)?;
         Self::durable(&db)?;
-        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(sql)?;
-        match version {
-            VERSION => Ok(Some(db)),
-            // Killed while making it. It holds nothing.
-            0 => Ok(None),
+        match Self::version(&db)? {
+            VERSION => if self.fits(&db)? { Ok(Some(db)) } else { Err(EngineError::KeysMissing) },
+            // Killed while making it, or closed. It holds nothing.
+            0 | CLOSED => Ok(None),
             _ => Err(EngineError::Damaged),
         }
     }
@@ -152,22 +207,8 @@ impl Journal {
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;").map_err(sql)
     }
 
-    fn connect_or_create(&self) -> Result<Connection> {
-        if let Some(db) = self.connect()? { return Ok(db) }
-        fs::create_dir_all(self.dir.join("changes")).map_err(disk)?;
-        let mut db = db::open(&self.dir.join("journal.sqlite"), true).map_err(sql)?;
-        Self::durable(&db)?;
-        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
-        // AUTOINCREMENT never uses a number again, so a sealed row fits one place only.
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL,
-            state INTEGER NOT NULL, sealed BLOB NOT NULL);").map_err(sql)?;
-        tx.pragma_update(None, "user_version", VERSION).map_err(sql)?;
-        tx.commit().map_err(sql)?;
-        for dir in [&self.dir.join("changes"), &self.dir] {
-            fs::File::open(dir).and_then(|d| d.sync_all()).map_err(disk)?;
-        }
-        Ok(db)
-    }
+    /// Only the app makes one. Otherwise a change could end up in one that was just erased.
+    fn connected(&self) -> Result<Connection> { self.connect()?.ok_or(EngineError::Unavailable) }
 
     fn read(&self, db: &Connection) -> Result<Vec<Op>> {
         let mut query = db.prepare("SELECT seq, id, state, sealed FROM ops ORDER BY seq").map_err(sql)?;
@@ -215,8 +256,10 @@ impl Journal {
     }
 
     pub fn add_all(&self, changes: Vec<(Id, Change)>) -> Result<()> {
-        let mut db = self.connect_or_create()?;
+        let mut db = self.connected()?;
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        // It may have been closed since it was opened.
+        if Self::version(&tx)? != VERSION { return Err(EngineError::Unavailable) }
         let count: i64 = tx.query_row("SELECT count(*) FROM ops", [], |r| r.get(0)).map_err(sql)?;
         // The app has to take some first.
         if count + changes.len() as i64 > MOST { return Err(EngineError::Unavailable) }
@@ -262,7 +305,7 @@ impl Journal {
 
     /// Encrypt a file into the journal. Nothing refers to it until it is added.
     pub fn keep(&self, source: &Path) -> Result<Contents> {
-        drop(self.connect_or_create()?);
+        drop(self.connected()?);
         let size = fs::metadata(source).map_err(disk)?.len();
         if size > self.room()? { return Err(EngineError::NoSpace) }
         let file = random();
@@ -289,16 +332,25 @@ impl Journal {
 
     fn set(&self, op: &Op, state: State) -> Result<()> {
         step()?;
-        let mut db = self.connect_or_create()?;
+        let mut db = self.connected()?;
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         self.put(&tx, op.seq, &op.id, &op.change)?;
         tx.execute("UPDATE ops SET state=? WHERE seq=?", params![state as i64, op.seq]).map_err(sql)?;
         tx.commit().map_err(sql)
     }
 
+    /// The pool has saved these.
+    fn done(&self, ops: &[Op]) -> Result<()> {
+        step()?;
+        let mut db = self.connected()?;
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        for op in ops { tx.execute("UPDATE ops SET state=2 WHERE seq=?", [op.seq]).map_err(sql)?; }
+        tx.commit().map_err(sql)
+    }
+
     /// Take a change that waits. The extension may just have altered or dropped it.
     fn begin(&self, seq: i64) -> Result<Option<Op>> {
-        let mut db = self.connect_or_create()?;
+        let mut db = self.connected()?;
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         let known: Option<(Id, i64, Vec<u8>)> = tx.query_row("SELECT id, state, sealed FROM ops WHERE seq=?", [seq],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(sql)?;
@@ -423,6 +475,7 @@ impl Applier {
     fn recover(&self, pool: &Pool, session: &Session, writer: &Writer) -> Result<()> {
         let ops = self.journal.ops()?;
         if !ops.iter().any(|op| op.state == State::Begun) { return Ok(()) }
+        saved(pool, session)?;
         let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new() };
         let mut contents: HashMap<Id, Key> = HashMap::new();
         for op in ops.iter().filter(|op| matches!(op.state, State::Begun | State::Done)) {
@@ -452,6 +505,13 @@ impl Applier {
         Ok(())
     }
 
+    /// The last list, once the pool has stopped. A change that has begun may be in the pool
+    /// without being known here, so then the next start finds out.
+    pub fn finish(&self, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<bool> {
+        if self.journal.ops()?.iter().any(|op| op.state == State::Begun) { return Ok(false) }
+        self.settle(session, writer, stop)
+    }
+
     /// Everything that is done is in the pool. Once the catalog has it as well, the
     /// journal no longer needs it. iOS is told again about each item, whatever it became.
     pub fn settle(&self, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<bool> {
@@ -474,6 +534,7 @@ impl Applier {
         let mut made = 0;
         // Later changes to an item, or below it, have to wait for a change that cannot be made.
         let (mut held, mut problem) = (HashSet::new(), None);
+        let mut open = Open::default();
         let mut held_paths: Vec<String> = Vec::new();
         for op in self.journal.ops()? {
             if stop() || made >= BATCH { break }
@@ -488,10 +549,19 @@ impl Applier {
                 held.insert(op.id);
                 continue;
             }
+            // What a crash leaves must show which changes were made. So save before a change
+            // that hides an earlier one, or that may have to take another name.
+            let unsure = match &op.change {
+                Change::Delete { .. } => false,
+                Change::Write { .. } => path.is_none(),
+                _ => match &new { Some(new) => target.stat(new)?.is_some(), None => true },
+            };
+            if unsure || path.iter().chain(&new).any(|p| open.touches(p)) { open.save(self, pool, session)? }
             let Some(mut op) = self.journal.begin(op.seq)? else { continue };
             match target.make(&mut op) {
                 Ok(()) => {
-                    self.journal.set(&op, State::Done)?;
+                    open.paths.extend(path);
+                    open.paths.extend(target.place(&op.change));
                     match &op.change {
                         Change::Create { parent, name, .. } | Change::Move { parent, name } => {
                             target.moved.insert(op.id, (*parent, name.clone()));
@@ -502,6 +572,10 @@ impl Applier {
                         }
                         _ => {}
                     }
+                    // An import has waited for the pool to save it already.
+                    let import = op.change.contents().is_some();
+                    open.ops.push(op);
+                    if import { open.save(self, pool, session)? }
                     made += 1;
                 }
                 Err(EngineError::NotRunning | EngineError::Cancelled) => break,
@@ -513,9 +587,39 @@ impl Applier {
                 }
             }
         }
+        open.save(self, pool, session)?;
         if !stop() { *self.problem.lock().unwrap() = problem }
         Ok(made)
     }
+}
+
+/// Changes that were made, and that the pool may not have saved yet.
+#[derive(Default)]
+struct Open { ops: Vec<Op>, paths: Vec<String> }
+
+impl Open {
+    /// Whether a path is one of theirs, or above or below it.
+    fn touches(&self, path: &str) -> bool {
+        self.paths.iter().any(|p| through(p, path) || through(path, p))
+    }
+
+    fn save(&mut self, applier: &Applier, pool: &Pool, session: &Session) -> Result<()> {
+        if self.ops.is_empty() { return Ok(()) }
+        saved(pool, session)?;
+        applier.journal.done(&self.ops)?;
+        *self = Self::default();
+        Ok(())
+    }
+}
+
+/// Whether `path` is `above` or in it.
+fn through(path: &str, above: &str) -> bool {
+    path.strip_prefix(above).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A rename or a deletion returns before it is on the disk.
+fn saved(pool: &Pool, session: &Session) -> Result<()> {
+    if pool.wait(session.saved())? { Ok(()) } else { Err(EngineError::Unavailable) }
 }
 
 impl Target<'_> {

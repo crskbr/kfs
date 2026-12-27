@@ -304,6 +304,57 @@ fn random_changes(rounds: usize) {
     }
 }
 
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap().map(|e| e.unwrap()) {
+        let to = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() { copy(&e.path(), &to) } else { let _ = fs::copy(e.path(), to); }
+    }
+}
+
+/// iOS kills the app without a word. What the journal has let go of has to be on the disk.
+#[test]
+fn a_kill_right_after_loses_nothing() {
+    let (app, c) = ready(&[("a", b"a"), ("b", b"b"), ("d/x", b"x")]);
+    let at = |path: &str| c.item(shown(&c)[path].0.clone()).unwrap();
+    let (a, b) = (at("a"), at("b"));
+    c.change(a.id, a.content, None, Some("c".into()), 0, None).unwrap();
+    c.remove(b.id, b.content, false).unwrap();
+    let n = app.create_in(&c, "root", "n", None).unwrap();
+    c.change(at("d").id, vec![], Some(n.id), None, 0, None).unwrap();
+    app.start();
+    app.settled();
+    let left = App::new();
+    copy(app.dir.path(), left.dir.path());
+    for (id, record) in app.memory.all() { left.memory.save(id, record).unwrap() }
+    let tree = pool_tree(&left.start());
+    assert_eq!(tree.keys().collect::<Vec<_>>(), ["c", "n", "n/d", "n/d/x"]);
+    left.stop();
+    app.stop();
+}
+
+/// The extension may still be at work, and iOS keeps what it could not hand over.
+#[test]
+fn nothing_is_added_to_a_list_that_was_turned_off() {
+    let (app, c) = ready(&[("a", b"a")]);
+    let on = |on| app.engine.set_files_enabled("test".into(), on);
+    app.create_in(&c, "root", "b", Some(b"b")).unwrap();
+    assert_eq!(on(false), Err(EngineError::Waiting));
+    app.create_in(&c, "root", "c", Some(b"c")).unwrap();
+    app.start();
+    app.settled();
+    let journal = c.held();
+    on(false).unwrap();
+    let add = || journal.add(random(), Change::Create { parent: ROOT, name: "d".into(), mtime: 0, contents: None });
+    assert_eq!(add(), Err(EngineError::Unavailable));
+    on(true).unwrap();
+    until(|| app.try_catalog().is_ok_and(|c| shown(&c).len() == 3));
+    assert_eq!(add(), Err(EngineError::KeysMissing));
+    app.create_in(&app.try_catalog().unwrap(), "root", "d", None).unwrap();
+    app.settled();
+    app.stop();
+}
+
 /// The folder has to be made after all, or the file in it stays in the way of the new one.
 #[test]
 fn a_new_folder_deleted_with_an_old_file_in_it() {

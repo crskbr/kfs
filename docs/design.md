@@ -134,8 +134,9 @@ iPhone or iPad the app and the extension share the work:
 - **Edits go into a journal.** The extension encrypts what was changed, and it is on the disk
   before iOS is told that it is saved. The extension shows the list with the journal on top.
   The app makes the changes in the pool in the same order when it runs, so other devices get
-  them the next time KFS is opened. Each change is marked before and after it is made: after
-  a crash the app checks what is in the pool instead of making it twice.
+  them the next time KFS is opened. Each change is marked before it is made, and
+  again once the pool has saved it: after a crash the app checks what is in the pool instead of
+  making it twice.
 - **An edit from the Files app never replaces what it did not start from.** If a file has
   changed in the pool meanwhile, both versions stay. If the name of a new file is taken it
   gets a number, and if its folder is gone it goes to the top folder. A deletion does nothing

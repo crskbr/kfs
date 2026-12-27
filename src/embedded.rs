@@ -176,6 +176,8 @@ impl Session {
     }
 
     pub fn shows(&self, path: &str) -> bool { self.core.with_tree(|tree| tree.find(path).is_some()) }
+    /// Wait until every change made here so far would survive a crash. False if it takes too long.
+    pub async fn saved(&self) -> bool { self.core.saved().await }
     pub fn changes(&self) -> watch::Receiver<u64> { self.core.changes.subscribe() }
     pub fn status(&self) -> Status { self.core.status() }
     pub fn role(&self) -> Option<Role> { self.core.role() }

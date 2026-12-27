@@ -203,7 +203,7 @@ impl Engine {
                 if let Some(pool) = pool { pool.start_files(&self.base, &id, &self.keys)? }
                 return Ok(());
             }
-            if journal::Journal::open(&self.base, &id, &*self.keys.0)?.map_or(Ok(0), |j| j.count())? > 0 { return Err(EngineError::Waiting) }
+            if !journal::Journal::open(&self.base, &id, &*self.keys.0)?.map_or(Ok(true), |j| j.close())? { return Err(EngineError::Waiting) }
             if let Some(pool) = pool { pool.stop_files()? }
             catalog::disable(&self.base, &id, &self.keys)
         })
@@ -267,8 +267,10 @@ impl Engine {
     pub fn leave(&self, name: String, destination: String, force: bool) -> Result<Option<String>> {
         let name = embedded::nfc(&name);
         let pool = self.sessions.lock().unwrap().get(&name).cloned();
-        if !force && let Ok(Some(journal)) = self.waiting(&name) && let n @ 1.. = journal.count()? {
-            return Err(EngineError::UnsafeLeave { only_here: 0, last_copies: 0, unindexed: n });
+        // Nothing can be added from here on, unless the pool stays.
+        let journal = if force { None } else { self.waiting(&name).ok().flatten() };
+        if let Some(journal) = &journal && !journal.close()? {
+            return Err(EngineError::UnsafeLeave { only_here: 0, last_copies: 0, unindexed: journal.count()? });
         }
         if let Some(pool) = pool {
             pool.guard(|| {
@@ -278,7 +280,7 @@ impl Engine {
                 self.runtime.block_on(session.prepare_leave(Path::new(&destination), force))?;
                 pool.stop.send_replace(true);
                 Ok(())
-            })?;
+            }).inspect_err(|_| if let Some(journal) = &journal { let _ = journal.reopen(); })?;
             self.shutdown(&name, &pool, Instant::now() + Duration::from_secs(2))?;
         }
         guarded(|| {
@@ -476,7 +478,7 @@ impl Pool {
                 // The last changes, so that the Files app does not show an older list.
                 if let Some(files) = &*self.files.lock().unwrap() {
                     let end = Instant::now() + LAST_LIST;
-                    let _ = files.applier.settle(session, &mut files.writer.lock().unwrap(), &|| Instant::now() > end);
+                    let _ = files.applier.finish(session, &mut files.writer.lock().unwrap(), &|| Instant::now() > end);
                 }
             }
             *slot = None;

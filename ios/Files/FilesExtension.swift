@@ -262,7 +262,6 @@ final class Pools: Sendable {
     private static let all = Mutex<[String: Pools]>([:])
 
     private struct State {
-        var catalog: Catalog?
         var used = false
         var light: LightPool?
         var transfers: [ObjectIdentifier: Transfer] = [:]
@@ -302,12 +301,8 @@ final class Pools: Sendable {
     }
 
     func catalog() throws -> Catalog {
-        try state.withLock {
-            if let catalog = $0.catalog { return catalog }
-            let catalog = try Catalog.open(base: Self.base(), pool: id, keys: keys)
-            $0.catalog = catalog
-            return catalog
-        }
+        // Not kept: turning the pool off and on again gives it new keys.
+        try Catalog.open(base: Self.base(), pool: id, keys: keys)
     }
 
     func item(_ identifier: NSFileProviderItemIdentifier) throws -> NSFileProviderItem {
@@ -362,6 +357,8 @@ final class Pools: Sendable {
         guard !fields.isDisjoint(with: [.contents, .filename, .parentItemIdentifier]) else { return try self.item(item.itemIdentifier) }
         let parent = fields.contains(.parentItemIdentifier) ? try Self.id(item.parentItemIdentifier) : nil
         let name = fields.contains(.filename) ? item.filename : nil
+        // Without them iOS would take the edit for saved.
+        if fields.contains(.contents) && contents == nil { throw CocoaError(.fileReadNoSuchFile) }
         let source = fields.contains(.contents) ? contents?.path : nil
         func save(_ parent: String?, _ name: String?) throws -> NSFileProviderItem {
             try shown(catalog.change(id: id, base: base, parent: parent, name: name, modifiedMs: Self.modified(item), source: source))

@@ -696,6 +696,9 @@ impl Catalog {
     }
 
     #[cfg(test)]
+    pub(crate) fn held(&self) -> Journal { self.journal().unwrap().unwrap() }
+
+    #[cfg(test)]
     pub(crate) fn stuck(&self) -> Vec<String> { self.journal().unwrap().unwrap().describe() }
 
     /// Where an item is in the pool. None if it is gone.

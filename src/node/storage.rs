@@ -824,6 +824,11 @@ impl Core {
             .await.is_ok_and(|result| result.is_ok())
     }
 
+    pub(crate) async fn saved(&self) -> bool {
+        let generation = self.state.read().unwrap().generation;
+        self.wait_for_import(generation).await
+    }
+
     /// Commit an already sealed file under the mount gate. Scan candidates are
     /// checked again under the same gate before they can reach here.
     fn import_one(&self, path: &str, now: &std::fs::Metadata, f: FileBody, rebuild: bool) -> u64 {

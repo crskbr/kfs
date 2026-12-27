@@ -141,6 +141,8 @@ final class EngineOwner: @unchecked Sendable {
     func filesBase() async throws -> String? { try await run { _, storage in storage.files } }
 
     func setFiles(_ name: String, _ on: Bool) async throws {
+        // iOS drops what it has not handed over yet when a place is removed.
+        if !on, let base = try await filesBase() { await FilesApp.shared.handOver(base, name) }
         try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
         if let base = try await filesBase() { try await FilesApp.shared.match(base) }
     }
