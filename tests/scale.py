@@ -1,187 +1,185 @@
 #!/usr/bin/env python3
-"""Measure kfs file-count scaling in isolated, temporary pools.
+# SPDX-License-Identifier: MPL-2.0
+"""Measure what a pool of many small files costs: memory, idle CPU, disk and time.
 
-    python3 tests/scale.py --files 10000 [--size 2048] [--nodes 1|2] [--idle 30]
+    cargo build --release && python3 tests/scale.py --files 10000 [--size 2048] [--nodes 1|2] [--idle 30]
+
+Uses KFS_BIN, or target/release/kfs. Everything is in a temporary folder, which is always
+removed. Run nothing else that is heavy meanwhile. --hold waits for Return before it
+stops, so that a profiler can look at the process whose id it prints.
 """
-import argparse
-import json
-import os
-import pathlib
-import random
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
-import time
+import argparse, json, os, pathlib, random, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BIN = pathlib.Path(os.environ.get("KFS_BIN", ROOT / "target/release/kfs")).resolve()
+BIN = os.environ.get("KFS_BIN", str(ROOT / "target/release/kfs"))
+MAC = sys.platform == "darwin"
+UNITS = {"": 1, "B": 1, "K": 1 << 10, "KB": 1 << 10, "M": 1 << 20, "MB": 1 << 20, "G": 1 << 30, "GB": 1 << 30}
 
 
-def until(what, predicate, timeout=600):
-    end = time.monotonic() + timeout
-    last = None
-    while time.monotonic() < end:
-        try:
-            result = predicate()
-            if result:
-                return result
-        except (OSError, RuntimeError, ValueError, KeyError) as e:
-            last = e
-        time.sleep(.2)
-    raise RuntimeError(f"timed out waiting for {what}" + (f" (last error: {last})" if last else ""))
+def until(what, f, secs):
+    end = time.monotonic() + secs
+    while not f():
+        if time.monotonic() > end:
+            raise TimeoutError(f"gave up after {secs:.0f} s waiting until {what}")
+        time.sleep(0.25)
 
 
 class Node:
-    def __init__(self, root, name):
-        self.dir = root / name
-        self.home = self.dir / "home"
-        self.work = self.home / "work"
-        self.log = self.dir / "log"
+    def __init__(self, root, name, flags):
+        self.name, self.dir, self.flags, self.proc = name, root / name, flags, None
+        self.home, self.work = self.dir / "home", self.dir / "home/work"
         self.work.mkdir(parents=True)
-        self.proc = None
 
     def env(self):
         return {**os.environ, "HOME": str(self.dir), "KFS_LOG": "error"}
 
     def cli(self, *args):
-        p = subprocess.run([str(BIN), "--home", str(self.home), *args], capture_output=True,
-                           text=True, timeout=60, env=self.env())
-        if p.returncode:
-            raise RuntimeError(p.stderr.strip() or p.stdout.strip())
-        return p.stdout.strip()
+        r = subprocess.run([BIN, "--home", str(self.home), *args], capture_output=True, text=True, timeout=120, env=self.env())
+        if r.returncode:
+            raise RuntimeError(r.stderr.strip() or r.stdout.strip())
+        return r.stdout.strip()
 
     def start(self):
-        with self.log.open("a") as log:
-            self.proc = subprocess.Popen([str(BIN), "--home", str(self.home), "--pool", "scale",
-                "start", "--relay", "none", "--no-discovery", "--no-mount", "--replicas", "0"],
-                stdout=log, stderr=subprocess.STDOUT, env=self.env())
-        until(f"{self.dir.name} running", lambda: self.status())
+        cmd = [BIN, "--home", str(self.home), "--pool", "scale", "start", "--relay", "none", "--no-discovery", "--no-mount", *self.flags]
+        self.proc = subprocess.Popen(cmd, stdout=open(self.dir / "log", "a"), stderr=subprocess.STDOUT, env=self.env())
+        until(f"{self.name} runs", self.status, 60)
 
     def status(self):
+        if self.proc.poll() is not None:
+            raise RuntimeError(f"{self.name} stopped: {(self.dir / 'log').read_text()[-2000:]}")
         try:
             return json.loads(self.cli("--pool", "scale", "status", "--json"))
         except RuntimeError:
             return None
 
+    def shared(self, files):
+        s = self.status()
+        return s and s["files"] == files and s["unindexed"] == 0
+
     def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
-            self.proc.wait(30)
+            try:
+                self.proc.wait(60)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+    def cpu(self):
+        """Seconds of processor time used so far."""
+        out = subprocess.run(["ps", "-o", "time=", "-p", str(self.proc.pid)], capture_output=True, text=True, check=True).stdout
+        days, _, rest = out.strip().rpartition("-")
+        total = 0.0
+        for part in rest.split(":"):
+            total = total * 60 + float(part)
+        return total + 86400 * int(days or 0)
+
+    def memory(self):
+        pid = str(self.proc.pid)
+        rss = int(subprocess.run(["ps", "-o", "rss=", "-p", pid], capture_output=True, text=True, check=True).stdout) << 10
+        out = {"resident": rss}
+        if MAC:
+            # What Activity Monitor shows. It counts compressed memory, which `rss` does not.
+            text = subprocess.run(["vmmap", "-summary", pid], capture_output=True, text=True).stdout
+            for key, label in (("footprint", r"Physical footprint"), ("footprint_peak", r"Physical footprint \(peak\)")):
+                if m := re.search(rf"^{label}:\s*([\d.]+)([KMG]?)", text, re.M):
+                    out[key] = int(float(m[1]) * UNITS[m[2]])
+        return out
 
 
-def disk_parts(home):
-    parts = {"blob_data": 0, "database": 0, "index_and_listings": 0, "other": 0}
-    for p in home.rglob("*"):
-        if not p.is_file():
-            continue
-        n = p.stat().st_size
-        s = str(p.relative_to(home)).lower()
-        if "blob" in s:
-            key = "blob_data"
-        elif any(x in s for x in ("sqlite", ".db", "database")):
-            key = "database"
-        elif any(x in s for x in ("index", "listing", "tree")):
-            key = "index_and_listings"
-        else:
-            key = "other"
-        parts[key] += n
-    return parts
-
-
-def memory(pid):
-    out = {"rss_bytes": None, "footprint_bytes": None}
-    if sys.platform == "darwin":
-        try:
-            s = subprocess.run(["/usr/bin/footprint", str(pid)], capture_output=True, text=True, timeout=20).stdout
-            import re
-            m = re.search(r"Physical footprint:\s*([\d.]+)\s*(K|M|G)?", s, re.I)
-            if m:
-                out["footprint_bytes"] = int(float(m.group(1)) * {None:1,"K":1024,"M":1<<20,"G":1<<30}[m.group(2).upper() if m.group(2) else None])
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        try:
-            s = subprocess.run(["/usr/bin/vmmap", "-summary", str(pid)], capture_output=True, text=True, timeout=20).stdout
-            import re
-            m = re.search(r" resident size:\s*([\d.]+)M", s, re.I)
-            if m: out["rss_bytes"] = int(float(m.group(1)) * (1<<20))
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    elif pathlib.Path("/proc", str(pid), "status").exists():
-        for line in pathlib.Path("/proc", str(pid), "status").read_text().splitlines():
-            if line.startswith("VmRSS:"): out["rss_bytes"] = int(line.split()[1]) * 1024
-    return out
-
-
-def cpu_seconds(pid):
-    """Process CPU time as reported by macOS ps (seconds, including all threads)."""
-    s = subprocess.run(["/bin/ps", "-o", "time=", "-p", str(pid)], capture_output=True,
-                       text=True, timeout=5, check=True).stdout.strip()
-    fields = s.split(":")
-    if len(fields) == 3:
-        return int(fields[0]) * 3600 + int(fields[1]) * 60 + float(fields[2])
-    if len(fields) == 2:
-        return int(fields[0]) * 60 + float(fields[1])
-    return float(fields[0])
+def disk(home):
+    """Space taken on disk by each entry of the kfs home, and by kind of file in the store."""
+    out = {}
+    for folder, _, names in os.walk(home):
+        rel = pathlib.Path(folder).relative_to(home).parts
+        for name in names:
+            try:
+                size = os.lstat(os.path.join(folder, name)).st_blocks * 512
+            except FileNotFoundError:
+                continue
+            kind = "/".join(rel[:2]) + "/*" + pathlib.Path(name).suffix if rel else name
+            out[kind] = out.get(kind, 0) + size
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--files", type=int, required=True)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--files", type=int, default=10_000)
     ap.add_argument("--size", type=int, default=2048)
     ap.add_argument("--nodes", type=int, choices=(1, 2), default=1)
-    ap.add_argument("--idle", type=int, default=30)
+    ap.add_argument("--idle", type=float, default=30)
+    ap.add_argument("--hold", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
-    if not BIN.is_file(): ap.error(f"binary not found: {BIN}")
-    estimate = a.files * a.size * a.nodes * 2 + (1<<30)
-    free = shutil.disk_usage(tempfile.gettempdir()).free
-    if free < estimate: ap.error(f"need about {estimate} free bytes; have {free}")
-    root = pathlib.Path(tempfile.mkdtemp(prefix="kfs-scale-", dir="/var/tmp" if sys.platform.startswith("linux") else None))
-    nodes = []
+    # A block for each file, twice while it is being shared, and 4 KB for the lists.
+    need = a.files * (max(a.size, 4096) * 2 + 4096) * a.nodes + (2 << 30)
+    parent = "/var/tmp" if sys.platform == "linux" else None
+    if (free := shutil.disk_usage(parent or tempfile.gettempdir()).free) < need:
+        sys.exit(f"needs {need >> 20} MB of free disk space, and there are {free >> 20} MB")
+    root = pathlib.Path(tempfile.mkdtemp(prefix="kfs-scale-", dir=parent)).resolve()
+    patience = 120 + a.files / 50
+    nodes, out = [], {"files": a.files, "size": a.size, "nodes": a.nodes}
+    say = lambda text: print(text, file=sys.stderr, flush=True)
     try:
-        a_node = Node(root, "a"); nodes.append(a_node)
-        # Distribute files over 100-item directories; avoid a flat directory.
-        rng = random.Random(20261227)
-        payloads = []
+        one = Node(root, "one", ["--replicas", "0"])
+        nodes.append(one)
+        rng = random.Random(1)
         for i in range(a.files):
-            payload = bytes(rng.randrange(256) for _ in range(a.size))
-            payloads.append(payload)
-            p = a_node.work / f"d{i//100:06d}" / f"f{i%100:03d}"
-            p.parent.mkdir(exist_ok=True)
-            p.write_bytes(payload)
-        a_node.cli("create", "scale", "--name", "a")
-        a_node.start()
-        start = time.monotonic()
-        expected = a.files
-        def settled(n):
-            return sum(1 for p in n.work.rglob("*") if p.is_file()) == 0
-        until("all files published and readable work copies removed", lambda: settled(a_node), max(600, a.files//100))
-        publish_s = time.monotonic() - start
+            p = one.work / f"d{i // 10_000}/e{i // 100}/f{i}.bin"
+            if i % 100 == 0:
+                p.parent.mkdir(parents=True)
+            p.write_bytes(rng.randbytes(a.size))
+        one.cli("create", "scale", "--name", "one")
+        began = time.monotonic()
+        one.start()
+        until("every file is shared", lambda: one.shared(a.files), patience)
+        out["shared_s"] = round(time.monotonic() - began, 1)
+        say(f"shared after {out['shared_s']} s")
+        left = lambda: any(names for _, _, names in os.walk(one.work))
+        until("the readable copies are gone", lambda: not left(), patience)
+        out["settled_s"] = round(time.monotonic() - began, 1)
         if a.nodes == 2:
-            b = Node(root, "b"); nodes.append(b)
-            ticket = a_node.cli("invite", "--role", "editor", "--uses", "1")
-            b.cli("join", ticket, "--name", "b")
-            b.start()
-            until("second node has every file", lambda: len(list((b.home / "blobs").rglob("*"))) >= expected, max(600, a.files//100))
-        # Change one file and measure its work copy retirement.
-        changed = a_node.work / "changed"
-        changed.write_bytes(b"changed" * max(1, a.size//7))
-        t = time.monotonic()
-        until("changed file published", lambda: not changed.exists(), 180)
-        change_s = time.monotonic() - t
-        idle_start = cpu_seconds(a_node.proc.pid)
-        wall = time.monotonic()
+            two = Node(root, "two", ["--replicas", "2", "--cache", "1T"])
+            nodes.append(two)
+            two.cli("join", one.cli("invite"), "--name", "two")
+            began = time.monotonic()
+            two.start()
+            until("the second device lists every file", lambda: (s := two.status()) and s["files"] == a.files, patience)
+            out["second_lists_s"] = round(time.monotonic() - began, 1)
+            until("the second device has every file", lambda: next((p["files"] for p in one.status()["peers"]), 0) >= a.files, patience)
+            out["second_has_s"] = round(time.monotonic() - began, 1)
+        began = time.monotonic()
+        # The folder went with its last readable copy.
+        (one.work / "d0").mkdir(exist_ok=True)
+        (one.work / "d0/new.bin").write_bytes(rng.randbytes(a.size))
+        until("a new file is shared", lambda: one.shared(a.files + 1), patience)
+        out["one_change_s"] = round(time.monotonic() - began, 1)
+        # Until its readable copy is gone and the last lists are stored.
+        until("the new readable copy is gone", lambda: not left(), patience)
+        time.sleep(15)
+        for n in nodes:
+            n.before = n.cpu()
+        began = time.monotonic()
         time.sleep(a.idle)
-        cpu_pct = 100 * (cpu_seconds(a_node.proc.pid) - idle_start) / (time.monotonic() - wall)
-        result = {"files": a.files, "size": a.size, "nodes": a.nodes, "publish_seconds": publish_s,
-                  "changed_publish_seconds": change_s, "idle_seconds": a.idle, "idle_cpu_percent_one_core": cpu_pct,
-                  "memory": memory(a_node.proc.pid), "disk_bytes": disk_parts(a_node.home)}
-        if a.nodes == 2: result["second_node_seconds"] = time.monotonic() - start - publish_s
-        print(json.dumps(result, indent=2) if a.json else result)
+        for n in nodes:
+            out[n.name] = {"idle_cpu_percent": round(100 * (n.cpu() - n.before) / (time.monotonic() - began), 2),
+                           "memory": n.memory(), "disk": disk(n.home)}
+        if a.hold:
+            say(f"Look at pid {one.proc.pid}. Return stops kfs and removes the folder.")
+            sys.stdin.readline()
     finally:
-        for n in nodes: n.stop()
+        for n in nodes:
+            n.stop()
         shutil.rmtree(root, ignore_errors=True)
+    if a.json:
+        print(json.dumps(out, indent=2))
+        return
+    print(", ".join(f"{k} {v}" for k, v in out.items() if not isinstance(v, dict)))
+    for n in nodes:
+        r = out[n.name]
+        print(f"{n.name}: idle {r['idle_cpu_percent']}% of a core, " + ", ".join(f"{k} {v / 1e6:.0f} MB" for k, v in r["memory"].items()))
+        print(f"  disk {sum(r['disk'].values()) / 1e6:.0f} MB: " + ", ".join(f"{k} {v / 1e6:.1f}" for k, v in list(r["disk"].items())[:8]))
 
-if __name__ == "__main__": main()
+
+if __name__ == "__main__":
+    main()
