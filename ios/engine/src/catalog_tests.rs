@@ -9,7 +9,7 @@ struct Fake(BTreeMap<String, Option<(u64, FileBody)>>, BTreeSet<String>, bool);
 
 fn body(n: u64) -> FileBody {
     let hash = |tag: u8| { let mut h = [tag; 32]; h[..8].copy_from_slice(&n.to_le_bytes()); h };
-    FileBody { hash: hash(1).into(), size: n, key: hash(2), plain: hash(3), exec: false }
+    FileBody::new(hash(1).into(), n, hash(2), hash(3), false)
 }
 
 impl Fake {

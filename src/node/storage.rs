@@ -494,7 +494,7 @@ impl Core {
             }
             match tokio::time::timeout(Duration::from_secs(10), self.manifest(f)).await {
                 Ok(Ok(files)) => {
-                    let list = files.iter().map(|(_, b, _)| (b.hash, crypto::sealed_size(b.size))).collect();
+                    let list = files.iter().map(|(_, b, _)| (b.hash, b.sealed())).collect();
                     self.state.write().unwrap().snapshots.insert(f.hash, list);
                 }
                 _ => known = false,
@@ -551,9 +551,9 @@ impl Core {
     /// Read and decrypt part of a file, fetching what is not here.
     pub async fn read(&self, f: &FileBody, range: Range<u64>) -> Result<Vec<u8>> {
         self.keep(f.hash).await?;
-        let sealed = crypto::sealed_range(range.clone(), f.size);
-        let data = self.swarm.read(f.hash, crypto::sealed_size(f.size), sealed).await;
-        let result = data.and_then(|data| crypto::open_range(&f.key, f.size, range, &data));
+        let sealed = crypto::sealed_range(range.clone(), f.blob_size());
+        let data = self.swarm.read(f.hash, f.sealed(), sealed).await;
+        let result = data.and_then(|data| crypto::open_range(&f.key, f.blob_size(), range, &data));
         if result.is_err() {
             self.suspect(f.hash);
         }
@@ -562,9 +562,10 @@ impl Core {
 
     /// The decrypted contents of a snapshot manifest.
     pub(super) async fn manifest(&self, f: &FileBody) -> Result<Vec<(String, FileBody, u64)>> {
-        ensure!(f.size <= MAX_BUCKET, "snapshot too large");
-        let files: Vec<(String, FileBody, u64)> = wire::read(&self.read(f, 0..f.size).await?)?;
-        ensure!(files.iter().all(|(p, b, _)| crate::index::path_ok(p) && b.size <= MAX_FILE), "invalid snapshot");
+        ensure!(!f.is_chunked(), "chunked snapshot manifest");
+        ensure!(f.blob_size() <= MAX_BUCKET, "snapshot too large");
+        let files: Vec<(String, FileBody, u64)> = wire::read(&self.read(f, 0..f.blob_size()).await?)?;
+        ensure!(files.iter().all(|(p, b, _)| crate::index::path_ok(p) && b.blob_size() <= MAX_FILE && b.len() <= MAX_FILE), "invalid snapshot");
         Ok(files)
     }
 
@@ -656,14 +657,14 @@ impl Core {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
         self.keep(f.hash).await?;
-        let fetch = self.swarm.fetch_all(f.hash, crypto::sealed_size(f.size), || true);
+        let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
         self.tasks.until_stop(fetch).await.context("stopping")??;
         let sealed = self.temp("sealed");
         let result = async {
             let export = self.store.blobs().export(f.hash, &sealed);
             self.tasks.until_stop(export.finish()).await.context("stopping")??;
             let (f, sealed, dst, tasks) = (f.clone(), sealed.clone(), dst.to_owned(), self.tasks.clone());
-            self.tasks.blocking(move || crypto::open_file(&f.key, f.size, &sealed, &dst, || tasks.stopping())).await?
+            self.tasks.blocking(move || crypto::open_file(&f.key, f.blob_size(), &sealed, &dst, || tasks.stopping())).await?
         }
         .await;
         std::fs::remove_file(&sealed).ok();
@@ -1003,7 +1004,7 @@ impl Core {
         let (f, _guard) = self.seal(&full).await?;
         let _gate = self.mount_gate.write().await;
         let Ok(now) = std::fs::symlink_metadata(&full) else { return Ok(()) };
-        if stat(&now) == meta && f.size == meta.0 && !self.already_imported(path, meta) {
+        if stat(&now) == meta && f.len() == meta.0 && !self.already_imported(path, meta) {
             self.import_one(path, &now, f, false);
         }
         Ok(())
@@ -1124,7 +1125,8 @@ impl Core {
     fn import_one(&self, path: &str, now: &std::fs::Metadata, f: FileBody, rebuild: bool) -> u64 {
         let meta = stat(now);
         use std::os::unix::fs::PermissionsExt;
-        let f = FileBody { exec: now.permissions().mode() & 0o100 != 0, ..f };
+        let mut f = f;
+        f.exec = now.permissions().mode() & 0o100 != 0;
         let mtime = (meta.1 / 1_000_000) as u64;
         let (record, _) = self.shown(path);
         let (base, interim) = self.state.read().unwrap().staged.get(path).map_or((None, None), |s| (s.base, s.interim));
@@ -1205,7 +1207,7 @@ impl Core {
         let bytes = crypto::sealed_size(sealed.size);
         let item = Item { bytes, complete: true, used: Instant::now() };
         self.state.write().unwrap().blobs.insert(hash, item);
-        anyhow::Ok((FileBody { hash, size: sealed.size, key: sealed.key, plain: sealed.plain, exec: false }, tag))
+        anyhow::Ok((FileBody::new(hash, sealed.size, sealed.key, sealed.plain, false), tag))
     }
 
     pub(super) async fn settle_on_stop(&self) {
@@ -1654,7 +1656,7 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
                 store.blobs().export(f.hash, &sealed).finish().await?;
                 let (path, f, sealed, to) = (path.clone(), f.clone(), sealed.clone(), part.clone());
                 tokio::task::spawn_blocking(move || {
-                    crypto::open_file(&f.key, f.size, &sealed, &to, || false)?;
+                    crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
                     // One that leads out of the pool is saved as a file that says where to.
                     if f.is_link()
                         && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
@@ -1735,7 +1737,7 @@ fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> 
         } else {
             found.is_file()
             && (target == dest.join(&name) && same_name(dest, Path::new(&name))?
-                || found.len() == f.size && crypto::hash_file(&target)?.0 == f.plain)
+                || found.len() == f.len() && crypto::hash_file(&target)?.0 == f.plain)
         };
         if done {
             return Ok(None);
@@ -1767,7 +1769,7 @@ mod tests {
             let store: Store = FsStore::load_with_opts(dir.join("blobs.db"), opts).await?.into();
             let file = store.blobs().add_bytes(b"contents".to_vec()).with_named_tag("file").await?;
             let mut index = Index::default();
-            let body = FileBody { hash: file.hash, size: 8, key, plain: key, exec: false };
+            let body = FileBody::new(file.hash, 8, key, key, false);
             index.write("draft", SecretKey::generate().public(), Body::File(body), 1, 1);
             let mut parts = index.encode(16);
             let slot = parts.iter().position(Option::is_some).unwrap();
@@ -1846,13 +1848,12 @@ mod tests {
         assert_eq!(restart(None), (Some([1; 32]), None));
         let mut index = Index::default();
         let me = SecretKey::generate().public();
-        let body = FileBody {
-            hash: Hash::new(b"blob"), size: 4, key: [0; 32], plain: [2; 32], exec: false,
-        };
+        let mut body = FileBody::new(Hash::new(b"blob"), 4, [0; 32], [2; 32], false);
         index.write("file", me, Body::File(body.clone()), 1, 1);
         // Matching bytes alone cannot prove a chmod was published.
         assert_eq!(restart(index.records.get("file")), (Some([1; 32]), None));
-        index.write("file", me, Body::File(FileBody { exec: true, ..body }), 2, 2);
+        body.exec = true;
+        index.write("file", me, Body::File(body), 2, 2);
         assert_eq!(restart(index.records.get("file")), (Some([2; 32]), Some(meta)));
     }
 
@@ -2296,7 +2297,7 @@ mod tests {
         let paths = ["Readme.txt", "README.txt", "docs/x", "Docs/x", "caf\u{e9}", "cafe\u{301}", "a", "A/b", "A/c/d", "same", "SAME"];
         let body = |path: &str| {
             let text = if path.eq_ignore_ascii_case("same") { "same" } else { path };
-            FileBody { hash: Hash::new(path), size: text.len() as u64, key: [0; 32], plain: *blake3::hash(text.as_bytes()).as_bytes(), exec: false }
+            FileBody::new(Hash::new(path), text.len() as u64, [0; 32], *blake3::hash(text.as_bytes()).as_bytes(), false)
         };
         let texts = |dir: &Path| {
             let (mut out, mut todo) = (Vec::new(), vec![dir.to_owned()]);
@@ -2313,7 +2314,7 @@ mod tests {
             let place = free_place(&dest, path, &body(path))?;
             if let Some(place) = place {
                 ensure!(place.symlink_metadata().is_err(), "{path} would overwrite {}", place.display());
-                std::fs::write(place, if body(path).size == 4 && path.len() == 4 { "same" } else { path })?;
+                std::fs::write(place, if body(path).len() == 4 && path.len() == 4 { "same" } else { path })?;
             }
         }
         let mut all: Vec<String> = paths.iter().filter(|p| **p != "SAME").map(|p| p.to_string()).collect();

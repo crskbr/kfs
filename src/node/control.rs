@@ -453,7 +453,7 @@ pub struct Revision {
 }
 
 fn past(p: &Past, view: &View) -> Revision {
-    Revision { version: version_id(&p.body.plain), size: p.body.size, modified: p.mtime,
+    Revision { version: version_id(&p.body.plain), size: p.body.len(), modified: p.mtime,
         by: author(&p.author, view), replaced: Some(p.replaced), replaced_by: Some(author(&p.by, view)), ..Default::default() }
 }
 
@@ -461,7 +461,7 @@ fn past(p: &Past, view: &View) -> Revision {
 pub(super) fn versions(index: &Index, path: &str, view: &View, now: u64) -> Vec<Revision> {
     let Some(r) = index.records.get(path) else { return vec![] };
     let current = r.heads.iter().filter_map(|h| match &h.body {
-        Body::File(f) => Some(Revision { version: version_id(&f.plain), size: f.size, modified: h.mtime,
+        Body::File(f) => Some(Revision { version: version_id(&f.plain), size: f.len(), modified: h.mtime,
             by: author(&h.author, view), current: Some(true), ..Default::default() }),
         _ => None,
     });

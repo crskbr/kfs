@@ -349,13 +349,7 @@ pub struct SealedChunked {
 #[allow(dead_code)] // Stage B builds FileBody from SealedChunked.
 impl SealedChunked {
     pub fn body(&self, exec: bool) -> FileBody {
-        FileBody {
-            hash: self.hash,
-            size: self.size,
-            key: self.key,
-            plain: self.plain,
-            exec,
-        }
+        FileBody::new(self.hash, self.size, self.key, self.plain, exec)
     }
 }
 
@@ -661,10 +655,10 @@ mod tests {
             let list_sealed = dir.path(&format!("list-sealed-{k}"));
             let list_plain_path = dir.path(&format!("list-plain-{k}"));
             fs::write(&list_sealed, &sealed.list).unwrap();
-            crypto::open_file(&body.key, body.size, &list_sealed, &list_plain_path, || false).unwrap();
+            crypto::open_file(&body.key, body.blob_size(), &list_sealed, &list_plain_path, || false).unwrap();
             let list_plain = fs::read(&list_plain_path).unwrap();
             assert!(list_plain.starts_with(NOTICE.as_bytes()));
-            assert_eq!(list_plain.len() as u64, body.size);
+            assert_eq!(list_plain.len() as u64, body.blob_size());
 
             // Decode and verify chunk bounds: none over max, only the last under min.
             let avg = average(size).unwrap();

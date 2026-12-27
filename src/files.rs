@@ -550,13 +550,14 @@ impl Files {
         if body.exec {
             file.set_permissions(fs::Permissions::from_mode(0o700))?;
         }
-        progress(0, body.size);
+        let len = body.len();
+        progress(0, len);
         let mut offset = 0;
-        while offset < body.size {
-            let end = (offset + (1 << 20)).min(body.size);
+        while offset < len {
+            let end = (offset + (1 << 20)).min(len);
             file.write_all(&self.read_body(&body, offset..end).await?)?;
             offset = end;
-            progress(offset, body.size);
+            progress(offset, len);
             tokio::task::yield_now().await;
         }
         file.sync_all()?;
@@ -847,7 +848,7 @@ impl Files {
     }
 
     async fn read_body(&self, body: &FileBody, range: Range<u64>) -> Result<Vec<u8>> {
-        let end = range.end.min(body.size);
+        let end = range.end.min(body.len());
         if range.start >= end {
             return Ok(Vec::new());
         }
@@ -869,7 +870,7 @@ fn validate(path: &str, root: bool) -> Result<()> {
 fn entry(tree: &Tree, node: &crate::index::Node) -> Entry {
     let (is_dir, size, version) = match &node.kind {
         Kind::Dir(_) => (true, 0, None),
-        Kind::File(body) => (false, body.size, Some(body.plain)),
+        Kind::File(body) => (false, body.len(), Some(body.plain)),
     };
     // An import beside a busy work file uses the standard conflict spelling as
     // its record name. Index conflicts also have an explicit mapping in the tree.

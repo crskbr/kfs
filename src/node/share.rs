@@ -216,13 +216,14 @@ impl Core {
             }
         };
         ensure!(!file.is_link(), "{path:?} is a symbolic link; share the file it leads to");
+        ensure!(!file.is_chunked(), "share links for large (chunked) files are not supported yet");
         let expires = now_ms() + u64::from(days) * DAY;
         let grant = Grant::new(&self.key, &self.pool, file.hash, expires);
         let (peers, stored) = self.servers(&file.hash);
         let link = Link {
             pool: self.pool,
             key: file.key,
-            size: file.size,
+            size: file.blob_size(),
             name: path.rsplit('/').next().unwrap_or(&path).to_string(),
             peers,
             grant,

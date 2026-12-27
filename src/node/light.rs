@@ -100,17 +100,19 @@ impl Light {
     }
 
     async fn fetch_now(&self, f: &FileBody, destination: &Path, mut progress: impl FnMut(u64, u64)) -> Result<()> {
-        ensure!(f.size <= MAX_FILE, Problem::Damaged);
+        ensure!(!f.is_chunked(), "large (chunked) files are not supported by the light client yet");
+        let size = f.blob_size();
+        ensure!(size <= MAX_FILE, Problem::Damaged);
         ensure!(destination.symlink_metadata().is_err(), Problem::Exists);
         let dir = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let sealed = crypto::sealed_size(f.size);
+        let sealed = f.sealed();
         let _turn = self.turn.lock().await;
-        progress(0, f.size);
+        progress(0, size);
 
         let have = self.swarm.have(f.hash).await?;
-        let complete = f.size == 0 || have.is_complete();
+        let complete = size == 0 || have.is_complete();
         let missing = if complete { 0 } else { sealed.saturating_sub(have.total_bytes()) };
-        ensure!(room(dir, f.size)? && room(&self.home, f.size + missing)?, Problem::NoSpace);
+        ensure!(room(dir, size)? && room(&self.home, size + missing)?, Problem::NoSpace);
         if !complete {
             // The same name the engine uses. From here on it counts as cached, so the engine
             // keeps it within its limit and drops it if the file leaves the pool.
@@ -125,9 +127,9 @@ impl Light {
         }
         let mut plain = blake3::Hasher::new();
         let (mut offset, mut tries) = (0, 0);
-        while offset < f.size {
-            let end = (offset + STEP).min(f.size);
-            let range = crypto::sealed_range(offset..end, f.size);
+        while offset < size {
+            let end = (offset + STEP).min(size);
+            let range = crypto::sealed_range(offset..end, size);
             if !complete {
                 self.swarm.start(f.hash, sealed, range.end..(range.end + AHEAD).min(sealed)).await?;
                 if let Err(e) = self.swarm.ensure(f.hash, sealed, range.clone()).await {
@@ -144,13 +146,13 @@ impl Light {
             // In small parts: the system keeps large buffers around after they are freed.
             while offset < end {
                 let part = offset..(offset + PART).min(end);
-                let data = self.swarm.stored(f.hash, crypto::sealed_range(part.clone(), f.size)).await?;
-                let data = crypto::open_range(&f.key, f.size, part.clone(), &data).map_err(|_| Problem::Damaged)?;
+                let data = self.swarm.stored(f.hash, crypto::sealed_range(part.clone(), size)).await?;
+                let data = crypto::open_range(&f.key, size, part.clone(), &data).map_err(|_| Problem::Damaged)?;
                 plain.update(&data);
                 file.write_all(&data)?;
                 offset = part.end;
             }
-            progress(offset, f.size);
+            progress(offset, size);
             tokio::task::yield_now().await;
         }
         ensure!(*plain.finalize().as_bytes() == f.plain, Problem::Damaged);

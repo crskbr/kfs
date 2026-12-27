@@ -168,7 +168,7 @@ impl Core {
         let mine = |h: &Hash| st.blobs.get(h).is_some_and(|b| b.complete);
         let check = |f: &FileBody| {
             let here = mine(&f.hash) || st.peers.values().any(|p| p.online() && p.complete.contains(&f.hash));
-            judge(&st, &f.hash, crypto::sealed_size(f.size), &boxes, here, now)
+            judge(&st, &f.hash, f.sealed(), &boxes, here, now)
         };
         let saving = || (Safety::Saving, "The latest version has not left this device yet.".to_string());
 
@@ -177,6 +177,10 @@ impl Core {
         let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
         if folder || (node.is_none() && unsaved.keys().any(|p| p.starts_with(&prefix))) {
             let files = tree.files_under(path);
+            ensure!(
+                !files.iter().any(|(_, f, _)| f.is_chunked()),
+                "file info for folders containing large (chunked) files is not supported yet"
+            );
             let mut pending: BTreeSet<&str> = unsaved.keys().filter(|p| p.starts_with(&prefix)).map(String::as_str).collect();
             let total = files.len() + pending.iter().filter(|p| tree.find(p).is_none()).count();
             pending.extend(files.iter().filter(|(_, f, _)| check(f).0 != Safety::Stored).map(|(p, ..)| p.as_str()));
@@ -206,6 +210,9 @@ impl Core {
             _ => None,
         };
         ensure!(shown.is_some() || local.is_some(), "there is no file at {path:?}");
+        if let (Some((f, _)), None) = (shown, local) {
+            ensure!(!f.is_chunked(), "file info for large (chunked) files is not supported yet");
+        }
         let (safety, detail) = match shown {
             Some((f, _)) if local.is_none() => check(f),
             _ => saving(),
@@ -229,7 +236,7 @@ impl Core {
         // A conflict copy has no record of its own.
         let record = tree.conflicts.get(path).map_or(path.as_str(), |(record, _)| record);
         let versions = control::versions(&st.index, record, &m.view, now);
-        let size = local.copied().or(shown.map(|(f, _)| f.size));
+        let size = local.copied().or(shown.map(|(f, _)| f.len()));
         Ok(json!({
             "path": path, "folder": false, "size": size, "modified": shown.map(|(_, t)| t),
             "state": safety.name(), "summary": safety.summary(), "detail": detail,

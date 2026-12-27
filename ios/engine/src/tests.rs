@@ -565,10 +565,10 @@ fn light_fetch_shares_the_store_with_the_engine() {
         assert_eq!((t.progress().bytes, t.progress().total), (want.len() as u64, want.len() as u64));
         assert_eq!(light.fetch_body(&bodies[i], &dest, &transfer()), Err(Exists));
     }
-    let (mut key, mut plain, mut size) = (bodies[0].clone(), bodies[0].clone(), bodies[0].clone());
+    let (mut key, mut plain, orig) = (bodies[0].clone(), bodies[0].clone(), bodies[0].clone());
     key.key[0] ^= 1;
     plain.plain[0] ^= 1;
-    size.size = u64::MAX;
+    let size = kfs::embedded::FileBody::new(orig.hash, u64::MAX, orig.key, orig.plain, orig.exec);
     for wrong in [key, plain, size] {
         assert_eq!(light.fetch_body(&wrong, &dir.path().join("wrong"), &transfer()), Err(Damaged));
     }

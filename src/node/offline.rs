@@ -150,7 +150,7 @@ impl Core {
                 if st.blobs.get(&f.hash).is_some_and(|b| b.complete) {
                     p.here += 1;
                 } else if !flight.contains_key(&f.hash)
-                    && storage::remaining(&st, &f.hash, crypto::sealed_size(f.size)) > space
+                    && storage::remaining(&st, &f.hash, f.sealed()) > space
                 {
                     p.short = true;
                 }
@@ -166,9 +166,7 @@ mod tests {
     #[test]
     fn only_current_versions_under_the_mark_are_protected() {
         let mut tree = Tree::empty();
-        let file = |data: &str| crate::index::FileBody {
-            hash: Hash::new(data), size: 1, key: [0; 32], plain: [0; 32], exec: false,
-        };
+        let file = |data: &str| crate::index::FileBody::new(Hash::new(data), 1, [0; 32], [0; 32], false);
         let mut marks = Marks { paths: BTreeSet::from(["docs".into()]), ..Default::default() };
         tree.put_file("docs/file", file("a"), 1, 1);
         tree.put_file("docs2/file", file("b"), 1, 1);
