@@ -394,9 +394,11 @@ struct SettingsSheet: View {
     private let originalGB: Double
     private let originalCopies: Int
     private let originalHistory: Int
+    private let originalOffload: Bool
     @LocalState private var gb: Double
     @LocalState private var copies: Int
     @LocalState private var history: Int
+    @LocalState private var offload: Bool
     @LocalState private var error: String?
     @LocalState private var busy = false
 
@@ -414,9 +416,11 @@ struct SettingsSheet: View {
         originalGB = gb
         originalCopies = copies
         originalHistory = history
+        originalOffload = pool.status?.offload ?? false
         _gb = LocalState(initialValue: gb)
         _copies = LocalState(initialValue: copies)
         _history = LocalState(initialValue: history)
+        _offload = LocalState(initialValue: pool.status?.offload ?? false)
     }
 
     private var everyFileOn: Bool { copies == Self.everyFile }
@@ -433,6 +437,9 @@ struct SettingsSheet: View {
         return days + [0]
     }
 
+    /// kfs makes no automatic copies while files are being removed.
+    private var copiesOff: Bool { offload || originalOffload }
+
     private var copiesText: String {
         if everyFileOn { return "All" }
         return copies == 0 ? "Off" : "\(copies)"
@@ -442,6 +449,12 @@ struct SettingsSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Settings for \(pool.name)").font(.title3.bold())
             Form {
+                if pool.status?.role != "storage" {
+                    Toggle(isOn: $offload) {
+                        Text("Remove files from this Mac once synced")
+                        Text("A file leaves this Mac about two minutes after another device has it, and downloads again when you open it. You need that device online to open it. Phones, and devices with this setting on, don’t count. Files marked “Keep on this Mac” stay.")
+                    }
+                }
                 LabeledContent {
                     HStack {
                         TextField("GB", value: $gb, format: .number)
@@ -459,7 +472,7 @@ struct SettingsSheet: View {
                         Text(copiesText).monospacedDigit()
                         Stepper("Copies to keep of each file", value: $copies, in: 0...10)
                             .labelsHidden()
-                            .disabled(everyFileOn)
+                            .disabled(everyFileOn || copiesOff)
                     }
                 } label: {
                     Text("Copies to keep of each file")
@@ -472,6 +485,7 @@ struct SettingsSheet: View {
                     Text("Keep every file on this Mac")
                     Text("As far as the space above allows.")
                 }
+                .disabled(copiesOff)
                 Picker(selection: $history) {
                     ForEach(historyOptions, id: \.self) { days in
                         Text(days == 0 ? "Forever" : days == 1 ? "1 day" : "\(days) days").tag(days)
@@ -512,7 +526,8 @@ struct SettingsSheet: View {
         busy = true
         Task {
             do {
-                try await engine.configure(pool, cache: cache, replicas: replicas, history: keep)
+                try await engine.configure(pool, cache: cache, replicas: replicas,
+                                           offload: offload == originalOffload ? nil : offload, history: keep)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription

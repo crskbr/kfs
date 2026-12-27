@@ -49,6 +49,11 @@ import XCTest
         XCTAssertTrue(file.waitForExistence(timeout: 20))
         capture("browse")
         tap("Pool details")
+        let offload = app.switches["Remove files once synced"].firstMatch
+        XCTAssertTrue(offload.waitForExistence(timeout: 5))
+        offload.switches.firstMatch.tap()
+        let on = expectation(for: NSPredicate(format: "value == '1'"), evaluatedWith: offload)
+        wait(for: [on], timeout: 5)
         capture("details")
         tap("Leave pool")
         capture("leave")

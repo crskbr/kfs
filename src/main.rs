@@ -201,8 +201,9 @@ enum Cmd {
     },
     /// Show or change a pool's settings; a running pool applies them within seconds
     ///
-    /// With no options, prints the current values. --cache and --replicas are for this
-    /// device, and one given to `kfs start` takes precedence until that kfs stops.
+    /// With no options, prints the current values. --cache, --replicas and --offload are for
+    /// this device. A --cache or --replicas given to `kfs start` takes precedence until that
+    /// kfs stops.
     /// --history is for the whole pool.
     Set {
         /// Disk space for other members' files, e.g. 500M or 20G [default: 5G]
@@ -212,6 +213,13 @@ enum Cmd {
         /// 0 turns copying off
         #[arg(long)]
         replicas: Option<usize>,
+        /// "on" removes files from this device once another device has them [default: off]
+        ///
+        /// They are downloaded again when opened. Files marked with `kfs keep` stay. Only a
+        /// device without this setting counts as having a file, and phones never do. While it
+        /// is on, this device makes no automatic copies of other members' files.
+        #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+        offload: Option<bool>,
         /// Days every device in the pool keeps replaced and deleted versions, 1 to 3650, or
         /// "forever" [default: 90]. Admins only, while kfs is running
         ///
@@ -537,18 +545,27 @@ async fn main() -> Result<()> {
                 running.iter().for_each(print_status);
             }
         }
-        Cmd::Set { cache, replicas, history } => {
+        Cmd::Set { cache, replicas, offload, history } => {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
+            let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
+            if offload == Some(true) && log.view().role(&cfg.key().public()) == Some(Role::Storage) {
+                bail!("a storage device is there to keep copies, so it cannot offload them");
+            }
             // First, because it can be refused, and then nothing should have changed.
             if let Some(keep) = history {
                 say(request(&first, &Request::KeepHistory { keep }).await?);
             }
-            let changing = cache.is_some() || replicas.is_some();
+            let changing = cache.is_some() || replicas.is_some() || offload.is_some();
             if changing {
-                settings::save(&first, cache, replicas)?;
+                settings::save(&first, settings::Saved { cache, replicas, offload })?;
             }
-            println!("Pool {name:?}: {}", describe(settings::load(&first)?));
+            let saved = settings::load(&first)?;
+            println!("Pool {name:?}: {}", describe(saved));
+            if saved.offload == Some(true) {
+                println!("Files leave this device once another device has them, and no automatic copies are made here (saved)");
+            }
+            // Read again, since --history changes it.
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
             let view = log.view();
             let source = if view.keep_set().is_some() { "set by an admin" } else { "default" };
@@ -574,7 +591,7 @@ async fn main() -> Result<()> {
                 mount: (!args.no_mount).then_some(MountOptions { user, path: args.mount }),
                 relay: args.relay,
                 discovery: args.discovery,
-                settings: settings::Saved { cache: args.cache, replicas: args.replicas },
+                settings: settings::Saved { cache: args.cache, replicas: args.replicas, offload: None },
             };
             if all {
                 supervisor::run(base, options, args.join.as_deref(), stop, print_event).await?;
@@ -821,6 +838,9 @@ fn print_status(s: &node::Status) {
         n => println!("{n} files are unavailable until the devices holding them come online"),
     }
     println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
+    if s.offload {
+        println!("Files leave this device once another device has them");
+    }
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
         println!("  {state} {} ({}, {}): holds {} files, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));

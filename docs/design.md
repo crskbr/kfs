@@ -250,6 +250,16 @@ limit. Afterwards they can be evicted like other cached files. Ordinary devices 
 keep their own current files. The backup count includes unsaved edits as still waiting.
 It can fall when a member goes offline. No device can prove that a peer kept what it listed.
 
+A computer can be set to offload (`offload` in `settings.json`). It then announces itself
+as transient and follows the phone's rules for its copies, and evicts them without waiting for
+the cache limit. Other members may have counted on its copies until then, and two devices must
+not each drop a file because the other has it. So a run evicts nothing for the first 80 seconds
+after it announces the change. By then each member has heard it or taken the device for offline,
+and any copy such a member dropped before that has been withdrawn, or the member is offline here.
+Automatic copying is off, since copies that do not count would be made and dropped forever. A
+storage device ignores the setting. Turning it off makes the copies count again with the next
+announcement. Evicting stops first.
+
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.
 
@@ -293,7 +303,10 @@ files can omit them, and the peer protocol and disk formats are independent of t
   or when the phone cannot see the other holder. Two phones alone can look like two copies
   to an old reader. This may postpone replication or permit eviction of the last ordinary
   copy. Upgrade all members to enforce the counting rule.
-- The transient setting belongs to one run. Older builds and ordinary sessions ignore
+- Members treat an offloading computer as they do a phone, so builds that do not know the
+  transient byte have the same limits with it. Older builds ignore `offload` in
+  `settings.json` and keep files as before.
+- Running as a phone belongs to one run. Older builds and ordinary sessions ignore
   `deletes.bin`. It contains local paths and version hashes, so use a current build to
   leave a pool that has run in transient mode. Older builds leave the file behind.
 
