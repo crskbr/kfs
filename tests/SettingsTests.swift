@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MPL-2.0
+import Foundation
+
+@main
+struct SettingsTests {
+    static func main() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let gib = Int(PoolSettings.gigabyte)
+
+        func decodeStatus(_ extra: String) throws -> PoolStatus {
+            let json = """
+            {"id":"here","device":"Mac","role":"editor","uptime":10,"files":1,"shared":1,\(extra)"peers":[]}
+            """
+            return try decoder.decode(PoolStatus.self, from: Data(json.utf8))
+        }
+
+        // Older kfs omits recent and cache_limited (and even older ones omit offload).
+        let oldest = try decodeStatus("")
+        precondition(oldest.offloadMode == .off)
+        precondition(oldest.cacheLimited == nil)
+        precondition(!PoolSettings(status: oldest).limitSpace)
+
+        let olderOff = try decodeStatus(#""offload":false,"cache_limit":\#(10 * gib),"#)
+        precondition(olderOff.offloadMode == .off)
+        precondition(!PoolSettings(status: olderOff).limitSpace)
+
+        let olderOn = try decodeStatus(#""offload":true,"cache_limit":\#(10 * gib),"#)
+        precondition(olderOn.offloadMode == .on)
+        precondition(!PoolSettings(status: olderOn).limitSpace)
+
+        // New fields decode into all three modes and limitSpace only starts on in .recent.
+        let newOff = try decodeStatus(#""offload":false,"recent":false,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
+        precondition(newOff.offloadMode == .off)
+        precondition(!PoolSettings(status: newOff).limitSpace)
+
+        let offWithRecent = try decodeStatus(#""offload":false,"recent":true,"cache_limited":true,"#)
+        precondition(offWithRecent.offloadMode == .off)
+        precondition(!PoolSettings(status: offWithRecent).limitSpace)
+
+        let newOn = try decodeStatus(#""offload":true,"recent":false,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
+        precondition(newOn.offloadMode == .on)
+        precondition(!PoolSettings(status: newOn).limitSpace)
+
+        let recentUnbounded = try decodeStatus(#""offload":true,"recent":true,"cache_limited":false,"cache_limit":\#(10 * gib),"#)
+        precondition(recentUnbounded.offloadMode == .recent)
+        precondition(!PoolSettings(status: recentUnbounded).limitSpace)
+
+        let recentLimited = try decodeStatus(#""offload":true,"recent":true,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
+        precondition(recentLimited.offloadMode == .recent)
+        precondition(PoolSettings(status: recentLimited).limitSpace)
+        precondition(PoolSettings(status: recentLimited).gb == 10)
+
+        func check(_ from: PoolSettings, _ to: PoolSettings, _ expected: [String], line: UInt = #line) {
+            let actual = settingsArguments(pool: "docs", from: from, to: to)
+            precondition(actual == expected, "At line \(line) expected \(expected), got \(actual)")
+        }
+
+        let off = PoolSettings(gb: 10, limitSpace: false, copies: 0, offload: .off, history: 0)
+        let on = PoolSettings(gb: 10, limitSpace: false, copies: 0, offload: .on, history: 0)
+        let recentOff = PoolSettings(gb: 10, limitSpace: false, copies: 0, offload: .recent, history: 0)
+        let recentOn = PoolSettings(gb: 10, limitSpace: true, copies: 0, offload: .recent, history: 0)
+
+        // Untouched settings send nothing.
+        check(off, off, [])
+        check(on, on, [])
+        check(recentOff, recentOff, [])
+        check(recentOn, recentOn, [])
+
+        // Turning the limit off in .recent sends --cache default.
+        check(recentOn, recentOff, ["--pool=docs", "set", "--cache", "default"])
+
+        // Turning the limit on in .recent sends the GB value even if the number was not edited.
+        check(recentOff, recentOn, ["--pool=docs", "set", "--cache", "\(10 * gib)"])
+
+        // Editing GB while the limit stays on sends the new GB value.
+        var recent20 = recentOn
+        recent20.gb = 20
+        check(recentOn, recent20, ["--pool=docs", "set", "--cache", "\(20 * gib)"])
+
+        // Switching to .recent with limit off must send --cache default.
+        check(off, recentOff, ["--pool=docs", "set", "--cache", "default", "--offload", "recent"])
+        check(on, recentOff, ["--pool=docs", "set", "--cache", "default", "--offload", "recent"])
+
+        // Switching to .recent with limit on sends GB even if not edited.
+        check(off, recentOn, ["--pool=docs", "set", "--cache", "\(10 * gib)", "--offload", "recent"])
+        check(on, recentOn, ["--pool=docs", "set", "--cache", "\(10 * gib)", "--offload", "recent"])
+
+        // Switching from .recent to another mode does not send --cache unless GB was edited.
+        check(recentOn, off, ["--pool=docs", "set", "--offload", "off"])
+        check(recentOff, on, ["--pool=docs", "set", "--offload", "on"])
+        var off25 = off
+        off25.gb = 25
+        check(recentOn, off25, ["--pool=docs", "set", "--cache", "\(25 * gib)", "--offload", "off"])
+
+        // Other modes send only what changed.
+        check(off, on, ["--pool=docs", "set", "--offload", "on"])
+        var edited = off
+        edited.gb = 15
+        edited.copies = 2
+        edited.history = 30
+        check(off, edited, ["--pool=docs", "set", "--cache", "\(15 * gib)", "--replicas", "2", "--history", "30"])
+        check(edited, PoolSettings(gb: 15, limitSpace: false, copies: 2, offload: .off, history: 0),
+              ["--pool=docs", "set", "--history", "forever"])
+
+        // Validation helper matches when --cache <bytes> will be sent.
+        precondition(!recentOff.sendsCacheBytes(from: off))
+        precondition(recentOn.sendsCacheBytes(from: off))
+        precondition(recentOn.sendsCacheBytes(from: recentOff))
+        precondition(!recentOff.sendsCacheBytes(from: recentOn))
+        precondition(!recentOn.sendsCacheBytes(from: recentOn))
+        precondition(!off.sendsCacheBytes(from: recentOn))
+        precondition(off25.sendsCacheBytes(from: recentOn))
+    }
+}

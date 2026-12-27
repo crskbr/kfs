@@ -409,54 +409,49 @@ struct SettingsSheet: View {
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
     let pool: Pool
-    private let originalGB: Double
-    private let originalCopies: Int
-    private let originalHistory: Int
-    private let originalOffload: Bool
+    private let original: PoolSettings
     @LocalState private var gb: Double
+    @LocalState private var limitSpace: Bool
     @LocalState private var copies: Int
     @LocalState private var history: Int
-    @LocalState private var offload: Bool
+    @LocalState private var offload: OffloadMode
     @LocalState private var error: String?
     @LocalState private var busy = false
 
-    private static let gigabyte = 1_073_741_824.0
     /// Replicas value that means a copy of every file.
     private static let everyFile = 1000
     /// Day counts offered for old versions. Forever is 0, added last.
     private static let historyChoices = [7, 30, 90, 180, 365]
 
     init(pool: Pool) {
-        let gb = Double(pool.status?.cacheLimit ?? 0) / Self.gigabyte
-        let copies = pool.status?.replicas ?? 0
-        let history = pool.status?.historyDays ?? 0
+        let initial = PoolSettings(status: pool.status)
         self.pool = pool
-        originalGB = gb
-        originalCopies = copies
-        originalHistory = history
-        originalOffload = pool.status?.offload ?? false
-        _gb = LocalState(initialValue: gb)
-        _copies = LocalState(initialValue: copies)
-        _history = LocalState(initialValue: history)
-        _offload = LocalState(initialValue: pool.status?.offload ?? false)
+        original = initial
+        _gb = LocalState(initialValue: initial.gb)
+        _limitSpace = LocalState(initialValue: initial.limitSpace)
+        _copies = LocalState(initialValue: initial.copies)
+        _history = LocalState(initialValue: initial.history)
+        _offload = LocalState(initialValue: initial.offload)
     }
 
     private var everyFileOn: Bool { copies == Self.everyFile }
 
     private var isAdmin: Bool { pool.status?.role == "admin" }
 
+    private var hasStoragePeer: Bool { pool.status?.peers.contains { $0.role == "storage" } == true }
+
     /// The choices, plus the current value if it is not one of them. Forever comes last.
     private var historyOptions: [Int] {
         var days = Self.historyChoices
-        if originalHistory != 0 && !days.contains(originalHistory) {
-            days.append(originalHistory)
+        if original.history != 0 && !days.contains(original.history) {
+            days.append(original.history)
             days.sort()
         }
         return days + [0]
     }
 
     /// kfs makes no automatic copies while files are being removed.
-    private var copiesOff: Bool { offload || originalOffload }
+    private var copiesOff: Bool { offload.removesFiles || original.offload.removesFiles }
 
     private var copiesText: String {
         if everyFileOn { return "All" }
@@ -468,10 +463,24 @@ struct SettingsSheet: View {
             Text("Settings for \(pool.name)").font(.title3.bold())
             Form {
                 if pool.status?.role != "storage" {
-                    Toggle(isOn: $offload) {
-                        Text("Remove files from this Mac once synced")
-                        Text("A file leaves this Mac about two minutes after another device has it, and downloads again when you open it. You need that device online to open it. Phones, and devices with this setting on, don’t count. Files marked “Keep on this Mac” stay.")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("Files on this Mac", selection: $offload) {
+                            ForEach(OffloadMode.allCases) { Text($0.title).tag($0) }
+                        }
+                        Text(offload.detail)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if offload.removesFiles && !hasStoragePeer {
+                            Label("Nothing is removed until the pool has a storage device.", systemImage: "exclamationmark.circle")
+                                .font(.callout)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
+                }
+                if offload == .recent {
+                    Toggle("Limit the space used", isOn: $limitSpace)
                 }
                 LabeledContent {
                     HStack {
@@ -479,12 +488,13 @@ struct SettingsSheet: View {
                             .labelsHidden()
                             .frame(width: 70)
                             .multilineTextAlignment(.trailing)
-                            .accessibilityLabel("Space for other members' files, in GB")
+                            .accessibilityLabel(offload == .recent ? "Space for files, in GB" : "Space for other members' files, in GB")
                         Text("GB")
                     }
                 } label: {
-                    Text("Space for other members' files")
+                    Text(offload == .recent ? "Space for files" : "Space for other members' files")
                 }
+                .disabled(offload == .recent && !limitSpace)
                 LabeledContent {
                     HStack {
                         Text(copiesText).monospacedDigit()
@@ -498,7 +508,7 @@ struct SettingsSheet: View {
                 }
                 Toggle(isOn: Binding(
                     get: { everyFileOn },
-                    set: { copies = $0 ? Self.everyFile : (originalCopies == Self.everyFile ? 2 : originalCopies) }
+                    set: { copies = $0 ? Self.everyFile : (original.copies == Self.everyFile ? 2 : original.copies) }
                 )) {
                     Text("Keep every file on this Mac")
                     Text("As far as the space above allows.")
@@ -533,19 +543,15 @@ struct SettingsSheet: View {
 
     private func save() {
         guard !busy else { return }
-        guard gb == originalGB || (1...1_000_000).contains(gb) else {
+        let updated = PoolSettings(gb: gb, limitSpace: limitSpace, copies: copies, offload: offload, history: history)
+        guard !updated.sendsCacheBytes(from: original) || (1...1_000_000).contains(gb) else {
             error = "Space must be between 1 and 1,000,000 GB."
             return
         }
-        // Send only what the user changed, so an untouched limit is never rounded.
-        let cache = gb == originalGB ? nil : Int(gb * Self.gigabyte)
-        let replicas = copies == originalCopies ? nil : copies
-        let keep: String? = history == originalHistory ? nil : (history == 0 ? "forever" : "\(history)")
         busy = true
         Task {
             do {
-                try await engine.configure(pool, cache: cache, replicas: replicas,
-                                           offload: offload == originalOffload ? nil : offload, history: keep)
+                try await engine.configure(pool, from: original, to: updated)
                 dismiss()
             } catch {
                 self.error = error.localizedDescription

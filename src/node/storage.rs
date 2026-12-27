@@ -213,6 +213,85 @@ pub(super) fn disk_budget(available: u64) -> u64 {
     room - room / 100
 }
 
+/// Blobs used this recently are never evicted. Tests shorten it.
+fn quiet_for() -> Duration {
+    // Lets tests see the copies go in seconds.
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("KFS_TEST_RECENT_SECS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_secs(secs);
+    }
+    RECENT
+}
+
+/// The order in which copies are given up. Recent mode gives up copies of old versions
+/// first, then the least recently used copy. Other modes are least recently used first.
+fn leave_order(recent: bool, current: bool, used: Instant) -> (bool, Instant) {
+    (recent && current, used)
+}
+
+const LOW_DISK_MIN: u64 = 2 << 30;
+const LOW_DISK_MAX: u64 = 20 << 30;
+/// Copies removed are not counted as free until the blob store collects them.
+const SETTLE_FOR: Duration = Duration::from_secs(90);
+/// When space did not come back after a round, the next one waits this long, and twice as
+/// long each time it happens again, up to a day. macOS keeps snapshots for about a day.
+const GIVE_UP_FOR: Duration = Duration::from_secs(60 * 60);
+const GIVE_UP_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How recent mode frees space when the disk runs low. Removing copies does not always
+/// give the space back: the blob store collects garbage only every 30 seconds, and
+/// snapshots or clones can keep it for good. So after a round that dropped something, no
+/// further round runs for 90 seconds. Then, if the disk did not recover at least half of
+/// what was dropped, rounds wait an hour, then two, and so on. A device must never empty
+/// itself for space that does not come back.
+#[derive(Default)]
+pub struct Pressure {
+    /// The last round that dropped something: when it ran, the free bytes before it, and
+    /// the bytes it dropped.
+    round: Option<(Instant, u64, u64)>,
+    /// No round before this time.
+    hold: Option<Instant>,
+    /// Rounds in a row that brought no space back.
+    failed: u32,
+}
+
+impl Pressure {
+    /// Bytes to free now, given the free and total bytes of the volume. Zero when the disk
+    /// is not low or a round is not due. A volume that cannot report its size gets none.
+    pub fn need(&mut self, now: Instant, available: u64, total: u64) -> u64 {
+        if total == 0 {
+            return 0;
+        }
+        if let Some((at, before, dropped)) = self.round {
+            if now < at + SETTLE_FOR {
+                return 0;
+            }
+            self.round = None;
+            // Only space that came back shows that dropping copies helped.
+            if available.saturating_sub(before) < dropped / 2 {
+                self.hold = Some(now + GIVE_UP_MAX.min(GIVE_UP_FOR * (1 << self.failed.min(5))));
+                self.failed += 1;
+            } else {
+                self.failed = 0;
+            }
+        }
+        if self.hold.is_some_and(|t| now < t) {
+            return 0;
+        }
+        self.hold = None;
+        let low = (total / 20).clamp(LOW_DISK_MIN, LOW_DISK_MAX);
+        low.saturating_sub(available)
+    }
+
+    /// Count a copy dropped in the round that started with `before` free bytes.
+    pub fn dropped(&mut self, now: Instant, before: u64, bytes: u64) {
+        if bytes > 0 {
+            let so_far = self.round.map_or(0, |(_, _, dropped)| dropped);
+            self.round = Some((now, before, so_far.saturating_add(bytes)));
+        }
+    }
+}
+
 impl State {
     fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
         if !online.iter().any(|p| p.complete.contains(hash)) {
@@ -221,19 +300,23 @@ impl State {
         replicas.saturating_sub(self.copies(online.iter().copied(), hash).count())
     }
 
-    /// `over` means that the space is needed, or that nothing should stay here.
-    fn evictable(&self, hash: &Hash, me: EndpointId, uncounted: bool, over: bool) -> bool {
+    /// `over` means that the space is needed, or that nothing should stay here. `keepers` are
+    /// the storage devices whose copy a computer needs first. None is the phone rule.
+    fn evictable(&self, hash: &Hash, me: EndpointId, uncounted: bool, over: bool, keepers: Option<&HashSet<EndpointId>>) -> bool {
         if !self.mine.contains(hash) {
             if self.wanted_known && !self.wanted.contains_key(hash) { return true }
             if !self.blobs[hash].complete { return over }
         }
-        over && self.spare(hash, me, uncounted)
+        over && self.spare(hash, me, uncounted, keepers)
     }
 
-    fn spare(&self, hash: &Hash, me: EndpointId, uncounted: bool) -> bool {
+    fn spare(&self, hash: &Hash, me: EndpointId, uncounted: bool, keepers: Option<&HashSet<EndpointId>>) -> bool {
         if uncounted {
             // Updated peers never rely on us, so there is no tie to break.
-            return self.backed_up(hash);
+            return match keepers {
+                Some(keepers) => self.backed_up_by(hash, keepers),
+                None => self.backed_up(hash),
+            };
         }
         if self.mine.contains(hash) { return false }
         // With just two ordinary holders only the smaller id may evict.
@@ -244,11 +327,49 @@ impl State {
             _ => false,
         }
     }
+
+    /// Whether one of `keepers` is online and holds a full copy that counts, as `backed_up`
+    /// asks of any member. Ordinary members do not count here.
+    fn backed_up_by(&self, hash: &Hash, keepers: &HashSet<EndpointId>) -> bool {
+        let live = self.peers.values().filter(|p| {
+            p.online() && !self.pending.contains_key(&p.ann.addr.id) && keepers.contains(&p.ann.addr.id)
+        });
+        self.copies(live, hash).next().is_some()
+    }
 }
 
 impl Core {
     pub(crate) fn disk_available(&self) -> u64 {
         rustix::fs::statvfs(&self.set.home).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize))
+    }
+
+    /// Free and total bytes of the volume holding the pool. Zeros if it cannot say. Tests
+    /// of the end-to-end suite may give their own as `KFS_TEST_VOLUME=total,free`.
+    fn volume(&self) -> (u64, u64) {
+        #[cfg(debug_assertions)]
+        if let Some((total, free)) = std::env::var("KFS_TEST_VOLUME").ok().and_then(|v| {
+            let (total, free) = v.split_once(',')?;
+            Some((total.parse::<u64>().ok()?, free.parse::<u64>().ok()?))
+        }) {
+            return (free, total);
+        }
+        rustix::fs::statvfs(&self.set.home)
+            .map_or((0, 0), |v| (v.f_bavail.saturating_mul(v.f_frsize), v.f_blocks.saturating_mul(v.f_frsize)))
+    }
+
+    /// The members with the storage role, from the member log. Read before the state lock,
+    /// since members come first.
+    fn storage_ids(&self) -> HashSet<EndpointId> {
+        self.members.read().unwrap().view.members.iter()
+            .filter(|(_, m)| m.role == Role::Storage)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Who must hold a copy before a computer's copy may leave: the online storage devices.
+    /// A phone keeps the rule it has always had, so it has none.
+    fn keepers(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync)) -> Option<HashSet<EndpointId>> {
+        (!self.set.transient).then(storage)
     }
 
     pub(super) async fn tagged(&self, prefix: &str) -> HashSet<Hash> {
@@ -1260,28 +1381,41 @@ impl Core {
         }
     }
 
-    /// Drop blobs the pool no longer needs, then the least recently used ones while over
-    /// the limit. Ordinary devices always keep their own files. A device whose copies
-    /// do not count can drop an upload once another device has a full copy, and does so
-    /// without waiting for the limit if it is set to offload.
+    /// Drop blobs the pool no longer needs, then copies while over the limit or, in recent
+    /// mode, while the disk is low. Ordinary devices always keep their own files. A device
+    /// whose copies do not count can drop an upload once another device has a full copy.
+    /// A computer whose copies do not count drops one only once a storage device has a full
+    /// copy too, and without waiting for the limit if it is set to offload.
     async fn evict(&self) -> Result<()> {
+        self.evict_with(&|| self.storage_ids(), self.volume()).await
+    }
+
+    /// `storage` lists the storage devices. It is asked again before each deletion, since the
+    /// members may change while a pass runs. `volume` is the free and total bytes of the disk.
+    /// Tests pass their own.
+    async fn evict_with(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64)) -> Result<()> {
         self.refresh_blobs().await?;
         let _gate = self.cache_gate.lock().await;
         let limit = self.set.cache_limit();
+        let limited = self.set.cache_limited();
         let me = self.ep.id();
         let uncounted = self.set.uncounted();
         let offload = self.set.offload();
+        let recent = self.set.recent();
         // Others may still be counting on the copies here, and dropping theirs.
         let relied_on = uncounted && !self.may_rely_on_others();
-        let over = |used: u64| !relied_on && (offload || used > limit);
+        let keepers = if uncounted { self.keepers(storage) } else { None };
+        let quiet = quiet_for();
         let generation;
+        // The free bytes at the start, when the disk was low and this pass needs room for it.
+        let mut low_disk = None;
         let drop: Vec<Hash> = {
             let st = self.state.read().unwrap();
             let marks = self.marks.read().unwrap();
             if !marks.current(st.generation) { return Ok(()) }
             let flight = self.inflight.lock().unwrap();
             generation = st.generation;
-            let mut used = self.cache_used(&st);
+            let used = self.cache_used(&st);
             // An upload must be published and its readable work copy settled
             // before its encrypted copy can leave this device.
             let mut staged = HashSet::new();
@@ -1296,20 +1430,49 @@ impl Core {
                 }
             }
             let protected = if uncounted { &staged } else { &st.mine };
+            // Bytes to free: all of them in plain offload, otherwise the excess over the limit
+            // and what the disk is short of. Nothing while others may rely on the copies.
+            let need = if relied_on {
+                0
+            } else if offload && !recent {
+                u64::MAX
+            } else {
+                let over = if limited { used.saturating_sub(limit) } else { 0 };
+                let short = if recent {
+                    let (available, total) = volume;
+                    let short = self.pressure.lock().unwrap().need(Instant::now(), available, total);
+                    if short > 0 { low_disk = Some(available) }
+                    short
+                } else {
+                    0
+                };
+                over.max(short)
+            };
+            // Recent mode: the heads of every record. Blobs that are not among them are old.
+            // Without a need for space the order does not matter, so spare the walk.
+            let heads: HashSet<Hash> = if recent && need > 0 {
+                st.index.records.values().flat_map(|r| &r.heads).filter_map(|h| match &h.body {
+                    Body::File(f) => Some(f.hash),
+                    _ => None,
+                }).collect()
+            } else {
+                HashSet::new()
+            };
             let mut idle: Vec<_> = st
                 .blobs
                 .iter()
                 .filter(|(h, b)| {
                     !protected.contains(*h) && !marks.blobs.contains(*h)
-                        && !flight.contains_key(*h) && b.used.elapsed() > RECENT
+                        && !flight.contains_key(*h) && b.used.elapsed() > quiet
                 })
                 .collect();
-            idle.sort_by_key(|(_, b)| b.used);
+            idle.sort_by_key(|(h, b)| leave_order(recent, heads.contains(*h), b.used));
+            let mut freed = 0u64;
             idle.into_iter()
                 .filter(|(h, b)| {
-                    let go = st.evictable(h, me, uncounted, over(used));
+                    let go = st.evictable(h, me, uncounted, freed < need, keepers.as_ref());
                     if go {
-                        used = used.saturating_sub(b.bytes);
+                        freed = freed.saturating_add(b.bytes);
                     }
                     go
                 })
@@ -1317,6 +1480,8 @@ impl Core {
                 .collect()
         };
         for h in drop {
+            // Members before state. The storage devices may have changed since the list.
+            let keepers = if uncounted { self.keepers(storage) } else { None };
             {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
@@ -1326,13 +1491,18 @@ impl Core {
                     continue;
                 }
                 // Turning the setting off lets others count on the copies here again.
-                if self.set.uncounted() != uncounted || self.set.offload() != offload { break }
+                if self.set.uncounted() != uncounted || self.set.offload() != offload || self.set.recent() != recent { break }
                 // Other candidates may have taken time to delete. The backup must still
                 // be there, even if the holder just changed its list.
-                if uncounted && (st.blobs[&h].used.elapsed() <= RECENT || !st.evictable(&h, me, true, !relied_on)) {
+                if uncounted && (st.blobs[&h].used.elapsed() <= quiet || !st.evictable(&h, me, true, !relied_on, keepers.as_ref())) {
                     continue;
                 }
-                st.blobs.remove(&h);
+                let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
+                // Before the deletion, which can fail: a pass cut short must count as a round too,
+                // or the next one would drop more at once.
+                if let Some(before) = low_disk {
+                    self.pressure.lock().unwrap().dropped(Instant::now(), before, bytes);
+                }
                 st.damaged.remove(&h);
             }
             self.store.tags().delete(blob_tag(&h)).await?;
@@ -1540,6 +1710,9 @@ fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk with room to spare: recent mode frees nothing on it.
+    const HEALTHY_DISK: (u64, u64) = (500 << 30, 1000 << 30);
 
     #[tokio::test]
     async fn published_index_survives_abrupt_exit() -> Result<()> {
@@ -1777,41 +1950,138 @@ mod tests {
         core.rebuild();
         core.mark("kept", false).await?;
         core.rebuild();
-        {
-            let mut st = core.state.write().unwrap();
+        // An ordinary computer with both copies: it does not count until it is a storage device.
+        let other = {
             let mut other = holder(photo, false);
             other.complete.insert(kept);
-            st.peers.insert(other.ann.addr.id, other);
-        }
-        let evict = async || {
+            other
+        };
+        let other_id = other.ann.addr.id;
+        core.state.write().unwrap().peers.insert(other_id, other);
+        let nobody: HashSet<EndpointId> = HashSet::new();
+        let storage = HashSet::from([other_id]);
+        let evict = async |keepers: HashSet<EndpointId>| {
             for b in core.state.write().unwrap().blobs.values_mut() {
                 b.used = Instant::now() - RECENT;
             }
-            core.evict().await.unwrap();
+            core.evict_with(&|| keepers.clone(), HEALTHY_DISK).await.unwrap();
             let st = core.state.read().unwrap();
             (st.blobs.contains_key(&kept), st.blobs.contains_key(&photo))
         };
         let since = |t| *core.uncounted_since.lock().unwrap() = t;
-        assert_eq!(evict().await, (true, true), "off by default");
+        assert_eq!(evict(nobody.clone()).await, (true, true), "off by default");
 
         core.set_offload(true)?;
         assert!(core.set.uncounted());
         assert_eq!((core.set.replicas(), core.free()), (0, 0));
         since(None);
-        assert_eq!(evict().await, (true, true), "nobody has been told yet");
+        assert_eq!(evict(storage.clone()).await, (true, true), "nobody has been told yet");
         since(Some(Instant::now()));
-        assert_eq!(evict().await, (true, true), "others may not have heard");
+        assert_eq!(evict(storage.clone()).await, (true, true), "others may not have heard");
 
         let long_ago = Some(Instant::now() - NOT_COUNTED_AFTER);
         since(long_ago);
+        assert_eq!(evict(nobody.clone()).await, (true, true), "an ordinary computer with the copies is no backup");
         core.state.write().unwrap().peers.values_mut().for_each(|p| p.ann.transient = true);
-        assert_eq!(evict().await, (true, true), "another offloading device is no backup");
+        assert_eq!(evict(storage.clone()).await, (true, true), "another offloading device is no backup");
         core.state.write().unwrap().peers.values_mut().for_each(|p| p.ann.transient = false);
+        core.state.write().unwrap().peers.values_mut().for_each(|p| p.last_seen = None);
+        assert_eq!(evict(storage.clone()).await, (true, true), "an offline storage device is no backup");
+        core.state.write().unwrap().peers.values_mut().for_each(|p| p.last_seen = Some(Instant::now()));
+        core.state.write().unwrap().unconfirmed.insert(other_id, 1);
+        assert_eq!(evict(storage.clone()).await, (true, true), "a listing still unconfirmed is no backup");
+        core.state.write().unwrap().unconfirmed.clear();
         core.set_offload(false)?;
-        assert_eq!(evict().await, (true, true), "turned off again");
+        assert_eq!(evict(storage.clone()).await, (true, true), "turned off again");
         core.set_offload(true)?;
         since(long_ago);
-        assert_eq!(evict().await, (true, false), "only the marked file stays");
+        assert_eq!(evict(storage.clone()).await, (true, false), "only the marked file stays");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recent_offload_gives_up_the_least_recently_used_copy() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-recent-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        for name in ["kept", "old", "recent"] {
+            std::fs::write(work.join(name), name)?;
+        }
+        core.import_now().await;
+        let generation = core.state.read().unwrap().generation;
+        assert!(core.wait_for_import(generation).await);
+        core.refresh_wanted().await;
+        core.settle_on_stop().await;
+        let hash = |name: &str| {
+            let st = core.state.read().unwrap();
+            let Body::File(f) = &st.index.records[name].heads[0].body else { panic!("not a file") };
+            f.hash
+        };
+        let (kept, old, recent) = (hash("kept"), hash("old"), hash("recent"));
+        core.rebuild();
+        core.mark("kept", false).await?;
+        core.rebuild();
+        // A storage device with a full copy of everything. The ordinary computer has none.
+        let server = {
+            let mut server = holder(kept, false);
+            server.complete.extend([old, recent]);
+            server
+        };
+        let server_id = server.ann.addr.id;
+        core.state.write().unwrap().peers.insert(server_id, server);
+        let storage = HashSet::from([server_id]);
+        *core.uncounted_since.lock().unwrap() = Some(Instant::now() - NOT_COUNTED_AFTER);
+        let used_ago = |h: Hash, secs: u64| core.state.write().unwrap().blobs.get_mut(&h).unwrap().used = Instant::now() - Duration::from_secs(secs);
+        used_ago(old, 600);
+        used_ago(recent, 120);
+        used_ago(kept, 600);
+        let present = || {
+            let st = core.state.read().unwrap();
+            (st.blobs.contains_key(&old), st.blobs.contains_key(&recent), st.blobs.contains_key(&kept))
+        };
+
+        // Recent mode without a limit: nothing leaves while the disk has room.
+        settings::save(&home, settings::Offload::Recent.saved())?;
+        core.set.reload();
+        assert!(core.set.recent() && !core.set.cache_limited());
+        core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+        assert_eq!(present(), (true, true, true), "no limit");
+
+        // Over a limit, but no storage device: nothing leaves.
+        let total: u64 = core.state.read().unwrap().blobs.values().map(|b| b.bytes).sum();
+        settings::save(&home, settings::Saved { cache: Some(total - 1), ..Default::default() })?;
+        core.set.reload();
+        assert!(core.set.cache_limited());
+        core.evict_with(&|| HashSet::new(), HEALTHY_DISK).await?;
+        assert_eq!(present(), (true, true, true), "over the limit without a storage device");
+
+        // Over the limit with one: the least recently used copy goes, and only that one.
+        core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+        assert_eq!(present(), (false, true, true), "the least recently used copy goes first");
+
+        // A file being edited keeps its copy, even when the cache is far over its limit.
+        core.state.write().unwrap().staged.insert("recent".into(), Staged {
+            base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0,
+        });
+        settings::save(&home, settings::Saved { cache: Some(1), ..Default::default() })?;
+        core.set.reload();
+        core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+        assert_eq!(present(), (false, true, true), "a file being edited stays");
+        core.state.write().unwrap().staged.clear();
+
+        // A change that is not published yet keeps everything too.
+        core.state.write().unwrap().generation += 1;
+        core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+        assert_eq!(present(), (false, true, true), "nothing leaves before the change is published");
+        core.state.write().unwrap().generation -= 1;
+
+        core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+        assert_eq!(present(), (false, false, true), "and once it is, the marked copy alone stays");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         Ok(())
@@ -1839,14 +2109,112 @@ mod tests {
         let id = mac.ann.addr.id;
         let me = SecretKey::generate().public().max(id);
         st.mine.insert(h);
-        assert!(!st.spare(&h, me, true));
+        assert!(!st.spare(&h, me, true, None));
         st.peers.insert(id, mac);
-        assert!(st.spare(&h, me, true));
-        assert!(!st.spare(&h, me, false), "ordinary devices keep their own files");
+        assert!(st.spare(&h, me, true, None));
+        assert!(!st.spare(&h, me, false, None), "ordinary devices keep their own files");
         st.mine.clear();
-        assert!(!st.spare(&h, me, false), "a phone cannot break the tie between two Macs");
+        assert!(!st.spare(&h, me, false, None), "a phone cannot break the tie between two Macs");
         st.peers.get_mut(&id).unwrap().last_seen = None;
-        assert!(!st.spare(&h, me, true));
+        assert!(!st.spare(&h, me, true, None));
+    }
+
+    #[test]
+    fn computers_leave_only_when_a_storage_device_holds_a_copy() {
+        let h = Hash::new("photo");
+        let mut st = State::default();
+        let mac = holder(h, false);
+        let id = mac.ann.addr.id;
+        let me = SecretKey::generate().public();
+        let storage = HashSet::from([id]);
+        st.mine.insert(h);
+        st.peers.insert(id, mac);
+        assert!(!st.spare(&h, me, true, Some(&HashSet::new())), "an ordinary computer with a full copy is not enough");
+        assert!(st.spare(&h, me, true, Some(&storage)), "an online storage device is");
+        st.peers.get_mut(&id).unwrap().last_seen = None;
+        assert!(!st.spare(&h, me, true, Some(&storage)), "an offline storage device is not");
+        st.peers.get_mut(&id).unwrap().last_seen = Some(Instant::now());
+        st.unconfirmed.insert(id, 1);
+        assert!(!st.spare(&h, me, true, Some(&storage)), "a listing that is unconfirmed is not");
+        st.unconfirmed.clear();
+        st.pending.insert(id, 1);
+        assert!(!st.spare(&h, me, true, Some(&storage)), "a device with a newer announcement pending is not");
+        st.pending.clear();
+        assert!(st.spare(&h, me, true, Some(&storage)));
+        // Ordinary mode keeps its replica rule, whatever storage devices there are.
+        assert!(!st.spare(&h, me, false, Some(&storage)), "ordinary devices keep their own files");
+    }
+
+    #[test]
+    fn low_disk_frees_only_the_shortfall() {
+        const GIB: u64 = 1 << 30;
+        let t0 = Instant::now();
+        let total = 100 * GIB;
+        let mut p = Pressure::default();
+        assert_eq!(p.need(t0, 3 * GIB, total), 2 * GIB, "the threshold is 5% of the volume");
+        assert_eq!(p.need(t0, 6 * GIB, total), 0);
+        assert_eq!(p.need(t0, 0, 0), 0, "a volume that cannot report its size gets no rounds");
+        assert_eq!(p.need(t0, 0, 10 * GIB), 2 * GIB, "at least 2 GiB");
+        assert_eq!(p.need(t0, 0, 1000 * GIB), 20 * GIB, "at most 20 GiB");
+    }
+
+    #[test]
+    fn low_disk_waits_for_the_space_to_come_back() {
+        const GIB: u64 = 1 << 30;
+        let t0 = Instant::now();
+        let total = 100 * GIB;
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut p = Pressure::default();
+        assert_eq!(p.need(t0, 4 * GIB, total), GIB);
+        p.dropped(t0, 4 * GIB, GIB);
+        assert_eq!(p.need(at(89), 4 * GIB, total), 0, "no round for 90 seconds after a drop");
+        // Half of what was dropped came back: the next round may run at once.
+        assert_eq!(p.need(at(90), 4 * GIB + GIB / 2, total), GIB / 2);
+
+        let mut p = Pressure::default();
+        assert_eq!(p.need(t0, 4 * GIB, total), GIB);
+        p.dropped(t0, 4 * GIB, GIB);
+        assert_eq!(p.need(at(90), 4 * GIB, total), 0, "the space did not come back");
+        assert_eq!(p.need(at(90 + 3599), 4 * GIB, total), 0, "and the next round waits an hour");
+        assert_eq!(p.need(at(90 + 3600), 4 * GIB, total), GIB);
+
+        // Each time it happens again the wait doubles, up to a day.
+        let mut now = 90 + 3600;
+        for hours in [2, 4, 8, 16, 24, 24] {
+            // Two copies in one round count together.
+            p.dropped(at(now), 4 * GIB, GIB / 2);
+            p.dropped(at(now), 4 * GIB, GIB / 2);
+            now += 90;
+            assert_eq!(p.need(at(now), 4 * GIB + GIB / 4, total), 0);
+            now += hours * 3600;
+            assert_eq!(p.need(at(now - 1), 4 * GIB, total), 0, "{hours} hours");
+            assert_eq!(p.need(at(now), 4 * GIB, total), GIB, "{hours} hours");
+        }
+        // Space that does come back ends that.
+        p.dropped(at(now), 4 * GIB, GIB);
+        assert_eq!(p.need(at(now + 90), 5 * GIB, total), 0);
+        p.dropped(at(now + 100), 4 * GIB, GIB);
+        assert_eq!(p.need(at(now + 190), 4 * GIB, total), 0);
+        assert_eq!(p.need(at(now + 190 + 3600), 4 * GIB, total), GIB, "an hour again");
+    }
+
+    #[test]
+    fn a_round_that_dropped_nothing_does_not_wait() {
+        const GIB: u64 = 1 << 30;
+        let t0 = Instant::now();
+        let mut p = Pressure::default();
+        p.dropped(t0, 4 * GIB, 0);
+        assert_eq!(p.need(t0 + Duration::from_secs(1), 4 * GIB, 100 * GIB), GIB);
+    }
+
+    #[test]
+    fn recent_mode_gives_up_old_versions_then_least_recently_used() {
+        let now = Instant::now();
+        let minutes = |m: u64| now - Duration::from_secs(60 * m);
+        assert!(leave_order(true, false, now) < leave_order(true, true, minutes(10)), "old versions first");
+        assert!(leave_order(true, true, minutes(10)) < leave_order(true, true, minutes(1)), "then least recently used");
+        assert_eq!(leave_order(false, false, minutes(1)), leave_order(false, true, minutes(1)), "other modes do not sort by version");
+        assert!(leave_order(false, true, minutes(10)) < leave_order(false, false, minutes(1)));
     }
 
     #[test]

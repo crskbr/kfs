@@ -2,6 +2,7 @@
 //! Per-pool settings in `settings.json`. `kfs set` changes them, and a running pool
 //! re-reads them every second. A value given to `kfs start` as a flag wins over them.
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,49 @@ pub struct Saved {
     pub cache: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<usize>,
-    /// Remove copies from this device once an ordinary member has them.
+    /// Remove copies from this device once a storage device has them. It stays a bool, since
+    /// older kfs versions reject the file otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<bool>,
+    /// With `offload`, keep recently used files and remove the least recently used ones only
+    /// when space is needed. Without `offload` it means nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<bool>,
+}
+
+/// What `kfs set --offload` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offload {
+    Off,
+    On,
+    /// Keep recently used files. The least recently used go only when space is needed.
+    Recent,
+}
+
+impl Offload {
+    /// The settings that store this mode.
+    pub fn saved(self) -> Saved {
+        let (offload, recent) = match self {
+            Self::Off => (false, false),
+            Self::On => (true, false),
+            Self::Recent => (true, true),
+        };
+        Saved { offload: Some(offload), recent: Some(recent), ..Default::default() }
+    }
+}
+
+impl FromStr for Offload {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        // The values that `kfs set --offload` took before, then the new one.
+        match s.to_ascii_lowercase().as_str() {
+            "on" | "yes" | "y" | "true" | "t" | "1" => Ok(Self::On),
+            "off" | "no" | "n" | "false" | "f" | "0" => Ok(Self::Off),
+            "recent" => Ok(Self::Recent),
+            _ => Err(format!("{s:?} is not on, off or recent")),
+        }
+    }
 }
 
 fn path(home: &Path) -> PathBuf {
@@ -37,16 +78,21 @@ pub fn load(home: &Path) -> Result<Saved> {
     }
 }
 
-/// Update only the given fields. Anything else already in the file is kept.
-pub fn save(home: &Path, changes: Saved) -> Result<()> {
-    let mut map: Map<String, Value> = match std::fs::read(path(home)) {
+/// Everything in the file, so that unknown fields are kept.
+fn read_map(home: &Path) -> Result<Map<String, Value>> {
+    match std::fs::read(path(home)) {
         Ok(raw) => match serde_json::from_slice(&raw) {
-            Ok(Value::Object(map)) => map,
+            Ok(Value::Object(map)) => Ok(map),
             _ => bail!("settings.json is damaged; delete it to reset this pool's settings"),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(e).context("reading settings.json"),
-    };
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e).context("reading settings.json"),
+    }
+}
+
+/// Update only the given fields. Anything else already in the file is kept.
+pub fn save(home: &Path, changes: Saved) -> Result<()> {
+    let mut map = read_map(home)?;
     if let Some(c) = changes.cache {
         map.insert("cache".into(), c.into());
     }
@@ -56,6 +102,16 @@ pub fn save(home: &Path, changes: Saved) -> Result<()> {
     if let Some(o) = changes.offload {
         map.insert("offload".into(), o.into());
     }
+    if let Some(r) = changes.recent {
+        map.insert("recent".into(), r.into());
+    }
+    write_private(&path(home), &serde_json::to_vec_pretty(&map)?)
+}
+
+/// Remove a saved setting, so that its default applies again.
+pub fn forget(home: &Path, key: &str) -> Result<()> {
+    let mut map = read_map(home)?;
+    map.remove(key);
     write_private(&path(home), &serde_json::to_vec_pretty(&map)?)
 }
 
@@ -77,9 +133,50 @@ mod tests {
         std::fs::write(home.join("settings.json"), br#"{"cache": 10, "future": [1, 2]}"#).unwrap();
         save(&home, Saved { replicas: Some(0), ..Default::default() }).unwrap();
         save(&home, Saved { offload: Some(true), ..Default::default() }).unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), replicas: Some(0), offload: Some(true) });
+        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), replicas: Some(0), offload: Some(true), recent: None });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], serde_json::json!([1, 2]));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn offload_modes_are_saved_so_older_kfs_can_read_them() {
+        let home = scratch("settings-modes");
+        for mode in [Offload::On, Offload::Recent, Offload::Off] {
+            save(&home, mode.saved()).unwrap();
+            let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
+            assert!(raw["offload"].is_boolean(), "{mode:?}: {raw}");
+            assert_eq!(load(&home).unwrap(), mode.saved());
+            let text = serde_json::to_string(&mode.saved()).unwrap();
+            assert_eq!(serde_json::from_str::<Saved>(&text).unwrap(), mode.saved());
+        }
+        assert_eq!(Offload::On.saved(), Saved { offload: Some(true), recent: Some(false), ..Default::default() });
+        // A file that has only `offload`, as older kfs wrote it.
+        std::fs::write(home.join("settings.json"), br#"{"offload": true}"#).unwrap();
+        assert_eq!(load(&home).unwrap(), Saved { offload: Some(true), ..Default::default() });
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn offload_values_are_the_old_ones_and_recent() {
+        for yes in ["on", "ON", "yes", "true", "1", "y", "t"] {
+            assert_eq!(yes.parse::<Offload>(), Ok(Offload::On), "{yes}");
+        }
+        for no in ["off", "no", "false", "0", "n", "f"] {
+            assert_eq!(no.parse::<Offload>(), Ok(Offload::Off), "{no}");
+        }
+        assert_eq!("recent".parse::<Offload>(), Ok(Offload::Recent));
+        assert!("sometimes".parse::<Offload>().is_err());
+    }
+
+    #[test]
+    fn forget_removes_one_saved_value() {
+        let home = scratch("settings-forget");
+        std::fs::write(home.join("settings.json"), br#"{"cache": 10, "replicas": 1, "future": true}"#).unwrap();
+        forget(&home, "cache").unwrap();
+        assert_eq!(load(&home).unwrap(), Saved { replicas: Some(1), ..Default::default() });
+        let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(raw["future"], true);
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -89,6 +186,7 @@ mod tests {
         std::fs::write(home.join("settings.json"), b"{ not json").unwrap();
         assert!(load(&home).is_err());
         assert!(save(&home, Saved { cache: Some(1), ..Default::default() }).is_err());
+        assert!(forget(&home, "cache").is_err());
         assert_eq!(std::fs::read(home.join("settings.json")).unwrap(), b"{ not json");
         std::fs::remove_dir_all(&home).ok();
     }

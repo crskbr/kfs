@@ -144,11 +144,22 @@ impl Settings {
         self.flags.replicas.or(self.saved.read().unwrap().replicas).unwrap_or(default)
     }
 
-    /// Whether copies leave this device as soon as an ordinary member has them. A storage
-    /// device exists to keep copies, so it ignores the setting.
+    /// Whether copies leave this device once a storage device has them. A storage device
+    /// exists to keep copies, so it ignores the setting.
     pub fn offload(&self) -> bool {
         !self.storage.load(Ordering::Relaxed)
             && self.flags.offload.or(self.saved.read().unwrap().offload).unwrap_or(false)
+    }
+
+    /// Offload that keeps recently used files: the least recently used leave only when space
+    /// is needed. Phones ignore it, and it means nothing without `offload`.
+    pub fn recent(&self) -> bool {
+        !self.transient && self.offload() && self.flags.recent.or(self.saved.read().unwrap().recent).unwrap_or(false)
+    }
+
+    /// Whether `cache_limit` applies. Recent mode has no limit unless one was set.
+    pub fn cache_limited(&self) -> bool {
+        !self.recent() || self.flags.cache.or(self.saved.read().unwrap().cache).is_some()
     }
 
     /// Whether to tell other members not to count on the copies here.
@@ -292,6 +303,8 @@ pub struct Core {
     inflight: Mutex<HashMap<Hash, u64>>,
     /// When this run first announced that its copies do not count. None while they do.
     uncounted_since: Mutex<Option<Instant>>,
+    /// Pace of the rounds that free space when the disk runs low in recent mode.
+    pressure: Mutex<storage::Pressure>,
     dirty: Notify,
     publish: Notify,
     /// Wakes `check_loop` when reading a copy failed.
@@ -606,6 +619,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         pins: Default::default(),
         skip: Default::default(),
         uncounted_since: Default::default(),
+        pressure: Default::default(),
         inflight: Default::default(),
         dirty: Notify::new(),
         publish: Notify::new(),
@@ -1393,7 +1407,7 @@ impl Core {
     }
 
     pub(crate) fn set_offload(&self, on: bool) -> Result<()> {
-        settings::save(&self.set.home, settings::Saved { offload: Some(on), ..Default::default() })?;
+        settings::save(&self.set.home, settings::Saved { offload: Some(on), recent: Some(false), ..Default::default() })?;
         self.set.reload();
         self.publish.notify_one();
         Ok(())
@@ -1637,8 +1651,10 @@ impl Core {
             damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
             cached: self.cache_used(&st),
             cache_limit: self.set.cache_limit(),
+            cache_limited: self.set.cache_limited(),
             replicas: self.set.replicas(),
             offload: self.set.offload(),
+            recent: self.set.recent(),
             history_days: m.view.keep().days(),
             deletes_paused,
             peers,
@@ -1723,9 +1739,15 @@ pub struct Status {
     pub cached: u64,
     pub cache_limit: u64,
     pub replicas: usize,
-    /// Copies leave this device once an ordinary member has them.
+    /// Copies leave this device once a storage device has them.
     #[serde(default)]
     pub offload: bool,
+    /// Offload keeps recently used files: the least recently used leave when space is needed.
+    #[serde(default)]
+    pub recent: bool,
+    /// Whether `cache_limit` applies. In recent mode without a limit it does not.
+    #[serde(default)]
+    pub cache_limited: bool,
     /// Days the pool keeps old versions. None means forever.
     pub history_days: Option<u32>,
     /// How many files were deleted here before kfs stopped to ask. None if it did not.
@@ -1853,5 +1875,28 @@ mod tests {
         assert_ne!(new, slot);
         assert_eq!(write_slot(&home).unwrap(), new);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn offload_modes_decide_what_recent_and_limits_mean() {
+        let home = std::env::temp_dir().join(format!("kfs-test-modes-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        // (offload, recent, cache limited, uncounted) for a computer; a phone ignores recent.
+        let mode = |saved: settings::Saved, transient: bool| {
+            let mut set = Settings::new(home.clone(), home.clone(), RelayMode::Disabled, Discovery::default(), saved);
+            set.transient = transient;
+            (set.offload(), set.recent(), set.cache_limited(), set.uncounted())
+        };
+        let recent = settings::Offload::Recent.saved();
+        assert_eq!(mode(Default::default(), false), (false, false, true, false));
+        assert_eq!(mode(settings::Offload::On.saved(), false), (true, false, true, true));
+        assert_eq!(mode(recent, false), (true, true, false, true));
+        assert_eq!(mode(settings::Saved { cache: Some(1 << 20), ..recent }, false), (true, true, true, true));
+        assert_eq!(mode(settings::Saved { recent: Some(true), ..Default::default() }, false), (false, false, true, false), "recent alone means off");
+        assert_eq!(mode(recent, true), (true, false, true, true), "a phone ignores recent");
+        let storage = Settings::new(home.clone(), home.clone(), RelayMode::Disabled, Discovery::default(), recent);
+        storage.storage.store(true, Ordering::Relaxed);
+        assert_eq!((storage.offload(), storage.recent()), (false, false), "a storage device ignores offload");
+        std::fs::remove_dir_all(&home).ok();
     }
 }

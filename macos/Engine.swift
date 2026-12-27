@@ -105,12 +105,22 @@ struct PoolStatus: Decodable {
     let damaged: Int?
     let replicas: Int?
     let cacheLimit: Int?
-    /// Files leave this Mac once another device has them.
+    /// Whether the user set a space limit. Missing from older versions of kfs.
+    let cacheLimited: Bool?
+    /// Files leave this Mac once a storage device has them.
     let offload: Bool?
+    /// Whether files leave only when space is needed, least recently used first.
+    /// Missing from older versions of kfs.
+    let recent: Bool?
     /// Days old versions are kept in this pool. Nil means forever.
     let historyDays: Int?
     /// Files deleted on this Mac before kfs stopped to ask. Nil while it has not.
     let deletesPaused: Int?
+
+    var offloadMode: OffloadMode {
+        guard offload == true else { return .off }
+        return recent == true ? .recent : .on
+    }
 }
 
 /// One entry of `kfs pools --json`.
@@ -169,6 +179,96 @@ enum DeviceRole: String, CaseIterable, Identifiable {
         case .admin: return "Can also invite and remove devices."
         }
     }
+}
+
+/// How files on this Mac are kept or removed. Raw values match `kfs set --offload`.
+enum OffloadMode: String, CaseIterable, Identifiable {
+    case off, recent, on
+    var id: String { rawValue }
+
+    var removesFiles: Bool { self != .off }
+
+    var title: String {
+        switch self {
+        case .off: return "Keep all"
+        case .recent: return "Remove when space is needed"
+        case .on: return "Remove soon after use"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .off:
+            return "Your own files stay on this Mac. Copies of other members’ files stay while they fit in the space below."
+        case .recent:
+            return "Least recently used files leave this Mac when space is needed, once an online storage device has a full copy. They download again when you open them, while that device is online. Other computers don’t count. Files marked “Keep on this Mac” stay."
+        case .on:
+            return "A file leaves this Mac about a minute after you last use it, once an online storage device has a full copy. It downloads again when you open it, while that device is online. Other computers don’t count. Files marked “Keep on this Mac” stay."
+        }
+    }
+}
+
+/// How `--cache` is passed to `kfs set`.
+enum CacheSetting: Equatable {
+    case bytes(Int)
+    case `default`
+
+    var argument: String {
+        switch self {
+        case .bytes(let n): return String(n)
+        case .default: return "default"
+        }
+    }
+}
+
+/// Editable values in the settings sheet, used to decide what changed on Save.
+struct PoolSettings: Equatable {
+    static let gigabyte = 1_073_741_824.0
+
+    var gb: Double
+    var limitSpace: Bool
+    var copies: Int
+    var offload: OffloadMode
+    var history: Int
+
+    /// True when saving `self` over `original` sends `--cache <bytes>` using `gb`.
+    func sendsCacheBytes(from original: PoolSettings) -> Bool {
+        if offload == .recent {
+            return limitSpace && (original.offload != .recent || !original.limitSpace || gb != original.gb)
+        }
+        return gb != original.gb
+    }
+
+    /// The `--cache` value to send when saving `self` over `original`, or nil to leave it untouched.
+    func cacheChange(from original: PoolSettings) -> CacheSetting? {
+        if offload == .recent && !limitSpace {
+            return (original.offload != .recent || original.limitSpace) ? .default : nil
+        }
+        return sendsCacheBytes(from: original) ? .bytes(Int(gb * Self.gigabyte)) : nil
+    }
+}
+
+extension PoolSettings {
+    init(status: PoolStatus?) {
+        let mode = status?.offloadMode ?? .off
+        gb = Double(status?.cacheLimit ?? 0) / Self.gigabyte
+        limitSpace = mode == .recent && (status?.cacheLimited ?? false)
+        copies = status?.replicas ?? 0
+        offload = mode
+        history = status?.historyDays ?? 0
+    }
+}
+
+/// Arguments of `kfs set` that change `original` into `updated`. Empty when nothing changed.
+func settingsArguments(pool: String, from original: PoolSettings, to updated: PoolSettings) -> [String] {
+    var changes: [String] = []
+    if let cache = updated.cacheChange(from: original) { changes += ["--cache", cache.argument] }
+    if updated.copies != original.copies { changes += ["--replicas", String(updated.copies)] }
+    if updated.offload != original.offload { changes += ["--offload", updated.offload.rawValue] }
+    if updated.history != original.history {
+        changes += ["--history", updated.history == 0 ? "forever" : String(updated.history)]
+    }
+    return changes.isEmpty ? [] : ["--pool=\(pool)", "set"] + changes
 }
 
 /// "Editor" for "editor", and "waiting" while a device has no role yet.
@@ -432,15 +532,10 @@ final class Engine: ObservableObject {
         await refresh()
     }
 
-    /// Saves pool settings. A nil value leaves that setting as it is.
-    /// `history` is a day count or "forever".
-    func configure(_ pool: Pool, cache: Int?, replicas: Int?, offload: Bool?, history: String?) async throws {
-        var arguments = ["--pool=\(pool.name)", "set"]
-        if let cache { arguments += ["--cache", String(cache)] }
-        if let replicas { arguments += ["--replicas", String(replicas)] }
-        if let offload { arguments += ["--offload", offload ? "on" : "off"] }
-        if let history { arguments += ["--history", history] }
-        guard arguments.count > 2 else { return }
+    /// Sends only what changed, so an untouched limit is never rounded.
+    func configure(_ pool: Pool, from original: PoolSettings, to updated: PoolSettings) async throws {
+        let arguments = settingsArguments(pool: pool.name, from: original, to: updated)
+        guard !arguments.isEmpty else { return }
         _ = try await run(arguments)
         await refresh()
     }

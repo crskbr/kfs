@@ -49,7 +49,7 @@ pub mod cli {
         pub use crate::node::{Discovery, KfsStatus, PeerStatus, Status, get, now_ms, recover};
         pub mod control { pub use crate::node::control::{Request, request}; }
     }
-    pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Saved, load, save}; }
+    pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, forget, load, save}; }
     pub mod share { pub use crate::share::Link; }
 }
 
