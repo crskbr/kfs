@@ -37,6 +37,7 @@ final class EngineOwner: @unchecked Sendable {
     let imports = ImportQueue()
     private let queue = DispatchQueue(label: "io.kmbr.kfs.engine", qos: .userInitiated)
     private let enabled = Mutex(false)
+    private let patient = Mutex(false)
     private var engine: Engine?
     private var storage: Storage?
     private var handles: [String: Pool] = [:]
@@ -48,7 +49,12 @@ final class EngineOwner: @unchecked Sendable {
         self.prepare = prepare
     }
 
-    func setForeground(_ value: Bool) { enabled.withLock { $0 = value } }
+    /// Whether the pools may be open. In a background sync they are, but it does not interrupt
+    /// the Files extension, which someone may be using.
+    func allow(_ value: Bool, background: Bool = false) {
+        enabled.withLock { $0 = value }
+        patient.withLock { $0 = background }
+    }
 
     private func check() throws {
         guard enabled.withLock({ $0 }) else { throw CancellationError() }
@@ -126,7 +132,7 @@ final class EngineOwner: @unchecked Sendable {
 
     /// The Files extension may be fetching from the pool. It stops when asked.
     private func start(_ name: String, _ engine: Engine) throws -> Pool {
-        for _ in 0..<15 {
+        for _ in 0..<(patient.withLock { $0 } ? 0 : 15) {
             do { return try engine.start(name: name, changes: observer) }
             catch EngineError.AlreadyRunning {
                 Turn.ask()

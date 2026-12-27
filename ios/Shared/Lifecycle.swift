@@ -7,11 +7,22 @@ struct Lifecycle {
     enum Action { case start, stop }
     private(set) var phase: Phase = .stopped
     private(set) var foreground = false
+    /// iOS has woken the app for a while to sync, with nothing on screen.
+    private(set) var syncing = false
     private var owesStop = false
 
     mutating func request(_ active: Bool) -> Action? {
         foreground = active
+        if active { syncing = false }
         if !active && phase != .stopped { owesStop = true }
+        return next()
+    }
+
+    /// Asking for a sync does nothing in front, where the engine runs anyway. If the app
+    /// comes to the front meanwhile, the end of the sync leaves the engine running.
+    mutating func sync(_ on: Bool) -> Action? {
+        syncing = on && !foreground
+        if !syncing && !foreground && phase != .stopped { owesStop = true }
         return next()
     }
 
@@ -31,7 +42,7 @@ struct Lifecycle {
             phase = .stopping
             return .stop
         }
-        if foreground && phase != .running {
+        if (foreground || syncing) && phase != .running {
             phase = .starting
             return .start
         }

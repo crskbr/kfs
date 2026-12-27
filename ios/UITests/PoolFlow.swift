@@ -133,7 +133,7 @@ import XCTest
         app.activate()
         tap(app.buttons["Edit as another app"], "edit")
         XCUIDevice.shared.press(.home)
-        sleep(20)
+        sleep(25)
         app.activate()
         XCTAssertTrue(labelled(app, "Edited").waitForExistence(timeout: 60), app.debugDescription)
         app.alerts.buttons.firstMatch.tap()

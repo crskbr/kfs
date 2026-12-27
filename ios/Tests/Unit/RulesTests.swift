@@ -16,6 +16,30 @@ final class RulesTests: XCTestCase {
         XCTAssertNil(life.finished(.stop))
     }
 
+    func testSyncInBackground() {
+        var life = Lifecycle()
+        XCTAssertEqual(life.sync(true), .start)
+        XCTAssertNil(life.finished(.start))
+        XCTAssertEqual(life.sync(false), .stop)
+        XCTAssertNil(life.finished(.stop))
+        // Opened during a sync, which must not close the pools when it ends.
+        XCTAssertEqual(life.sync(true), .start)
+        XCTAssertNil(life.request(true))
+        XCTAssertNil(life.finished(.start))
+        XCTAssertNil(life.sync(false))
+        XCTAssertEqual(life.phase, .running)
+        XCTAssertNil(life.sync(true))
+        XCTAssertFalse(life.syncing)
+        XCTAssertEqual(life.request(false), .stop)
+        // Woken while it still closes.
+        XCTAssertNil(life.sync(true))
+        XCTAssertEqual(life.finished(.stop), .start)
+        // Ended before the pools were open.
+        XCTAssertNil(life.sync(false))
+        XCTAssertEqual(life.finished(.start), .stop)
+        XCTAssertNil(life.finished(.stop))
+    }
+
     func testSlowEngine() {
         struct Fake {
             var running = false

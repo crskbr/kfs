@@ -29,6 +29,7 @@ struct PoolDetails: View {
                     if let status = row.status {
                         LabeledContent("Files", value: status.files.formatted())
                         LabeledContent("Storage used", value: bytes(status.cached))
+                        LabeledContent("Last background sync", value: BackgroundSync.state)
                         if let memory = memoryUsed() { LabeledContent("App memory", value: bytes(memory)) }
                     }
                 }
@@ -85,8 +86,6 @@ struct PoolDetails: View {
 /// What other apps do with files: through the file system, which iOS passes on to the extension.
 /// Waits until KFS is not in front, as it is then.
 @MainActor private func editAsAnotherApp(_ name: String) async throws {
-    let time = UIApplication.shared.beginBackgroundTask()
-    defer { UIApplication.shared.endBackgroundTask(time) }
     while UIApplication.shared.applicationState != .background { try await Task.sleep(for: .milliseconds(100)) }
     try await Task.sleep(for: .seconds(1))
     let domains = try await NSFileProviderManager.domains()
@@ -129,12 +128,20 @@ struct FilesToggle: View {
             #if DEBUG && targetEnvironment(simulator)
             if filesTesting && on {
                 Button("Edit as another app") {
-                    Task { do { try await editAsAnotherApp(pool); model.notice = "Edited" } catch { model.notice = "\(error)" } }
+                    Task {
+                        let time = UIApplication.shared.beginBackgroundTask()
+                        defer { UIApplication.shared.endBackgroundTask(time) }
+                        do {
+                            try await editAsAnotherApp(pool)
+                            // As when iOS wakes the app. The simulator cannot do that.
+                            model.notice = await model.sync(for: .seconds(8)).applied ? "Edited" : "Not synced"
+                        } catch { model.notice = "\(error)" }
+                    }
                 }
             }
             #endif
         } footer: {
-            Text("Use this pool’s files in the Files app and in other apps. Changes you make there reach your other devices when you open KFS. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
+            Text("Use this pool’s files in the Files app and in other apps. Changes you make there reach your other devices when you open KFS, or when iOS lets it sync in the background. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
         }
     }
 
