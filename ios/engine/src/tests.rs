@@ -701,7 +701,8 @@ fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
 
     let (tx, rx) = mpsc::channel();
     let q = phone.engine.start("test".into(), Some(Box::new(Observe(move || { let _ = tx.send(()); })))).unwrap();
-    until(|| open().is_ok_and(|c| c.anchor().is_ok()));
+    // The list exists before it is filled, but cannot say which pool it is for.
+    until(|| open().is_ok_and(|c| c.about().is_ok()));
     rx.recv_timeout(WAIT).unwrap();
     let c = Arc::new(open().unwrap());
     assert_eq!(c.about().unwrap(), catalog::FilesAbout { name: "test".into(), can_edit: true });
@@ -734,7 +735,7 @@ fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
     assert_eq!(c.anchor(), Err(Unavailable));
     assert_eq!(phone.memory.records.lock().unwrap().len(), 1);
     phone.engine.set_files_enabled("test".into(), true).unwrap();
-    until(|| open().is_ok_and(|c| c.anchor().is_ok()));
+    until(|| open().is_ok_and(|c| c.about().is_ok()));
     phone.engine.leave("test".into(), base.clone(), true).unwrap();
     assert!(phone.memory.records.lock().unwrap().is_empty());
     assert!(!phone.dir.path().join("files").join(&pool.id).exists());

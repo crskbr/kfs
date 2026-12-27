@@ -30,6 +30,11 @@ impl Fake {
 }
 
 impl Source for Fake {
+    fn view(&self, look: &mut dyn FnMut(&dyn View)) { look(self) }
+    fn about(&self) -> About { About { name: "secret pool".into(), can_edit: !self.2 } }
+}
+
+impl View for Fake {
     fn walk(&self, visit: &mut dyn FnMut(Place)) {
         // Compare by parts, so that a folder is followed by what is in it.
         let mut all: Vec<_> = self.0.iter().map(|(p, v)| (p.split('/').collect::<Vec<_>>(), p, v)).collect();
@@ -40,7 +45,6 @@ impl Source for Fake {
         }
     }
     fn shows(&self, path: &str) -> bool { self.0.contains_key(path) }
-    fn about(&self) -> About { About { name: "secret pool".into(), can_edit: !self.2 } }
 }
 
 #[derive(Default)]
@@ -174,6 +178,15 @@ fn ids_follow_edits_and_own_renames_only() {
     rig.update(&fake);
     let second = ids(&rig);
     assert_eq!((&second["c"], &second["c/b"], &second["c/b/x"]), (&first["a"], &first["a/b"], &first["a/b/x"]));
+    // An update that is stopped, as when the app closes, leaves the rename to the next one.
+    rig.renames.add("c", "s");
+    fake.rename("c", "s");
+    assert!(!rig.writer.update(&fake, &|| true).unwrap());
+    rig.update(&fake);
+    assert_eq!((&ids(&rig)["s"], &ids(&rig)["s/b/x"]), (&first["a"], &first["a/b/x"]));
+    rig.renames.add("s", "c");
+    fake.rename("s", "c");
+    rig.update(&fake);
     // Several in a row, into a folder that is new as well.
     fake.dir("new");
     for (from, to) in [("c/b/x", "c/b/z"), ("c", "new/e"), ("new/e/b", "f"), ("new/e", "g"), ("g", "c"), ("f", "c/b"), ("c/b/z", "c/b/x")] {
