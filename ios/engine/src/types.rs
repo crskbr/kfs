@@ -7,6 +7,7 @@ pub enum EngineError {
     NotFound, Exists, IsFolder, NotFolder, NotEmpty, ReadOnly, DeletesPaused,
     Unavailable, NoSpace, BadName, AlreadyRunning, NotRunning, BadInvite,
     ExpiredInvite, StorageInvite, KeysMissing, Cancelled, Failed,
+    NotMember, Damaged,
     UnsafeLeave { only_here: u64, last_copies: u64, unindexed: u64 },
     Other { message: String },
 }
@@ -48,6 +49,11 @@ impl From<anyhow::Error> for EngineError {
                 Problem::ExpiredInvite => Self::ExpiredInvite,
                 Problem::Exists => Self::Exists,
                 Problem::BadName => Self::BadName,
+                Problem::Unavailable => Self::Unavailable,
+                Problem::NotMember => Self::NotMember,
+                Problem::NoSpace => Self::NoSpace,
+                Problem::Cancelled => Self::Cancelled,
+                Problem::Damaged => Self::Damaged,
                 Problem::UnsafeLeave { only_here, last_copies, unindexed } => Self::UnsafeLeave {
                     only_here: only_here as u64, last_copies: last_copies as u64, unindexed: unindexed as u64,
                 },

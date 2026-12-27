@@ -6,6 +6,7 @@ pub mod control;
 pub mod deletes;
 mod info;
 mod join;
+pub(crate) mod light;
 mod offline;
 mod share;
 mod stop;
@@ -28,7 +29,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
-    address_lookup::memory::MemoryLookup, endpoint::{QuicTransportConfig, presets}, protocol::Router,
+    address_lookup::memory::MemoryLookup, endpoint::{QuicTransportConfig, QuicTransportConfigBuilder, presets}, protocol::Router,
 };
 use iroh_blobs::{
     BlobFormat, Hash, HashAndFormat,
@@ -350,12 +351,12 @@ fn listing_key(pool_key: &Key) -> Key {
     crypto::derive(pool_key, "listing")
 }
 
-pub async fn open_store(home: &std::path::Path) -> Result<Store> {
+pub async fn open_store(home: &std::path::Path, collect: bool) -> Result<Store> {
     let dir = home.join("blobs");
     std::fs::create_dir_all(&dir)?;
     let mut opts = Options::new(&dir);
     opts.crash_consistency = CrashConsistency::PowerLoss;
-    opts.gc = Some(GcConfig { interval: Duration::from_secs(30), add_protected: None });
+    opts.gc = collect.then(|| GcConfig { interval: Duration::from_secs(30), add_protected: None });
     let store = FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await
         .context("opening the blob store (is another kfs using this --home?)")?;
@@ -404,6 +405,18 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
     Ok((index, seen))
 }
 
+/// The latest announcement of every device heard from in earlier runs.
+fn saved_peers(home: &std::path::Path) -> Vec<Signed> {
+    std::fs::read(home.join("peers.bin")).ok().and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default()
+}
+
+/// Notices vanished peers in seconds rather than half a minute.
+fn transport() -> Result<QuicTransportConfigBuilder> {
+    Ok(QuicTransportConfig::builder()
+        .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
+        .keep_alive_interval(Duration::from_secs(3)))
+}
+
 fn endpoint(
     key: &SecretKey, lookup: &MemoryLookup, relay: RelayMode,
     #[cfg_attr(target_os = "ios", allow(unused_variables))] discovery: Discovery,
@@ -411,13 +424,7 @@ fn endpoint(
     #[cfg_attr(target_os = "ios", allow(unused_mut))]
     let mut b = Endpoint::builder(presets::Minimal)
         .secret_key(key.clone())
-        // Notice vanished peers in seconds rather than half a minute.
-        .transport_config(
-            QuicTransportConfig::builder()
-                .max_idle_timeout(Some(Duration::from_secs(10).try_into()?))
-                .keep_alive_interval(Duration::from_secs(3))
-                .build(),
-        )
+        .transport_config(transport()?.build())
         .relay_mode(relay)
         .address_lookup(lookup.clone());
     #[cfg(not(target_os = "ios"))]
@@ -455,7 +462,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         .await
         .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
 
-    let store = match open_store(&set.home).await {
+    let store = match open_store(&set.home, true).await {
         Ok(store) => store,
         Err(e) => {
             ep.close().await;
@@ -473,10 +480,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         .spawn();
     let swarm = Swarm::new(store.clone(), ep.clone(), gate.clone(), blob_alpn);
 
-    let known: Vec<Signed> = std::fs::read(set.home.join("peers.bin"))
-        .ok()
-        .and_then(|b| postcard::from_bytes(&b).ok())
-        .unwrap_or_default();
+    let known = saved_peers(&set.home);
     let view = log.view();
     let mut boot: HashSet<EndpointId> = cfg.peers.iter().map(|p| p.id).collect();
     for a in known.iter().filter_map(|s| s.open(&pool).ok()) {

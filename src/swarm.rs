@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use iroh::{Endpoint, EndpointId, endpoint::Connection};
+use iroh::{Endpoint, EndpointId, endpoint::{Connection, ConnectionError}};
 use iroh_blobs::{
     Hash,
     api::{Store, blobs::Bitfield, remote::GetProgressItem},
@@ -271,7 +271,7 @@ impl Swarm {
     }
 
     /// Which parts of a blob are stored here.
-    async fn have(&self, hash: Hash) -> Result<Bitfield> {
+    pub(crate) async fn have(&self, hash: Hash) -> Result<Bitfield> {
         self.local(|| async move { Ok(self.store.blobs().observe(hash).await?) }).await
     }
 
@@ -280,6 +280,11 @@ impl Swarm {
     pub async fn read(self: &Arc<Self>, hash: Hash, size: u64, range: Range<u64>) -> Result<Vec<u8>> {
         self.read_ahead(hash, size, &range);
         self.ensure(hash, size, range.clone()).await?;
+        self.stored(hash, range).await
+    }
+
+    /// Read bytes that `ensure` has put here.
+    pub(crate) async fn stored(&self, hash: Hash, range: Range<u64>) -> Result<Vec<u8>> {
         let data = self.local(|| async {
             Ok(self.store.blobs().export_ranges(hash, range.clone()).concatenate().await?)
         }).await?;
@@ -287,6 +292,14 @@ impl Swarm {
             bail!("short read: the listing advertised the wrong size");
         }
         Ok(data)
+    }
+
+    /// Begin fetching `range` without waiting for it.
+    pub(crate) async fn start(self: &Arc<Self>, hash: Hash, size: u64, range: Range<u64>) -> Result<()> {
+        for piece in missing(&self.have(hash).await?.ranges, range, size) {
+            drop(self.start_piece(hash, piece, size));
+        }
+        Ok(())
     }
 
     fn read_ahead(self: &Arc<Self>, hash: Hash, size: u64, range: &Range<u64>) {
@@ -484,6 +497,17 @@ impl Swarm {
             .filter(|p| stats.get(p).is_none_or(|s| s.inflight < PER_PEER))
             .min_by(|a, b| cost(a).total_cmp(&cost(b)))
             .map_or(Pick::Busy, Pick::Peer)
+    }
+
+    /// Whether a peer has a blob, tried by fetching its last chunk, which also proves the
+    /// size. If the peer hangs up instead, says why. Peers refuse `observe`.
+    pub(crate) async fn ask(&self, peer: EndpointId, hash: Hash) -> Result<(), Option<ConnectionError>> {
+        let conn = self.connect(peer).await.map_err(|_| None)?;
+        let tail = GetRequest::blob_ranges(hash, ChunkRanges::last_chunk());
+        match self.store.remote().execute_get(conn.clone(), tail).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(conn.close_reason()),
+        }
     }
 
     /// Ask a peer which parts of a blob it has, cached briefly.

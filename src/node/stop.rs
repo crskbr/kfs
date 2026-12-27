@@ -27,6 +27,10 @@ pub(super) async fn close(router: &Router, ep: &Endpoint, store: &Store) {
         tracing::warn!("stopping router: {e}");
         ep.close().await;
     }
+    close_store(store).await;
+}
+
+pub(super) async fn close_store(store: &Store) {
     if let Err(e) = store.wait_idle().await {
         tracing::warn!("draining blob store: {e}");
     }

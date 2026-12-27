@@ -8,10 +8,13 @@ use tokio::sync::watch;
 use crate::{Config, Discovery, Files, KeyStore, Role, Status, config, crypto, device_name, enroll, layout, leave, node};
 pub use crate::node::control::{History, Revision};
 pub use crate::layout::nfc;
+pub use crate::index::FileBody;
 
 #[derive(Debug)]
 pub enum Problem {
     AlreadyRunning, BadInvite, ExpiredInvite, StorageInvite, Exists, BadName, NotRunning,
+    /// From `Light`: nobody online has the file; the pool no longer has this device.
+    Unavailable, NotMember, NoSpace, Cancelled, Damaged,
     UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize },
 }
 
@@ -128,6 +131,7 @@ impl Session {
 
     pub fn failed(&self) -> bool { self.core.tasks.failed() }
     pub fn files(&self) -> Files { Files::new(self.core.clone()) }
+    pub async fn body(&self, path: &str) -> Result<FileBody, crate::files::Error> { self.files().file_body(path).await }
     pub fn changes(&self) -> watch::Receiver<u64> { self.core.changes.subscribe() }
     pub fn status(&self) -> Status { self.core.status() }
     pub fn role(&self) -> Option<Role> { self.core.role() }
@@ -163,6 +167,31 @@ impl Session {
         self.core.farewell().await;
         Ok(())
     }
+}
+
+/// Fetches files while no session runs, without loading the pool's file list. Holds the
+/// same lock as a session, so close it before dropping.
+pub struct Light {
+    light: node::light::Light,
+    _lock: File,
+}
+
+impl Light {
+    pub async fn open(base: &Path, name: &str, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<Self> {
+        let dir = home(base, name)?;
+        ensure!(dir.join("config.json").try_exists()?, Problem::NotRunning);
+        let lock = lock(&dir)?;
+        ensure!(!leave::is_leaving(&dir), Problem::NotRunning);
+        let cfg = Config::load_with(&dir, Some(store))?;
+        ensure!(nfc(&cfg.name) == nfc(name), Problem::BadName);
+        Ok(Self { light: node::light::Light::open(&cfg, dir, relay).await?, _lock: lock })
+    }
+
+    pub async fn fetch(&self, file: &FileBody, destination: &Path, progress: impl FnMut(u64, u64)) -> Result<()> {
+        self.light.fetch(file, destination, progress).await
+    }
+
+    pub async fn close(&self) { self.light.close().await }
 }
 
 fn outside(home: &Path, parent: &Path) -> Result<PathBuf> {

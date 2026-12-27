@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Synchronous bindings. Run calls off the UI thread. Each Engine owns one
 //! runtime. A Pool refers to exactly one start, even after a later restart.
+mod light;
 mod types;
 mod operations;
 pub use types::*;
+pub use light::LightPool;
 pub use operations::Transfer;
 
 use kfs::embedded::{self, Session};

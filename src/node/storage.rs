@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Larger sizes in a listing can only be nonsense.
-const MAX_FILE: u64 = 1 << 50;
+pub(super) const MAX_FILE: u64 = 1 << 50;
 /// Blobs used this recently are never evicted.
 const RECENT: Duration = Duration::from_secs(60);
 /// How long an unchanged file stays in the work folder, to spare editors that save
@@ -75,7 +75,7 @@ impl Staged {
     }
 }
 
-fn blob_tag(h: &Hash) -> String {
+pub(super) fn blob_tag(h: &Hash) -> String {
     format!("blob/{}", h.to_hex())
 }
 
@@ -1234,7 +1234,7 @@ impl Core {
 pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
     let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
-    let store = open_store(home).await?;
+    let store = open_store(home, true).await?;
     let result = async {
         let (index, _) = load_index(&store, home, &ring).await?;
         let records = index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
@@ -1378,7 +1378,7 @@ mod tests {
             .args(["--exact", "node::storage::tests::published_index_survives_abrupt_exit"])
             .env(CHILD, &home).env("HOME", &home).status()?;
         assert!(status.success());
-        let store = open_store(&home).await?;
+        let store = open_store(&home, true).await?;
         let (index, _) = load_index(&store, &home, &Ring::from([(id, key)])).await
             .context("reopening the published index")?;
         assert!(index.records.contains_key("draft"));
