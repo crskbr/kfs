@@ -477,8 +477,9 @@ impl Pool {
                 self.runtime.block_on(session.stop(deadline));
                 // The last changes, so that the Files app does not show an older list.
                 if let Some(files) = &*self.files.lock().unwrap() {
+                    let mut writer = files.writer.lock().unwrap();
                     let end = Instant::now() + LAST_LIST;
-                    let _ = files.applier.finish(session, &mut files.writer.lock().unwrap(), &|| Instant::now() > end);
+                    let _ = files.applier.finish(session, &mut writer, &|| Instant::now() > end);
                 }
             }
             *slot = None;

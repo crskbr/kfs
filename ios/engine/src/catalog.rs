@@ -489,7 +489,7 @@ fn node_for(parent: Id, p: &Place, seen: u64) -> Node {
 fn write(tx: &Transaction, key: &Key, m: &mut Mirror, changed: &[Id], gone: &[Id], about: &About, stop: &dyn Fn() -> bool) -> Try<()> {
     let mut put = tx.prepare("INSERT OR REPLACE INTO items(id, parent, seq, deleted, sealed) VALUES(?, ?, ?, ?, ?)")?;
     for (n, id) in changed.iter().chain(gone).enumerate() {
-        if n % 256 == 0 && stop() { return Err(Fault::Stopped) }
+        if n > 0 && n % 256 == 0 && stop() { return Err(Fault::Stopped) }
         m.seq += 1;
         match m.nodes.get(id) {
             Some(node) => {

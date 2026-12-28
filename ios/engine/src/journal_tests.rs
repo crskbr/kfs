@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use crate::tests::{App, text, transfer, until};
+use crate::tests::{App, noise, text, transfer, until};
 use catalog::{Catalog, Renames};
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -65,6 +65,23 @@ impl App {
         c.change(item.id.clone(), item.content.clone(), None, None, 1_700_000_001_000, Some(self.source(bytes))).unwrap()
     }
     fn settled(&self) { until(|| self.waiting() == 0) }
+    fn export(&self, p: &Pool, path: &str) -> Vec<u8> {
+        let out = self.dir.path().join(format!("export-{}", catalog::hex(&random::<8>())));
+        p.export_file(path.into(), text(&out), transfer()).unwrap();
+        let bytes = fs::read(&out).unwrap();
+        let _ = fs::remove_file(&out);
+        bytes
+    }
+    fn body(&self, p: &Pool, path: &str) -> kfs::embedded::FileBody {
+        p.call(|s| Ok(p.wait(s.body(path))??)).unwrap()
+    }
+}
+
+fn patch_middle(bytes: &[u8], tag: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let mid = out.len() / 2;
+    out.splice(mid..mid + 10, tag.iter().copied());
+    out
 }
 use catalog::{FilesItem, files_pools};
 
@@ -406,4 +423,128 @@ fn numbers() {
     assert_eq!(numbered("folder", 3), "folder 3");
     let long = "é".repeat(127) + "x";
     assert!(numbered(&long, 12).len() <= 255);
+}
+
+#[test]
+fn large_file_edited_through_journal_and_restored() {
+    let original = noise((9 << 20) + 123);
+    let edited = patch_middle(&original, b"edited in the middle");
+    let (app, c) = ready(&[("big.bin", &original)]);
+    let before = c.item(shown(&c)["big.bin"].0.clone()).unwrap();
+    assert_eq!(before.size, original.len() as u64);
+
+    let after = app.write(&c, &before, &edited);
+    assert_eq!((&after.id, after.size, after.only_here), (&before.id, edited.len() as u64, true));
+    assert_ne!(after.content, before.content);
+    assert_eq!(c.item(before.id.clone()).unwrap(), after);
+    let waiting = app.dir.path().join("waiting");
+    assert!(c.waiting_contents(after.id.clone(), text(&waiting)).unwrap());
+    assert!(fs::read(&waiting).unwrap() == edited);
+    let _ = fs::remove_file(&waiting);
+
+    let p = app.start();
+    app.settled();
+    let body = app.body(&p, "big.bin");
+    assert!(body.is_chunked() && body.len() == edited.len() as u64 && body.blob_size() < edited.len() as u64);
+    assert_eq!(p.stat("big.bin".into()).unwrap().size, edited.len() as u64);
+    assert!(app.export(&p, "big.bin") == edited);
+    let settled = c.item(before.id.clone()).unwrap();
+    assert_eq!((settled.size, &settled.content), (edited.len() as u64, &after.content));
+
+    let hist = p.history("big.bin".into(), 0, 10).unwrap();
+    assert_eq!(hist.len(), 2);
+    assert!(hist[0].current && hist[0].size == edited.len() as u64);
+    assert!(!hist[1].current && hist[1].size == original.len() as u64);
+    assert_eq!(p.restore("big.bin".into(), Some(hist[1].version.clone())).unwrap(), 1);
+    assert_eq!(p.stat("big.bin".into()).unwrap().size, original.len() as u64);
+    assert!(app.export(&p, "big.bin") == original);
+    until(|| c.item(before.id.clone()).unwrap().content == before.content);
+    app.stop();
+    let restored = c.item(before.id).unwrap();
+    assert_eq!((restored.size, restored.content), (original.len() as u64, before.content));
+}
+
+#[test]
+fn large_file_conflict_keeps_both_versions() {
+    let original = noise((9 << 20) + 123);
+    let from_files = patch_middle(&original, b"from files app!");
+    let from_pool = patch_middle(&original, b"changed in the pool!!");
+    let (app, c) = ready(&[("big.bin", &original)]);
+    let item = c.item(shown(&c)["big.bin"].0.clone()).unwrap();
+    app.write(&c, &item, &from_files);
+
+    // Meanwhile in the pool, before the journal change is applied.
+    let start = |on: bool| { let f = app.folder().join("on"); if on { fs::write(f, b"").unwrap() } else { fs::remove_file(f).unwrap() } };
+    start(false);
+    let p = app.start();
+    app.put(&p, "big.bin", &from_pool);
+    app.stop();
+    start(true);
+
+    let p = app.start();
+    app.settled();
+    assert_eq!(p.status().unwrap().conflicts, 1);
+    let entries = p.list("".into(), None, 100).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|e| e.path == "big.bin"));
+    assert!(entries.iter().any(|e| e.path.starts_with("big (conflict ") && e.path.ends_with(").bin")));
+    let mut got: Vec<Vec<u8>> = entries.iter().map(|e| {
+        let body = app.body(&p, &e.path);
+        assert!(body.is_chunked());
+        let bytes = app.export(&p, &e.path);
+        assert_eq!(e.size, bytes.len() as u64);
+        bytes
+    }).collect();
+    got.sort_by_key(Vec::len);
+    assert!(got[0] == from_files && got[1] == from_pool);
+    let catalog_items = shown(&c);
+    assert_eq!(catalog_items.len(), 2);
+    for e in &entries {
+        assert_eq!(c.item(catalog_items[&e.path].0.clone()).unwrap().size, e.size);
+    }
+    app.stop();
+}
+
+#[test]
+fn large_file_created_and_size_crossings_through_journal() {
+    let base = noise((9 << 20) + 123);
+    let created_data = patch_middle(&base, b"created through journal");
+    let grown_data = patch_middle(&base, b"replaced small with large");
+    let small_initial = b"tiny";
+    let small_final = b"shrunk down";
+
+    let (app, c) = ready(&[("shrink.bin", &base), ("grow.bin", small_initial)]);
+    let at = |path: &str| c.item(shown(&c)[path].0.clone()).unwrap();
+    let (before_shrink, before_grow) = (at("shrink.bin"), at("grow.bin"));
+    assert_eq!((before_shrink.size, before_grow.size), (base.len() as u64, small_initial.len() as u64));
+
+    let created = app.create_in(&c, "root", "created.bin", Some(&created_data)).unwrap();
+    let shrunk = app.write(&c, &before_shrink, small_final);
+    let grown = app.write(&c, &before_grow, &grown_data);
+    assert_eq!((created.size, created.only_here), (created_data.len() as u64, true));
+    assert_eq!((&shrunk.id, shrunk.size), (&before_shrink.id, small_final.len() as u64));
+    assert_eq!((&grown.id, grown.size), (&before_grow.id, grown_data.len() as u64));
+
+    let p = app.start();
+    app.settled();
+    assert!(app.body(&p, "created.bin").is_chunked());
+    assert!(!app.body(&p, "shrink.bin").is_chunked());
+    assert!(app.body(&p, "grow.bin").is_chunked());
+    for (name, id, content, want) in [
+        ("created.bin", &created.id, &created.content, &created_data[..]),
+        ("shrink.bin", &before_shrink.id, &shrunk.content, &small_final[..]),
+        ("grow.bin", &before_grow.id, &grown.content, &grown_data[..]),
+    ] {
+        assert_eq!(p.stat(name.into()).unwrap().size, want.len() as u64, "{name}");
+        assert!(app.export(&p, name) == want, "{name}");
+        let item = c.item(id.clone()).unwrap();
+        assert_eq!((item.size, &item.content), (want.len() as u64, content), "{name}");
+    }
+    let shrink_hist = p.history("shrink.bin".into(), 0, 10).unwrap();
+    assert_eq!(shrink_hist.len(), 2);
+    assert_eq!((shrink_hist[0].size, shrink_hist[1].size), (small_final.len() as u64, base.len() as u64));
+    let grow_hist = p.history("grow.bin".into(), 0, 10).unwrap();
+    assert_eq!(grow_hist.len(), 2);
+    assert_eq!((grow_hist[0].size, grow_hist[1].size), (grown_data.len() as u64, small_initial.len() as u64));
+    app.stop();
 }
