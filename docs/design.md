@@ -193,6 +193,12 @@ one before it by the same author.
   The member that accepts a device checks these limits. The list itself cannot: it has no
   clock, and cannot tell which of two joins came first. So a dishonest member can still add
   a device to the list. The others then do not hand it the pool key.
+- **Having the key is what makes an admin count.** Such an extra device could hold an admin
+  invite. So a new pool key or a history setting only counts from a device that was given the
+  key by the recovery code, or by a device that was itself given it that way. A device let in
+  by an admin without the key is not handed it either. This needs no clock and does not depend
+  on order. A new admin can invite once it has the key, usually within seconds. An older kfs
+  does not check this, and would follow the extra admin's key.
 - **Size.** The log holds 20,000 operations and 32 MB. Anybody can sign operations and any
   member can pass them on, so beyond that a fixed order decides what stays: the root's, then
   admins' and joins, then other members', then strangers'. Within a group every author gets
