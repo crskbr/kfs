@@ -181,7 +181,9 @@ fn ids_follow_edits_and_own_renames_only() {
     // An update that is stopped, as when the app closes, leaves the rename to the next one.
     rig.renames.add("c", "s");
     fake.rename("c", "s");
-    assert!(!rig.writer.update(&fake, &|| true).unwrap());
+    let mut large = fake.clone();
+    for i in 0..260 { large.file(&format!("extra{i}"), i) }
+    assert!(!rig.writer.update(&large, &|| true).unwrap());
     rig.update(&fake);
     assert_eq!((&ids(&rig)["s"], &ids(&rig)["s/b/x"]), (&first["a"], &first["a/b/x"]));
     rig.renames.add("s", "c");
@@ -241,7 +243,7 @@ fn damage_lost_keys_and_interruptions() {
     let mut more = fake.clone();
     for i in 0..600 { more.file(&format!("private name {i}"), i + 5000) }
     let calls = std::cell::Cell::new(0);
-    assert!(!rig.writer.update(&more, &|| { calls.set(calls.get() + 1); calls.get() > 2 }).unwrap());
+    assert!(!rig.writer.update(&more, &|| { calls.set(calls.get() + 1); calls.get() > 1 }).unwrap());
     assert_eq!((list(&c, 500), c.anchor().unwrap()), (before.clone(), at.clone()));
     rig.update(&more);
     assert_eq!(list(&c, 500).len(), 600);
@@ -325,6 +327,33 @@ fn listing_while_the_engine_writes_misses_nothing() {
         rig.update(&fake);
     }
     assert_eq!(catch_up(&c, have, at, 11).unwrap(), list(&c, 100));
+}
+
+#[test]
+fn stop_writes_small_changes_and_rolls_back_large_ones() {
+    let (mut rig, mut fake) = (Rig::new(), Fake::default());
+    fake.file("a", 1);
+    rig.update(&fake);
+    let c = rig.open();
+
+    // A small change is still written even if stop is already true.
+    fake.file("a", 2);
+    fake.file("b", 3);
+    assert!(rig.writer.update(&fake, &|| true).unwrap());
+    let after_small = list(&c, 500);
+    assert_eq!(paths(&after_small).keys().collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(c.body(&paths(&after_small)["a"]).unwrap(), body(2));
+    assert_eq!(c.body(&paths(&after_small)["b"]).unwrap(), body(3));
+
+    // Over 256 changed rows rolls back completely when stop is true, and the next update writes it all.
+    let before_large = (after_small, c.anchor().unwrap());
+    for i in 0..300 { fake.file(&format!("f{i}"), i + 10); }
+    assert!(!rig.writer.update(&fake, &|| true).unwrap());
+    assert_eq!((list(&c, 500), c.anchor().unwrap()), before_large);
+    assert!(rig.update(&fake));
+    let after_large = list(&c, 500);
+    assert_eq!(after_large.len(), 302);
+    assert_eq!(c.body(&paths(&after_large)["f299"]).unwrap(), body(309));
 }
 
 /// cargo test --release -p kfs-engine large_catalog -- --ignored --nocapture
