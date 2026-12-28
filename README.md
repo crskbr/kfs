@@ -411,7 +411,9 @@ A storage device keeps encrypted copies of files for the other members. It canno
 file names, folder names or contents, and it never gets the pool key. It can see how large
 each stored part is, including each part of a large file. Run one on a server
 that is always on, so the pool stays available while your laptops are off. It keeps as
-many files as its cache allows (5G by default).
+many files as its cache allows (5G by default). Once that is full, it gives up old versions
+that an online device also has, to make room for current files. If there is still no room,
+`kfs status` there says so.
 
 On an admin device, `kfs invite --role storage`. On the storage device,
 `kfs join <ticket> --name server`. The repository's `compose.yaml` runs one in Docker

@@ -60,6 +60,9 @@ A storage device sees encrypted blobs, never a key. Its view still says things a
   holds that file. The check needs no key. The stored sizes are sealed sizes, which add 16 bytes
   for each 64 KiB of contents, so the check must add them too. Cutting by contents is what keeps
   edits small, so this cost comes with that.
+- **Old versions.** Editors tell it which blobs only the history still needs, so that it can
+  put current files first. So it knows when a blob's file was changed or deleted, and when an
+  old version is restored.
 - **Serving a link.** To serve a link to a large file, the device reads the chunk hashes from the
   person downloading it, and checks them against the link. So it learns which chunks make up that
   file, and from their sizes roughly how large it is. It learns no name and no key.

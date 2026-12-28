@@ -308,6 +308,7 @@ mod tests {
             complete: complete.iter().copied().collect(),
             partial: partial.iter().copied().collect(),
             wanted: HashMap::new(),
+            past: None,
             last_seen: online.then(Instant::now),
         }
     }
@@ -410,6 +411,7 @@ mod tests {
                     complete: HashSet::from([list_h, c1, c2]),
                     partial: HashSet::new(),
                     wanted: HashMap::new(),
+                    past: None,
                     last_seen: None,
                 },
             );

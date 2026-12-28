@@ -90,6 +90,15 @@ fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
     }
 }
 
+/// What a storage device lacks room for. Only current files count.
+#[derive(Default)]
+pub struct Room {
+    pub blobs: usize,
+    /// Bytes to free before they fit.
+    short: u64,
+    warned: Option<Instant>,
+}
+
 /// Blobs used this recently are never evicted.
 const RECENT: Duration = Duration::from_secs(60);
 /// How long an unchanged file stays in the work folder, to spare editors that save
@@ -394,13 +403,26 @@ impl State {
             };
         }
         if self.mine.contains(hash) { return false }
+        // A storage device may drop an old version because of the copy here, so its own copy
+        // of one does not count. See `old_and_elsewhere`.
+        let past = self.past.contains(hash);
+        let live = self.peers.values().filter(|p| p.online() && !(past && self.storage.contains(&p.ann.addr.id)));
         // With just two ordinary holders only the smaller id may evict.
-        let mut holders = self.copies(self.peers.values().filter(|p| p.online()), hash);
+        let mut holders = self.copies(live, hash);
         match (holders.next(), holders.next()) {
             (Some(_), Some(_)) => true,
             (Some(p), None) => me < p.ann.addr.id,
             _ => false,
         }
+    }
+
+    /// On a storage device: whether only old versions need this blob and an online device keeps
+    /// a full copy. An editor that calls the blob old never drops its copy because of ours.
+    fn old_and_elsewhere(&self, hash: &Hash) -> bool {
+        let live = self.peers.values().filter(|p| {
+            p.online() && !self.pending.contains_key(&p.ann.addr.id) && p.past.as_ref().is_some_and(|old| old.contains(hash))
+        });
+        self.past.contains(hash) && self.copies(live, hash).next().is_some()
     }
 
     /// Whether one of `keepers` is online and holds a full copy that counts, as `backed_up`
@@ -742,7 +764,10 @@ impl Core {
             // Every editor lists what the pool needs. Keep what any active or departed editor asks for.
             wanted.extend(st.peers.values().flat_map(|p| p.wanted.iter().map(|(h, s)| (*h, *s))));
             wanted.extend(st.departed_wanted.iter().map(|(h, s)| (*h, *s)));
-            known = !wanted.is_empty() && !st.departed_damaged;
+            let State { awaited, peers, .. } = &mut *st;
+            awaited.retain(|id, _| peers.get(id).is_none_or(|p| p.ann.wanted.is_none()));
+            // A list missing since the last start may name blobs that no other list does.
+            known = !wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty();
         } else {
             wanted.extend(st.index.wanted());
             st.snapshots.retain(|h, _| live_manifests.contains(h));
@@ -775,6 +800,27 @@ impl Core {
             wanted.extend(st.chunks.values().flatten().copied());
         }
         wanted.retain(|_, size| *size <= MAX_FILE);
+        let past: HashSet<Hash> = if storage {
+            // Editors that are away may not have heard of a change. Nothing is lost by going
+            // without them, since the last copy of an old version stays.
+            let online: Vec<&Peer> = st.peers.values().filter(|p| p.online()).collect();
+            let old = |p: &Peer, h: &Hash| p.past.as_ref().is_some_and(|past| past.contains(h));
+            online.iter().flat_map(|p| p.past.iter().flatten())
+                .filter(|h| online.iter().all(|p| old(p, h) || !p.wanted.contains_key(*h)))
+                .copied().collect()
+        } else {
+            // Snapshots were made to be kept, so they count as current.
+            let mut current: HashSet<Hash> = st.snapshots.iter().flat_map(|(h, s)| s.blobs.iter().map(|b| b.0).chain([*h])).collect();
+            let named = st.snapshots.values().flat_map(|s| &s.chunked);
+            let heads = st.index.records.values().flat_map(|r| &r.heads)
+                .filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None });
+            for f in heads.chain(named) {
+                st.for_file_blobs(f, |h, _| { current.insert(h); });
+            }
+            wanted.keys().filter(|h| !current.contains(*h)).copied().collect()
+        };
+        st.past = past;
+        st.storage = m.view.members.iter().filter(|(_, m)| m.role == Role::Storage).map(|(id, _)| *id).collect();
         let me = self.ep.id();
         let mut mine = HashSet::new();
         for h in st.index.records.values().flat_map(|r| &r.heads).filter(|h| h.author == me) {
@@ -2116,9 +2162,11 @@ impl Core {
                 .collect();
             idle.sort_by_key(|(h, b)| leave_order(recent, heads.contains(*h), b.used));
             let mut freed = 0u64;
-            idle.into_iter()
+            let mut room = self.room.lock().unwrap();
+            let drop = idle.into_iter()
                 .filter(|(h, b)| {
-                    let go = st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
+                    let go = (st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
+                        || freed < room.short && st.old_and_elsewhere(h))
                         && !trusted_lists.contains(*h);
                     if go {
                         freed = freed.saturating_add(b.bytes);
@@ -2126,7 +2174,12 @@ impl Core {
                     go
                 })
                 .map(|(h, _)| *h)
-                .collect()
+                .collect();
+            if freed < room.short && room.warned.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
+                room.warned = Some(Instant::now());
+                tracing::warn!(blobs = room.blobs, "no room for new files here; raise --cache, free some disk space or keep a shorter history");
+            }
+            drop
         };
         for h in drop {
             // Members before state. The storage devices may have changed since the list.
@@ -2204,13 +2257,18 @@ impl Core {
         }
         if !automatic { return batch }
         free = free.min(disk);
-        for (hash, &size) in &st.wanted {
-            if batch.len() >= BATCH {
+        let limit = self.set.cache_limit();
+        let (mut blocked, mut bytes) = (0, 0u64);
+        // Old versions only get the space that current files leave.
+        let (old, current): (Vec<_>, Vec<_>) = st.wanted.iter().partition(|(h, _)| st.past.contains(*h));
+        let currents = current.len();
+        for (i, (hash, &size)) in current.into_iter().chain(old).enumerate() {
+            if batch.len() >= BATCH || i >= currents && blocked > 0 {
                 break;
             }
             if marked.contains(hash) || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || flight.contains_key(hash)
-                || size > free
+                || size > free && (i >= currents || size > limit)
                 || skip.contains_key(hash)
             {
                 continue;
@@ -2225,10 +2283,16 @@ impl Core {
                 .iter()
                 .filter(|p| !p.ann.transient && !p.complete.contains(hash) && p.ann.free >= size && score(&p.ann.addr.id) > my)
                 .count();
-            if ahead < needed {
+            if ahead < needed && size > free {
+                (blocked, bytes) = (blocked + 1, bytes.saturating_add(size));
+            } else if ahead < needed {
                 free -= size;
                 batch.push(Candidate { hash: *hash, size, marked: false });
             }
+        }
+        if role == Role::Storage {
+            let mut room = self.room.lock().unwrap();
+            (room.blobs, room.short) = (blocked, bytes.saturating_sub(free));
         }
         batch
     }
@@ -3292,8 +3356,8 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 core.publish.notify_one();
-                if let Some((w, _, _)) = load_wanted(&core.store, home).await && pred(&w) {
-                    return w;
+                if let Some((w, _)) = load_wanted(&core.store, home).await && pred(&w.blobs) {
+                    return w.blobs;
                 }
                 assert!(Instant::now() < deadline, "timed out waiting for published wanted list");
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3471,6 +3535,30 @@ mod tests {
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home)?;
         Ok(())
+    }
+
+    #[test]
+    fn only_one_side_drops_an_old_version() {
+        let h = Hash::new("old");
+        for _ in 0..20 {
+            let mut editor = holder(h, false);
+            editor.past = Some(HashSet::from([h]));
+            let server = holder(h, false);
+            let (editor_id, server_id) = (editor.ann.addr.id, server.ann.addr.id);
+            let mut on_server = State { past: HashSet::from([h]), ..Default::default() };
+            on_server.peers.insert(editor_id, editor);
+            assert!(on_server.old_and_elsewhere(&h));
+            let mut on_editor = State { past: HashSet::from([h]), storage: HashSet::from([server_id]), ..Default::default() };
+            on_editor.peers.insert(server_id, server);
+            assert!(!on_editor.spare(&h, editor_id, false, None), "the server may be dropping its copy");
+
+            // An editor from before this rule may drop its copy, and one that is away cannot serve it.
+            on_server.peers.get_mut(&editor_id).unwrap().past = None;
+            assert!(!on_server.old_and_elsewhere(&h));
+            let p = on_server.peers.get_mut(&editor_id).unwrap();
+            (p.past, p.last_seen) = (Some(HashSet::from([h])), None);
+            assert!(!on_server.old_and_elsewhere(&h));
+        }
     }
 
     #[tokio::test]
