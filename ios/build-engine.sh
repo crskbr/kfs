@@ -28,6 +28,12 @@ done
 device="$CARGO_TARGET_DIR/aarch64-apple-ios/release/libkfs_engine.a"
 sim="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libkfs_engine.a"
 generate "$device" "$out"
+version=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
+import json, sys
+print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "kfs"))')
+build="${KFS_BUILD:-$(git log -1 --format=%ct 2>/dev/null || echo 1)}"
+case "$build" in ''|*[!0-9]*) build=1 ;; esac
+printf 'MARKETING_VERSION = %s\nCURRENT_PROJECT_VERSION = %s\n' "$version" "$build" >"$out/Version.xcconfig"
 rm -rf "$out/KfsEngine.xcframework"
 xcodebuild -create-xcframework -library "$device" -headers "$out/Headers" \
     -library "$sim" -headers "$out/Headers" -output "$out/KfsEngine.xcframework"

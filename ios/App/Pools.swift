@@ -13,6 +13,12 @@ struct PoolsView: View {
     @State private var adding: Enrollment?
     @State private var path: [Location] = []
 
+    @ViewBuilder private var versionFooter: some View {
+        if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !version.isEmpty {
+            Text("KFS \(version)").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
     var body: some View {
         @Bindable var model = model
         NavigationStack(path: $path) {
@@ -34,13 +40,20 @@ struct PoolsView: View {
                         Button("Join a pool") { adding = .join }.buttonStyle(.borderedProminent)
                         Button("Create a pool") { adding = .create }
                     }
+                    .safeAreaInset(edge: .bottom) { versionFooter.padding(.bottom, 12) }
                 } else {
-                    List(model.rows) { row in
-                        NavigationLink(value: Location(pool: row.id, folder: "")) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(row.id).font(.headline)
-                                PoolStateView(row: row).font(.subheadline).foregroundStyle(.secondary)
-                            }.padding(.vertical, 4)
+                    List {
+                        Section {
+                            ForEach(model.rows) { row in
+                                NavigationLink(value: Location(pool: row.id, folder: "")) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        Text(row.id).font(.headline)
+                                        PoolStateView(row: row).font(.subheadline).foregroundStyle(.secondary)
+                                    }.padding(.vertical, 4)
+                                }
+                            }
+                        } footer: {
+                            versionFooter.frame(maxWidth: .infinity).padding(.top, 8)
                         }
                     }
                     .refreshable { await model.refresh() }
