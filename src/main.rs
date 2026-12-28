@@ -894,6 +894,11 @@ fn print_status(s: &node::Status) {
         n if storage => println!("{n} blobs from other members have their last copy on this device"),
         n => println!("{n} files from other members have their last copy on this device"),
     }
+    match s.no_room {
+        0 => {}
+        1 => println!("No room here for 1 blob of a current file. Raise --cache, free some disk space or keep a shorter history"),
+        n => println!("No room here for {n} blobs of current files. Raise --cache, free some disk space or keep a shorter history"),
+    }
     match s.damaged {
         0 => {}
         1 => println!("1 copy stored here is damaged. kfs replaces it once a device with a good copy is online"),

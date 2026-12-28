@@ -1183,6 +1183,37 @@ def recovery(t):
     t.ok("the recovered admin removes the lost creator with the code")
 
 
+def storage_full(t):
+    """A full storage member gives up old versions that are elsewhere for the sake of current files."""
+    if not knows("KFS_TEST_RECENT_SECS"):
+        raise Skip("needs a debug build, or it would wait a minute for each file")
+    a = t.node("alice", flags=[])
+    one, two, three = (os.urandom(3 * MB) for _ in range(3))
+    (a.work / "video").write_bytes(one)
+    a.create().start()
+    box = t.node("box", flags=[])
+    box.extra_env["KFS_TEST_RECENT_SECS"] = "2"
+    t.admit(a, box, "storage")
+    until("the storage member holds the video", lambda: box.status()["cached"] == sealed(len(one)) and a.status()["shared"] == 1, 60)
+    box.cli("set", "--cache", "5M")
+    until("the limit applies", lambda: box.status()["cache_limit"] == 5 * MB)
+    (a.work / "video").write_bytes(two)
+    until("it makes room for the new version", lambda: box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 0
+          and a.status()["shared"] == 1 and box.status()["files"] == 2, 60)
+    assert a.status()["cached"] == sealed(len(one)), a.status()  # its own current file is not counted
+    t.ok("a full storage member swaps an old version for the current one, and the old one stays with its editor")
+    # Both are current now, so neither may go.
+    (a.work / "other").write_bytes(three)
+    until("it says that there is no room", lambda: box.status()["no_room"] == 1, 60)
+    assert "No room here for 1 blob" in box.cli("status")
+    time.sleep(8)
+    assert box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 1, (a.status(), box.status())
+    t.ok("it never gives up a current file, and says that it is full")
+    box.cli("set", "--cache", "20M")
+    until("everything fits", lambda: box.status()["cached"] == 3 * sealed(len(one)) and box.status()["no_room"] == 0, 60)
+    t.ok("with more room it holds every version again")
+
+
 def storage_recovery(t):
     """Only a restarted storage device and the paper recovery code survive."""
     need_volume()  # the replacement mounts at the end; skip before the first ok line
@@ -2545,7 +2576,7 @@ def chunked(t):
 
 SCENARIOS = [chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
-             offline_files, offline_partial, settings, mass_deletion]
+             offline_files, offline_partial, storage_full, settings, mass_deletion]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
 SCENARIOS.append(storage_recovery)

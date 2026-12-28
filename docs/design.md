@@ -281,6 +281,18 @@ blob of its own.
   Editors need that time to merge the departed editor's last index and fetch its chunk lists.
   If `departed.bin` is damaged, the device keeps every copy. It saves the time it found the
   damage, and the same rule clears the flag and removes the file. Nothing is evicted until then.
+- **After a restart.** A storage device drops nothing as unneeded until it has the `wanted` list
+  of every editor it had heard from. A blob that only one of them needs is in no other list.
+  `peers.bin` says who they are, and is written as soon as a new editor's list arrives. If it
+  cannot be read, the device waits for every editor in the pool. An editor removed before its
+  list was read counts as a damaged `departed.bin`.
+- **Old versions.** After its blobs, each bucket of `wanted` has a bit for each one that only
+  old versions need. A device copies those only once every current file it should hold fits. A
+  storage device without room for a current file drops an old version's blob if an online editor
+  that marks it as old holds a full copy. That editor in turn never drops its copy because of a
+  storage device's, or both could go at once. So under pressure an old version can be left with
+  one copy, but never none. If that frees too little, `kfs status` on the storage device and its
+  log say that there is no room.
 - **Copies.** A large file counts as held on a device only with its list and every chunk.
 - **Links.** A link to a large file holds the list's key and two grants with the same id,
   maker and expiry. The first names the list. The second names a commitment: a BLAKE3 hash of
@@ -423,6 +435,9 @@ files can omit them, and the peer protocol and disk formats are independent of t
 - Large files need a kfs that knows them, so update storage devices first, then the other
   devices. Storage devices come first because an older one does not keep a departed editor's
   list, so it can drop chunks that the remaining editors still need.
+- An older storage device does not read the bits for old versions in `wanted`, and works as
+  before: once full, it copies nothing new. An older editor does not send them, so while one is
+  online, a storage device takes everything on its list for current.
 - An older editor or reader cannot read a large file. It sees a short file that starts with the
   notice, and it does not list the chunks in `wanted`. While a newer editor is online, its list
   keeps the chunks, so an older editor does no harm. If an older editor saves over the file, the
