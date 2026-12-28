@@ -27,6 +27,7 @@ const MAX_NAME: usize = 64;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A device let in just before its invite expired still gets the key this much later.
 const LATE_MS: u64 = 7 * DAY_MS;
+const NO_KEY_YET: &str = "this device does not have the pool's key yet; wait until another member has given it";
 const SIG_PREFIX: &[u8] = b"kfs-member-v2";
 const JOIN_PREFIX: &[u8] = b"kfs-member-join-v2";
 
@@ -179,6 +180,9 @@ pub struct View {
     joined: BTreeMap<EndpointId, (EndpointId, u64)>,
     epochs: Vec<EpochRec>,
     grants: Vec<GrantRec>,
+    /// Devices given a key by a member that had one, see `keyed`. Only they can change the
+    /// pool's key or the history setting. `epochs`, `grants` and `keep` hold nothing else.
+    keyed: BTreeSet<EndpointId>,
     /// The number, operation and value of the history setting, if an admin made one.
     keep: Option<(u32, OpHash, Keep)>,
 }
@@ -202,6 +206,7 @@ struct InviteRec {
 
 #[derive(Debug, Clone)]
 struct EpochRec {
+    author: EndpointId,
     hash: OpHash,
     number: u32,
     key: KeyId,
@@ -211,6 +216,7 @@ struct EpochRec {
 
 #[derive(Debug, Clone)]
 struct GrantRec {
+    author: EndpointId,
     key: KeyId,
     to: EndpointId,
     sealed: Vec<u8>,
@@ -479,6 +485,7 @@ impl Log {
     pub fn invite(&mut self, me: &SecretKey, role: Role, uses: u32, expires: u64, now: u64) -> Result<[u8; 32]> {
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can invite");
+        ensure!(view.keyed.contains(&me.public()), NO_KEY_YET);
         ensure!(uses >= 1, "an invite needs at least one use");
         ensure!(expires > now, "invite expires before it is made");
         let seed: [u8; 32] = rand::random();
@@ -508,7 +515,7 @@ impl Log {
         let (seen, last) = self.last(&device);
         let upto = if device == by { self.next_n(&by)? } else { seen };
         self.push(me, Body::Remove { device, upto, last }, now)?;
-        if was_trusted && device != by && self.view().role(&by) == Some(Role::Admin) {
+        if was_trusted && device != by && self.view().may_rotate(&by) {
             self.rotate(me, ring, now)?;
         }
         Ok(())
@@ -519,6 +526,7 @@ impl Log {
         let by = me.public();
         let view = self.view();
         ensure!(view.role(&by) == Some(Role::Admin), "only an admin can rotate the key");
+        ensure!(view.may_rotate(&by), NO_KEY_YET);
         let number = view
             .epoch()
             .map_or(0, |(n, _)| n)
@@ -541,6 +549,7 @@ impl Log {
     pub fn keep_history(&mut self, me: &SecretKey, keep: Keep, now: u64) -> Result<()> {
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can change how long history is kept");
+        ensure!(view.keyed.contains(&me.public()), NO_KEY_YET);
         if view.keep_set() == Some(keep) {
             return Ok(());
         }
@@ -674,7 +683,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut joined: BTreeMap<EndpointId, (EndpointId, u64)> = BTreeMap::new();
     let mut epochs = Vec::new();
     let mut grants = Vec::new();
-    let mut keep: Option<(u32, OpHash, Keep)> = None;
+    let mut keeps = Vec::new();
 
     while let Some(x) = queue.pop_front() {
         let floor = nodes[&x].floor;
@@ -722,6 +731,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     }
                 }
                 Body::Epoch { number, key, sealed, ring } => epochs.push(EpochRec {
+                    author: x,
                     hash: s.hash,
                     number: *number,
                     key: *key,
@@ -729,14 +739,9 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     ring: ring.clone(),
                 }),
                 Body::Grant { key, to, sealed } => {
-                    grants.push(GrantRec { key: *key, to: *to, sealed: sealed.clone() })
+                    grants.push(GrantRec { author: x, key: *key, to: *to, sealed: sealed.clone() })
                 }
-                Body::KeepHistory { number, keep: value } => {
-                    // Among equal numbers, the smallest hash wins.
-                    if keep.is_none_or(|(n, h, _)| (*number, Reverse(s.hash)) > (n, Reverse(h))) {
-                        keep = Some((*number, s.hash, *value));
-                    }
-                }
+                Body::KeepHistory { number, keep } => keeps.push((x, (*number, s.hash, *keep))),
                 Body::Join { .. } | Body::Unknown => {}
             }
         }
@@ -767,7 +772,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
             if let Body::Grant { key, to, sealed } = &s.op.body
                 && role.trusted()
             {
-                grants.push(GrantRec { key: *key, to: *to, sealed: sealed.clone() });
+                grants.push(GrantRec { author: d, key: *key, to: *to, sealed: sealed.clone() });
             }
         }
     }
@@ -792,7 +797,41 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         })
         .collect();
 
-    View { pool, members, removed, nodes, invites, invite_uses, joined, epochs, grants, keep }
+    // An invite used too often still lets a device into the list, but honest members give it
+    // no key. It must not get around that by setting a key of its own, or shorten the history.
+    let keyed = keyed(pool, &epochs, &grants);
+    epochs.retain(|e| keyed.contains(&e.author));
+    grants.retain(|g| keyed.contains(&g.author));
+    // The highest number wins. Among equal numbers, the smallest hash wins.
+    let keep = keeps
+        .into_iter()
+        .filter(|(author, _)| keyed.contains(author))
+        .map(|(_, k)| k)
+        .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
+
+    View { pool, members, removed, nodes, invites, invite_uses, joined, epochs, grants, keyed, keep }
+}
+
+/// The devices that were given a key by the root, or by a device that was itself given one
+/// that way. Giving a key to a device is how members show that they accept it.
+fn keyed(pool: EndpointId, epochs: &[EpochRec], grants: &[GrantRec]) -> BTreeSet<EndpointId> {
+    let mut given: BTreeMap<EndpointId, Vec<EndpointId>> = BTreeMap::new();
+    for e in epochs {
+        given.entry(e.author).or_default().extend(e.sealed.iter().map(|(to, _)| *to));
+    }
+    for g in grants {
+        given.entry(g.author).or_default().push(g.to);
+    }
+    let mut out = BTreeSet::from([pool]);
+    let mut todo = vec![pool];
+    while let Some(id) = todo.pop() {
+        for to in given.remove(&id).unwrap_or_default() {
+            if out.insert(to) {
+                todo.push(to);
+            }
+        }
+    }
+    out
 }
 
 impl View {
@@ -830,19 +869,27 @@ impl View {
     /// the limits of its invite. Each member checks those when it lets a device in, but a
     /// member that does not play by the rules can add a join later, for instance a storage
     /// device that got hold of a used invite. Which of several joins was the extra one
-    /// cannot be told, so none is handed the key unless it already had one.
+    /// cannot be told, so none is handed the key unless it already had one. Nor is a device
+    /// let in by an admin that has no key itself, which may be such an extra one.
     pub fn withheld(&self, id: &EndpointId, now: u64) -> bool {
+        if self.keyed.contains(id) || !self.role(id).is_some_and(Role::trusted) {
+            return false;
+        }
+        if self.nodes.get(id).and_then(|n| n.parent).is_some_and(|by| !self.keyed.contains(&by)) {
+            return true;
+        }
         let Some((invite, at)) = self.joined.get(id) else { return false };
         let Some(inv) = self.invites.get(invite) else { return false };
-        let had_key = self.epochs.iter().any(|e| e.sealed.iter().any(|(to, _)| to == id))
-            || self.grants.iter().any(|g| g.to == *id);
         let used = self.invite_uses.get(invite).copied().unwrap_or(0);
-        !had_key
-            && self.role(id).is_some_and(Role::trusted)
-            && (used > inv.uses
-                || inv.epoch != self.epoch().map_or(0, |(n, _)| n)
-                || *at >= inv.expires
-                || now > inv.expires.saturating_add(LATE_MS))
+        used > inv.uses
+            || inv.epoch != self.epoch().map_or(0, |(n, _)| n)
+            || *at >= inv.expires
+            || now > inv.expires.saturating_add(LATE_MS)
+    }
+
+    /// Whether this device may start a new key. Others ignore one from an admin without a key.
+    pub fn may_rotate(&self, id: &EndpointId) -> bool {
+        self.role(id) == Some(Role::Admin) && self.keyed.contains(id)
     }
 
     /// Active trusted devices with no way to read the current key, except withheld ones.
@@ -1006,6 +1053,11 @@ mod tests {
         log.view().check_join(&op, &joiner.device.id, NOW).unwrap();
         assert!(log.merge(vec![op]));
         joiner
+    }
+
+    fn give_key(log: &mut Log, from: &Who, to: &Who) {
+        let ring = ring_of(log, from);
+        log.grant(&from.key, to.device.id, &ring, NOW).unwrap();
     }
 
     fn ring_of(log: &Log, w: &Who) -> Ring {
@@ -1259,6 +1311,7 @@ mod tests {
     fn junior_cannot_remove_senior() {
         let (root, creator, mut log, _k1) = pool();
         let senior = join(&mut log, &creator.key, Role::Admin, "senior");
+        give_key(&mut log, &creator, &senior);
         let junior = join(&mut log, &senior.key, Role::Admin, "junior");
         assert!(!log.view().may_remove(&junior.device.id, &senior.device.id));
         raw(&mut log, &junior.key, Body::Remove { device: senior.device.id, upto: 100, last: [0; 32] });
@@ -1283,6 +1336,7 @@ mod tests {
     fn removed_admin_later_invites_are_ignored() {
         let (root, creator, mut log, _k1) = pool();
         let c = join(&mut log, &creator.key, Role::Admin, "c");
+        give_key(&mut log, &creator, &c);
         let early_seed = log.invite(&c.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
         // Written after the removal point: the root's cutoff is the last counter it saw.
         let late_seed = log.invite(&c.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
@@ -1551,6 +1605,7 @@ mod tests {
     fn a_removed_admin_cannot_rewrite_its_past() {
         let (root, creator, mut log, _k1) = pool();
         let c = join(&mut log, &creator.key, Role::Admin, "c");
+        give_key(&mut log, &creator, &c);
         let thief = join(&mut log, &creator.key, Role::Editor, "thief");
         let friend = join(&mut log, &c.key, Role::Editor, "friend");
         let ring = ring_of(&log, &c);
@@ -1588,6 +1643,9 @@ mod tests {
         let (_root, creator, mut log, _k1) = pool();
         let ed = join(&mut log, &creator.key, Role::Editor, "ed");
         let other = join(&mut log, &creator.key, Role::Admin, "other");
+        // Not before it has been given the key.
+        assert!(log.keep_history(&other.key, Keep::Forever, NOW).is_err());
+        give_key(&mut log, &creator, &other);
         assert_eq!((log.view().keep_set(), log.view().keep()), (None, Keep::Days(90)));
         assert!(log.keep_history(&ed.key, Keep::Days(1), NOW).is_err());
         raw(&mut log, &ed.key, Body::KeepHistory { number: 9, keep: Keep::Days(1) });
@@ -1729,5 +1787,95 @@ mod tests {
         let (op, dan) = join_op(&log, &late, "dan");
         log.merge(vec![op]);
         assert!(log.view().without_key(NOW).is_empty() && log.view().withheld(&dan, NOW));
+    }
+
+    /// Lets a device in against the limits of the invite, as a dishonest member can.
+    fn sneak_in(log: &mut Log, seed: &[u8; 32], name: &str) -> Who {
+        let w = who(name);
+        let mut jl = Log::new(log.pool);
+        jl.merge(log.ops());
+        let op = jl.join(&w.key, seed, w.device.clone(), NOW).unwrap();
+        assert!(log.merge(vec![op]));
+        w
+    }
+
+    #[test]
+    fn an_extra_admin_cannot_replace_the_key() {
+        let (_root, creator, mut log, _) = pool();
+        let seed = log.invite(&creator.key, Role::Admin, 1, NOW + DAY_MS, NOW).unwrap();
+        let good = sneak_in(&mut log, &seed, "good");
+        give_key(&mut log, &creator, &good);
+        let before = log.view();
+        // The spent invite works once more, with the help of a dishonest member.
+        let evil = sneak_in(&mut log, &seed, "evil");
+
+        // A key of its own, sealed to everybody, and one for itself in a grant.
+        let mine: Key = [7; 32];
+        let kid = key_id(&mine);
+        let v = log.view();
+        let sealed = v.members.values().filter(|m| m.role.trusted()).map(|m| {
+            (m.device.id, seal_to(&m.device.seal, &envelope_ctx(&log.pool, &kid, &m.device.id), &mine).unwrap())
+        }).collect();
+        let ring = seal_bytes(&mine, &ring_ctx(&log.pool, &kid), &postcard::to_stdvec(&Ring::new()).unwrap());
+        raw(&mut log, &evil.key, Body::Epoch { number: 99, key: kid, sealed, ring });
+        let sealed = seal_to(&evil.device.seal, &grant_ctx(&log.pool, &kid, &evil.device.id), &mine).unwrap();
+        raw(&mut log, &evil.key, Body::Grant { key: kid, to: evil.device.id, sealed });
+        raw(&mut log, &evil.key, Body::KeepHistory { number: 99, keep: Keep::Days(1) });
+
+        // Accomplices that break no limit themselves: one it adds, one it invites.
+        let helper = who("helper");
+        raw(&mut log, &evil.key, Body::Add { device: helper.device.clone(), role: Role::Editor });
+        let own = [9; 32];
+        let id = SecretKey::from_bytes(&own).public();
+        raw(&mut log, &evil.key, Body::Invite { id, role: Role::Editor, expires: NOW + DAY_MS, uses: 9, epoch: 1 });
+        let guest = sneak_in(&mut log, &own, "guest");
+
+        let mut ops = log.ops();
+        ops.reverse();
+        let mut other = Log::new(log.pool);
+        for op in ops {
+            other.merge(vec![op]);
+        }
+        for log in [&log, &other] {
+            let v = log.view();
+            assert_eq!(v.epoch(), before.epoch());
+            assert_eq!(v.keep_set(), None);
+            assert!(!ring_of(log, &creator).contains_key(&kid));
+            for w in [&evil, &helper, &guest] {
+                assert!(v.withheld(&w.device.id, NOW), "{}", w.device.name);
+                assert!(ring_of(log, w).keys().all(|k| *k == kid || Some(*k) != before.epoch().map(|e| e.1)));
+            }
+            assert!(v.without_key(NOW).is_empty());
+            assert!(!v.may_rotate(&evil.device.id) && v.may_rotate(&good.device.id));
+        }
+
+        // An admin's new key does not go to any of them.
+        let ring = ring_of(&log, &good);
+        let fresh = log.rotate(&good.key, &ring, NOW).unwrap();
+        assert_eq!(log.view().epoch(), Some((2, key_id(&fresh))));
+        assert!(ring_of(&log, &creator).contains_key(&key_id(&fresh)));
+        for w in [&evil, &helper, &guest] {
+            assert!(!ring_of(&log, w).contains_key(&key_id(&fresh)));
+        }
+    }
+
+    #[test]
+    fn a_new_admin_counts_once_it_has_the_key() {
+        let (_root, creator, mut log, _) = pool();
+        let admin = join(&mut log, &creator.key, Role::Admin, "admin");
+        assert!(log.invite(&admin.key, Role::Editor, 1, NOW + DAY_MS, NOW).is_err());
+        // An older kfs lets it invite already. The guest gets the key after the admin has.
+        let seed = [9; 32];
+        let id = SecretKey::from_bytes(&seed).public();
+        raw(&mut log, &admin.key, Body::Invite { id, role: Role::Editor, expires: NOW + DAY_MS, uses: 1, epoch: 1 });
+        let guest = sneak_in(&mut log, &seed, "guest");
+        assert_eq!(log.view().without_key(NOW), vec![admin.device.id]);
+        give_key(&mut log, &creator, &admin);
+        assert_eq!(log.view().without_key(NOW), vec![guest.device.id]);
+        give_key(&mut log, &admin, &guest);
+        // Removing a device that had the key: this admin may now replace it.
+        let ring = ring_of(&log, &admin);
+        log.remove(&admin.key, guest.device.id, &ring, NOW).unwrap();
+        assert_eq!(log.view().epoch().unwrap().0, 2);
     }
 }

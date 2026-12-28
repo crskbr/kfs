@@ -62,7 +62,7 @@ pub use share::get;
 pub use storage::export;
 
 /// What a device whose key is withheld tells its user.
-const WITHHELD: &str = "the invite this device used had expired, was cancelled, or was used by others too, so it gets no \
+const WITHHELD: &str = "the invite this device used had expired, was cancelled, was used by others too, or came from a device without access, so it gets no \
     access to the files; leave this pool and join again with a new invite";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// How long after a device first announces that its copies do not count it may drop one.
@@ -1148,7 +1148,7 @@ impl Core {
             }
             let (rotate, lacking) = {
                 let m = self.members.read().unwrap();
-                (m.view.needs_rotation() && m.role == Some(Role::Admin), m.view.without_key(now_ms()))
+                (m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
             };
             let result = if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
