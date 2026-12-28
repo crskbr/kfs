@@ -123,6 +123,8 @@ Once the running kfs reports that `family` is mounted, copy files in: `cp -R Pho
     kfs invite --role reader --uses 3 --days 14
 
 Only admins can invite. Use `--pool NAME` if you have more than one pool.
+The Mac app shows the invite as text to copy and as a QR code. To join there, paste the invite
+or scan its code with the camera.
 
 - `admin` reads and changes files, invites, and removes devices (see Members).
 - `editor` reads and changes files. It cannot invite or remove other devices.
