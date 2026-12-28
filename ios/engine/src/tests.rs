@@ -543,7 +543,7 @@ impl App {
     }
 }
 
-fn noise(len: usize) -> Vec<u8> {
+pub(crate) fn noise(len: usize) -> Vec<u8> {
     let mut x = 0x9e37_79b9_7f4a_7c15u64;
     (0..len).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
 }
@@ -739,6 +739,40 @@ fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
     phone.engine.leave("test".into(), base.clone(), true).unwrap();
     assert!(phone.memory.records.lock().unwrap().is_empty());
     assert!(!phone.dir.path().join("files").join(&pool.id).exists());
+}
+
+#[test]
+fn files_app_lists_and_fetches_a_large_file() {
+    let data = noise((9 << 20) + 123);
+    let (mac, phone, bodies) = phone_and_files(&[("large.bin", &data)]);
+    assert!(bodies[0].is_chunked());
+    assert_eq!(bodies[0].len(), data.len() as u64);
+    assert!(bodies[0].blob_size() < data.len() as u64);
+
+    let base = text(phone.dir.path());
+    phone.engine.set_files_enabled("test".into(), true).unwrap();
+    let pool = files_pools(base.clone()).unwrap().pop().unwrap();
+    let open = || Catalog::open(base.clone(), pool.id.clone(), Box::new(phone.memory.clone()));
+    let q = phone.start();
+    let stat = q.stat("large.bin".into()).unwrap();
+    assert_eq!((stat.size, stat.version.as_deref()), (data.len() as u64, Some(bodies[0].plain.as_slice())));
+    until(|| open().is_ok_and(|c| c.about().is_ok() && !c.children("root".into(), None, 100).unwrap().items.is_empty()));
+    phone.stop();
+
+    let c = Arc::new(open().unwrap());
+    let item = c.children("root".into(), None, 100).unwrap().items.pop().unwrap();
+    assert_eq!((&*item.name, item.size, item.folder), ("large.bin", data.len() as u64, false));
+    assert_ne!(item.size, bodies[0].blob_size());
+    assert_eq!(item.content, bodies[0].plain);
+    assert_eq!(c.item(item.id.clone()).unwrap(), item);
+
+    let light = phone.light().unwrap();
+    let (out, t) = (phone.dir.path().join("out"), transfer());
+    light.fetch(c.clone(), item.id.clone(), text(&out), t.clone()).unwrap();
+    assert_eq!((t.progress().bytes, t.progress().total), (data.len() as u64, data.len() as u64));
+    assert!(fs::read(&out).unwrap() == data);
+    light.close().unwrap();
+    drop(mac);
 }
 
 #[test]
