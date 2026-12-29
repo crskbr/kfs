@@ -56,11 +56,11 @@ pub mod cli {
 
 use std::{path::{Path, PathBuf}, sync::Arc};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use iroh::{RelayMode, SecretKey};
 use tokio::sync::watch;
 
-use config::{Config, write_private};
+use config::Config;
 use members::Log;
 
 /// Create a pool and return its name and recovery code.
@@ -106,9 +106,17 @@ pub fn device_name(given: Option<String>) -> Result<String> {
 }
 
 /// Read the latest status of a running pool.
+#[cfg(feature = "cli")]
 pub fn read_status(home: &Path) -> Result<node::Status> {
-    let raw = std::fs::read(home.join("status.json")).context("kfs is not running")?;
-    let s: node::Status = serde_json::from_slice(&raw)?;
+    use anyhow::Context;
+    let s = match node::control::latest_status(home) {
+        Ok(s) => s,
+        // An older running kfs writes it to a file each second instead.
+        Err(_) => {
+            let raw = std::fs::read(home.join("status.json")).context("kfs is not running")?;
+            serde_json::from_slice(&raw)?
+        }
+    };
     if node::now_ms().saturating_sub(s.updated) > 10_000 {
         bail!("kfs is not running");
     }
@@ -158,6 +166,8 @@ pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receive
     if leave::is_leaving(home) {
         bail!("leaving this pool was interrupted; run `kfs --pool {pool:?} leave --force` to finish");
     }
+    // An older kfs that was killed leaves it behind. Nothing here keeps it up to date.
+    std::fs::remove_file(home.join("status.json")).ok();
     let cfg = Config::load_with(home, store)?;
     layout::validate(&cfg.name)?;
     let work = layout::work(home)?;
@@ -251,7 +261,8 @@ async fn run(
                         ..core.status()
                     };
                     reporter.update(&status);
-                    write_private(&home.join("status.json"), &serde_json::to_vec(&status)?)?;
+                    // Kept in memory, since a file would be written each second even in an idle pool.
+                    *core.latest.lock().unwrap() = Some(serde_json::to_value(&status)?);
                 }
             }
         }

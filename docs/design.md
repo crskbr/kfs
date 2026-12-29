@@ -298,8 +298,9 @@ blob of its own.
   damage, and the same rule clears the flag and removes the file. Nothing is evicted until then.
 - **After a restart.** A storage device drops nothing as unneeded until it has the `wanted` list
   of every editor it had heard from. A blob that only one of them needs is in no other list.
-  `peers.bin` says who they are, and is written as soon as a new editor's list arrives. If it
-  cannot be read, the device waits for every editor in the pool. An editor removed before its
+  `peers.bin` says who they are, and is written as soon as a new editor's list arrives. Later
+  heartbeats change only times and free space, so it is written again only when something else
+  changes, and once an hour. If it cannot be read, the device waits for every editor in the pool. An editor removed before its
   list was read counts as a damaged `departed.bin`.
 - **Old versions.** After its blobs, each bucket of `wanted` has a bit for each one that only
   old versions need. A device copies those only once every current file it should hold fits. A
@@ -398,8 +399,11 @@ long can fall off its end.
 The Mac app samples local daemon status to measure the rate of verified piece downloads.
 A whole-blob fetch also reports its verified and total sealed bytes for a progress bar.
 The app estimates time remaining from that fetch's own progress over successive samples.
-Transfer counters live in memory and are exposed through local status JSON. Older status
-files can omit them, and the peer protocol and disk formats are independent of this data.
+The running pool makes a new status each second and keeps it in memory. The command line asks
+for it over the control socket, so nothing is written for it. An older kfs writes
+`status.json` each second instead, and the command line reads that if the pool cannot be asked.
+Older versions can omit the transfer counters, and the peer protocol and disk formats are
+independent of this data.
 
 ## Compatibility
 
@@ -467,7 +471,7 @@ files can omit them, and the peer protocol and disk formats are independent of t
 
 The app uses its usual local pool status poll. The conflict count comes from the tree,
 so a file with a name that happens to look like a conflict does not trigger an alert.
-The pools command checks free space even when the daemon cannot write its status file.
+The pools command checks free space even when a full disk keeps the pool from running.
 Only the Mac holding the last known copy can warn about that copy. Its evidence is
 the same remembered peer inventory used in the window.
 
