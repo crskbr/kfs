@@ -2240,9 +2240,13 @@ def replicating_many(t):
     sizes.append(len(big))
     total = sum(sealed(s) for s in sizes)
     a.create().start()
-    until("alice indexed", lambda: a.status()["files"] == 313 and a.status()["unindexed"] == 0, 90)
-    expected = a.status()["only_here_bytes"]
-    assert expected >= total, (expected, total)
+    # An index entry can precede the completed-blob inventory used for replication.
+    # Use one status sample and require all the encrypted bytes before inviting peers.
+    def complete_inventory():
+        s = a.status()
+        if s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total:
+            return s["only_here_bytes"]
+    expected = until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
     c = t.node("carol", flags=["--replicas", "1000"])
     small = t.node("small", flags=["--replicas", "1000", "--cache", "5M"])
     start = time.time()
