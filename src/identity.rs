@@ -80,14 +80,22 @@ impl Identity {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
+        Self::load_optional(base)?.context("no local personal identity, use kfs identity create or recover to set one up")
+    }
+
+    /// Only a missing record means no identity. Never offer to replace a damaged one.
+    pub fn load_optional(base: &Path) -> Result<Option<Self>> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        let file = File::from(open(base.join(FILE), flags, Mode::empty())
-            .context("cannot open the local personal identity, use kfs identity create or recover to set one up")?);
+        let file = match open(base.join(FILE), flags, Mode::empty()) {
+            Ok(fd) => File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e).context("cannot open the local personal identity"),
+        };
         let meta = file.metadata()?;
         ensure!(meta.is_file() && meta.mode() & 0o077 == 0, "identity.bin must be a private file (mode 600)");
         let mut record = Zeroizing::new(Vec::with_capacity(MAX_RECORD + 1));
         file.take((MAX_RECORD + 1) as u64).read_to_end(&mut record)?;
-        Self::decode(&record)
+        Self::decode(&record).map(Some)
     }
 
     pub fn forget(base: &Path, expected: &str) -> Result<()> {
@@ -222,13 +230,16 @@ mod tests {
     #[test]
     fn refuse_damaged_public_or_linked_files() {
         let base = home();
+        assert!(Identity::load_optional(&base).unwrap().is_none());
         let person = Identity::generate("Chris").unwrap();
         person.save(&base).unwrap();
+        assert_eq!(Identity::load_optional(&base).unwrap().unwrap().id(), person.id());
         let file = base.join(FILE);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Identity::load(&base).is_err());
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&file, b"broken").unwrap();
+        assert!(Identity::load_optional(&base).is_err());
         assert!(Identity::load(&base).is_err());
         assert!(person.save(&base).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"broken");

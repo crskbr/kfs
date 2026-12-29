@@ -6,6 +6,34 @@ struct SettingsTests {
     static func main() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let mount = scratch.appendingPathComponent("pool")
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let alias = scratch.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: mount)
+        for folder in [mount, alias] {
+            do {
+                try PersonalIdentity.checkBackup(folder.appendingPathComponent("backup"), outside: [mount])
+                fatalError("Allowed a backup in a pool")
+            } catch is CommandError {}
+        }
+        try PersonalIdentity.checkBackup(scratch.appendingPathComponent("pool-copy"), outside: [mount])
+        let user = String(repeating: "ab", count: 32)
+        let identity = try decoder.decode(PersonalIdentity.self, from: Data(#"{"name":"Chris","id":"\#(user)"}"#.utf8))
+        precondition(identity.id == user && identity.name == "Chris")
+        precondition(PersonalIdentity.validID(user))
+        for bad in [String(user.dropLast()), user.uppercased(), user + "a", String(repeating: "x", count: 64)] {
+            precondition(!PersonalIdentity.validID(bad))
+        }
+        let permissions = try decoder.decode([EnrollmentPermission].self, from: Data(#"[{"id":"\#(user)","role":"editor"}]"#.utf8))
+        precondition(permissions.first?.role == .editor && permissions.first?.id == user)
+        let allow = try EnrollmentPermission.arguments(pool: "-work", id: user, role: .reader)
+        precondition(allow == ["--pool=-work", "enrollment", "allow", user, "--role", "reader"])
+        let disable = try EnrollmentPermission.arguments(pool: "work", id: user, role: nil)
+        precondition(disable == ["--pool=work", "enrollment", "disable", user])
+        precondition((try? EnrollmentPermission.arguments(pool: "work", id: user, role: .storage)) == nil)
+        precondition((try? EnrollmentPermission.arguments(pool: "work", id: "--help", role: nil)) == nil)
         let gib = Int(PoolSettings.gigabyte)
 
         func decodeStatus(_ extra: String) throws -> PoolStatus {

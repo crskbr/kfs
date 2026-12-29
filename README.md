@@ -149,9 +149,21 @@ answer is online, and keeps retrying if the member has not heard of the invite y
 
 ## Enroll another device with a personal identity
 
-This experimental CLI feature needs a recent kfs on both the issuing admin and the
-new device. Regular invitations still work. [The 0.1.0 design](docs/0.1.0.md)
-covers the planned app and filesystem integration.
+This experimental feature needs a recent kfs on both the issuing admin and the
+new device. Regular invitations still work. See [the 0.1.0 design](docs/0.1.0.md)
+for the planned iCloud and filesystem integration.
+
+On a Mac, open **Personal Identity** in the toolbar to create an identity or restore
+a backup. Copy the public ID and verify it with the pool admin. On the admin Mac,
+open the pool’s ⋯ menu, choose **Device Enrollment**, enter the ID and choose a
+role. Select **Allow Enrollment** and confirm, then **Copy Address**. On the new
+Mac, paste that address into **Personal Identity** and select **Enroll This Mac**.
+The admin Mac must be online. Use **Disable** to stop future enrollments through
+that Mac. Review existing members in **Devices**.
+
+**Save Backup** writes a new file. The Mac app refuses known KFS folders, including
+paths through symbolic links. Choose private offline storage. **Forget** removes
+only the local identity, so make a backup first.
 
 Create an identity once. `kfs identity` shows its name and full public ID. Add
 `--json` for a script. Choose a new backup file on private removable storage.
@@ -160,7 +172,7 @@ Create an identity once. `kfs identity` shows its name and full public ID. Add
     kfs identity
     kfs identity backup /path/to/private/backup
 
-**Anyone with the backup can act as you.** The CLI stores the secret in a private
+**Anyone with the backup can act as you.** The app and CLI share the secret in a private
 file named `identity.bin` in the kfs home. Both that file and the backup are
 unencrypted. Keep them outside all pools. The apps do not yet sync this identity.
 The pool recovery code remains separate.

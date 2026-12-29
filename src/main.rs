@@ -37,6 +37,8 @@ enum EnrollmentAction {
 
 #[derive(Subcommand)]
 enum IdentityAction {
+    /// Show the local identity if present, or null with --json
+    Status,
     /// Show the name and public ID
     Show,
     /// Create a new personal identity
@@ -72,7 +74,10 @@ enum Cmd {
     },
     /// Join with your personal identity and a public address from the authorizing admin
     Enroll {
-        /// Public address, or a DNS domain when both IDs are supplied
+        /// Require this local personal ID before contacting the admin
+        #[arg(long)]
+        identity_id: Option<iroh::EndpointId>,
+        /// Public address (- reads it from stdin), or a DNS domain when both IDs are supplied
         address: String,
         /// Independently verified pool ID for a DNS lookup
         #[arg(long, requires = "admin")]
@@ -512,8 +517,16 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }
-        Cmd::Enroll { address, expect, admin, device, relay, discovery } => {
+        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id } => {
             let identity = kfs::identity::Identity::load(&base)?;
+            ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
+            let address = if address == "-" && expect.is_none() {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin().take(16386).read_to_string(&mut text)?;
+                ensure!(text.len() < 16386, "address too long");
+                text.trim().to_owned()
+            } else { address };
             ensure!(address.len() <= 16384, "address too long");
             let t = match (expect, admin) {
                 (Some(pool), Some(admin)) => discovery_cli::address(&address, pool, admin, &relay).await?,
@@ -839,6 +852,13 @@ fn say(reply: Value) {
 fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
     use kfs::identity::Identity;
     let identity = match action {
+        IdentityAction::Status => match Identity::load_optional(base)? {
+            Some(identity) => identity,
+            None => {
+                println!("{}", if json { "null" } else { "No personal identity on this device." });
+                return Ok(());
+            }
+        },
         IdentityAction::Show => Identity::load(base)?,
         IdentityAction::Create { name } => {
             let identity = Identity::generate(&name)?;

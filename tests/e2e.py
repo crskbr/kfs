@@ -1082,7 +1082,9 @@ def links(t):
 def enrollment(t):
     """A returning user gets a fresh device and keys under the issuing admin's policy."""
     a, b, c = t.node("alice"), t.node("second"), t.node("third")
-    user = json.loads(a.cli("identity", "create", "Chris", "--json"))["id"]
+    assert json.loads(a.cli("identity", "status", "--json")) is None
+    user = json.loads(a.cli("identity", "create", "--json", "--", "Chris"))["id"]
+    assert json.loads(a.cli("identity", "status", "--json")) == {"name": "Chris", "id": user}
     backup = a.dir / "personal-backup"
     a.cli("identity", "backup", str(backup))
     for n in (b, c):
@@ -1097,6 +1099,7 @@ def enrollment(t):
     assert json.loads(a.cli("enrollment", "list", "--json")) == [{"id": user, "role": "editor"}]
     stranger = t.node("stranger")
     stranger.cli("identity", "create", "Chris")
+    stranger.refusal(*args, "--identity-id", user, contains="identity changed")
     stranger.refusal(*args, contains="not enabled")
     assert not (stranger.home / "config.json").exists()
     t.ok("same name with a different key is refused")
@@ -1105,7 +1108,8 @@ def enrollment(t):
     assert not json.loads(a.cli("enrollment", "list", "--json"))
     b.refusal(*args, contains="disabled")
     (a.dir / "saved-guard").rename(guard)
-    b.cli(*args)
+    b.cli("enroll", "--identity-id", user, "--name", "second", "--relay", "none", "--no-discovery",
+          "--", "-", input=address + "\n")
     assert not (b.home / "pending-enrollment.json").exists()
     # Model losing the reply after the admin accepted it. The pending device
     # keys must be reused, even if enrollment is now disabled.

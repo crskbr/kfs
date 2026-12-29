@@ -18,6 +18,7 @@ struct MainView: View {
     @LocalState private var adding: AddMode?
     /// Owned here, not by PoolRow, because the row disappears once the pool is left.
     @LocalState private var leaving: Pool?
+    @LocalState private var showingIdentity = false
     @LocalState private var recovering = false
     /// Filled by the Create sheet; its code is shown once that sheet has closed.
     @LocalState private var created: NewPool?
@@ -103,6 +104,10 @@ struct MainView: View {
             return !files.isEmpty
         }
         .toolbar {
+            Button { showingIdentity = true } label: {
+                Label("Personal Identity", systemImage: "person.crop.circle")
+            }
+            .help("Manage your identity or join a pool with it.")
             Menu {
                 Button("New Pool…") { adding = .create }
                 Button("Join with Invite…") { adding = .join }
@@ -111,6 +116,7 @@ struct MainView: View {
                 Label("Add Pool", systemImage: "plus")
             }
         }
+        .sheet(isPresented: $showingIdentity) { IdentitySheet() }
         .sheet(item: $adding, onDismiss: { shownCode = created; created = nil }) { AddSheet(mode: $0) { created = $0 } }
         .sheet(item: $shownCode) { RecoveryCodeSheet(pool: $0) }
         .sheet(isPresented: $recovering) { RecoverSheet() }
@@ -152,6 +158,7 @@ struct PoolRow: View {
     let pool: Pool
     let onLeave: (Pool) -> Void
     @LocalState private var note: String?
+    @LocalState private var showEnrollment = false
     @LocalState private var showDevices = false
     @LocalState private var showSettings = false
     @LocalState private var showInvite = false
@@ -190,6 +197,9 @@ struct PoolRow: View {
                         Button("Unmount") { mount(false) }.disabled(switching)
                     }
                     Button("Devices…") { showDevices = true }.disabled(pool.status == nil)
+                    if role == "admin" {
+                        Button("Device Enrollment…") { showEnrollment = true }
+                    }
                     Button("Settings…") { showSettings = true }
                     if role != nil && role != "storage" {
                         Button("File Info…", action: chooseFile).disabled(pool.folder == nil)
@@ -293,6 +303,7 @@ struct PoolRow: View {
         .sheet(isPresented: $showSettings) { SettingsSheet(pool: pool) }
         .sheet(isPresented: $showInvite) { InviteSheet(pool: pool) }
         .sheet(isPresented: $showHistory) { HistorySheet(pool: pool, canRestore: role == "admin" || role == "editor") }
+        .sheet(isPresented: $showEnrollment) { EnrollmentSheet(pool: pool) }
         .sheet(isPresented: $showDevices) { DevicesSheet(pool: pool) }
     }
 
@@ -1119,6 +1130,218 @@ struct HistorySheet: View {
                 self.error = error.localizedDescription
             }
             busy = false
+        }
+    }
+}
+
+private struct IdentitySheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var identity: PersonalIdentity?
+    @LocalState private var loaded = false
+    @LocalState private var busy = false
+    @LocalState private var name = ""
+    @LocalState private var address = ""
+    @LocalState private var note: String?
+    @LocalState private var forgetting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Personal Identity", systemImage: "person.crop.circle").font(.title2.bold())
+            if let identity {
+                Text(identity.name).font(.headline)
+                Text(identity.id).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Copy Public ID") { copyToClipboard(identity.id) }
+                    Button("Save Backup…") { backup() }
+                    Spacer()
+                    Button("Forget…", role: .destructive) { forgetting = true }
+                }
+                Divider()
+                Text("Join a pool").font(.headline)
+                Text("Share your public ID with the admin. Once they allow enrollment, ask for the address from that same device. It must be online.")
+                TextField("Pool address", text: $address)
+                Button("Enroll This Mac") {
+                    let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
+                    perform {
+                        try await engine.enroll(address: value, identity: identity)
+                        dismiss()
+                    }
+                }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else if loaded {
+                Text("Use one personal ID across pools. Your identity stays on this Mac until you transfer it with a backup.")
+                TextField("Your name", text: $name)
+                HStack {
+                    Button("Create Identity") {
+                        perform { identity = try await engine.createIdentity(name) }
+                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Restore from Backup…") { restore() }
+                }
+            } else if !busy {
+                Button("Try Again") { load() }
+            }
+            Text("KFS stores the identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
+                .foregroundStyle(.secondary)
+            if let note { Text(note).textSelection(.enabled) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 460)
+        .disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { load() }
+        .alert("Forget this identity on this Mac?", isPresented: $forgetting) {
+            Button("Cancel", role: .cancel) {}
+            Button("Forget", role: .destructive) {
+                guard let id = identity?.id else { return }
+                perform {
+                    try await engine.forgetIdentity(id)
+                    identity = nil
+                    address = ""
+                    name = ""
+                }
+            }
+        } message: {
+            Text("Without a backup you may lose this identity permanently. Existing devices, permissions and other copies stay active.")
+        }
+    }
+
+    private func load() {
+        perform {
+            identity = try await engine.personalIdentity()
+            loaded = true
+        }
+    }
+
+    private func backup() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "KFS personal identity.kfsbackup"
+        panel.message = "Choose a new file on private, offline storage. Existing files cannot be replaced."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        perform {
+            try await engine.backupIdentity(to: url)
+            note = "Backup saved. Keep it private."
+        }
+    }
+
+    private func restore() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose the personal identity backup from your other device."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        perform { identity = try await engine.recoverIdentity(from: url) }
+    }
+
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        Task {
+            defer { busy = false }
+            do { try await work() } catch { note = error.localizedDescription }
+        }
+    }
+}
+
+private struct EnrollmentSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var rows: [EnrollmentPermission]?
+    @LocalState private var entered = ""
+    @LocalState private var role = DeviceRole.reader
+    @LocalState private var busy = false
+    @LocalState private var note: String?
+    @LocalState private var confirming = false
+
+    private var id: String { entered.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Device Enrollment").font(.title2.bold())
+            Text("Allow a person to add devices to \(pool.name) while this Mac is online. Check their full personal ID with them first.")
+            TextField("Personal ID", text: $entered)
+                .font(.system(.callout, design: .monospaced))
+            HStack {
+                Picker("Role", selection: $role) {
+                    ForEach(EnrollmentPermission.roles) { Text($0.title).tag($0) }
+                }.fixedSize()
+                Spacer()
+                Button("Allow Enrollment…") { confirming = true }
+                    .disabled(!PersonalIdentity.validID(id) || rows == nil || rows?.contains { $0.id == id } == true)
+            }
+            Text(role.detail).foregroundStyle(.secondary)
+            Divider()
+            Text("Allowed through this Mac").font(.headline)
+            if let rows {
+                if rows.isEmpty { Text("No active permissions").foregroundStyle(.secondary) }
+                else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(rows) { row in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(row.role.title).bold()
+                                        Text(row.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                    Button("Disable") { refresh(change: row.id, to: nil) }
+                                }
+                            }
+                        }
+                    }.frame(height: 156)
+                }
+            }
+            Text("Disabling stops new enrollments here. Remove existing devices separately in Devices. Changing the pool key ends all current permissions.")
+                .foregroundStyle(.secondary)
+            if let note { Text(note).textSelection(.enabled) }
+            HStack {
+                Button("Copy Address") {
+                    busy = true
+                    Task {
+                        defer { busy = false }
+                        do {
+                            copyToClipboard(try await engine.address(pool))
+                            note = "Address copied. Send it to the person you approved."
+                        } catch { note = error.localizedDescription }
+                    }
+                }
+                Button("Refresh") { refresh() }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 500)
+        .disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { refresh() }
+        .alert("Allow unlimited \(role.title) devices?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Allow", role: role == .admin ? .destructive : nil) { refresh(change: id, to: role) }
+        } message: {
+            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(id)")
+        }
+    }
+
+    private func refresh(change: String? = nil, to newRole: DeviceRole? = nil) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        Task {
+            defer { busy = false }
+            do {
+                if let change {
+                    try await engine.setPermission(pool, id: change, role: newRole)
+                    if newRole != nil { entered = "" }
+                }
+                rows = try await engine.permissions(pool)
+            } catch {
+                rows = nil
+                note = error.localizedDescription
+            }
         }
     }
 }

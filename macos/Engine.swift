@@ -172,7 +172,7 @@ struct CommandError: LocalizedError {
 }
 
 /// Roles a device can be given, in the order the app offers them.
-enum DeviceRole: String, CaseIterable, Identifiable {
+enum DeviceRole: String, CaseIterable, Identifiable, Decodable {
     case editor, reader, storage, admin
     var id: String { rawValue }
 
@@ -653,4 +653,100 @@ func diagnostics(_ pools: [Pool]) -> String {
         }
     }
     return lines.joined(separator: "\n") + "\n"
+}
+
+/// Public fields only. A personal ID, a device ID and a pool ID have the same
+/// printed form, but are never interchangeable when enrolling a device.
+struct PersonalIdentity: Decodable, Identifiable {
+    let id: String
+    let name: String
+
+    static func checkBackup(_ url: URL, outside folders: [URL]) throws {
+        let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let components = parent.pathComponents.map { $0.lowercased() }
+        for folder in folders {
+            let root = folder.resolvingSymlinksInPath().standardizedFileURL
+            if components.starts(with: root.pathComponents.map { $0.lowercased() }) {
+                throw CommandError(message: "Choose a private backup location outside KFS.")
+            }
+        }
+    }
+
+    static func validID(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+}
+
+struct EnrollmentPermission: Decodable, Identifiable {
+    let id: String
+    let role: DeviceRole
+
+    static let roles: [DeviceRole] = [.reader, .editor, .admin]
+
+    static func arguments(pool: String, id: String, role: DeviceRole?) throws -> [String] {
+        guard PersonalIdentity.validID(id) else { throw CommandError(message: "Check the full personal ID.") }
+        let prefix = ["--pool=\(pool)", "enrollment"]
+        guard let role else { return prefix + ["disable", id] }
+        guard roles.contains(role) else { throw CommandError(message: "Use an invite for a storage device.") }
+        return prefix + ["allow", id, "--role", role.rawValue]
+    }
+}
+
+extension Engine {
+    func personalIdentity() async throws -> PersonalIdentity? {
+        let text = try await run("identity", "status", "--json")
+        return try decode(PersonalIdentity?.self, text)
+    }
+
+    func createIdentity(_ name: String) async throws -> PersonalIdentity {
+        let text = try await run("identity", "create", "--json", "--", name)
+        return try decode(PersonalIdentity.self, text)
+    }
+
+    func backupIdentity(to url: URL) async throws {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let folders = pools.compactMap(\.folder) + [home.appendingPathComponent("Library/KFS"),
+            home.appendingPathComponent(".kfs"), home.appendingPathComponent("kfs")]
+        try await Task.detached { try PersonalIdentity.checkBackup(url, outside: folders) }.value
+        _ = try await run("identity", "backup", "--", url.path)
+    }
+
+    func recoverIdentity(from url: URL) async throws -> PersonalIdentity {
+        let code = try await Task.detached {
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CommandError(message: "Select a regular backup file.")
+            }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard let data = try file.read(upToCount: 257), data.count <= 256,
+                  let line = String(data: data, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  line.hasPrefix("kfs-user-1-"), !line.contains(where: { $0.isWhitespace }) else {
+                throw CommandError(message: "Choose a KFS personal identity backup.")
+            }
+            return line
+        }.value
+        let text = try await run(["identity", "recover", "--json"], input: code)
+        return try decode(PersonalIdentity.self, text)
+    }
+
+    func forgetIdentity(_ id: String) async throws {
+        _ = try await run("identity", "forget", "--", id)
+    }
+
+    func enroll(address: String, identity: PersonalIdentity) async throws {
+        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384 else {
+            throw CommandError(message: "Ask the admin for the address from Copy Address.")
+        }
+        _ = try await run(["enroll", "--identity-id", identity.id, "--", "-"], input: address)
+        await refresh()
+    }
+
+    func permissions(_ pool: Pool) async throws -> [EnrollmentPermission] {
+        let text = try await run("--pool=\(pool.name)", "enrollment", "list", "--json")
+        return try decode([EnrollmentPermission].self, text)
+    }
+
+    func setPermission(_ pool: Pool, id: String, role: DeviceRole?) async throws {
+        _ = try await run(EnrollmentPermission.arguments(pool: pool.name, id: id, role: role))
+    }
 }
