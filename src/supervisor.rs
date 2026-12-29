@@ -67,16 +67,28 @@ pub fn running(base: &Path) -> bool {
     File::open(lock_path(base)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
+/// The lock is only held while a supervisor can pick up new pools. Older
+/// supervisors leave it empty, so they cannot trigger automatic enrollment.
+pub fn mounting(base: &Path) -> bool {
+    running(base) && std::fs::read(lock_path(base)).is_ok_and(|mode| mode == b"mount")
+}
+
 pub async fn run(
     base: PathBuf, options: StartOptions, tickets: Option<&str>, mut stop: watch::Receiver<bool>,
     report: fn(Event<'_>),
 ) -> Result<()> {
     std::fs::create_dir_all(&base)?;
-    let lock = File::create(lock_path(&base))?;
+    // Do not truncate the running supervisor's mode when a second start fails.
+    let mut lock = File::options().write(true).create(true).truncate(false).open(lock_path(&base))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => bail!("kfs is already running; new pools are picked up automatically"),
         Err(TryLockError::Error(e)) => return Err(e).context("locking the kfs home"),
+    }
+    lock.set_len(0)?;
+    if options.mount.is_some() && options.control {
+        use std::io::Write;
+        lock.write_all(b"mount")?;
     }
     // Only now that no other kfs can be running these pools.
     if let Some(tickets) = tickets {

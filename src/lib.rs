@@ -41,7 +41,13 @@ pub use swarm::TransferSample;
 pub mod cli {
     pub use crate::report::{ago, human};
     pub use crate::enroll::join_all;
-    pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
+    pub mod supervisor { pub use crate::supervisor::{last_error, mounting, run, running}; }
+    pub fn pool_metadata(home: &std::path::Path) -> anyhow::Result<(iroh::EndpointId, String)> {
+        let meta = crate::config::metadata(home)?;
+        Ok((meta.pool, meta.name))
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub use crate::mount::is_mounted;
     pub mod config { pub use crate::config::{Config, Ticket, write_durable}; }
     pub mod crypto { pub use crate::crypto::recovery_decode; }
     pub mod index { pub use crate::index::Keep; }

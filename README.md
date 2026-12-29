@@ -239,8 +239,36 @@ For a one-time enrollment without saving the IDs, use
 `kfs enroll kmbr.io --expect POOL_ID --admin ADMIN_DEVICE_ID` on an unsaved domain.
 
 This uses the domain as the local pool name. The pool ID and admin device ID differ
-from the personal ID. Once enrolled, the device uses its saved membership. Opening
-a folder does not trigger DNS lookups or enrollment.
+from the personal ID. Once enrolled, the device uses its saved membership.
+
+### Enter a saved domain from Bash or Zsh
+
+With kfs running and the domain saved using `kfs domain trust` or the Mac app,
+load the shortcut in the current shell.
+
+    source <(kfs shell)
+    cd /kfs/kmbr.io
+    cd "/kfs/kmbr.io/Shared notes"
+
+The shortcut goes to the actual mounted folder, so `pwd` shows its local path.
+It finds an existing pool by ID even under a different name, without DNS. Use
+`kfs path kmbr.io` to print that path from a script. Both commands fail if the
+mount is unavailable. They leave your mount settings alone.
+
+To enroll a new device as you enter the pool, start kfs with mounting enabled,
+restore your personal identity and check with the admin that enrollment is allowed.
+Then opt in for that command.
+
+    KFS_CD_ENROLL=1 cd /kfs/kmbr.io
+
+This allows a DNS lookup and enrollment only for a saved domain with no matching
+local pool. It can rejoin a pool you previously left. If mounting takes too long,
+check `kfs status` and retry ordinary `cd`. The equivalent CLI is `kfs path --enroll kmbr.io`.
+
+The shortcut only changes `cd` in this shell. It leaves existing `cd` customizations
+and a real `/kfs` alone. Finder, other commands and tab completion see the usual
+mount locations and cannot trigger enrollment. Run `unset -f cd` to remove the
+function if you installed it.
 
 ## Editing, deleting and conflicts
 

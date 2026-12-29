@@ -445,7 +445,22 @@ matches the displayed selection when enrollment starts. A DNS answer alone never
 authorizes enrollment or updates the saved IDs. These local bindings are independent
 of pool membership and survive leaving a pool.
 
+The optional Bash and Zsh function maps an explicit `cd /kfs/DOMAIN` to
+`kfs path DOMAIN`. Lookup matches local pool metadata by saved pool ID and rejects
+duplicate matches or a conflicting local name. The running daemon checks membership,
+read access and pool ID over its local control socket. The CLI verifies the reported
+path against the platform mount table. A stale status file cannot supply the path.
+
+Only `path --enroll` (or `KFS_CD_ENROLL=1` for the shortcut) may enroll a missing
+pool. It requires a live all-pool supervisor advertising mount support under the
+start lock. After enrollment the CLI waits up to 12 seconds for a mount. A timeout
+leaves the membership intact. No filesystem lookup performs enrollment.
+
 ## Compatibility
+
+- Older supervisors leave the start lock empty and cannot opt into automatic
+  enrollment. Older local daemons reject the new mount path request. Restart kfs
+  after updating to use the shortcut. No peer message or pool format changes here.
 
 - Personal enrollment uses an additional join request and a trailing member operation.
   Peers that preserve unknown operations ignore the permission. They understand the

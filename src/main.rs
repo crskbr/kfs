@@ -98,6 +98,19 @@ enum Cmd {
         #[command(flatten)]
         discovery: node::Discovery,
     },
+    /// Print the live mount for a saved domain
+    Path {
+        domain: String,
+        /// Enroll with your personal identity if this pool is not already joined
+        #[arg(long)]
+        enroll: bool,
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[command(flatten)]
+        discovery: node::Discovery,
+    },
+    /// Print a Bash/Zsh function for cd /kfs/DOMAIN
+    Shell,
     /// Manage the personal identity shared by this home's pools
     Identity {
         #[command(subcommand)]
@@ -464,15 +477,93 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{s:?} is not a size like 500M or 20G"))
 }
 
+async fn enroll_device(
+    home: &Path, identity: &kfs::identity::Identity, t: Ticket, device: Option<String>,
+    relay: RelayMode, discovery: node::Discovery,
+) -> Result<Role> {
+    ensure!(t.invite.is_none(), "use a public address from kfs address");
+    let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
+    cfg.peers = t.peers;
+    node::enroll(home, identity, cfg, relay, discovery).await
+}
+
+async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, discovery: node::Discovery) -> Result<()> {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let name = domains::canonical(domain)?;
+    let pin = domains::binding(base, &name, None, None)?.context("verify both IDs and use kfs domain trust first")?;
+    let mut found = None;
+    for home in layout::private_homes(base)? {
+        let (pool, local) = kfs::cli::pool_metadata(&home)?;
+        if pool == pin.pool {
+            ensure!(found.is_none(), "multiple local copies of this pool");
+            found = Some(home);
+        } else {
+            ensure!(!local.eq_ignore_ascii_case(&name), "another pool uses this domain as its local name");
+        }
+    }
+    let home = if let Some(home) = found {
+        home
+    } else {
+        ensure!(enroll, "pool is not joined, use kfs enroll {name}");
+        ensure!(supervisor::mounting(base), "start kfs with mounting enabled before enrolling");
+        let identity = kfs::identity::Identity::load(base)?;
+        let t = discovery_cli::address(&name, pin.pool, pin.admin, &relay).await?;
+        let home = layout::new_home(base, &name, None)?;
+        enroll_device(&home, &identity, t, None, relay, discovery).await?;
+        home
+    };
+
+    // The supervisor picks up newly enrolled pools on its next scan. Never use
+    // the status file here, as it can outlive both the daemon and the mount.
+    timeout(Duration::from_secs(12), async {
+        loop {
+            match request(&home, &Request::MountedPath { pool: pin.pool }).await {
+                Ok(Value::String(path)) => {
+                    let dir = Path::new(&path);
+                    ensure!(dir.is_absolute() && !path.contains(char::is_control), "invalid mount path");
+                    ensure!(kfs::cli::is_mounted(dir).await?, "pool mount is no longer active");
+                    println!("{path}");
+                    return Ok(());
+                }
+                Ok(Value::Null) => ensure!(supervisor::mounting(base), "pool is not mounted"),
+                Ok(_) => bail!("invalid mount response"),
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some() && supervisor::mounting(base) => {}
+                Err(e) => return Err(e),
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.context("pool is joined but the mount is not ready, check kfs status")?
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
         .unwrap_or_else(|_| "error,kfs=info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
-
     let cli = Cli::parse();
+    let logs = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
+    if matches!(cli.cmd, Cmd::Path { .. } | Cmd::Shell) {
+        logs.with_writer(std::io::stderr).init();
+    } else {
+        logs.init();
+    }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
+    if let Cmd::Shell = cli.cmd {
+        // Keep using this executable even when kfs is an alias or PATH changes.
+        ensure!(cli.pool.is_none(), "shell selects pools by domain, omit --pool");
+        let quote = |path: PathBuf| -> Result<String> {
+            let path = path.to_str().context("shell integration requires UTF-8 paths")?;
+            Ok(format!("'{}'", path.replace('\'', "'\\''")))
+        };
+        let quoted = format!("{} --home {}", quote(std::env::current_exe()?)?, quote(std::path::absolute(base)?)?);
+        print!("{}", include_str!("kfs-cd.sh.in").replace("__KFS_COMMAND__", &quoted));
+        return Ok(());
+    }
+    if let Cmd::Path { domain, enroll, relay, discovery } = cli.cmd {
+        ensure!(cli.pool.is_none(), "path selects the pool by domain, omit --pool");
+        return domain_path(&base, &domain, enroll, relay, discovery).await;
+    }
     if let Cmd::Domain { action } = cli.cmd {
         ensure!(cli.pool.is_none(), "domain bindings apply to the whole home, omit --pool");
         return domains::run(&base, action);
@@ -500,7 +591,7 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
-        Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::Shell | Cmd::Path { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
         Cmd::Enrollment { action } => {
             let local = matches!(action, EnrollmentAction::Pending | EnrollmentAction::Cancel { .. });
             let home = if all && !local { only_pool(&base)? } else { home };
@@ -548,13 +639,11 @@ async fn main() -> Result<()> {
             } else {
                 Ticket::decode(&address)?
             };
-            ensure!(t.invite.is_none(), "use a public address from kfs address");
             layout::validate(&t.name)?;
             let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
-            let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
-            cfg.peers = t.peers;
-            let role = node::enroll(&home, &identity, cfg, relay, discovery).await?;
-            println!("Enrolled in {:?} as {role}. {}", t.name, next_step(&base, &t.name));
+            let name = t.name.clone();
+            let role = enroll_device(&home, &identity, t, device, relay, discovery).await?;
+            println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Create { name, device, json } => {
             let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device, None)?;
@@ -1234,12 +1323,12 @@ mod tests {
     #[test]
     fn discovery_is_opt_in_for_every_network_command() {
         use super::{Cli, Cmd, Parser};
-        for command in ["start", "get link", "recover --from address", "enroll address"] {
+        for command in ["start", "get link", "recover --from address", "enroll address", "path example.org --enroll"] {
             let parse = |flags: &str| {
                 let args = format!("kfs {command} {flags}");
                 Cli::try_parse_from(args.split_whitespace()).map(|cli| match cli.cmd {
                     Cmd::Start(args) => args.discovery,
-                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } => discovery,
+                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } | Cmd::Path { discovery, .. } => discovery,
                     _ => unreachable!(),
                 })
             };

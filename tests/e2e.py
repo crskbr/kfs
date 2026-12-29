@@ -344,9 +344,18 @@ def mixed_versions(t):
         t.ok(f"{name} shares edits both ways and the old device upgrades in place")
 
 
+def trust_mount(a):
+    pool = json.loads((a.home / "config.json").read_text())["pool"]
+    peer = json.loads(a.cli("identity", "create", "local", "--json"))["id"]
+    a.cli("domain", "trust", "docs.example.org", pool, peer)
+
+
 def sharing(t):
     """Writes on one mount reach every other mount, with everything a folder can hold."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
+    trust_mount(a)
+    path = a.cli("path", "Docs.Example.org.", "--relay", "none", "--no-discovery")
+    assert os.path.samefile(path, a.mnt), path
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     c = t.admit(a, t.node("carol", mount=True)).wait_mounted()
     m = a.mnt
@@ -1079,9 +1088,56 @@ def links(t):
 
 # ---- invites ----
 
+def shell_cd(a):
+    # A mock mount path keeps this check independent of FUSE and FSKit.
+    if os.path.lexists("/kfs"):
+        return
+    script = a.cli("shell")
+    assert "__KFS_COMMAND__" not in script
+    helper = a.dir / "cd.sh"
+    exe = "'" + str(pathlib.Path(a.binary).resolve()) + "'"
+    assert exe in script
+    helper.write_text(script.replace(exe, "mock_kfs"))
+    (a.dir / "pool with spaces/sub folder").mkdir(parents=True)
+    for shell in ("bash", "zsh"):
+        if not shutil.which(shell):
+            continue
+        check = r"""
+            set -eu
+            mock_kfs() {
+                [[ $1 == --home && $2 == "$TEST_HOME" ]] || return 41
+                shift 2
+                case "$*" in
+                    'path -- docs.example.org'|'path --enroll -- join.example.org')
+                        printf '%s\n' "$HOME/pool with spaces" ;;
+                    *) return 42 ;;
+                esac
+            }
+            source ./cd.sh
+            cd "/kfs/docs.example.org/sub folder"
+            [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
+            if cd /kfs/join.example.org; then exit 2; fi
+            if cd /kfs/docs.example.org/..; then exit 3; fi
+            [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
+            KFS_CD_ENROLL=1 cd /kfs/join.example.org/
+            [[ $PWD == "$HOME/pool with spaces" ]]
+            cd ..
+            cd -
+            [[ $PWD == "$HOME/pool with spaces" ]]
+            cd
+            [[ $PWD == "$HOME" ]]
+            if source ./cd.sh; then exit 4; fi
+        """
+        args = ["-f"] if shell == "zsh" else ["--norc"]
+        r = subprocess.run([shell, *args, "-c", check], cwd=a.dir, env={**a.env(), "TEST_HOME": str(a.home)},
+                           capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, (shell, r.returncode, r.stderr)
+
+
 def enrollment(t):
     """A returning user gets a fresh device and keys under the issuing admin's policy."""
     a, b, c = t.node("alice"), t.node("second"), t.node("third")
+    shell_cd(a)
     assert json.loads(a.cli("identity", "status", "--json")) is None
     user = json.loads(a.cli("identity", "create", "--json", "--", "Chris"))["id"]
     assert json.loads(a.cli("identity", "status", "--json")) == {"name": "Chris", "id": user}
@@ -1094,16 +1150,35 @@ def enrollment(t):
     peer_id = json.loads(t.node("domainpeer").cli("identity", "create", "peer", "--json"))["id"]
     b.cli("domain", "trust", "Docs.Example.org.", pool_id, peer_id)
     assert json.loads(b.cli("domain", "list", "--json")) == {"docs.example.org": {"pool": pool_id, "admin": peer_id}}
+    path = ["path", "docs.example.org", "--relay", "none", "--no-discovery"]
+    b.refusal(*path, contains="not joined")
+    b.refusal(*path, "--enroll", contains="mounting enabled")
+    # An empty supervisor can advertise mount support without attaching a volume.
+    supervisor = t.node("supervisor")
+    supervisor.cli("domain", "trust", "docs.example.org", pool_id, peer_id)
+    lock = supervisor.home / "start.lock"
+    start = ["start", "--relay", "none", "--no-discovery"]
+    supervisor.proc = subprocess.Popen([BIN, "--home", str(supervisor.home), *start],
+                                      env=supervisor.env(), stdout=subprocess.DEVNULL)
+    until("supervisor can mount", lambda: lock.exists() and lock.read_bytes() == b"mount")
+    supervisor.refusal(*start, "--no-mount", contains="already running")
+    assert lock.read_bytes() == b"mount"
+    supervisor.stop()
+    supervisor.refusal(*path, "--enroll", contains="mounting enabled")
     b.refusal("enroll", "docs.example.org", "--expect", pool_id, "--admin", user,
               "--relay", "none", "--no-discovery", contains="conflict")
     b.refusal("resolve", "docs.example.org", "--expect", user, contains="conflict")
     b.cli("domain", "forget", "docs.example.org", pool_id, peer_id)
+    b.refusal(*path, "--enroll", contains="domain trust")
     b.refusal("enroll", "docs.example.org", "--require-saved", "--expect", pool_id, "--admin", peer_id,
               "--relay", "none", "--no-discovery", contains="no longer saved")
     b.refusal("enroll", "docs.example.org", "--relay", "none", "--no-discovery", contains="verify both")
     t.ok("domain enrollment requires the saved pool and admin, and forgetting removes trust")
     (a.work / "first").write_text("the original")
     a.create().start().wait_role("admin")
+    pool = json.loads((a.home / "config.json").read_text())["pool"]
+    a.cli("domain", "trust", "docs.example.org", pool, peer_id)
+    a.refusal(*path, "--enroll", contains="not mounted")
     address = a.cli("address")
     args = ["enroll", address, "--name", "second", "--relay", "none", "--no-discovery"]
     b.refusal(*args, contains="not enabled")
@@ -2578,6 +2653,9 @@ def mac_volume(t):
         a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
         a.create().start()
         socks = until("alice serves her volume", lambda: sorted(sockdir.glob("*.sock")), 60)
+        trust_mount(a)
+        until("mount reported", lambda: a.status()["mount"])
+        a.refusal("path", "docs.example.org", "--relay", "none", "--no-discovery", contains="no longer active")
         assert len(socks) == 1, socks
         sock = socks[0]
         assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600, oct(os.stat(sock).st_mode)

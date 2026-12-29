@@ -415,6 +415,10 @@ impl NfsReadFileSystem for Kfs {
     }
 }
 
+pub async fn is_mounted(dir: &Path) -> Result<bool> {
+    platform::is_mounted(dir).await
+}
+
 pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
     // A crashed daemon leaves a dead mount behind; even stat() can fail on it.
     if platform::is_mounted(dir).await? {

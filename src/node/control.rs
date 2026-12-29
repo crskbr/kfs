@@ -37,6 +37,7 @@ pub enum Request {
     Verify,
     Repair,
     Address,
+    MountedPath { pool: EndpointId },
     Enrollments,
     SetEnrollment { user: EndpointId, role: Option<Role> },
     Members,
@@ -165,6 +166,16 @@ impl Core {
         match request {
             Request::Verify => return Ok(self.verify(false).await),
             Request::Repair => return Ok(self.verify(true).await),
+            Request::MountedPath { pool } => {
+                ensure!(pool == self.pool, "the running pool does not match the saved domain");
+                ensure!(!self.leaving.load(Ordering::Relaxed), "leaving this pool");
+                ensure!(trusted, "storage devices cannot mount pools");
+                ensure!(self.readable(), "the pool key is not available yet");
+                let latest = self.latest.lock().unwrap();
+                let Some(status) = latest.as_ref() else { return Ok(Value::Null) };
+                ensure!(status["mount_on"] != false, "mounting is turned off for this pool");
+                return Ok(status["mount"].clone());
+            }
             Request::Enrollments => {
                 ensure!(self.role() == Some(Role::Admin), "only an admin can list enrollment permissions");
                 let m = self.members.read().unwrap();
