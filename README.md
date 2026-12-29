@@ -130,6 +130,8 @@ Once the running kfs reports that `family` is mounted, copy files in: `cp -R Pho
     kfs invite --role reader --uses 3 --days 14
 
 Only admins can invite. Use `--pool NAME` if you have more than one pool.
+The Mac app shows the invite as text to copy and as a QR code. To join there, paste the invite
+or scan its code with the camera.
 
 - `admin` reads and changes files, invites, and removes devices (see Members).
 - `editor` reads and changes files. It cannot invite or remove other devices.
@@ -293,10 +295,16 @@ admin or editor can delete a snapshot, not only the device that made it.
     kfs remove laptop              # by name, or by the id that kfs members shows
     kfs remove --recovery laptop   # with the recovery code, typed or piped in
 
-The Mac app's Devices list, `kfs members` and `kfs status` show which kfs each device
-runs. The version number can stay the same across many builds. “Older kfs” means another
-device in the pool has a newer build. Some devices run a kfs too old to report its
-version. For an offline device you see its last report, if one is available.
+The Mac app's Devices list, `kfs members` and `kfs status` show how this device connects
+to each other member. **Direct** means traffic goes straight to the other device.
+**Via relay** means a relay forwards the encrypted traffic. You can see both if separate
+connections use different routes. A device can be online without a route shown, for
+example if another member passed on its latest announcement.
+
+You can also see which kfs each device runs. The version number can stay the same across
+many builds. “Older kfs” means another device in the pool has a newer build. Some devices
+run a kfs too old to report its version. For an offline device you see its last report,
+if one is available.
 
 Who may remove whom:
 

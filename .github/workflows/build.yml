@@ -108,7 +108,7 @@ jobs:
         run: |
           mkdir -p target
           for test in AlertTests TransferTests DiagnosticsTests InviteCodeTests SettingsTests; do
-            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode}.swift "tests/$test.swift" -o "target/$test"
+            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
       - name: Build and test the iOS app on Simulator
