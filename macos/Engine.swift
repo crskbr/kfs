@@ -750,3 +750,71 @@ extension Engine {
         _ = try await run(EnrollmentPermission.arguments(pool: pool.name, id: id, role: role))
     }
 }
+
+struct PoolDomain: Identifiable, Equatable {
+    struct IDs: Decodable, Equatable {
+        let pool: String
+        let admin: String
+    }
+
+    let id: String
+    let ids: IDs
+    var verification: String { "\(id) \(ids.pool) \(ids.admin)" }
+
+    init(name: String, ids: IDs) throws {
+        guard name.utf8.count <= 64, name.contains("."),
+              name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }),
+              PersonalIdentity.validID(ids.pool), PersonalIdentity.validID(ids.admin), ids.pool != ids.admin else {
+            throw CommandError(message: "Check the domain, pool ID and admin device ID.")
+        }
+        id = name
+        self.ids = ids
+    }
+
+    init(verification: String) throws {
+        let fields = verification.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard fields.count == 3 else {
+            throw CommandError(message: "Ask the admin to copy the verification details from Domain Setup.")
+        }
+        try self.init(name: fields[0], ids: IDs(pool: fields[1], admin: fields[2]))
+    }
+
+    func arguments(forgetting: Bool) -> [String] {
+        ["domain", forgetting ? "forget" : "trust", "--", id, ids.pool, ids.admin]
+    }
+
+    func enrollment(identity: PersonalIdentity) -> [String] {
+        ["enroll", "--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
+    }
+}
+
+struct PoolDNSRecord: Decodable {
+    let name: String
+    let value: String
+    let pool: String
+    let peer: String
+    var line: String { "\(name) 300 IN TXT \"\(value)\"" }
+    var verification: String { "\(name.dropFirst(5).dropLast()) \(pool) \(peer)" }
+}
+
+extension Engine {
+    func dnsRecord(_ pool: Pool, domain: String) async throws -> PoolDNSRecord {
+        let text = try await run("--pool=\(pool.name)", "dns", "--json", "--", domain)
+        return try decode(PoolDNSRecord.self, text)
+    }
+
+    func domains() async throws -> [PoolDomain] {
+        let text = try await run("domain", "list", "--json")
+        let entries = try JSONDecoder().decode([String: PoolDomain.IDs].self, from: Data(text.utf8))
+        return try entries.map { try PoolDomain(name: $0.key, ids: $0.value) }.sorted { $0.id < $1.id }
+    }
+
+    func saveDomain(_ domain: PoolDomain, forgetting: Bool) async throws {
+        _ = try await run(domain.arguments(forgetting: forgetting))
+    }
+
+    func enroll(domain: PoolDomain, identity: PersonalIdentity) async throws {
+        _ = try await run(domain.enrollment(identity: identity))
+        await refresh()
+    }
+}

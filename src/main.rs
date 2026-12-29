@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 mod discovery;
 mod discovery_cli;
+mod domains;
 
 use std::path::{Path, PathBuf};
 
@@ -67,6 +68,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage locally trusted domain names and their public IDs
+    Domain { #[command(subcommand)] action: domains::Action },
     /// Manage automatic enrollment on this admin device
     Enrollment {
         #[command(subcommand)]
@@ -74,6 +77,9 @@ enum Cmd {
     },
     /// Join with your personal identity and a public address from the authorizing admin
     Enroll {
+        /// Fail if another command forgot the saved binding since it was displayed
+        #[arg(long, requires = "expect", hide = true)]
+        require_saved: bool,
         /// Require this local personal ID before contacting the admin
         #[arg(long)]
         identity_id: Option<iroh::EndpointId>,
@@ -465,12 +471,16 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 
     let cli = Cli::parse();
-    if let Cmd::Resolve { domain, expect, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "resolve takes a domain, omit --pool");
-        return discovery_cli::resolve(&domain, expect, json).await;
-    }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
+    if let Cmd::Domain { action } = cli.cmd {
+        ensure!(cli.pool.is_none(), "domain bindings apply to the whole home, omit --pool");
+        return domains::run(&base, action);
+    }
+    if let Cmd::Resolve { domain, expect, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "resolve takes a domain, omit --pool");
+        return discovery_cli::resolve(&base, &domain, expect, json).await;
+    }
     if let Cmd::Identity { action, json } = cli.cmd {
         ensure!(cli.pool.is_none(), "a personal identity applies to the whole home, omit --pool");
         return identity(&base, action.unwrap_or(IdentityAction::Show), json);
@@ -490,7 +500,7 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
-        Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
         Cmd::Enrollment { action } => {
             let local = matches!(action, EnrollmentAction::Pending | EnrollmentAction::Cancel { .. });
             let home = if all && !local { only_pool(&base)? } else { home };
@@ -517,10 +527,11 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }
-        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id } => {
+        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved } => {
             let identity = kfs::identity::Identity::load(&base)?;
             ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
-            let address = if address == "-" && expect.is_none() {
+            let stdin = address == "-" && expect.is_none();
+            let address = if stdin {
                 use std::io::Read;
                 let mut text = String::new();
                 std::io::stdin().take(16386).read_to_string(&mut text)?;
@@ -528,10 +539,14 @@ async fn main() -> Result<()> {
                 text.trim().to_owned()
             } else { address };
             ensure!(address.len() <= 16384, "address too long");
-            let t = match (expect, admin) {
-                (Some(pool), Some(admin)) => discovery_cli::address(&address, pool, admin, &relay).await?,
-                (None, None) => Ticket::decode(&address)?,
-                _ => bail!("domain enrollment requires --expect and --admin"),
+            let t = if expect.is_some() || (!stdin && address.contains('.')) {
+                let saved = domains::binding(&base, &address, expect, admin)?;
+                ensure!(!require_saved || saved.is_some(), "domain is no longer saved, refresh the list");
+                let (pool, admin) = expect.zip(admin).or_else(|| saved.map(|s| (s.pool, s.admin)))
+                    .context("verify both IDs with the admin, then use kfs domain trust or --expect and --admin")?;
+                discovery_cli::address(&address, pool, admin, &relay).await?
+            } else {
+                Ticket::decode(&address)?
             };
             ensure!(t.invite.is_none(), "use a public address from kfs address");
             layout::validate(&t.name)?;

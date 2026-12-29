@@ -207,6 +207,16 @@ leaves devices, permissions and backups intact.
 
 ## Find a pool by domain
 
+On the admin Mac, open **Device Enrollment → Domain Setup**. Enter your domain
+and generate a TXT record. Publish it with your DNS provider, then use **Copy
+Verification Details** to send the domain and both public IDs directly to the
+person you approved. Never take the IDs from an unverified DNS lookup.
+
+On the new Mac, open **Personal Identity → Join by Domain**. Paste the details,
+check the IDs with the admin and choose **Trust and Save**. Select **Enroll** to
+contact that admin. **Forget** removes the saved domain from this Mac and leaves
+existing memberships alone.
+
 On a running device with an HTTPS relay, `kfs dns kmbr.io` prints a TXT record to
 publish at `_kfs.kmbr.io.` with your DNS provider. It exposes the pool ID, this
 device's ID and its relay. Anyone can read those. Nothing is published automatically.
@@ -218,7 +228,15 @@ A lookup uses the system DNS resolver and shows unverified contact details. For
 enrollment, publish the issuing admin's record and obtain **both** IDs from that
 admin over a trusted channel. The relay must be in the configured relay list.
 
-    kfs enroll kmbr.io --expect POOL_ID --admin ADMIN_DEVICE_ID --name laptop
+    kfs domain trust kmbr.io POOL_ID ADMIN_DEVICE_ID
+    kfs domain list
+    kfs enroll kmbr.io --name laptop
+
+The saved IDs apply to `resolve` and domain enrollment. If either ID changes, check
+with the admin, then use `kfs domain forget kmbr.io OLD_POOL_ID OLD_ADMIN_DEVICE_ID`
+before saving the new details. A different relay is fine if it is configured locally.
+For a one-time enrollment without saving the IDs, use
+`kfs enroll kmbr.io --expect POOL_ID --admin ADMIN_DEVICE_ID` on an unsaved domain.
 
 This uses the domain as the local pool name. The pool ID and admin device ID differ
 from the personal ID. Once enrolled, the device uses its saved membership. Opening

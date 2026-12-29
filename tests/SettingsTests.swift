@@ -26,6 +26,20 @@ struct SettingsTests {
         for bad in [String(user.dropLast()), user.uppercased(), user + "a", String(repeating: "x", count: 64)] {
             precondition(!PersonalIdentity.validID(bad))
         }
+        let poolID = String(repeating: "cd", count: 32)
+        let adminID = String(repeating: "ef", count: 32)
+        let record = PoolDNSRecord(name: "_kfs.team.example.org.", value: "public", pool: poolID, peer: adminID)
+        precondition(record.line == "_kfs.team.example.org. 300 IN TXT \"public\"")
+        let saved = try PoolDomain(verification: record.verification)
+        precondition(saved.id == "team.example.org" && saved.ids.pool == poolID && saved.ids.admin == adminID)
+        precondition(saved.arguments(forgetting: false) == ["domain", "trust", "--", saved.id, poolID, adminID])
+        precondition(saved.arguments(forgetting: true) == ["domain", "forget", "--", saved.id, poolID, adminID])
+        precondition(saved.enrollment(identity: identity) == ["enroll", "--identity-id", user, "--require-saved",
+            "--expect", poolID, "--admin", adminID, "--", saved.id])
+        for invalid in ["", record.line, "team.example.org \(poolID) \(poolID)", record.verification + " extra",
+                        "/bad.example \(poolID) \(adminID)"] {
+            precondition((try? PoolDomain(verification: invalid)) == nil)
+        }
         let permissions = try decoder.decode([EnrollmentPermission].self, from: Data(#"[{"id":"\#(user)","role":"editor"}]"#.utf8))
         precondition(permissions.first?.role == .editor && permissions.first?.id == user)
         let allow = try EnrollmentPermission.arguments(pool: "-work", id: user, role: .reader)

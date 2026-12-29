@@ -1089,6 +1089,19 @@ def enrollment(t):
     a.cli("identity", "backup", str(backup))
     for n in (b, c):
         n.cli("identity", "recover", input=backup.read_text())
+    # No network lookups. A conflict with either saved ID fails before DNS.
+    pool_id = json.loads(t.node("domainpool").cli("identity", "create", "pool", "--json"))["id"]
+    peer_id = json.loads(t.node("domainpeer").cli("identity", "create", "peer", "--json"))["id"]
+    b.cli("domain", "trust", "Docs.Example.org.", pool_id, peer_id)
+    assert json.loads(b.cli("domain", "list", "--json")) == {"docs.example.org": {"pool": pool_id, "admin": peer_id}}
+    b.refusal("enroll", "docs.example.org", "--expect", pool_id, "--admin", user,
+              "--relay", "none", "--no-discovery", contains="conflict")
+    b.refusal("resolve", "docs.example.org", "--expect", user, contains="conflict")
+    b.cli("domain", "forget", "docs.example.org", pool_id, peer_id)
+    b.refusal("enroll", "docs.example.org", "--require-saved", "--expect", pool_id, "--admin", peer_id,
+              "--relay", "none", "--no-discovery", contains="no longer saved")
+    b.refusal("enroll", "docs.example.org", "--relay", "none", "--no-discovery", contains="verify both")
+    t.ok("domain enrollment requires the saved pool and admin, and forgetting removes trust")
     (a.work / "first").write_text("the original")
     a.create().start().wait_role("admin")
     address = a.cli("address")

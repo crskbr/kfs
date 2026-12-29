@@ -437,7 +437,13 @@ Only explicit commands look up `_kfs.<domain>.`. Each TXT record identifies a po
 a peer and a public HTTPS relay origin. Accept up to four records, each at most 255
 bytes, all for the same pool. Reject conflicting records. Domain enrollment requires
 an independently verified pool ID and admin endpoint ID, and selects only a configured
-relay. A DNS answer alone never authorizes an enrollment or updates saved membership.
+relay. An explicit trust command saves both IDs under the canonical domain in
+`domains.json` in the kfs home. It takes the directory lock and writes the file
+atomically. A lookup checks any saved IDs, even when explicit IDs are supplied.
+Forgetting requires the matching pair. The Mac app checks that the saved pair still
+matches the displayed selection when enrollment starts. A DNS answer alone never
+authorizes enrollment or updates the saved IDs. These local bindings are independent
+of pool membership and survive leaving a pool.
 
 ## Compatibility
 

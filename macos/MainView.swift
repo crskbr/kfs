@@ -1143,6 +1143,7 @@ private struct IdentitySheet: View {
     @LocalState private var name = ""
     @LocalState private var address = ""
     @LocalState private var note: String?
+    @LocalState private var showDomains = false
     @LocalState private var forgetting = false
 
     var body: some View {
@@ -1159,7 +1160,14 @@ private struct IdentitySheet: View {
                     Button("Forget…", role: .destructive) { forgetting = true }
                 }
                 Divider()
-                Text("Join a pool").font(.headline)
+                HStack {
+                    Text("Join a pool").font(.headline)
+                    Spacer()
+                    Button("Join by Domain…") { showDomains = true }
+                        .sheet(isPresented: $showDomains) {
+                            TrustedDomainsSheet(identity: identity) { dismiss() }
+                        }
+                }
                 Text("Share your public ID with the admin. Once they allow enrollment, ask for the address from that same device. It must be online.")
                 TextField("Pool address", text: $address)
                 Button("Enroll This Mac") {
@@ -1254,6 +1262,7 @@ private struct EnrollmentSheet: View {
     @LocalState private var role = DeviceRole.reader
     @LocalState private var busy = false
     @LocalState private var note: String?
+    @LocalState private var domainSetup = false
     @LocalState private var confirming = false
 
     private var id: String { entered.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1309,6 +1318,8 @@ private struct EnrollmentSheet: View {
                         } catch { note = error.localizedDescription }
                     }
                 }
+                Button("Domain Setup…") { domainSetup = true }
+                    .sheet(isPresented: $domainSetup) { DomainSetupSheet(pool: pool) }
                 Button("Refresh") { refresh() }
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
@@ -1342,6 +1353,141 @@ private struct EnrollmentSheet: View {
                 rows = nil
                 note = error.localizedDescription
             }
+        }
+    }
+}
+
+private struct DomainSetupSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var domain = ""
+    @LocalState private var record: PoolDNSRecord?
+    @LocalState private var busy = false
+    @LocalState private var note: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Domain Setup").font(.title2.bold())
+            Text("Create a public DNS record for \(pool.name). It reveals the pool ID, this Mac’s device ID and its relay. KFS won’t publish it for you.")
+            HStack {
+                TextField("example.org", text: $domain)
+                    .onChange(of: domain) { _, _ in record = nil; note = nil }
+                Button("Generate") {
+                    busy = true
+                    note = nil
+                    Task {
+                        defer { busy = false }
+                        do {
+                            let name = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard name.utf8.count <= 64 else {
+                                throw CommandError(message: "Use a domain of 64 bytes or fewer for enrollment.")
+                            }
+                            record = try await engine.dnsRecord(pool, domain: name)
+                        }
+                        catch { record = nil; note = error.localizedDescription }
+                    }
+                }.disabled(domain.isEmpty)
+            }
+            if let record {
+                Text("1. Add this TXT record at your DNS provider.").font(.headline)
+                Text(record.line).font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Button("Copy DNS Record") { copyToClipboard(record.line); note = "DNS record copied." }
+                Text("2. Send the verification details directly.").font(.headline)
+                Text("Use a trusted channel to send the domain and both public IDs to the person you approved. Keep this Mac online during enrollment.")
+                Button("Copy Verification Details") { copyToClipboard(record.verification); note = "Verification details copied." }
+            }
+            HStack {
+                if let note { Text(note).foregroundStyle(.secondary) }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(22).frame(width: 490).disabled(busy).interactiveDismissDisabled(busy)
+    }
+}
+
+private struct TrustedDomainsSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let identity: PersonalIdentity
+    let joined: () -> Void
+    @LocalState private var domains: [PoolDomain] = []
+    @LocalState private var details = ""
+    @LocalState private var proposed: PoolDomain?
+    @LocalState private var note: String?
+    @LocalState private var busy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Join by Domain").font(.title2.bold())
+            Text("Use verification details sent directly by the admin. Never use IDs from a DNS lookup alone.")
+            HStack {
+                TextField("Domain, pool ID and admin device ID", text: $details)
+                Button("Verify…") {
+                    do { proposed = try PoolDomain(verification: details) }
+                    catch { note = error.localizedDescription }
+                }.disabled(details.isEmpty)
+            }
+            Divider()
+            Text("Saved on this Mac").font(.headline)
+            if domains.isEmpty {
+                Text("No saved domains").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        ForEach(domains) { item in
+                            HStack {
+                                Text(item.id).textSelection(.enabled)
+                                Spacer()
+                                Button("Forget") { update(item, forgetting: true) }
+                                Button("Enroll") {
+                                    perform {
+                                        try await engine.enroll(domain: item, identity: identity)
+                                        dismiss()
+                                        joined()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.frame(maxHeight: 180)
+            }
+            Text("Enroll contacts the saved admin as \(identity.name). Forget removes only the saved domain. Existing devices stay connected.")
+                .font(.callout).foregroundStyle(.secondary)
+            if let note { Text(note).textSelection(.enabled) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22).frame(width: 490).disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { perform { domains = try await engine.domains() } }
+        .alert(item: $proposed) { item in
+            Alert(title: Text("Trust \(item.id)?"),
+                  message: Text("Check both IDs with the admin before saving.\n\nPool\n\(item.ids.pool)\n\nAdmin device\n\(item.ids.admin)"),
+                  primaryButton: .default(Text("Trust and Save")) { update(item, forgetting: false) },
+                  secondaryButton: .cancel())
+        }
+    }
+
+    private func update(_ item: PoolDomain, forgetting: Bool) {
+        perform {
+            try await engine.saveDomain(item, forgetting: forgetting)
+            if !forgetting { details = "" }
+            domains = try await engine.domains()
+        }
+    }
+
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        Task {
+            defer { busy = false }
+            do { try await work() } catch { note = error.localizedDescription }
         }
     }
 }

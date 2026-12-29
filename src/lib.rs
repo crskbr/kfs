@@ -42,7 +42,7 @@ pub mod cli {
     pub use crate::report::{ago, human};
     pub use crate::enroll::join_all;
     pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
-    pub mod config { pub use crate::config::{Config, Ticket}; }
+    pub mod config { pub use crate::config::{Config, Ticket, write_durable}; }
     pub mod crypto { pub use crate::crypto::recovery_decode; }
     pub mod index { pub use crate::index::Keep; }
     pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, validate}; }
