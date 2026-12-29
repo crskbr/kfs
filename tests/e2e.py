@@ -1695,6 +1695,23 @@ def every_pool(t):
             until("Finder releases the volume for eject", eject, 10)
             until("ejected pool mounts again", lambda: (mnt / "e2e/note").read_text() == "from alice")
             t.ok("a pool ejected in Finder comes back")
+        mine = lambda: next((s for s in json.loads(b.cli("status", "--json")) if s["pool"] == "e2e"), {})
+        with open(mnt / "e2e/note") as held:
+            assert "Not mounted" in b.cli("--pool", "e2e", "set", "--mount", "off")
+            until("the setting reaches the pool", lambda: mine().get("mount_on") is False, 10)
+            time.sleep(4)  # more than one attempt
+            assert held.read() == "from alice" and mine()["mount"], "a pool in use was unmounted"
+        until("the pool is unmounted", lambda: mine().get("mount", "") is None and not (mnt / "e2e").exists())
+        (a.work / "later").write_text("while unmounted")
+        until("an unmounted pool still syncs", lambda: mine().get("files") == 2)
+        b.stop()
+        start()
+        until("the pool runs again", lambda: mine().get("files") == 2)
+        time.sleep(3)
+        assert mine()["mount"] is None and not (mnt / "e2e").exists(), "a restart mounted the pool"
+        b.cli("--pool", "e2e", "set", "--mount", "on")
+        until("the pool is mounted again", lambda: (mnt / "e2e/later").read_text() == "while unmounted")
+        t.ok("set --mount off waits for open files, lasts through a restart, and the pool keeps syncing")
         (mnt / "blocked").mkdir()
         (mnt / "blocked/file").touch()
         b.cli("create", "blocked", "--name", "bob")
@@ -2085,6 +2102,7 @@ def offloading(t):
     server = t.admit(a, t.node("server", flags=[]), "storage")
     server.refusal("set", "--offload", "on", contains="storage device")
     server.refusal("set", "--offload", "recent", contains="storage device")
+    server.refusal("set", "--mount", "on", contains="storage device")
     until("the server holds every file", lambda: server.status()["cached"] == total, 60)
     until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
     until("bob keeps nothing", lambda: b.status()["cached"] == 0, 60)

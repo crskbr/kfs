@@ -64,7 +64,7 @@ if revision=$(git rev-parse --verify HEAD 2>/dev/null); then
 fi
 cp assets/kfs-mascot.png "$APP/Contents/Resources/Mascot.png"
 swiftc macos/icon.swift -o "$WORK/icon"
-"$WORK/icon" assets/kfs-mascot.png "$WORK/KFS.iconset"
+"$WORK/icon" assets/kfs-mascot.png "$WORK/KFS.iconset" "$APP/Contents/Resources"
 iconutil -c icns "$WORK/KFS.iconset" -o "$APP/Contents/Resources/KFS.icns"
 sed "s/@VERSION@/$VERSION/; s/@BUILD@/$BUILD/" macos/Info.plist > "$APP/Contents/Info.plist"
 

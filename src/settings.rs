@@ -28,6 +28,10 @@ pub struct Saved {
     /// when space is needed. Without `offload` it means nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent: Option<bool>,
+    /// Whether the pool is mounted at its usual place on this device. Older kfs versions
+    /// ignore it and mount the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount: Option<bool>,
 }
 
 /// What `kfs set --offload` takes.
@@ -105,6 +109,9 @@ pub fn save(home: &Path, changes: Saved) -> Result<()> {
     if let Some(r) = changes.recent {
         map.insert("recent".into(), r.into());
     }
+    if let Some(m) = changes.mount {
+        map.insert("mount".into(), m.into());
+    }
     write_private(&path(home), &serde_json::to_vec_pretty(&map)?)
 }
 
@@ -133,7 +140,8 @@ mod tests {
         std::fs::write(home.join("settings.json"), br#"{"cache": 10, "future": [1, 2]}"#).unwrap();
         save(&home, Saved { replicas: Some(0), ..Default::default() }).unwrap();
         save(&home, Saved { offload: Some(true), ..Default::default() }).unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), replicas: Some(0), offload: Some(true), recent: None });
+        save(&home, Saved { mount: Some(false), ..Default::default() }).unwrap();
+        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), replicas: Some(0), offload: Some(true), recent: None, mount: Some(false) });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], serde_json::json!([1, 2]));
         std::fs::remove_dir_all(&home).ok();
