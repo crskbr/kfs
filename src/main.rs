@@ -313,7 +313,7 @@ struct StartArgs {
 #[derive(serde::Serialize)]
 struct PoolInfo {
     name: String,
-    /// Query the pool volume even when a full disk prevents writing status.json.
+    /// Known even when a full disk keeps the pool from running.
     low_disk: Option<bool>,
     /// Absent unless the pool is running.
     status: Option<node::Status>,

@@ -82,7 +82,6 @@ impl Core {
             self.settle_on_stop().await;
         }
         self.save_peers();
-        std::fs::remove_file(self.set.home.join("status.json")).ok();
         self.close().await;
     }
 }
