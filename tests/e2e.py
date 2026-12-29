@@ -1712,6 +1712,15 @@ def every_pool(t):
         b.cli("--pool", "e2e", "set", "--mount", "on")
         until("the pool is mounted again", lambda: (mnt / "e2e/later").read_text() == "while unmounted")
         t.ok("set --mount off waits for open files, lasts through a restart, and the pool keeps syncing")
+        b.stop(signal.SIGKILL)
+        b.cli("--pool", "e2e", "set", "--mount", "off")
+        start()
+        # List the parent, since even stat on a dead mount can fail.
+        until("restart clears the dead mount", lambda: mine().get("mount_on") is False and not folders())
+        assert mine()["mount"] is None
+        b.cli("--pool", "e2e", "set", "--mount", "on")
+        until("the pool mounts after the crash", lambda: (mnt / "e2e/later").read_text() == "while unmounted")
+        t.ok("a pool switched off after a crash leaves no dead mount on restart")
         (mnt / "blocked").mkdir()
         (mnt / "blocked/file").touch()
         b.cli("create", "blocked", "--name", "bob")
