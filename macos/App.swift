@@ -58,7 +58,7 @@ struct KFSApp: App {
         MenuBarExtra {
             MenuContent().environmentObject(engine).environmentObject(updater)
         } label: {
-            if !updater.available, let mascot = NSImage(named: "MenuBar") {
+            if !updater.available, let mascot = NSImage(named: "MenuBarTemplate") {
                 Image(nsImage: mascot).accessibilityLabel("KFS")
             } else {
                 Label("KFS", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below")
