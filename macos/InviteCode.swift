@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 import AppKit
 import CoreImage
+import Vision
 
 /// An invite as a QR code. It is in capitals, which QR codes store more compactly than small
 /// letters, so whoever scans it has to turn it back.
@@ -33,5 +34,22 @@ enum InviteCode {
         context.draw(qr, in: CGRect(x: margin, y: margin, width: modules * pixelsPerModule, height: modules * pixelsPerModule))
         guard let result = context.makeImage() else { return nil }
         return NSImage(cgImage: result, size: NSSize(width: CGFloat(side) / scale, height: CGFloat(side) / scale))
+    }
+
+    /// The invite in a scanned or pasted code, or nil if it is not one. 4296 is the most a QR code holds.
+    static func invite(from scanned: String) -> String? {
+        let invite = scanned.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard invite.count <= 4296, invite.hasPrefix("kfs2") else { return nil }
+        let body = invite.dropFirst(4)
+        guard !body.isEmpty, body.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "2" && $0 <= "7") }) else { return nil }
+        return invite
+    }
+
+    /// The contents of the QR codes in a picture.
+    static func read(_ picture: VNImageRequestHandler) -> [String] {
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try? picture.perform([request])
+        return (request.results ?? []).compactMap(\.payloadStringValue)
     }
 }

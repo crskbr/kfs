@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MPL-2.0
 import AppKit
 import CoreImage
+import Vision
 
 @main
 struct InviteCodeTests {
     static func main() {
+        precondition(InviteCode.invite(from: "KFS2ABC234") == "kfs2abc234")
+        precondition(InviteCode.invite(from: " \nKFS2ABC234\t") == "kfs2abc234")
+        precondition(InviteCode.invite(from: "nopeabc") == nil)
+        precondition(InviteCode.invite(from: "kfs2abc1") == nil)
+        precondition(InviteCode.invite(from: "kfs2") == nil)
+        precondition(InviteCode.invite(from: "kfs2" + String(repeating: "a", count: 4293)) == nil)
         let detector = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
                                   options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])!
         // 363 to 1044 are lengths of real invites, for one device without a relay up to three with one.
@@ -18,6 +25,8 @@ struct InviteCodeTests {
             let features = detector.features(in: CIImage(cgImage: cg))
             guard let qr = features.first as? CIQRCodeFeature else { fatalError("QR not detected: \(invite.count)") }
             precondition(qr.messageString?.lowercased() == invite)
+            // The way the Mac's scanner reads it.
+            precondition(InviteCode.read(VNImageRequestHandler(cgImage: cg)).compactMap(InviteCode.invite) == [invite])
         }
         precondition(InviteCode.image("kfs2" + String(repeating: "a", count: 1750), scale: 2) == nil)
     }

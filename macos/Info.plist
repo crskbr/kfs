@@ -13,6 +13,7 @@
     <key>KFSBuild</key><integer>@BUILD@</integer>
     <key>KFSUpdates</key><string>https://github.com/crskbr/kfs/releases/download/latest/KFS.json</string>
     <key>LSMinimumSystemVersion</key><string>27.0</string>
+    <key>NSCameraUsageDescription</key><string>KFS uses the camera to scan an invite's QR code when you join a pool.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>CFBundleURLTypes</key>
     <array>
