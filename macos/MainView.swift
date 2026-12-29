@@ -710,6 +710,7 @@ struct AddSheet: View {
     @LocalState private var text = ""
     @LocalState private var error: String?
     @LocalState private var busy = false
+    @LocalState private var scanning = false
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -718,12 +719,18 @@ struct AddSheet: View {
             Text(mode == .create ? "New Pool" : "Join a Pool").font(.title3.bold())
             Text(mode == .create
                 ? "Choose a name. The pool appears as a folder in Finder, and you can invite others to it."
-                : "Paste the invite you were sent. It starts with “kfs2”.")
+                : "Paste or scan the invite you were sent. It starts with “kfs2”.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             TextField(mode == .create ? "Family photos" : "Invite", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(submit)
+            if mode == .join {
+                HStack {
+                    Button("Paste") { text = NSPasteboard.general.string(forType: .string) ?? text }
+                    Button("Scan QR Code…") { scanning = true }
+                }
+            }
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
@@ -737,6 +744,7 @@ struct AddSheet: View {
         }
         .padding(20)
         .frame(width: 380)
+        .sheet(isPresented: $scanning) { InviteScanner { text = $0 } }
     }
 
     private func submit() {
@@ -747,7 +755,8 @@ struct AddSheet: View {
                 if mode == .create {
                     onCreated(try await engine.create(trimmed))
                 } else {
-                    try await engine.join(trimmed)
+                    // An invite copied from a QR code is in capitals.
+                    try await engine.join(InviteCode.invite(from: trimmed) ?? trimmed)
                 }
                 dismiss()
             } catch {
@@ -935,6 +944,7 @@ struct InviteSheet: View {
     @LocalState private var ticket: String?
     @LocalState private var error: String?
     @LocalState private var busy = false
+    @LocalState private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -969,7 +979,15 @@ struct InviteSheet: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 6))
                 }
-                .frame(maxHeight: 120)
+                .frame(minHeight: 64, maxHeight: 120)
+                HStack {
+                    Spacer()
+                    Button(copied ? "Copied" : "Copy Invite") {
+                        copyToClipboard(ticket)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                    }
+                }
                 Text("Send it privately. Anyone who has it or photographs the code can join as \(role.title) until it is used up or expires.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -981,8 +999,7 @@ struct InviteSheet: View {
             HStack {
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
-                if let ticket {
-                    Button("Copy") { copyToClipboard(ticket) }
+                if ticket != nil {
                     Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
                 } else {
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)

@@ -38,7 +38,7 @@ rm -rf "$APP" dist/KFS.dmg
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos27.0" \
-    macos/App.swift macos/InviteCode.swift macos/Alerts.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift \
+    macos/App.swift macos/InviteCode.swift macos/InviteScanner.swift macos/Alerts.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift \
     macos/Updater.swift -o "$APP/Contents/MacOS/KFSApp"
 # The Finder extension: its entry point is in the system, not in our code.
 FINDER="$APP/Contents/PlugIns/KFSFinder.appex"
@@ -103,7 +103,8 @@ else
     sign "$VOLUME" --entitlements macos/Finder/KFSFinder.entitlements
 fi
 sign "$FINDER" --entitlements macos/Finder/KFSFinder.entitlements
-sign "$APP"
+# Without this entitlement the hardened runtime denies the camera, which scans invites.
+sign "$APP" --entitlements macos/App.entitlements
 codesign --verify --deep --strict "$APP"
 
 mkdir "$WORK/dmg"
