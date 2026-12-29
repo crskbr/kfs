@@ -753,10 +753,12 @@ def storage(t):
     assert box.status()["files"] == 2
     for node, other in ((a, box), (box, a)):
         node.hears(other.name)
+        until("direct connection to " + other.name, lambda: node.peer(other.name).get("connection") == "direct")
         local = node.status()["kfs"]
         assert local["version"] and not local["older"]
         assert node.peer(other.name)["kfs"] == local
         members = json.loads(node.cli("--pool", POOL, "members", "--json"))
+        assert {m["name"] for m in members if m.get("connection") == "direct"} == {other.name}
         assert {m["name"] for m in members if m["kfs"] == local} == {node.name, other.name}
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
@@ -1394,6 +1396,9 @@ def coming_back(t):
     for n in range(2):
         a.hears("bob")
         b.hears("alice")
+        until("bob connects directly to alice", lambda: b.peer("alice").get("connection") == "direct")
+        assert ", direct" in b.cli("members")
+        assert ", direct" in b.cli("status")
         time.sleep(3)  # until the connections between them have settled
         b.stop(signal.SIGKILL)
         b.start()

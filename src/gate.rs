@@ -59,6 +59,21 @@ impl Gate {
         });
     }
 
+    /// Only selected paths carry application data. A direct connection can keep
+    /// a relay open as a fallback, and different connections can select different paths.
+    pub fn connection(&self, id: &EndpointId) -> Option<String> {
+        let open = self.0.open.lock().unwrap();
+        let mut paths = SelectedPaths::default();
+        for conn in open.get(id)?.iter().filter_map(WeakConnectionHandle::upgrade) {
+            if conn.close_reason().is_some() { continue }
+            for path in conn.paths().iter().filter(|p| p.is_selected()) {
+                paths.direct |= path.is_ip();
+                paths.relay |= path.is_relay();
+            }
+        }
+        paths.kind().map(String::from)
+    }
+
     /// Close every connection to a device, and say whether there were any.
     pub fn reset(&self, id: &EndpointId) -> bool {
         let conns = self.0.open.lock().unwrap().remove(id).unwrap_or_default();
@@ -69,6 +84,35 @@ impl Gate {
         }
         any
     }
+}
+
+#[derive(Default)]
+struct SelectedPaths {
+    direct: bool,
+    relay: bool,
+}
+
+impl SelectedPaths {
+    fn kind(&self) -> Option<&'static str> {
+        match (self.direct, self.relay) {
+            (true, true) => Some("mixed"),
+            (true, false) => Some("direct"),
+            (false, true) => Some("relay"),
+            (false, false) => None,
+        }
+    }
+}
+
+#[test]
+fn selected_paths_distinguish_mixed_from_unknown() {
+    let mut paths = SelectedPaths::default();
+    assert_eq!(paths.kind(), None);
+    paths.relay = true;
+    assert_eq!(paths.kind(), Some("relay"));
+    paths.direct = true;
+    assert_eq!(paths.kind(), Some("mixed"));
+    paths.relay = false;
+    assert_eq!(paths.kind(), Some("direct"));
 }
 
 impl EndpointHooks for Gate {

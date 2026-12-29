@@ -125,6 +125,7 @@ mod tests {
             name: "alice".into(),
             role: "admin".into(),
             online: true,
+            connection: None,
             withheld: false,
             removable: false,
             files: 0,

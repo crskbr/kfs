@@ -399,7 +399,7 @@ struct DevicesSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Devices in \(pool.name)").font(.title3.bold())
-            if let status = pool.status {
+            if let status = engine.pools.first(where: { $0.id == pool.id })?.status {
                 // Scrolls only once the list is too long.
                 ViewThatFits(in: .vertical) {
                     list(status)
@@ -433,16 +433,22 @@ struct DevicesSheet: View {
             deviceLine(status.device, thisDevice: true, kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
             ForEach(status.peers) { peer in
                 Divider().padding(.leading, 26)
-                deviceLine(peer.name, withheld: peer.withheld == true, kfs: peer.kfs, role: peer.role, online: peer.online, files: peer.files,
+                deviceLine(peer.name, withheld: peer.withheld == true, kfs: peer.kfs, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
                            remove: peer.removable ? { removing = peer } : nil)
             }
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, kfs: KfsStatus?, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
+    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, kfs: KfsStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
         var facts = [roleTitle(role)]
         if role != nil { facts.append(online ? "Online" : "Offline") }
+        switch connection {
+        case "direct": facts.append("Direct")
+        case "relay": facts.append("Via relay")
+        case "mixed": facts.append("Direct and via relay")
+        default: break
+        }
         if let files { facts.append(count(files, "file")) }
         return HStack(spacing: 10) {
             // The dot sits beside the name. The words below say the same for VoiceOver.

@@ -554,7 +554,7 @@ async fn main() -> Result<()> {
             for p in serde_json::from_value::<Vec<node::PeerStatus>>(reply)? {
                 let online = if p.online { "online" } else { "offline" };
                 let note = if p.withheld { "; no access, because its invite was no longer valid: remove it and invite it again" } else { "" };
-                println!("{}  {} ({}), {online}{}{note}", p.id, p.name, p.role, kfs_note(&p.kfs));
+                println!("{}  {} ({}), {online}{}{}{note}", p.id, p.name, p.role, connection_note(&p), kfs_note(&p.kfs));
             }
         }
         Cmd::Remove { device, recovery } => {
@@ -909,6 +909,15 @@ fn kfs_note(kfs: &Option<node::KfsStatus>) -> String {
     format!(", kfs {version} ({build}){older}")
 }
 
+fn connection_note(p: &node::PeerStatus) -> &'static str {
+    match p.connection.as_deref() {
+        Some("direct") => ", direct",
+        Some("relay") => ", via relay",
+        Some("mixed") => ", direct and via relay",
+        _ => "",
+    }
+}
+
 fn print_status(s: &node::Status) {
     let storage = s.role.as_deref() == Some("storage");
     let items = if storage { "blobs" } else { "files" };
@@ -965,7 +974,7 @@ fn print_status(s: &node::Status) {
     }
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}, {}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, p.files, human(p.downloaded), kfs_note(&p.kfs));
+        println!("  {state} {} ({}, {}{}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, connection_note(p), p.files, human(p.downloaded), kfs_note(&p.kfs));
     }
 }
 
