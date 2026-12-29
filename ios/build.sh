@@ -1,20 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# Usage: ios/build.sh [--skip-engine | --simulator-only] [--ui]. KFS_SIMULATOR may name an existing UDID.
-# With --simulator-only the engine is not built for devices, which takes about half the time.
+# Usage: ios/build.sh [--skip-engine] [--ui]. KFS_SIMULATOR may name an existing UDID.
 set -eu
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 engine=yes
-engine_args=
 tests=-only-testing:KFSTests
 for arg do
     case "$arg" in
         --skip-engine) engine=no ;;
-        --simulator-only) engine_args=--simulator-only ;;
         --ui) tests= ;;
-        *) echo "Usage: $0 [--skip-engine | --simulator-only] [--ui]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--skip-engine] [--ui]" >&2; exit 2 ;;
     esac
 done
 if [ "$engine" = yes ]; then
@@ -24,7 +21,7 @@ if [ "$engine" = yes ]; then
             exit 1
         fi
     done
-    ./build-engine.sh $engine_args
+    ./build-engine.sh
 fi
 if [ ! -d build/KfsEngine.xcframework ] || [ ! -s build/kfs_engine.swift ]; then
     echo "Run ios/build.sh without --skip-engine first." >&2

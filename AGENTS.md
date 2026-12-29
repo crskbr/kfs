@@ -105,17 +105,21 @@ files in `/var/tmp`. Tests that have to run there run alone, with `KFS_E2E_JOBS`
 - The `linux`, `macos` and `docker` jobs must pass before it can merge. No review is required.
 - Pull requests are squashed into one commit, which takes the pull request's title and
   description, so write those as the commit message. The branch is deleted after the merge.
+- No Mac tests a branch in CI. If you changed Swift code or what only a Mac runs, build and
+  test it on a Mac before pushing: `macos/build.sh` for the Mac app, `ios/build.sh` for iOS.
+  Say in the pull request what you ran.
 - Merge only when the user asks. `gh pr merge --squash --auto` merges once the jobs pass.
 - Do not commit plans, research notes or scratch files.
 
 ## CI
 
-Every push to any branch runs Linux tests, then the Docker image and the Mac tests and app
-side by side. The `apple-check` job type-checks the Rust code for macOS and iOS on Linux from
-the start; if it fails, `macos` fails too, without using a Mac runner. Only a numbered release dispatched from `main` publishes the app and image
-(see [docs/releases.md](docs/releases.md)). A new push cancels
-the same branch's older run. A branch that changes only Markdown files skips the tests and
-builds, and GitHub counts the skipped jobs as passed. `main` always runs everything.
+Every push runs the Linux tests, then the Docker image. The `apple-check` job type-checks the
+Rust code for macOS and iOS on Linux. The `macos` job, with the Mac tests and both apps, runs
+only on `main` and for releases. On a branch it is skipped, or fails if `apple-check` failed.
+Only a numbered release dispatched from `main` publishes the app and image
+(see [docs/releases.md](docs/releases.md)). A new push cancels the same branch's older run,
+except on `main`. A branch that changes only Markdown files skips the tests and builds, and
+GitHub counts the skipped jobs as passed. `main` always runs everything.
 Mac runners are scarce: GitHub cancels a job that has queued for 15 minutes. If that is why a
 run failed, rerun the failed jobs; the code is not at fault. Push finished work rather than
 each small commit.

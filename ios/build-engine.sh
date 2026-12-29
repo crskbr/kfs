@@ -1,7 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: MPL-2.0
-# Run without arguments for an unsigned XCFramework, with --simulator-only for one that
-# leaves out devices, or with --host for the Swift test.
+# Run without arguments for an unsigned XCFramework, or --host for the Swift test.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -23,16 +22,12 @@ if [ "${1:-}" = --host ]; then
     generate "$CARGO_TARGET_DIR/debug/libkfs_engine.a" "$out/host"
     exit
 fi
-triples="aarch64-apple-ios aarch64-apple-ios-sim"
-[ "${1:-}" != --simulator-only ] || triples=aarch64-apple-ios-sim
-set --
-for triple in $triples; do
+for triple in aarch64-apple-ios aarch64-apple-ios-sim; do
     cargo rustc --locked -p kfs-engine --lib --crate-type staticlib --release --target "$triple"
-    lib="$CARGO_TARGET_DIR/$triple/release/libkfs_engine.a"
-    wc -c "$lib"
-    set -- "$@" -library "$lib" -headers "$out/Headers"
 done
-generate "$lib" "$out"
+device="$CARGO_TARGET_DIR/aarch64-apple-ios/release/libkfs_engine.a"
+sim="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libkfs_engine.a"
+generate "$device" "$out"
 version=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
 import json, sys
 print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "kfs"))')
@@ -40,4 +35,6 @@ build="${KFS_BUILD:-$(git log -1 --format=%ct 2>/dev/null || echo 1)}"
 case "$build" in ''|*[!0-9]*) build=1 ;; esac
 printf 'MARKETING_VERSION = %s\nCURRENT_PROJECT_VERSION = %s\n' "$version" "$build" >"$out/Version.xcconfig"
 rm -rf "$out/KfsEngine.xcframework"
-xcodebuild -create-xcframework "$@" -output "$out/KfsEngine.xcframework"
+xcodebuild -create-xcframework -library "$device" -headers "$out/Headers" \
+    -library "$sim" -headers "$out/Headers" -output "$out/KfsEngine.xcframework"
+wc -c "$device" "$sim"

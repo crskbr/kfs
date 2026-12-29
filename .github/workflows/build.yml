@@ -1,11 +1,12 @@
 # GitHub is often short of Mac runners and gives up on a job after 15 minutes in
-# the queue. So there is one Mac job, and it only queues once Linux has passed. Linux also
-# type-checks the Rust code for macOS and iOS, which finds most mistakes there sooner.
+# the queue. So there is one Mac job, and only main and releases run it, once Linux has
+# passed. Branches do not wait for a Mac: Linux type-checks their Rust code for macOS and
+# iOS, but nothing there checks the Swift code.
 #
 # A branch that changes only Markdown files, compared with main, skips the tests and
 # builds. The jobs are skipped one by one because GitHub counts a skipped job as passed,
 # while a required job of a workflow that never ran would block the merge.
-# Pushes run CI and produce a local-use Mac artifact. Only a dispatch from
+# Pushes to main also produce a local-use Mac artifact. Only a dispatch from
 # main can sign and publish a numbered alpha.
 name: Build
 
@@ -23,7 +24,9 @@ on:
 # because they update the same app feed and Docker latest tag.
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && 'numbered-release' || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  # On main a run finishes even if there is a newer push, or merges close together would
+  # keep cancelling the Mac job. Only the newest push waits for its turn.
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -58,8 +61,8 @@ jobs:
             echo "::error::$tag already points to a different commit"
             exit 1
           fi
-      # main always runs everything: a push there cancels the run before it, which may
-      # have had code in it. If the comparison itself fails, everything runs too.
+      # main always runs everything: a push there replaces one still waiting to run, which
+      # may have had code in it. If the comparison itself fails, everything runs too.
       - &changes
         id: changes
         run: |
@@ -106,11 +109,13 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: scripts/check-apple.sh
 
-  # A required job that is skipped counts as passed. So when apple-check fails, this one
-  # still runs and fails, but on Linux, to leave the Mac runners alone.
+  # Skipped on branches, which GitHub counts as passed. But when apple-check fails this
+  # job runs anyway and fails, to block the merge, on Linux to leave the Mac runners alone.
   macos:
     needs: [linux, apple-check]
-    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.linux.outputs.code == 'true' }}
+    if: >-
+      ${{ !cancelled() && needs.linux.result == 'success' && needs.linux.outputs.code == 'true' &&
+      (github.ref == 'refs/heads/main' || needs.apple-check.result != 'success') }}
     runs-on: ${{ needs.apple-check.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     # Holds the signing secrets, and only lets main have them.
@@ -134,11 +139,10 @@ jobs:
             swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
-      # Branches build the engine for the simulator only. main also builds it for devices.
       - name: Build and test the iOS app on Simulator
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          DEVELOPER_DIR="$(xcode-select -p)" ios/build.sh ${{ github.ref != 'refs/heads/main' && '--simulator-only' || '' }}
+          DEVELOPER_DIR="$(xcode-select -p)" ios/build.sh
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.event_name == 'push'
