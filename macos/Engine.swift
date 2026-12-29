@@ -27,6 +27,7 @@ struct Peer: Decodable, Identifiable {
     /// "admin", "editor", "reader" or "storage".
     let role: String
     let online: Bool
+    let connection: String?
     /// Whether this device may remove it.
     let removable: Bool
     /// Its invite was no longer valid when it joined, so it cannot read the files.

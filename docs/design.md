@@ -399,7 +399,13 @@ the order starts again there. Phones ignore `recent`.
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.
 
-## Transfer status
+## Connection and transfer status
+
+Each peer’s optional `connection` in local status comes from the paths selected for
+application data on open member connections. It is `direct`, `relay` or `mixed` when
+different connections use both. A standby relay does not count. With no selected path
+the field is absent, as it is on older builds. This is independent of online status,
+which comes from recent announcements. No addresses or routes are added to announcements.
 
 The Mac app samples local daemon status to measure the rate of verified piece downloads.
 A whole-blob fetch also reports its verified and total sealed bytes for a progress bar.
