@@ -185,7 +185,9 @@ pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receive
     set.control = options.control && !cfg!(target_os = "ios");
     let result = run(cfg, set, &pool, stop,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        mount.clone(), own,
+        mount.clone(),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        own,
         &report,
     ).await;
     // Left there, it would look like the pool, and take files that nobody else gets.
