@@ -2260,6 +2260,7 @@ impl Core {
                 role: member.role.to_string(),
                 kfs: st.peers.get(id).map(|p| KfsStatus::new(p.ann.kfs.as_ref(), newest)),
                 online: st.peers.get(id).is_some_and(Peer::online),
+                connection: self.gate.connection(id),
                 removable: m.view.may_remove(&self.ep.id(), id),
                 withheld: m.view.withheld(id, now),
                 files: counts.peer_files.get(id).copied().unwrap_or(0),
@@ -2438,6 +2439,9 @@ pub struct PeerStatus {
     pub name: String,
     pub role: String,
     pub online: bool,
+    /// Paths selected locally, independent of the last announcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
     /// Whether this device may remove it.
     pub removable: bool,
     /// Let in against the limits of its invite, so nobody hands it the key.
