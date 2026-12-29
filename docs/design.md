@@ -201,6 +201,21 @@ one before it by the same author.
 - **Connections.** The transport proves which device is at the other end. Each side checks it
   against the member list, which is what makes removal real. Only asking to join and
   downloading a file with a link are open to others.
+- **User directory.** A keyed admin signs a label for a personal ID in this
+  pool. Seal it with the current pool key and bind the ciphertext to the pool
+  and ID. An empty payload clears the label. Keep that operation as the head
+  so delayed edits cannot resurrect the previous value. Each edit cites the
+  previous label operation for that ID. Replay follows the longest complete
+  chain from a first edit, breaking ties by the smallest operation hash.
+  Concurrent edits remain in the log. No label participates in authorization.
+  The admin view combines current names, signed permissions and linked devices.
+  Only the issuer can check its local permission guard.
+- **Changing roles.** Replace a single issuer's permission under the membership
+  writer lock. The old proof cannot authorize a new device under the replacement
+  grant. Admitted devices retain their roles. An explicit device reset instead
+  revokes the group and writes a fresh grant under the new key in the same
+  local transaction. This requires new device keys and expires unrelated grants
+  and invites just like any rotation. Different issuers grant independently.
 - **Personal enrollment.** An admin with the current key can authorize a personal
   public key on that admin device. A signed operation records the role and current
   key ID. Only the last permission in that author's valid chain counts. Disabling
@@ -521,6 +536,11 @@ leaves the membership intact. No filesystem lookup performs enrollment.
   requests, and builds predating unknown operations reject the updated log. Upgrade
   those devices before enabling enrollment. Existing pools create no permissions
   automatically.
+
+- The encrypted name is a trailing operation. Peers supporting unknown kinds
+  retain it without displaying it. Older daemons reject the new user commands.
+  Role replacement and device reset use existing permission, removal and
+  rotation operations. Builds predating unknown kinds reject the updated log.
 
 - Peers that preserve unknown operations forward the personal revocation marker.
   They enforce ordinary removals and rotations but can grant a new key to a late

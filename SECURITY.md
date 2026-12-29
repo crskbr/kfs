@@ -49,10 +49,13 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 ## What a storage device learns
 
 A storage device sees encrypted blobs, never a pool key. The member log also reveals
-public IDs used for enrollment, the issuing admins, the granted roles and which
+public IDs used for enrollment or directory entries, the issuing admins, the granted roles and which
 devices enrolled under each personal ID. The roster command is admin-only, but
 anyone with the signed log can read these links even after a device leaves. Reusing an
-identity can link activity across pools. Its view still says things about the files:
+identity can link activity across pools. User labels are encrypted under a pool
+key. Storage peers see their length and when they change. Anyone with the
+corresponding key can read historical labels even after clearing them. Names
+may collide and never prove identity. Its view still says things about the files:
 
 - **Sizes.** It sees the size of every blob. For a large file, that is the size of each chunk
   and of the list. These sizes are not secret.

@@ -1199,17 +1199,47 @@ def enrollment(t):
                 assert re.fullmatch("[0-9a-f]{64}", row[field]), row
         return rows
 
+    def users(n):
+        rows = json.loads(n.cli("users", "list", "--json"))
+        for row in rows:
+            assert set(row) == {"id", "name", "role", "devices", "issuers"}, row
+            assert re.fullmatch("[0-9a-f]{64}", row["id"]), row
+            assert row["name"] is None or isinstance(row["name"], str), row
+            assert row["role"] is None or row["role"] in ("reader", "editor", "admin"), row
+            assert type(row["devices"]) is int and type(row["issuers"]) is int, row
+        by_id = {row["id"]: row for row in rows}
+        assert len(by_id) == len(rows), rows
+        return by_id
+
     assert enrolled(a) == []
+    assert users(a) == {}
     assert a.cli("enrollment", "devices") == ""
     invited = t.admit(a, t.node("invited"), "reader")
     assert enrolled(a) == []
     invited.refusal("enrollment", "devices", "--json", contains="only an admin")
+    for cmd in (["list", "--json"], ["name", user, "--name=Nope"], ["unname", user],
+                ["role", user, "--role", "reader"], ["disable", user]):
+        invited.refusal("users", *cmd, contains="only an admin")
     pool = json.loads((a.home / "config.json").read_text())["pool"]
     a.cli("domain", "trust", "docs.example.org", pool, peer_id)
     a.refusal(*path, "--enroll", contains="not mounted")
     address = a.cli("address")
     args = ["enroll", address, "--name", "second", "--relay", "none", "--no-discovery"]
     b.refusal(*args, contains="not enabled")
+    long_label = "é" * 32
+    a.refusal("users", "name", user, f"--name={long_label}x", contains="64")
+    a.cli("users", "name", user, f"--name={long_label}")
+    assert users(a) == {user: {"id": user, "name": long_label, "role": None, "devices": 0, "issuers": 0}}
+    assert long_label.encode() not in (a.home / "members.bin").read_bytes()
+    b.refusal(*args, contains="not enabled")
+    a.cli("users", "name", user, "--name=Chris (ops)")
+    assert users(a) == {user: {"id": user, "name": "Chris (ops)", "role": None, "devices": 0, "issuers": 0}}
+    assert b"Chris (ops)" not in (a.home / "members.bin").read_bytes()
+    b.refusal(*args, contains="not enabled")
+    a.cli("users", "unname", user)
+    assert users(a) == {}
+    a.refusal("users", "unname", user, contains="no name")
+    a.refusal("users", "role", user, "--role", "storage", contains="storage")
     a.refusal("enrollment", "allow", user, "--role", "storage", contains="storage")
     a.cli("enrollment", "allow", user, "--role", "editor")
     assert json.loads(a.cli("enrollment", "list", "--json")) == [{"id": user, "role": "editor"}]
@@ -1224,8 +1254,10 @@ def enrollment(t):
     guard = a.home / "enrollments.bin"
     guard.rename(a.dir / "saved-guard")
     assert not json.loads(a.cli("enrollment", "list", "--json"))
+    assert users(a) == {user: {"id": user, "name": None, "role": None, "devices": 0, "issuers": 1}}
     b.refusal(*args, contains="disabled")
     (a.dir / "saved-guard").rename(guard)
+    assert users(a) == {user: {"id": user, "name": None, "role": "editor", "devices": 0, "issuers": 1}}
     b.cli("enroll", "--identity-id", user, "--name", "second", "--relay", "none", "--no-discovery",
           "--", "-", input=address + "\n")
     assert not (b.home / "pending-enrollment.json").exists()
@@ -1257,6 +1289,9 @@ def enrollment(t):
     b.refusal("enrollment", "allow", user, "--role", "admin", contains="only an admin")
     b.refusal("enrollment", "devices", contains="only an admin")
     b.refusal("enrollment", "devices", "--json", contains="only an admin")
+    for cmd in (["list", "--json"], ["name", user, "--name=Nope"], ["unname", user],
+                ["role", user, "--role", "reader"], ["disable", user]):
+        b.refusal("users", *cmd, contains="only an admin")
     until("second has the index", lambda: b.status()["files"] == 1)
     assert not json.loads(a.cli("enrollment", "list", "--json"))
     c.refusal(*args, contains="not enabled")
@@ -1279,14 +1314,43 @@ def enrollment(t):
     expected = sorted([second_row, fourth_row, stranger_row], key=lambda r: (r["user"], r["device"]))
     assert enrolled(a) == expected
     until("second admin sees enrolled devices", lambda: enrolled(stranger) == expected)
+    a.cli("users", "name", user, "--name=Shared Label")
+    a.cli("users", "name", other_user, "--name=Shared Label")
+    assert b"Shared Label" not in (a.home / "members.bin").read_bytes()
+    assert users(a) == {
+        user: {"id": user, "name": "Shared Label", "role": "reader", "devices": 2, "issuers": 1},
+        other_user: {"id": other_user, "name": "Shared Label", "role": "admin", "devices": 1, "issuers": 1},
+    }
+    until("second admin sees user names", lambda: users(stranger) == {
+        user: {"id": user, "name": "Shared Label", "role": None, "devices": 2, "issuers": 1},
+        other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 1},
+    })
+    assert b"Shared Label" not in (stranger.home / "members.bin").read_bytes()
+    stranger.cli("users", "role", user, "--role", "editor")
+    until("alice sees both issuers", lambda: users(a)[user] == {
+        "id": user, "name": "Shared Label", "role": "reader", "devices": 2, "issuers": 2,
+    })
+    assert users(stranger)[user] == {
+        "id": user, "name": "Shared Label", "role": "editor", "devices": 2, "issuers": 2,
+    }
+    a.cli("users", "role", user, "--role", "admin")
+    assert users(a)[user] == {"id": user, "name": "Shared Label", "role": "admin", "devices": 2, "issuers": 2}
+    assert enrolled(a) == expected and users(stranger)[user]["role"] == "editor"
     a.cli("enrollment", "disable", other_user)
     assert enrolled(a) == expected
+    assert users(a)[other_user] == {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0}
     a.cli("remove", "second")
     assert not json.loads(a.cli("enrollment", "list", "--json"))
     c.refusal(*args, contains="not enabled")
     remaining = [r for r in expected if r["device"] != device]
     assert enrolled(a) == remaining
     until("second admin drops removed device", lambda: enrolled(stranger) == remaining)
+    after_rotation = {
+        user: {"id": user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
+        other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
+    }
+    assert users(a) == after_rotation
+    until("second admin keeps names after rotation", lambda: users(stranger) == after_rotation)
     t.ok("rotating the pool key ends enrollment permissions and enrolled devices track active members")
     invited.refusal("enrollment", "revoke", user, contains="only an admin")
     stranger.refusal("enrollment", "revoke", other_user, contains="itself")
@@ -1306,6 +1370,46 @@ def enrollment(t):
     c.cli("enrollment", "cancel", device)
     assert not abandoned.exists() and json.loads(c.cli("identity", "--json"))["id"] == user
     t.ok("discarding a pending enrollment needs its device ID and preserves the personal identity")
+
+    stranger.cli("users", "role", user, "--role", "reader")
+    a.cli("users", "role", user, "--role", "reader")
+    a.cli("users", "role", user, "--role", "editor")
+    until("both admins see two issuers",
+          lambda: users(a)[user]["issuers"] == 2 and users(stranger)[user]["issuers"] == 2)
+    stranger.cli("users", "disable", user)
+    assert users(stranger)[user] == {"id": user, "name": "Shared Label", "role": None, "devices": 0, "issuers": 1}
+    until("alice sees selective disable", lambda: users(a)[user] == {
+        "id": user, "name": "Shared Label", "role": "editor", "devices": 0, "issuers": 1,
+    })
+    c.refusal("enroll", stranger.cli("address"), "--name", "third", "--relay", "none", "--no-discovery",
+              contains="not enabled")
+    c.cli("enroll", address, "--name", "third", "--relay", "none", "--no-discovery")
+    assert next(r for r in enrolled(a) if r["name"] == "third")["role"] == "editor"
+    a.cli("users", "role", user, "--role", "reader")
+    assert next(r for r in enrolled(a) if r["name"] == "third")["role"] == "editor"
+    stranger.cli("users", "name", other_user, "--name=Sam (admin)")
+    until("alice sees renamed user after rotation", lambda: users(a)[other_user] == {
+        "id": other_user, "name": "Sam (admin)", "role": None, "devices": 1, "issuers": 0,
+    })
+    assert b"Sam (admin)" not in (a.home / "members.bin").read_bytes()
+    a.cli("users", "unname", user)
+    assert users(a)[user] == {"id": user, "name": None, "role": "reader", "devices": 1, "issuers": 1}
+    until("second admin sees cleared user name", lambda: users(stranger)[user] == {
+        "id": user, "name": None, "role": None, "devices": 1, "issuers": 1,
+    })
+    t.ok("users list, labels, roles and selective disable sync across admins and survive rotation")
+
+    # Changing the existing devices' access requires a fresh enrollment.
+    a.refusal("users", "role", user, "--role", "storage", "--reset-devices", contains="storage")
+    assert users(a)[user]["devices"] == 1
+    a.cli("users", "role", user, "--role", "reader", "--reset-devices")
+    assert users(a)[user] == {"id": user, "name": None, "role": "reader", "devices": 0, "issuers": 1}
+    replacement = t.node("replacement")
+    replacement.cli("identity", "recover", input=backup.read_text())
+    replacement.cli("enroll", address, "--name", "replacement", "--relay", "none", "--no-discovery")
+    replacement.start().wait_role("reader").hears("alice")
+    assert [(r["name"], r["role"]) for r in enrolled(a) if r["user"] == user] == [("replacement", "reader")]
+    t.ok("reset removes the editor before allowing a fresh reader device")
 
     # Two admins operate apart. Only the issuer sees the new device before revocation.
     owner = t.node("owner").create().start().wait_role("admin")
@@ -1455,8 +1559,11 @@ def storage_full(t):
     box.cli("set", "--cache", "5M")
     until("the limit applies", lambda: box.status()["cache_limit"] == 5 * MB)
     (a.work / "video").write_bytes(two)
-    until("it makes room for the new version", lambda: box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 0
-          and a.status()["shared"] == 1 and box.status()["files"] == 2, 60)
+    # Both versions have the same size. Wait for the editor to publish the
+    # edit too, since the storage peer can update before the editor's status.
+    until("it makes room for the new version", lambda: (store := box.status()) and store["files"] == 2
+          and store["cached"] == sealed(len(two)) and (editor := a.status()) and editor["unindexed"] == 0
+          and editor["only_here"] == 0 and editor["shared"] == 1, 60)
     assert a.status()["cached"] == sealed(len(one)), a.status()  # its own current file is not counted
     t.ok("a full storage member swaps an old version for the current one, and the old one stays with its editor")
     # Both are current now, so neither may go.

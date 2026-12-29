@@ -1261,8 +1261,14 @@ private struct IdentitySheet: View {
 private struct EnrollmentSheet: View {
     private enum Tab: String, CaseIterable, Identifiable {
         case permissions = "Permissions"
+        case users = "Users"
         case devices = "Enrolled Devices"
         var id: String { rawValue }
+    }
+
+    private struct NameTarget: Identifiable {
+        let id: String
+        let currentName: String?
     }
 
     @EnvironmentObject private var engine: Engine
@@ -1270,6 +1276,14 @@ private struct EnrollmentSheet: View {
     let pool: Pool
     @LocalState private var tab = Tab.permissions
     @LocalState private var rows: [EnrollmentPermission]?
+    @LocalState private var users: [PoolUser]?
+    @LocalState private var usersError: String?
+    @LocalState private var usersNote: String?
+    @LocalState private var usersBusy = false
+    @LocalState private var userID = ""
+    @LocalState private var userName = ""
+    @LocalState private var naming: NameTarget?
+    @LocalState private var pendingRole: PoolUser.RoleConfirmation?
     @LocalState private var roster: [EnrolledDevice]?
     @LocalState private var rosterError: String?
     @LocalState private var rosterNote: String?
@@ -1284,6 +1298,9 @@ private struct EnrollmentSheet: View {
     @LocalState private var confirming = false
 
     private var id: String { entered.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanUserID: String { userID.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanUserName: String { userName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var userNames: [String: String] { PoolUser.namesByID(users ?? []) }
     private var livePool: Pool { engine.pools.first(where: { $0.id == pool.id }) ?? pool }
 
     var body: some View {
@@ -1294,26 +1311,23 @@ private struct EnrollmentSheet: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            if tab == .permissions {
-                permissionsView
-            } else {
-                rosterView
+            switch tab {
+            case .permissions: permissionsView
+            case .users: usersView
+            case .devices: rosterView
             }
             HStack {
                 if tab == .permissions {
-                    Button("Copy Address") {
-                        busy = true
-                        Task {
-                            defer { busy = false }
-                            do {
-                                copyToClipboard(try await engine.address(pool))
-                                note = "Address copied. Send it to the person you approved."
-                            } catch { note = error.localizedDescription }
-                        }
-                    }
+                    Button("Copy Address") { copyAddress() }
                     Button("Domain Setup…") { domainSetup = true }
                     Button("Refresh") { refresh() }
                     if busy { ProgressView().controlSize(.small) }
+                } else if tab == .users {
+                    Button("Copy Address") { copyAddress() }
+                    Button("Domain Setup…") { domainSetup = true }
+                    Button("Refresh") { refreshUsers() }
+                        .disabled(usersBusy)
+                    if usersBusy { ProgressView().controlSize(.small) }
                 } else {
                     Button("Devices…") { showDevices = true }
                         .disabled(livePool.status == nil)
@@ -1325,19 +1339,36 @@ private struct EnrollmentSheet: View {
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .font(.callout).padding(22).frame(width: 540)
-        .disabled(busy).interactiveDismissDisabled(busy)
-        .onAppear { refresh() }
+        .font(.callout).padding(22).frame(width: 560)
+        .disabled(busy).interactiveDismissDisabled(busy || usersBusy)
+        .onAppear {
+            refresh()
+            refreshUsers(silent: true)
+        }
         .onChange(of: tab) { _, selected in
-            if selected == .devices { refreshRoster() }
+            if selected == .users {
+                refreshUsers()
+            } else if selected == .devices {
+                refreshRoster()
+                if users == nil { refreshUsers(silent: true) }
+            }
         }
         .sheet(isPresented: $domainSetup) { DomainSetupSheet(pool: pool) }
-        .sheet(isPresented: $showDevices, onDismiss: { refreshRoster() }) { DevicesSheet(pool: livePool) }
+        .sheet(isPresented: $showDevices, onDismiss: {
+            refreshRoster()
+            refreshUsers(silent: true)
+        }) { DevicesSheet(pool: livePool) }
+        .sheet(item: $naming) { target in
+            NameUserSheet(id: target.id, currentName: target.currentName) { newName in
+                try await applyUserName(id: target.id, name: newName)
+            }
+        }
         .alert("Allow unlimited \(role.title) devices?", isPresented: $confirming) {
             Button("Cancel", role: .cancel) {}
             Button("Allow", role: role == .admin ? .destructive : nil) { refresh(change: id, to: role) }
         } message: {
-            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(id)")
+            let label = userNames[id].map { "\($0)\n" } ?? ""
+            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(label)\(id)")
         }
     }
 
@@ -1366,7 +1397,12 @@ private struct EnrollmentSheet: View {
                             ForEach(rows) { row in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(row.role.title).bold()
+                                        if let label = userNames[row.id] {
+                                            Text("\(Text(label).bold())\(Text(" · \(row.role.title)").foregroundStyle(.secondary))")
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        } else {
+                                            Text(row.role.title).bold()
+                                        }
                                         Text(row.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
@@ -1383,6 +1419,160 @@ private struct EnrollmentSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
         }
+    }
+
+    private var usersView: some View {
+        let nameValid = PoolUser.validName(cleanUserName)
+        let canAddName = PersonalIdentity.validID(cleanUserID) && nameValid && !busy && !usersBusy
+        let existingNamed = userNames[cleanUserID] != nil
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Name persistent users in \(pool.name) by full personal ID. Labels are stored encrypted in the signed pool log, readable by all pool key holders, and do not change access.")
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Personal ID", text: $userID)
+                .font(.system(.callout, design: .monospaced))
+            HStack {
+                TextField("Label (1–64 UTF-8 bytes)", text: $userName)
+                    .onSubmit {
+                        if canAddName { saveUserName(id: cleanUserID, name: cleanUserName) }
+                    }
+                Button(existingNamed ? "Rename" : "Save Name") {
+                    saveUserName(id: cleanUserID, name: cleanUserName)
+                }
+                .disabled(!canAddName)
+            }
+            if !cleanUserName.isEmpty && !nameValid {
+                Text(userNameValidationMessage(cleanUserName))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            Text("Users").font(.headline)
+            if let users {
+                let sorted = PoolUser.sorted(users)
+                if sorted.isEmpty {
+                    Text("No named users, active permissions, or enrolled devices yet.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(sorted) { user in
+                                userRow(user)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 220)
+                }
+            } else if let usersError {
+                Text(usersError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            }
+            Text("Role changes and Disable affect future enrollments through this Mac. Existing devices keep their roles unless you reset them. Reset removes linked devices and expires all invites and permissions.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if users != nil, let usersError {
+                Text(usersError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let usersNote {
+                Text(usersNote)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert(pendingRole?.title ?? "",
+               isPresented: Binding(get: { pendingRole != nil }, set: { if !$0 { pendingRole = nil } }),
+               presenting: pendingRole) { change in
+            Button("Cancel", role: .cancel) {}
+            Button(change.confirmTitle, role: .destructive) { applyUserRole(change) }
+        } message: { change in
+            Text(change.message)
+        }
+    }
+
+    private func userRow(_ user: PoolUser) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if let label = user.displayName {
+                    Text(label).fontWeight(.semibold)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Unnamed user").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(user.role.map { "This Mac: \($0.title)" } ?? "This Mac: Off")
+                    .font(.caption)
+                    .foregroundStyle(user.role == nil ? .secondary : .primary)
+            }
+            Text(user.id)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(userSummary(user))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(user.displayName == nil ? "Name…" : "Rename…") {
+                    naming = NameTarget(id: user.id, currentName: user.displayName)
+                }
+                if user.displayName != nil {
+                    Button("Clear Name") { unnameUser(user) }
+                }
+                Spacer()
+                Menu(user.role == nil ? "Allow Role…" : "Change Role…") {
+                    ForEach(EnrollmentPermission.roles) { choice in
+                        Button(choice == user.role ? "\(choice.title) (Current)" : "\(choice.title)…") {
+                            pendingRole = PoolUser.RoleConfirmation(user: user, role: choice)
+                        }
+                        .disabled(choice == user.role)
+                    }
+                    if user.devices > 0 {
+                        Divider()
+                        Menu("Reset Devices and Re-enroll") {
+                            ForEach(EnrollmentPermission.roles) { choice in
+                                Button("\(choice.title)…", role: .destructive) {
+                                    pendingRole = PoolUser.RoleConfirmation(user: user, role: choice, resetDevices: true)
+                                }
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
+                if user.role != nil {
+                    Button("Disable") { disableUser(user) }
+                }
+            }
+            .controlSize(.small)
+            .disabled(busy || usersBusy)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func userSummary(_ user: PoolUser) -> String {
+        let devices = user.devices == 1 ? "1 enrolled device" : "\(user.devices) enrolled devices"
+        let permissions = user.issuers == 1 ? "1 signed permission" : "\(user.issuers) signed permissions"
+        return "\(devices) · \(permissions)"
+    }
+
+    private func userNameValidationMessage(_ name: String) -> String {
+        let bytes = max(name.utf8.count, name.precomposedStringWithCanonicalMapping.utf8.count)
+        if bytes > PoolUser.maxNameBytes {
+            return "Label is \(bytes) of \(PoolUser.maxNameBytes) UTF-8 bytes maximum."
+        }
+        return "Choose a label of 1–64 UTF-8 bytes without control characters."
     }
 
     private var rosterView: some View {
@@ -1438,24 +1628,40 @@ private struct EnrollmentSheet: View {
             Button("Revoke", role: .destructive) { revoke(group) }
         } message: { group in
             let shown = group.devices.count == 1 ? "1 device shown" : "\(group.devices.count) devices shown"
-            Text("Removes all currently known personally enrolled devices for this personal ID in \(pool.name) (\(shown)). This rotates the pool key, ending all users’ enrollment permissions and all outstanding invites.\n\nIt does not cover older devices or devices added with an invite. Offline peers may still admit devices until they sync, so check this roster again after sync.\n\n\(group.user)")
+            let label = userNames[group.user].map { "\($0)\n" } ?? ""
+            Text("Removes all currently known personally enrolled devices for this personal ID in \(pool.name) (\(shown)). This rotates the pool key, ending all users’ enrollment permissions and all outstanding invites.\n\nIt does not cover older devices or devices added with an invite. Offline peers may still admit devices until they sync, so check this roster again after sync.\n\n\(label)\(group.user)")
         }
     }
 
     private func rosterGroup(_ group: EnrolledDevice.Group) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let label = userNames[group.user]
+        return VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Personal ID").font(.caption).foregroundStyle(.secondary)
-                    Text("·").font(.caption).foregroundStyle(.secondary)
-                    Text(group.devices.count == 1 ? "1 device" : "\(group.devices.count) devices")
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let label {
+                            Text(label).fontWeight(.semibold)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(spacing: 4) {
+                            Text("Personal ID")
+                            Text("·")
+                            Text(group.devices.count == 1 ? "1 device" : "\(group.devices.count) devices")
+                        }
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    }
                     Spacer()
+                    Button(label == nil ? "Name…" : "Rename…") {
+                        naming = NameTarget(id: group.user, currentName: label)
+                    }
+                    .controlSize(.small)
+                    .disabled(busy || usersBusy || rosterBusy)
+                    .accessibilityLabel(label.map { "Rename \($0)…" } ?? "Name user \(group.user)…")
                     Button("Revoke…", role: .destructive) { revoking = group }
                         .controlSize(.small)
                         .disabled(busy || rosterBusy)
-                        .accessibilityLabel("Revoke enrolled devices for \(group.user)…")
+                        .accessibilityLabel("Revoke enrolled devices for \(label ?? group.user)…")
                 }
                 Text(group.user)
                     .font(.system(.caption, design: .monospaced))
@@ -1495,6 +1701,21 @@ private struct EnrollmentSheet: View {
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private func copyAddress() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                copyToClipboard(try await engine.address(pool))
+                let copied = "Address copied. Send it to the person you approved."
+                if tab == .users { usersNote = copied } else { note = copied }
+            } catch {
+                if tab == .users { usersError = error.localizedDescription } else { note = error.localizedDescription }
+            }
+        }
+    }
+
     private func refresh(change: String? = nil, to newRole: DeviceRole? = nil) {
         guard !busy else { return }
         busy = true
@@ -1507,9 +1728,94 @@ private struct EnrollmentSheet: View {
                     if newRole != nil { entered = "" }
                 }
                 rows = try await engine.permissions(pool)
+                if change != nil {
+                    if let updated = try? await engine.users(pool) {
+                        users = updated
+                        usersError = nil
+                    }
+                }
             } catch {
                 rows = nil
                 note = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshUsers(silent: Bool = false) {
+        guard !usersBusy else { return }
+        usersBusy = true
+        if !silent {
+            usersError = nil
+            usersNote = nil
+        }
+        Task {
+            defer { usersBusy = false }
+            do {
+                users = try await engine.users(pool)
+                usersError = nil
+            } catch {
+                if !silent {
+                    users = nil
+                    usersError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func saveUserName(id: String, name: String) {
+        updateUser {
+            let reply = try await engine.nameUser(pool, id: id, name: name)
+            userID = ""
+            userName = ""
+            return reply
+        }
+    }
+
+    private func applyUserName(id: String, name: String) async throws {
+        let reply = try await engine.nameUser(pool, id: id, name: name)
+        let message = reply.isEmpty ? "Saved label." : reply
+        if tab == .devices {
+            rosterNote = message
+        } else {
+            usersNote = message
+        }
+        do {
+            users = try await engine.users(pool)
+            usersError = nil
+        } catch {
+            if tab == .users {
+                usersError = error.localizedDescription
+            }
+        }
+    }
+
+    private func unnameUser(_ user: PoolUser) {
+        updateUser { try await engine.unnameUser(pool, id: user.id) }
+    }
+
+    private func applyUserRole(_ change: PoolUser.RoleConfirmation) {
+        updateUser {
+            try await engine.setUserRole(pool, id: change.user.id, role: change.role, resetDevices: change.resetDevices)
+        }
+    }
+
+    private func disableUser(_ user: PoolUser) {
+        updateUser { try await engine.disableUser(pool, id: user.id) }
+    }
+
+    private func updateUser(_ command: @escaping @MainActor () async throws -> String) {
+        guard !busy, !usersBusy else { return }
+        busy = true
+        usersError = nil
+        usersNote = nil
+        Task {
+            defer { busy = false }
+            do {
+                usersNote = try await command()
+                users = try await engine.users(pool)
+                rows = try await engine.permissions(pool)
+            } catch {
+                usersError = error.localizedDescription
             }
         }
     }
@@ -1561,8 +1867,92 @@ private struct EnrollmentSheet: View {
                 roster = nil
                 rosterError = error.localizedDescription
             }
+            if let updated = try? await engine.users(pool) {
+                users = updated
+                usersError = nil
+            }
             if rosterError == nil, let note {
                 rosterError = note
+            }
+        }
+    }
+}
+
+private struct NameUserSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let id: String
+    let currentName: String?
+    let onSave: (String) async throws -> Void
+    @LocalState private var text: String
+    @LocalState private var error: String?
+    @LocalState private var busy = false
+
+    init(id: String, currentName: String?, onSave: @escaping (String) async throws -> Void) {
+        self.id = id
+        self.currentName = currentName
+        self.onSave = onSave
+        _text = LocalState(initialValue: currentName ?? "")
+    }
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var bytes: Int { max(trimmed.utf8.count, trimmed.precomposedStringWithCanonicalMapping.utf8.count) }
+    private var valid: Bool { PoolUser.validName(trimmed) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(currentName == nil ? "Name User" : "Rename User").font(.title3.bold())
+            Text("Labels are stored encrypted in the signed pool log and are readable by all pool key holders. Naming or renaming a user does not change access.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Personal ID").font(.caption).foregroundStyle(.secondary)
+                Text(id)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            TextField("Label (1–64 UTF-8 bytes)", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(save)
+            Text("\(bytes) / \(PoolUser.maxNameBytes) UTF-8 bytes")
+                .font(.caption)
+                .foregroundStyle(bytes > PoolUser.maxNameBytes ? .red : .secondary)
+            if !trimmed.isEmpty && !valid && bytes <= PoolUser.maxNameBytes {
+                Text("Remove control characters from the label.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!valid || busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func save() {
+        guard valid, !busy else { return }
+        busy = true
+        error = nil
+        let label = trimmed
+        Task {
+            do {
+                try await onSave(label)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                busy = false
             }
         }
     }

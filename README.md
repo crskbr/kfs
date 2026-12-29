@@ -220,6 +220,43 @@ was already admitted and remove it if so. Then `kfs enrollment cancel DEVICE_ID`
 discards the pending keys. Use the same `--pool` selection as for enrollment, or
 `--pool NAME` for an additional pool.
 
+### Manage users in a pool
+
+On a running admin, open **Device Enrollment → Users** on Mac or use the CLI.
+
+    kfs users name USER_ID --name "Alex"
+    kfs users list --json
+    kfs users role USER_ID --role reader
+    kfs users disable USER_ID
+    kfs users unname USER_ID
+
+Verify the full ID independently. Two people can share a name. Saving a name
+grants no access. Names sync across admins, survive key changes and stay listed
+after access ends until you clear them. Anyone with the pool key can read names
+in the signed history, including past names. Storage devices see the public ID
+and encrypted label. Clearing a name leaves membership and permissions alone.
+
+`kfs users list` shows named users and IDs with active devices or current signed
+permissions. **Role here** applies to future enrollments through this admin.
+**Issuers** counts admins with a current signed permission. An issuer may be
+offline or missing its local approval record. **Devices** counts linked devices
+across admins. Check `kfs enrollment devices` for their actual roles.
+
+`users role` sets or replaces one permission. `users disable` stops just that
+ID on this admin. Other admins' permissions and existing devices stay unchanged.
+To replace access on linked devices, review the list and choose **Reset Devices
+and Re-enroll** from the role menu on Mac, or run the following command.
+
+    kfs users role USER_ID --role reader --reset-devices
+
+**This removes all linked devices and expires every outstanding invite and
+permission in the pool.** If you cannot remove every device, nothing changes.
+A successful reset grants the chosen role on this admin. The person must enroll
+again with fresh device keys. The same limits as revocation below apply.
+For a stolen identity, revoke it without issuing a new grant.
+
+### Check enrolled devices
+
 To stop future enrollments on the issuing admin, run
 `kfs enrollment disable USER_ID`. This leaves existing members in place. On any
 running admin device, `kfs enrollment devices` (or `--json`) lists active devices

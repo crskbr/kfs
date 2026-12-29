@@ -23,6 +23,25 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 #[derive(Subcommand)]
+enum UserAction {
+    /// Show labels, enrollment roles here, signed issuer counts and active device counts
+    List { #[arg(long)] json: bool },
+    /// Save a shared label for an ID without giving access
+    Name { id: iroh::EndpointId, #[arg(long)] name: String },
+    /// Clear the label without changing access
+    Unname { id: iroh::EndpointId },
+    /// Set the role for future enrollments on this admin
+    Role {
+        id: iroh::EndpointId,
+        #[arg(long)] role: Role,
+        /// Remove linked devices and require re-enrollment. Expires all permissions and invites.
+        #[arg(long)] reset_devices: bool,
+    },
+    /// Stop future enrollments on this admin for one ID
+    Disable { id: iroh::EndpointId },
+}
+
+#[derive(Subcommand)]
 enum EnrollmentAction {
     /// Show active devices linked to personal identities across all issuing admins
     Devices { #[arg(long)] json: bool },
@@ -77,6 +96,8 @@ struct Cli {
 enum Cmd {
     /// Manage locally trusted domain names and their public IDs
     Domain { #[command(subcommand)] action: domains::Action },
+    /// Manage named users and their enrollment permissions in a pool
+    Users { #[command(subcommand)] action: UserAction },
     /// Manage automatic enrollment on this admin device
     Enrollment {
         #[command(subcommand)]
@@ -599,6 +620,27 @@ async fn main() -> Result<()> {
     };
     match cli.cmd {
         Cmd::Shell | Cmd::Path { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::Users { action } => {
+            let home = if all { only_pool(&base)? } else { home };
+            let command = match action {
+                UserAction::List { json } => {
+                    let rows = request(&home, &Request::Users).await?;
+                    if json { println!("{rows}"); } else {
+                        for row in rows.as_array().context("invalid users list")? {
+                            println!("{}  {}  role here {}  issuers {}  devices {}", row["id"].as_str().unwrap_or_default(),
+                                row["name"].as_str().unwrap_or("(unnamed)"), row["role"].as_str().unwrap_or("disabled"),
+                                row["issuers"], row["devices"]);
+                        }
+                    }
+                    return Ok(());
+                }
+                UserAction::Name { id, name } => Request::NameUser { user: id, name: Some(name) },
+                UserAction::Unname { id } => Request::NameUser { user: id, name: None },
+                UserAction::Role { id, role, reset_devices } => Request::UserRole { user: id, role, reset_devices },
+                UserAction::Disable { id } => Request::SetEnrollment { user: id, role: None },
+            };
+            say(request(&home, &command).await?);
+        }
         Cmd::Enrollment { action } => {
             let local = matches!(action, EnrollmentAction::Pending | EnrollmentAction::Cancel { .. });
             let home = if all && !local { only_pool(&base)? } else { home };

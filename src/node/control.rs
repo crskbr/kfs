@@ -38,6 +38,9 @@ pub enum Request {
     Repair,
     Address,
     MountedPath { pool: EndpointId },
+    Users,
+    NameUser { user: EndpointId, name: Option<String> },
+    UserRole { user: EndpointId, role: Role, reset_devices: bool },
     Enrollments,
     EnrolledDevices,
     RevokeEnrollment { user: EndpointId },
@@ -207,13 +210,52 @@ impl Core {
                 })?;
                 return Ok(json!(format!("Revoked {user}. Removed {count} enrolled device(s). The new pool key ends all enrollment permissions and outstanding invites. Check for older or invited devices separately and recheck after offline admins sync.")));
             }
-            Request::SetEnrollment { user, role } => {
-                self.change_members(|log, ring| {
+            Request::Users => {
+                let m = self.members.read().unwrap();
+                let admin = self.ep.id();
+                ensure!(m.view.role(&admin) == Some(Role::Admin), "only an admin can list users");
+                let names = m.view.user_names(&m.ring);
+                let permissions = m.view.enrollment_list(admin, &self.enabled_grants()?);
+                let issuers = m.view.issuer_counts();
+                let mut devices = BTreeMap::new();
+                for &(id, _) in m.view.enrolled.values() {
+                    *devices.entry(id).or_insert(0usize) += 1;
+                }
+                let ids: BTreeSet<_> = names.keys().chain(issuers.keys()).chain(devices.keys()).copied().collect();
+                return Ok(Value::Array(ids.into_iter().map(|id| json!({
+                    "id": id.to_string(), "name": names.get(&id), "role": permissions.get(&id),
+                    "issuers": issuers.get(&id).copied().unwrap_or(0),
+                    "devices": devices.get(&id).copied().unwrap_or(0)
+                })).collect()));
+            }
+            Request::NameUser { user, name } => {
+                self.change_members(|log, ring| log.name_user(&self.key, user, name.as_deref(), ring, now_ms()))?;
+                return Ok(json!(format!("{} name for {user}. Access unchanged.", if name.is_some() { "Saved" } else { "Cleared" })));
+            }
+            Request::SetEnrollment { .. } | Request::UserRole { .. } => {
+                let (user, role, replace, reset) = match request {
+                    Request::SetEnrollment { user, role } => (user, role, false, false),
+                    Request::UserRole { user, role, reset_devices } => (user, Some(role), true, reset_devices),
+                    _ => unreachable!(),
+                };
+                let removed = self.change_members(|log, ring| {
+                    let view = log.view();
+                    ensure!(view.role(&self.ep.id()) == Some(Role::Admin), "only an admin can change enrollment");
+                    ensure!(role != Some(Role::Storage), "storage devices require an invite");
                     if role.is_some() {
-                        ensure!(log.view().epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "missing pool key");
+                        ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "missing pool key");
                     }
                     let mut enabled = self.enabled_grants()?;
-                    log.set_enrollment(&self.key, user, role, now_ms())?;
+                    let now = now_ms();
+                    let count = if reset {
+                        log.revoke_enrollment(&self.key, user, ring, now)?
+                    } else {
+                        if replace && view.enrollment(self.ep.id(), user).is_some() {
+                            log.set_enrollment(&self.key, user, None, now)?;
+                        }
+                        0
+                    };
+                    log.set_enrollment(&self.key, user, role, now)?;
                     if role.is_some() {
                         let (grant, _) = log.view().enrollment(self.ep.id(), user).context("permission not recorded")?;
                         enabled.insert(user, grant);
@@ -222,10 +264,12 @@ impl Core {
                     }
                     // Persist before publishing the signed operation, under the member
                     // writer lock. Authorization always requires both records to match.
-                    write_durable(&self.set.home.join("enrollments.bin"), &postcard::to_stdvec(&enabled)?)
+                    write_durable(&self.set.home.join("enrollments.bin"), &postcard::to_stdvec(&enabled)?)?;
+                    Ok(count)
                 })?;
                 return Ok(json!(match role {
-                    Some(role) => format!("This admin can now enroll devices for {user} as {role}."),
+                    Some(role) if reset => format!("Removed {removed} linked devices. All previous permissions and invites expired. Enroll again here as {role} for {user}."),
+                    Some(role) => format!("This admin can now enroll devices for {user} as {role}. Existing devices keep their roles."),
                     None => format!("Enrollment disabled here for {user}. Existing devices remain members."),
                 }));
             }

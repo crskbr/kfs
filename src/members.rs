@@ -112,6 +112,8 @@ pub enum Body {
     EnrolledDevice { device: Device, user: EndpointId, grant: OpHash, proof: Vec<u8> },
     /// Following an Epoch, request removal of late admissions under earlier keys.
     RevokeEnrollment { user: EndpointId },
+    /// An encrypted label, or an empty payload to clear it. Never grants access.
+    UserName { user: EndpointId, previous: Option<OpHash>, key: KeyId, sealed: Vec<u8> },
     /// From a newer kfs. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
@@ -119,7 +121,7 @@ pub enum Body {
 }
 
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 10;
+const KINDS: u32 = 11;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -182,6 +184,7 @@ pub struct View {
     nodes: BTreeMap<EndpointId, Node>,
     pub(crate) enrolled: BTreeMap<EndpointId, (EndpointId, EndpointId)>,
     pending_removals: BTreeSet<EndpointId>,
+    names: BTreeMap<EndpointId, UserName>,
     enrollments: BTreeMap<(EndpointId, EndpointId), (KeyId, OpHash, Role)>,
     invites: BTreeMap<EndpointId, InviteRec>,
     invite_uses: BTreeMap<EndpointId, u32>,
@@ -194,6 +197,22 @@ pub struct View {
     keyed: BTreeSet<EndpointId>,
     /// The number, operation and value of the history setting, if an admin made one.
     keep: Option<(u32, OpHash, Keep)>,
+}
+
+#[derive(Debug, Clone)]
+struct UserName {
+    hash: OpHash,
+    key: KeyId,
+    sealed: Vec<u8>,
+}
+
+fn name_context(pool: EndpointId, user: EndpointId) -> Vec<u8> {
+    [b"kfs-user-name-v1".as_slice(), pool.as_bytes(), user.as_bytes()].concat()
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME && name.trim() == name
+        && !name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 #[derive(Debug, Clone)]
@@ -290,6 +309,7 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
                 .verify(&join_message(pool, device)?, &Signature::from_bytes(&sig))
                 .map_err(|_| anyhow!("bad invite proof"))?;
         }
+        Body::UserName { sealed, .. } => ensure!(sealed.is_empty() || (41..=40 + MAX_NAME).contains(&sealed.len()), "bad label size"),
         Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
         Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
         Body::Remove { .. } | Body::Grant { .. } | Body::RevokeEnrollment { .. } | Body::Unknown => {}
@@ -514,6 +534,25 @@ impl Log {
         let id = device.id;
         self.push(me, Body::EnrolledDevice { device, user, grant, proof }, now)?;
         ensure!(self.view().enrolled.get(&id) == Some(&(user, me.public())), "could not record enrollment");
+        Ok(())
+    }
+
+    pub(crate) fn name_user(&mut self, me: &SecretKey, user: EndpointId, name: Option<&str>, ring: &Ring, now: u64) -> Result<()> {
+        let view = self.view();
+        ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can name users");
+        ensure!(view.may_rotate(&me.public()) && !view.needs_rotation(), NO_KEY_YET);
+        let (_, key) = view.epoch().context(NO_KEY_YET)?;
+        let secret = ring.get(&key).context(NO_KEY_YET)?;
+        let previous = view.names.get(&user).map(|n| n.hash);
+        let sealed = if let Some(name) = name {
+            ensure!(valid_name(name), "use 1 to 64 bytes without surrounding spaces or control characters");
+            seal_bytes(secret, &name_context(self.pool, user), name.as_bytes())
+        } else {
+            ensure!(view.names.get(&user).is_some_and(|n| !n.sealed.is_empty()), "user has no name");
+            Vec::new()
+        };
+        let op = self.push(me, Body::UserName { user, previous, key, sealed }, now)?;
+        ensure!(self.view().names.get(&user).is_some_and(|n| n.hash == hash_of(&op)), "name not recorded");
         Ok(())
     }
 
@@ -771,6 +810,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut enrolled = BTreeMap::new();
     let mut admission_keys = BTreeMap::new();
     let mut revocations = Vec::new();
+    let mut labels = BTreeMap::new();
     let mut invites: BTreeMap<EndpointId, InviteRec> = BTreeMap::new();
     let mut invite_uses: BTreeMap<EndpointId, u32> = BTreeMap::new();
     let mut joined: BTreeMap<EndpointId, (EndpointId, u64)> = BTreeMap::new();
@@ -818,6 +858,11 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         enrolled.insert(device.id, (*user, x));
                         admission_keys.insert(device.id, *epoch);
                     }
+                }
+                Body::UserName { user, previous, key, sealed } => {
+                    labels.entry(*previous).or_insert_with(Vec::new).push((x, *user, UserName {
+                        hash: s.hash, key: *key, sealed: sealed.clone(),
+                    }));
                 }
                 Body::RevokeEnrollment { user } => {
                     if let Some(previous) = ops.get(&s.op.prev)
@@ -944,7 +989,24 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
             pending_removals.insert(id);
         }
     }
-    View { pool, members, removed, nodes, enrolled, pending_removals, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
+    // Breadth-first traversal visits longer edit chains last. Break ties at
+    // each depth by hash, independent of clocks and delivery order. A missing
+    // predecessor or one for another ID cannot advance a label.
+    let mut names = BTreeMap::new();
+    let mut level = labels.remove(&None).unwrap_or_default();
+    while !level.is_empty() {
+        level.sort_by_key(|(_, _, label)| Reverse(label.hash));
+        let mut next = Vec::new();
+        for (author, user, label) in level {
+            if !keyed.contains(&author) { continue }
+            if let Some(children) = labels.remove(&Some(label.hash)) {
+                next.extend(children.into_iter().filter(|(_, id, _)| *id == user));
+            }
+            names.insert(user, label);
+        }
+        level = next;
+    }
+    View { pool, members, removed, nodes, enrolled, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -972,6 +1034,29 @@ fn keyed(pool: EndpointId, epochs: &[EpochRec], grants: &[GrantRec]) -> BTreeSet
 impl View {
     pub fn role(&self, id: &EndpointId) -> Option<Role> {
         self.members.get(id).map(|m| m.role)
+    }
+
+    pub(crate) fn user_names(&self, ring: &Ring) -> BTreeMap<EndpointId, String> {
+        self.names.iter().filter_map(|(&user, label)| {
+            let key = ring.get(&label.key)?;
+            let bytes = open_bytes(key, &name_context(self.pool, user), &label.sealed).ok()?;
+            let name = String::from_utf8(bytes).ok()?;
+            valid_name(&name).then_some((user, name))
+        }).collect()
+    }
+
+    /// Only the issuing admin knows if its local permission guard is intact.
+    pub(crate) fn issuer_counts(&self) -> BTreeMap<EndpointId, usize> {
+        let mut counts = BTreeMap::new();
+        let Some((_, current)) = self.epoch() else { return counts };
+        if !self.needs_rotation() {
+            for (&(by, user), &(epoch, _, _)) in &self.enrollments {
+                if epoch == current && self.may_rotate(&by) {
+                    *counts.entry(user).or_default() += 1;
+                }
+            }
+        }
+        counts
     }
 
     pub(crate) fn enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(OpHash, Role)> {
@@ -1688,6 +1773,60 @@ mod tests {
         SignedOp { body, sig }
     }
 
+    #[test]
+    fn user_labels_are_encrypted_and_converge_after_offline_edits() {
+        let (_, a, mut log, _) = pool();
+        let b = join(&mut log, &a.key, Role::Admin, "other");
+        give_key(&mut log, &a, &b);
+        let u = who("person").device.id;
+        let v = who("second").device.id;
+        let ring = ring_of(&log, &a);
+        let label = "Private display name";
+        for id in [u, v] {
+            log.name_user(&a.key, id, Some(label), &ring, NOW).unwrap();
+        }
+        assert!(!log.encode().windows(label.len()).any(|w| w == label.as_bytes()));
+        assert!(log.view().user_names(&Ring::new()).is_empty());
+        assert_eq!(log.view().user_names(&ring).len(), 2);
+        assert!(log.view().issuer_counts().is_empty());
+        let mut other = log.clone();
+        log.name_user(&a.key, u, Some("Alice"), &ring, NOW + 200).unwrap();
+        other.name_user(&b.key, u, Some("Bob"), &ring, NOW - 100).unwrap();
+        let edits = log.ops();
+        log.merge(other.ops());
+        other.merge(edits);
+        assert_eq!(log.view().user_names(&ring), other.view().user_names(&ring));
+        assert!(matches!(log.view().user_names(&ring)[&u].as_str(), "Alice" | "Bob"));
+        other.name_user(&b.key, u, None, &ring, NOW - 200).unwrap();
+        other.rotate(&b.key, &ring, NOW).unwrap();
+        let mut replay = Log::new(log.pool);
+        for op in other.ops().into_iter().rev() { replay.merge(vec![op]); }
+        let names = replay.view().user_names(&ring_of(&replay, &a));
+        assert_eq!(names, BTreeMap::from([(v, label.to_owned())]));
+        assert_eq!(Log::decode(log.pool, &replay.encode()).unwrap().view().user_names(&ring), names);
+    }
+
+    #[test]
+    fn names_require_a_keyed_admin_and_are_bound_to_one_id() {
+        let (_, a, mut log, _) = pool();
+        let reader = join(&mut log, &a.key, Role::Reader, "reader");
+        give_key(&mut log, &a, &reader);
+        let b = join(&mut log, &a.key, Role::Admin, "waiting");
+        let ring = ring_of(&log, &a);
+        let id = who("person").device.id;
+        for bad in ["", " leading", "trailing ", "a\nb", "a\u{202e}b", &"é".repeat(33)] {
+            assert!(log.name_user(&a.key, id, Some(bad), &ring, NOW).is_err());
+        }
+        let key = log.view().epoch().unwrap().1;
+        let sealed = seal_bytes(&ring[&key], &name_context(log.pool, id), b"Private");
+        for author in [&reader, &b] {
+            assert!(log.name_user(&author.key, id, Some("Private"), &ring, NOW).is_err());
+            raw(&mut log, &author.key, Body::UserName { user: id, previous: None, key, sealed: sealed.clone() });
+        }
+        raw(&mut log, &a.key, Body::UserName { user: reader.device.id, previous: None, key, sealed });
+        assert!(log.view().user_names(&ring).is_empty());
+    }
+
     fn enroll_person(log: &mut Log, admin: &Who, user: &Who, name: &str) -> Who {
         let d = who(name);
         let issuer = admin.device.id;
@@ -1863,7 +2002,7 @@ mod tests {
     #[test]
     fn operations_from_a_newer_kfs_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
-        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::RevokeEnrollment { user: who("user").device.id } };
+        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::UserName { user: who("user").device.id, previous: None, key: [0; 16], sealed: vec![] } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();

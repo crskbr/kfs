@@ -82,6 +82,85 @@ struct SettingsTests {
                     String(repeating: "x", count: 64), "\(user)\n"] {
             precondition((try? EnrolledDevice.revokeArguments(pool: "work", user: bad)) == nil)
         }
+
+        let thirdUser = String(repeating: "bc", count: 32)
+        let usersJSON = """
+        [
+          {"id":"\(otherUser)","name":null,"role":null,"devices":2,"issuers":1},
+          {"id":"\(user)","name":"bob","role":"editor","devices":1,"issuers":2},
+          {"id":"\(thirdUser)","name":"Alice","role":"admin","devices":0,"issuers":1},
+          {"id":"\(devA)","devices":3,"issuers":0}
+        ]
+        """
+        let decodedUsers = try decoder.decode([PoolUser].self, from: Data(usersJSON.utf8))
+        precondition(decodedUsers.count == 4)
+        precondition(decodedUsers[0] == PoolUser(id: otherUser, name: nil, role: nil, devices: 2, issuers: 1))
+        precondition(decodedUsers[1] == PoolUser(id: user, name: "bob", role: .editor, devices: 1, issuers: 2))
+        precondition(decodedUsers[2] == PoolUser(id: thirdUser, name: "Alice", role: .admin, devices: 0, issuers: 1))
+        precondition(decodedUsers[3] == PoolUser(id: devA, name: nil, role: nil, devices: 3, issuers: 0))
+        let sortedUsers = PoolUser.sorted(decodedUsers)
+        precondition(sortedUsers.map(\.id) == [thirdUser, user, otherUser, devA])
+        let namesByID = PoolUser.namesByID(decodedUsers)
+        precondition(namesByID == [thirdUser: "Alice", user: "bob"])
+        let emptyUsers = try decoder.decode([PoolUser].self, from: Data("[]".utf8))
+        precondition(emptyUsers.isEmpty)
+        precondition((try? decoder.decode([PoolUser].self, from: Data(#"[{"id":"\#(user)","devices":1}]"#.utf8))) == nil)
+        precondition((try? decoder.decode([PoolUser].self, from: Data(#"[{"id":"\#(user)","role":"owner","devices":1,"issuers":1}]"#.utf8))) == nil)
+
+        precondition(PoolUser.listArguments(pool: "-work") == ["--pool=-work", "users", "list", "--json"])
+        let nameDashPool = try PoolUser.nameArguments(pool: "-work", id: user, name: "Alice")
+        precondition(nameDashPool == ["--pool=-work", "users", "name", user, "--name=Alice"])
+        let nameDashLabel = try PoolUser.nameArguments(pool: "work", id: user, name: "--admin")
+        precondition(nameDashLabel == ["--pool=work", "users", "name", user, "--name=--admin"])
+        let maxASCII = String(repeating: "a", count: 64)
+        let maxMultibyte = String(repeating: "é", count: 32)
+        precondition(maxMultibyte.utf8.count == 64)
+        let nameMaxASCII = try PoolUser.nameArguments(pool: "work", id: user, name: maxASCII)
+        precondition(nameMaxASCII == ["--pool=work", "users", "name", user, "--name=\(maxASCII)"])
+        let nameMaxMultibyte = try PoolUser.nameArguments(pool: "work", id: user, name: maxMultibyte)
+        precondition(nameMaxMultibyte == ["--pool=work", "users", "name", user, "--name=\(maxMultibyte)"])
+        for badName in ["", "   ", " Alice", "Alice ", String(repeating: "a", count: 65),
+                        String(repeating: "é", count: 33), "Alice\nBob", "Alice\tBob",
+                        "Alice\u{0000}Bob", "Alice\u{001B}Bob", "Alice\u{007F}Bob"] {
+            precondition(!PoolUser.validName(badName))
+            precondition((try? PoolUser.nameArguments(pool: "work", id: user, name: badName)) == nil)
+        }
+        let unnameArgs = try PoolUser.unnameArguments(pool: "-work", id: user)
+        precondition(unnameArgs == ["--pool=-work", "users", "unname", user])
+        let roleReader = try PoolUser.roleArguments(pool: "-work", id: user, role: .reader)
+        precondition(roleReader == ["--pool=-work", "users", "role", user, "--role", "reader"])
+        let roleEditor = try PoolUser.roleArguments(pool: "work", id: user, role: .editor)
+        precondition(roleEditor == ["--pool=work", "users", "role", user, "--role", "editor"])
+        let roleAdmin = try PoolUser.roleArguments(pool: "work", id: user, role: .admin)
+        precondition(roleAdmin == ["--pool=work", "users", "role", user, "--role", "admin"])
+        precondition((try? PoolUser.roleArguments(pool: "work", id: user, role: .storage)) == nil)
+        let disableUserArgs = try PoolUser.disableArguments(pool: "-work", id: user)
+        precondition(disableUserArgs == ["--pool=-work", "users", "disable", user])
+        for bad in ["", "--help", user.uppercased(), String(user.dropLast()), user + "a",
+                    String(repeating: "x", count: 64), "\(user)\n"] {
+            precondition((try? PoolUser.nameArguments(pool: "work", id: bad, name: "Alice")) == nil)
+            precondition((try? PoolUser.unnameArguments(pool: "work", id: bad)) == nil)
+            precondition((try? PoolUser.roleArguments(pool: "work", id: bad, role: .reader)) == nil)
+            precondition((try? PoolUser.disableArguments(pool: "work", id: bad)) == nil)
+        }
+
+        let reset = PoolUser.RoleConfirmation(user: decodedUsers[0], role: .reader, resetDevices: true)
+        precondition(reset.message.contains("expires everyone") && !reset.message.contains("keep their existing roles"))
+        let resetArgs = try PoolUser.roleArguments(pool: "work", id: user, role: .reader, resetDevices: true)
+        precondition(resetArgs == ["--pool=work", "users", "role", user, "--role", "reader", "--reset-devices"])
+        precondition(!PoolUser.validName("spoof\u{202e}"))
+        let grantAdmin = PoolUser.RoleConfirmation(user: decodedUsers[0], role: .admin)
+        precondition(grantAdmin.title.contains("Admin"))
+        precondition(grantAdmin.message.contains("rotate the pool key"))
+        precondition(grantAdmin.message.contains("Current devices keep their existing roles"))
+        precondition(grantAdmin.message.contains("other admins are unaffected"))
+        precondition(grantAdmin.message.contains(otherUser))
+        let replaceReader = PoolUser.RoleConfirmation(user: decodedUsers[1], role: .reader)
+        precondition(replaceReader.title.contains("Replace"))
+        precondition(replaceReader.message.contains("from Editor to Reader"))
+        precondition(replaceReader.message.contains("Current devices keep their existing roles"))
+        precondition(replaceReader.message.contains("other admins are unaffected"))
+        precondition(replaceReader.message.contains("bob\n\(user)"))
         let gib = Int(PoolSettings.gigabyte)
 
         func decodeStatus(_ extra: String) throws -> PoolStatus {
