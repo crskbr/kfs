@@ -8,6 +8,7 @@ mod info;
 mod join;
 pub(crate) mod light;
 mod offline;
+pub mod overwrites;
 mod share;
 mod stop;
 #[cfg(test)]
@@ -65,6 +66,9 @@ pub use storage::export;
 const WITHHELD: &str = "the invite this device used had expired, was cancelled, was used by others too, or came from a device without access, so it gets no \
     access to the files; leave this pool and join again with a new invite";
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How old the times in `peers.bin` may get. After a crash, a device whose clock is wrong
+/// goes by them until it hears from someone.
+const PEERS_SAVED_AFTER: Duration = Duration::from_secs(3600);
 /// How long after a device first announces that its copies do not count it may drop one.
 /// By the end of the first `OFFLINE_AFTER` every member has heard that, or takes the device
 /// for offline. A member that dropped a copy just before then has announced so by the end
@@ -160,6 +164,11 @@ impl Settings {
     /// Whether `cache_limit` applies. Recent mode has no limit unless one was set.
     pub fn cache_limited(&self) -> bool {
         !self.recent() || self.flags.cache.or(self.saved.read().unwrap().cache).is_some()
+    }
+
+    /// Whether the pool should be mounted, where `kfs start` does not decide that.
+    pub fn mount(&self) -> bool {
+        self.saved.read().unwrap().mount.unwrap_or(true)
     }
 
     /// Whether to tell other members not to count on the copies here.
@@ -445,6 +454,10 @@ pub struct Core {
     marks: RwLock<offline::Marks>,
     tree: Tracked<Tree>,
     state: Tracked<State>,
+    /// What `peers.bin` says, and since when. Taken before `state`.
+    saved_peers: Mutex<Option<(Vec<String>, Instant)>>,
+    /// The last status, for the command line and the Mac app. Leaf lock only.
+    pub(crate) latest: Mutex<Option<serde_json::Value>>,
     /// Cached blob/file counts for `status()`, taken only as a leaf lock after `state`.
     status_counts: Mutex<Option<CachedCounts>>,
     /// Cached `cache_used` result: `(state_version, uncounted, bytes)`. Leaf lock only.
@@ -462,6 +475,8 @@ pub struct Core {
     checkout: RwLock<Option<control::Checkout>>,
     /// Files deleted here lately. Taken before the tree, and let go of before the rest.
     deletes: Mutex<deletes::Deletes>,
+    /// Files changed here lately. Locked in the same order as `deletes`.
+    overwrites: Mutex<overwrites::Overwrites>,
     /// Links made on this device. Holding it, take no other lock.
     shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
@@ -911,6 +926,8 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         ep,
         store,
         state: Default::default(),
+        saved_peers: Default::default(),
+        latest: Default::default(),
         status_counts: Default::default(),
         cached_used: Default::default(),
         room: Default::default(),
@@ -923,6 +940,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         tree: Tracked::new(Tree::empty()),
         checkout: Default::default(),
         deletes: Mutex::new(deletes),
+        overwrites: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
         imports: tokio::sync::Semaphore::new(4),
@@ -1939,7 +1957,7 @@ impl Core {
             }
             if saved.elapsed() > Duration::from_secs(5) {
                 saved = Instant::now();
-                self.save_peers();
+                self.save_changed_peers();
             }
         }
     }
@@ -1966,18 +1984,38 @@ impl Core {
     }
 
     pub fn save_peers(&self) {
-        let known: Vec<Signed> = {
+        self.write_peers(true);
+    }
+
+    /// Save them only if that would tell the next start something new.
+    fn save_changed_peers(&self) {
+        self.write_peers(false);
+    }
+
+    fn write_peers(&self, always: bool) {
+        // Held until the file is written, so that an older list never replaces a newer one.
+        let mut saved = self.saved_peers.lock().unwrap();
+        let (known, says): (Vec<Signed>, Vec<String>) = {
             let st = self.state.read().unwrap();
             // The next start must know that some lists were never read.
             if st.awaited.values().any(Option::is_none) {
                 return;
             }
-            let awaited = st.awaited.iter().filter(|(id, _)| !st.peers.contains_key(*id)).filter_map(|(_, s)| s.clone());
-            st.peers.values().map(|p| p.signed.clone()).chain(awaited).collect()
+            let awaited = st.awaited.iter().filter(|(id, _)| !st.peers.contains_key(*id))
+                .filter_map(|(id, s)| Some((s.clone()?, id.to_string())));
+            // Each heartbeat has a new time, and the free space hardly ever stays the same.
+            let says = |p: &Peer| format!("{:?}", Announcement { seq: 0, free: 0, ..p.ann.clone() });
+            let mut all: Vec<_> = st.peers.values().map(|p| (p.signed.clone(), says(p))).chain(awaited).collect();
+            all.sort_by(|a, b| a.1.cmp(&b.1));
+            all.into_iter().unzip()
         };
+        if !always && saved.as_ref().is_some_and(|(s, at)| *s == says && at.elapsed() < PEERS_SAVED_AFTER) {
+            return;
+        }
         let bytes = postcard::to_stdvec(&known).expect("serializes");
-        if let Err(e) = write_private(&self.set.home.join("peers.bin"), &bytes) {
-            tracing::warn!("saving peers: {e:#}");
+        match write_private(&self.set.home.join("peers.bin"), &bytes) {
+            Ok(()) => *saved = Some((says, Instant::now())),
+            Err(e) => tracing::warn!("saving peers: {e:#}"),
         }
     }
 
@@ -2055,6 +2093,7 @@ impl Core {
         let now = now_ms();
         let waiting = self.waiting();
         let deletes_paused = self.deletes.lock().unwrap().paused();
+        let overwrites_paused = self.overwrites.lock().unwrap().paused();
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
@@ -2245,6 +2284,7 @@ impl Core {
             role: m.role.map(|r| r.to_string()),
             waiting,
             mount: None,
+            mount_on: None,
             files: counts.files,
             conflicts: tree.conflicts.len(),
             shared: counts.shared,
@@ -2263,6 +2303,7 @@ impl Core {
             recent: self.set.recent(),
             history_days: m.view.keep().days(),
             deletes_paused,
+            overwrites_paused,
             peers,
         }
     }
@@ -2342,6 +2383,11 @@ pub struct Status {
     pub waiting: Option<String>,
     /// Where the pool is mounted, if it is.
     pub mount: Option<PathBuf>,
+    /// Whether `kfs set --mount` has it mounted. It can differ from `mount` for a while, as a
+    /// pool in use stays until its files are closed. None if `kfs start` decides, or if this
+    /// device cannot read the pool.
+    #[serde(default)]
+    pub mount_on: Option<bool>,
     pub files: usize,
     /// Unresolved conflict copies in the mounted tree.
     #[serde(default)]
@@ -2378,6 +2424,9 @@ pub struct Status {
     pub history_days: Option<u32>,
     /// How many files were deleted here before kfs stopped to ask. None if it did not.
     pub deletes_paused: Option<usize>,
+    /// How many files were changed here before kfs stopped to ask. None if it did not.
+    #[serde(default)]
+    pub overwrites_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -2650,6 +2699,49 @@ mod tests {
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeats_do_not_rewrite_the_list_of_peers() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let home = std::env::temp_dir().join(format!("kfs-peers-{}", rand::random::<u64>()));
+        let work = crate::layout::work(&home)?;
+        crate::create_pool(&home, None, "test", Some("one".into()), None)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")?;
+        let key = SecretKey::generate();
+        let hear = |seq: u64, free: u64, holds: &str| {
+            let mut ann = Announcement::new(EndpointAddr::new(key.public()), seq, Hash::new("log"), Hash::new(holds));
+            ann.free = free;
+            let signed = Signed::new(&ann, &key, &core.pool);
+            core.state.write().unwrap().peers.insert(key.public(), Peer { ann, signed, ..holder(Hash::new("x"), false) });
+        };
+        let file = || std::fs::metadata(home.join("peers.bin")).unwrap().ino();
+        let saved = || saved_peers(&home).unwrap()[0].open(&core.pool).unwrap();
+        hear(1, 10, "a");
+        core.save_changed_peers();
+        let first = file();
+        hear(2, 20, "a");
+        core.save_changed_peers();
+        assert!(file() == first && saved().seq == 1, "rewritten for a heartbeat");
+        hear(3, 20, "b");
+        core.save_changed_peers();
+        assert_eq!((saved().seq, saved().holds), (3, Hash::new("b")));
+        // Its times must not get too old, and stopping always saves the latest.
+        hear(4, 20, "b");
+        core.saved_peers.lock().unwrap().as_mut().unwrap().1 -= PEERS_SAVED_AFTER;
+        core.save_changed_peers();
+        assert_eq!(saved().seq, 4);
+        hear(5, 20, "b");
+        core.save_peers();
+        assert_eq!(saved().seq, 5);
+        core.state.write().unwrap().peers.clear();
+        core.save_changed_peers();
+        assert!(saved_peers(&home).unwrap().is_empty(), "a removed device stays in the list");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
         Ok(())
     }
 

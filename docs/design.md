@@ -87,6 +87,15 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   start, a damaged file pauses deletions, and future times count as recent. An answer allowing
   more deletions expires on restart. Moving a file to a trash counts, since others
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
+- Overwritten files are counted too, apart from deletions and with the same limit, against programs
+  that scramble files. The change itself is refused, before the file is touched. Each file counts
+  once, when it is first written to or when another is renamed over it, and one that is
+  counted can still be changed, so that no program is stopped in the middle of a file. A program that
+  has many files open at that moment can go somewhat past the limit. Undoing puts back what each file
+  held first, unless another device changed it since, even if it was then renamed or deleted here. The
+  count is in memory, so a restart ends the pause and forgets what to put back; history still has
+  it. A program that writes new files and deletes the old ones meets the limit on deletions.
+  Phones do not count: they have no mount, and change one file at a time.
 - Dot names are shared like others, without a setting: people who keep a project here expect
   all of it on the other device. Versions before that kept them on one device. At the first
   start after the update they are added as new files, so different ones become conflicts.
@@ -142,6 +151,11 @@ its sandbox gives it no network access. It forwards each file operation,
 and kfs does the rest. A write is answered only once it is in the `work` folder. When a
 file or folder changes on another device, kfs tells the extension, which drops what it had
 cached. Linux uses FUSE.
+
+`kfs set --mount off` unmounts a pool that keeps running (`mount` in `settings.json`). It is
+separate from ejecting, which macOS and other programs also do, and which kfs undoes. kfs
+never forces this unmount: a program with a file open could then not save it, so kfs keeps
+trying until the pool is no longer in use. An older kfs ignores the setting and mounts the pool.
 
 ## The Files app
 
@@ -289,8 +303,9 @@ blob of its own.
   damage, and the same rule clears the flag and removes the file. Nothing is evicted until then.
 - **After a restart.** A storage device drops nothing as unneeded until it has the `wanted` list
   of every editor it had heard from. A blob that only one of them needs is in no other list.
-  `peers.bin` says who they are, and is written as soon as a new editor's list arrives. If it
-  cannot be read, the device waits for every editor in the pool. An editor removed before its
+  `peers.bin` says who they are, and is written as soon as a new editor's list arrives. Later
+  heartbeats change only times and free space, so it is written again only when something else
+  changes, and once an hour. If it cannot be read, the device waits for every editor in the pool. An editor removed before its
   list was read counts as a damaged `departed.bin`.
 - **Old versions.** After its blobs, each bucket of `wanted` has a bit for each one that only
   old versions need. A device copies those only once every current file it should hold fits. A
@@ -389,8 +404,11 @@ long can fall off its end.
 The Mac app samples local daemon status to measure the rate of verified piece downloads.
 A whole-blob fetch also reports its verified and total sealed bytes for a progress bar.
 The app estimates time remaining from that fetch's own progress over successive samples.
-Transfer counters live in memory and are exposed through local status JSON. Older status
-files can omit them, and the peer protocol and disk formats are independent of this data.
+The running pool makes a new status each second and keeps it in memory. The command line asks
+for it over the control socket, so nothing is written for it. An older kfs writes
+`status.json` each second instead, and the command line reads that if the pool cannot be asked.
+Older versions can omit the transfer counters, and the peer protocol and disk formats are
+independent of this data.
 
 ## Compatibility
 
@@ -458,7 +476,7 @@ files can omit them, and the peer protocol and disk formats are independent of t
 
 The app uses its usual local pool status poll. The conflict count comes from the tree,
 so a file with a name that happens to look like a conflict does not trigger an alert.
-The pools command checks free space even when the daemon cannot write its status file.
+The pools command checks free space even when a full disk keeps the pool from running.
 Only the Mac holding the last known copy can warn about that copy. Its evidence is
 the same remembered peer inventory used in the window.
 
@@ -493,7 +511,6 @@ Installing without asking was rejected: it would unmount pools while files in th
 | Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
-| Pausing after many files are overwritten | Only deletions are counted. History is the way back |
 | An ignore file | Only names that systems make for themselves stay on the device |
 | Forgetting old deletions | Their records stay in the index |
 | Files of about 60 TiB or more | A chunk list would be over 64 MiB. The index allows files up to 1 PiB |

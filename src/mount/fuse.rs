@@ -7,7 +7,7 @@ use std::{
     ffi::OsStr,
     io,
     os::unix::ffi::OsStrExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -486,11 +486,24 @@ impl Filesystem for Fuse {
     }
 }
 
-pub struct Mounted(BackgroundSession, Arc<State>);
+/// The last is where it is mounted.
+pub struct Mounted(BackgroundSession, Arc<State>, PathBuf);
 
 impl Mounted {
+    /// Unmounts unless a program is using the pool. Returns whether it is unmounted.
+    pub async fn release(&self) -> Result<bool> {
+        // Without -z or -l, so that this fails for a mount in use.
+        for (program, args) in [("fusermount3", ["-u"].as_slice()), ("umount", &[])] {
+            let out = Command::new(program).args(args).arg("--").arg(&self.2).output().await;
+            if out.is_ok_and(|o| o.status.success()) {
+                return Ok(true);
+            }
+        }
+        Ok(!is_mounted(&self.2).await?)
+    }
+
     pub async fn unmount(self) -> Result<()> {
-        let Mounted(session, _state) = self;
+        let Mounted(session, _state, _) = self;
         match tokio::task::spawn_blocking(move || session.umount_and_join()).await? {
             // Detached, but a program still has a file open. The kernel lets go of
             // it when kfs exits.
@@ -519,11 +532,12 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
         MountOption::NoDev,
         MountOption::NoExec,
     ];
+    let place = dir.to_owned();
     let dir = dir.to_owned();
     let session = tokio::task::spawn_blocking(move || fuser::spawn_mount(fuse, dir, &config))
         .await?
         .context("mounting with FUSE, which needs /dev/fuse and the fuse3 package")?;
-    Ok(Mounted(session, state))
+    Ok(Mounted(session, state, place))
 }
 
 pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {

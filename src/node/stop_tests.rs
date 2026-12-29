@@ -96,6 +96,39 @@ async fn fifty_restarts() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cli")]
+#[tokio::test(flavor = "multi_thread")]
+async fn status_is_not_written_to_disk() -> Result<()> {
+    let home = Home::new()?;
+    let file = home.0.join("status.json");
+    let read = || tokio::task::block_in_place(|| crate::read_status(&home.0));
+    // What an older kfs, which cannot be asked, leaves there while it runs.
+    let mut old = Status { pool: "older".into(), updated: now_ms(), ..Default::default() };
+    fs::write(&file, serde_json::to_vec(&old)?)?;
+    assert_eq!(read()?.pool, "older");
+    old.updated -= 11_000;
+    fs::write(&file, serde_json::to_vec(&old)?)?;
+    assert!(read().is_err());
+
+    let options = crate::StartOptions {
+        transient: false, control: true, mount: None, relay: RelayMode::Disabled, discovery: Discovery::default(), settings: Saved::default(),
+    };
+    let (tx, rx) = watch::channel(false);
+    let check = async {
+        until(|| read().is_ok()).await;
+        let first = read()?;
+        assert_eq!((first.pool.as_str(), first.device.as_str()), ("test", "one"));
+        until(|| read().is_ok_and(|s| s.updated > first.updated)).await;
+        assert!(!file.exists());
+        tx.send(true)?;
+        anyhow::Ok(())
+    };
+    let (ran, checked) = tokio::join!(crate::start_pool(&home.0, options, rx, |_| {}, None), check);
+    checked.and(ran)?;
+    assert!(read().is_err() && !file.exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn interrupted_and_failed_start() -> Result<()> {
     let home = Home::new()?;

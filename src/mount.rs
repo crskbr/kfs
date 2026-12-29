@@ -161,7 +161,7 @@ impl From<FileError> for nfsstat3 {
             FileError::NotFolder => NFS3ERR_NOTDIR,
             FileError::NotEmpty => NFS3ERR_NOTEMPTY,
             FileError::ReadOnly => NFS3ERR_ROFS,
-            FileError::DeletesPaused => NFS3ERR_PERM,
+            FileError::DeletesPaused | FileError::OverwritesPaused => NFS3ERR_PERM,
             FileError::Unavailable => NFS3ERR_JUKEBOX,
             FileError::NoSpace => NFS3ERR_NOSPC,
             FileError::BadName => NFS3ERR_INVAL,
@@ -426,6 +426,15 @@ pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
     }
     let meta = fs::metadata(dir)?;
     platform::attach(Kfs::new(core, meta.uid(), meta.gid()), dir).await
+}
+
+/// Clears away a mount that a crashed kfs left behind.
+pub async fn clear_dead(dir: &Path) {
+    if platform::is_mounted(dir).await.unwrap_or(false)
+        && let Err(e) = platform::unmount(dir).await
+    {
+        tracing::warn!("{e:#}");
+    }
 }
 
 /// Clears away the folder an older kfs mounted a pool at. Files somebody put there while it
