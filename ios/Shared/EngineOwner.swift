@@ -31,11 +31,12 @@ extension DispatchQueue {
     }
 }
 
-/// All engine lifetime and pool handle changes are confined to queue. Only
-/// transfers run separately, so stop can interrupt a download or publication.
+/// Engine lifetime and pool handle changes are confined to queue. Transfers
+/// and network enrollment run separately so stop can release open pools.
 final class EngineOwner: @unchecked Sendable {
     let imports = ImportQueue()
     private let queue = DispatchQueue(label: "io.kmbr.kfs.engine", qos: .userInitiated)
+    private let enrollment = DispatchQueue(label: "io.kmbr.kfs.enrollment", qos: .userInitiated)
     private let enabled = Mutex(false)
     private let patient = Mutex(false)
     private var engine: Engine?
@@ -175,6 +176,37 @@ final class EngineOwner: @unchecked Sendable {
 
     func join(_ invite: String, device: String) async throws {
         _ = try await run { engine, _ in try engine.join(invite: invite, device: device) }
+    }
+
+    func pendingDevices() async throws -> [String: String] {
+        try await run { engine, _ in try engine.pendingDevices() }
+    }
+
+    func cancelEnrollment(name: String, device: String) async throws {
+        try await run { engine, _ in try engine.cancelEnrollment(name: name, device: device) }
+    }
+
+    func performEnrollment(_ work: @escaping @Sendable (Engine) throws -> Void) async throws {
+        let engine = try await run { engine, _ in engine }
+        try await enrollment.perform { [self] in
+            guard enabled.withLock({ $0 }) else { throw CancellationError() }
+            try work(engine)
+        }
+    }
+
+    func enroll(_ entry: TrustedDomain, user: String, device: String) async throws {
+        try await performEnrollment { [self] engine in
+            let domains = DomainStore(user: user)
+            try domains.require(entry)
+            let store = IdentityKeychain.personal(accessGroup: IdentityKeychain.sharedGroup, scope: .iCloud)
+            guard var record = try store.load(id: user) else { throw DomainStore.Failure.changed }
+            defer { record.resetBytes(in: 0..<record.count) }
+            let txt = try DomainDNS.lookup(entry)
+            guard enabled.withLock({ $0 }) else { throw CancellationError() }
+            try domains.require(entry)
+            _ = try engine.enrollDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
+                                        device: device, user: user, record: record, txt: txt)
+        }
     }
 
     func leave(_ name: String, force: Bool) async throws -> Bool {

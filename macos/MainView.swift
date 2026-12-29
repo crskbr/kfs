@@ -1421,6 +1421,7 @@ private struct TrustedDomainsSheet: View {
     @LocalState private var domains: [PoolDomain] = []
     @LocalState private var details = ""
     @LocalState private var proposed: PoolDomain?
+    @LocalState private var cloudDomains = false
     @LocalState private var note: String?
     @LocalState private var busy = false
 
@@ -1436,7 +1437,16 @@ private struct TrustedDomainsSheet: View {
                 }.disabled(details.isEmpty)
             }
             Divider()
-            Text("Saved on this Mac").font(.headline)
+            HStack {
+                Text("Saved on this Mac").font(.headline)
+                Spacer()
+                if !IdentityKeychain.sharedGroup.isEmpty {
+                    Button("iCloud Keychain…") { cloudDomains = true }
+                        .sheet(isPresented: $cloudDomains) {
+                            SyncedDomainsSheet(identity: identity, local: $domains)
+                        }
+                }
+            }
             if domains.isEmpty {
                 Text("No saved domains").foregroundStyle(.secondary)
             } else {
@@ -1581,6 +1591,104 @@ private struct CloudIdentitySheet: View {
                     return
                 }
                 ids = try await Task.detached { try client.store.accounts() }.value
+            } catch { note = error.localizedDescription }
+        }
+    }
+}
+
+private struct SyncedDomainsSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let identity: PersonalIdentity
+    @Binding var local: [PoolDomain]
+    @LocalState private var remote: [TrustedDomain] = []
+    @LocalState private var note: String?
+    @LocalState private var busy = false
+    @LocalState private var selected: TrustedDomain?
+    @LocalState private var operation = Operation.upload
+    enum Operation: String { case upload = "Save to iCloud", download = "Trust on This Mac", remove = "Remove from iCloud" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Trusted Domains").font(.title2.bold())
+            Text("Sync verified IDs for \(identity.name). A saved domain does not grant membership.")
+            Text(identity.id).font(.caption.monospaced()).textSelection(.enabled)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(local) { domain in
+                        if !remote.contains(where: { $0.verification == domain.verification }) {
+                            HStack {
+                                Text(domain.id)
+                                Spacer()
+                                Button("Save to iCloud…") {
+                                    do {
+                                        operation = .upload
+                                        selected = try TrustedDomain(domain.verification)
+                                    } catch { note = error.localizedDescription }
+                                }
+                            }
+                        }
+                    }
+                    ForEach(remote) { item in
+                        VStack(alignment: .leading) {
+                            Text(item.name).font(.headline)
+                            Text("Pool \(item.pool)\nAdmin \(item.admin)").font(.caption.monospaced()).textSelection(.enabled)
+                            HStack {
+                                if remote.contains(where: { $0.name == item.name && $0 != item }) ||
+                                    local.contains(where: { $0.id == item.name && $0.verification != item.verification }) {
+                                    Text("Conflicting IDs. Check with the admin.")
+                                } else if local.contains(where: { $0.verification == item.verification }) {
+                                    Text("Saved here and in Keychain")
+                                } else {
+                                    Button("Trust on This Mac…") { operation = .download; selected = item }
+                                }
+                                Spacer()
+                                Button("Remove…", role: .destructive) { operation = .remove; selected = item }
+                            }
+                        }
+                    }
+                }
+            }.frame(height: 240)
+            if let note { Text(note) }
+            HStack {
+                Button("Refresh") { refresh() }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { refresh() }
+        .alert(operation.rawValue, isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
+               presenting: selected) { entry in
+            Button("Cancel", role: .cancel) {}
+            Button(operation.rawValue, role: operation == .remove ? .destructive : nil) { refresh(entry, operation) }
+        } message: { entry in
+            Text("\(entry.name)\nPool\n\(entry.pool)\nAdmin\n\(entry.admin)\n\n\(operation == .remove ? "Removes only the synced binding across devices. Local Mac bindings remain." : "Check both IDs with the admin.")")
+        }
+    }
+
+    private func refresh(_ entry: TrustedDomain? = nil, _ action: Operation? = nil) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        let store = DomainStore(user: identity.id)
+        Task {
+            defer { busy = false }
+            do {
+                local = try await engine.domains()
+                if let entry, action == .upload {
+                    guard local.contains(where: { $0.verification == entry.verification }) else { throw DomainStore.Failure.changed }
+                    try await Task.detached { try store.save(entry) }.value
+                } else if let entry, action == .download {
+                    try await Task.detached { try store.require(entry) }.value
+                    try await engine.saveDomain(PoolDomain(verification: entry.verification), forgetting: false)
+                    local = try await engine.domains()
+                } else if let entry, action == .remove {
+                    try await Task.detached { try store.remove(entry) }.value
+                }
+                remote = try await Task.detached { try store.list() }.value
+                if remote.isEmpty { note = "No synced domains visible yet. Allow time for sync and refresh." }
             } catch { note = error.localizedDescription }
         }
     }

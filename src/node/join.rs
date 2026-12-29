@@ -318,7 +318,6 @@ pub(super) fn root_ring(view: &View, root: &SecretKey) -> Ring {
     view.unlock(&root.public(), &crate::members::root_seal(root))
 }
 
-#[cfg(feature = "cli")]
 fn pending_config(path: &std::path::Path) -> Result<(EndpointId, Config)> {
     let bytes = zeroize::Zeroizing::new(std::fs::read(path).context("no readable pending enrollment here")?);
     serde_json::from_slice(&bytes).context("damaged pending enrollment")
@@ -345,8 +344,13 @@ pub fn pending_enrollment(home: &std::path::Path, cancel: Option<EndpointId>) ->
 /// Enroll through the issuer of a public address. Never send the user's public ID
 /// and device label to incidental peers listed after that issuer.
 #[cfg(feature = "cli")]
-pub async fn enroll(home: &std::path::Path, identity: &crate::identity::Identity, mut cfg: Config,
+pub async fn enroll(home: &std::path::Path, identity: &crate::identity::Identity, cfg: Config,
                     relay: RelayMode, discovery: Discovery) -> Result<Role> {
+    enroll_with(home, identity, cfg, relay, discovery, None).await
+}
+
+pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identity::Identity, mut cfg: Config,
+    relay: RelayMode, discovery: Discovery, store: Option<Arc<dyn crate::KeyStore>>) -> Result<Role> {
     use crate::config::create_home;
     use zeroize::Zeroizing;
 
@@ -358,8 +362,26 @@ pub async fn enroll(home: &std::path::Path, identity: &crate::identity::Identity
     let pending = home.join("pending-enrollment.json");
     let user = identity.id();
     // Keep the same keys across lost replies. The supervisor ignores this file.
-    if pending.try_exists()? {
-        let (id, saved) = pending_config(&pending)?;
+    let staging = home.join("enrolling");
+    let staged = staging.join("config.json");
+    let owner = staging.join("owner");
+    ensure!(!staging.is_symlink(), "invalid enrollment directory");
+    ensure!(!cfg.external_keys(), "supply the device store separately");
+    let previous = if let Some(store) = store.clone() {
+        ensure!(!pending.try_exists()?, "unexpected desktop enrollment");
+        if staged.try_exists()? {
+            let (id, admin): (EndpointId, EndpointId) = serde_json::from_slice(&std::fs::read(&owner)?)?;
+            ensure!(admin == peer.id, "retry with the original admin");
+            Some((id, Config::load_with(&staging, Some(store))?))
+        } else {
+            cfg = cfg.with_store(Some(store));
+            None
+        }
+    } else {
+        ensure!(!staged.try_exists()?, "pending enrollment needs its device key store");
+        pending.try_exists()?.then(|| pending_config(&pending)).transpose()?
+    };
+    if let Some((id, saved)) = previous {
         ensure!(id == user && saved.pool == cfg.pool && saved.name == cfg.name && saved.joining.is_none(),
             "another enrollment is pending here, retry with its original identity and address");
         let peers = cfg.peers;
@@ -379,8 +401,15 @@ pub async fn enroll(home: &std::path::Path, identity: &crate::identity::Identity
         let first = ask(&ep, &cfg.pool, peer.clone(), &request(None)?).await?.map_err(anyhow::Error::msg)?;
         // An already admitted device gets the log immediately on retry.
         let bytes = if let Ok(grant) = <[u8; 32]>::try_from(first.as_slice()) {
-            let bytes = Zeroizing::new(serde_json::to_vec(&(user, &cfg))?);
-            write_durable(&pending, &bytes)?;
+            if store.is_some() {
+                // Keep the same Keychain reference when publishing the final config.
+                create_home(&staging)?;
+                write_durable(&owner, &serde_json::to_vec(&(user, peer.id))?)?;
+                cfg.save(&staging)?;
+            } else {
+                let bytes = Zeroizing::new(serde_json::to_vec(&(user, &cfg))?);
+                write_durable(&pending, &bytes)?;
+            }
             ask(&ep, &cfg.pool, peer.clone(), &request(Some(grant))?).await?.map_err(anyhow::Error::msg)?
         } else {
             first
@@ -392,7 +421,14 @@ pub async fn enroll(home: &std::path::Path, identity: &crate::identity::Identity
         let ring = view.unlock(&device.id, &cfg.seal());
         ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "current pool key unavailable");
         cfg.init_locked(home, &log)?;
-        std::fs::remove_file(&pending).context("enrolled, but could not remove pending enrollment")?;
+        if store.is_some() {
+            std::fs::remove_file(staged)?;
+            std::fs::remove_file(owner)?;
+            std::fs::File::open(&staging)?.sync_all()?;
+            let _ = std::fs::remove_dir(staging);
+        } else {
+            std::fs::remove_file(&pending).context("enrolled, but could not remove pending enrollment")?;
+        }
         Ok(me.role)
     }.await;
     ep.close().await;

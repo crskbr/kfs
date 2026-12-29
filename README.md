@@ -186,7 +186,8 @@ without a local identity, open the same panel, compare the full public ID and ch
 Mac separately in each pool. No pool, device or recovery keys are copied.
 
 On iPhone or iPad, tap the person icon in **Pools** to check and share the public
-ID or create an identity in Keychain. Joining a pool on iOS still uses an invitation.
+ID or create an identity in Keychain. Choose **Join by Domain** below the approved
+ID to enroll without an invitation. Invitations still work without iCloud.
 If an ID hasn't arrived, wait and choose **Refresh**. Saving on one device cannot
 confirm delivery to another. If two devices created identities offline, compare
 the IDs with the one your admin approved. KFS never switches your local identity
@@ -236,6 +237,25 @@ On the new Mac, open **Personal Identity → Join by Domain**. Paste the details
 check the IDs with the admin and choose **Trust and Save**. Select **Enroll** to
 contact that admin. **Forget** removes the saved domain from this Mac and leaves
 existing memberships alone.
+
+To share a saved domain with your other devices, choose **iCloud Keychain** in
+**Join by Domain**, then **Save to iCloud** beside that domain. On another Mac,
+use **Trust on This Mac** to make the binding available offline to the app and CLI.
+A synced domain belongs to the selected personal ID. Saving it does not enroll a
+device or change a different local binding.
+
+On iPhone or iPad, choose **Join a pool → Join by Domain with iCloud Keychain**,
+then **Join by Domain** under your identity. Select a synced domain or paste the
+admin’s verification details under **Add a domain** and choose **Review**.
+Compare both IDs, set your device name, and choose **Enroll This Device**.
+The issuing admin must be online. If a reply is lost, retry with the same identity
+and domain. **Pending Devices** shows the device ID to check with the admin
+before discarding pending keys. Discarding keys cannot remove an admitted device.
+
+If two entries for the same domain disagree, verify both IDs with the admin.
+Remove only the obsolete entry and refresh. **Remove from iCloud** affects all
+synced devices. Local Mac bindings, personal identities and memberships remain.
+Remove synced domains before deleting your last copy of the personal identity.
 
 On a running device with an HTTPS relay, `kfs dns kmbr.io` prints a TXT record to
 publish at `_kfs.kmbr.io.` with your DNS provider. It exposes the pool ID, this

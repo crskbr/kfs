@@ -12,6 +12,56 @@ private final class MemoryKeys: KeyStore, Sendable {
 }
 
 @MainActor final class EngineTests: XCTestCase {
+    func testStopCanRunDuringEnrollment() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let owner = EngineOwner { (try Storage(root: root, temporary: root), MemoryKeys(), "none") }
+        owner.allow(true)
+        try await owner.open(observer: Observer {})
+        let started = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        let work = Task {
+            try await owner.performEnrollment { _ in
+                started.continuation.yield()
+                started.continuation.finish()
+                if release.wait(timeout: .now() + 5) == .timedOut { throw CancellationError() }
+            }
+        }
+        for await _ in started.stream { break }
+        owner.allow(false)
+        try await owner.stop()
+        release.signal()
+        try await work.value
+    }
+
+    func testDomainTXTFragments() throws {
+        XCTAssertEqual(try DomainDNS.decode([2, 97, 98, 1, 99]), "abc")
+        XCTAssertEqual(try DomainDNS.decode([255] + Array(repeating: 97, count: 255)).count, 255)
+        XCTAssertThrowsError(try DomainDNS.decode([2, 97]))
+        XCTAssertThrowsError(try DomainDNS.decode([1, 255]))
+        XCTAssertThrowsError(try DomainDNS.decode(Array(repeating: 0, count: 256)))
+        XCTAssertThrowsError(try DomainDNS.decode([255] + Array(repeating: 97, count: 255) + [1, 98]))
+    }
+
+    func testEnrollmentChecksTheSelectedIdentityBeforeDiscovery() throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keys = MemoryKeys()
+        let engine = try Engine(base: root.path, keys: keys, relay: "none")
+        let record = try newPersonalIdentity(name: "First")
+        let other = try personalIdentityId(record: newPersonalIdentity(name: "Second"))
+        let user = try personalIdentityId(record: record)
+        XCTAssertThrowsError(try engine.enrollDomain(domain: "docs.example.org", pool: user, admin: other,
+                                                      device: "Phone", user: other, record: record, txt: [])) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Identity mismatch was not rejected") }
+        }
+        XCTAssertThrowsError(try engine.enrollDomain(domain: "bad.local", pool: user, admin: other,
+                                                      device: "Phone", user: user, record: record, txt: []))
+        XCTAssertTrue(try engine.pendingDevices().isEmpty)
+        XCTAssertTrue(try engine.pools().isEmpty)
+        XCTAssertTrue(keys.data.withLock { $0.isEmpty })
+    }
+
     func testBatchAndRestart() async throws {
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

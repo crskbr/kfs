@@ -3,6 +3,7 @@
 mod chunks;
 mod config;
 pub mod embedded;
+pub mod discovery;
 mod crypto;
 mod enroll;
 pub mod files;

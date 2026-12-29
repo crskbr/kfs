@@ -130,6 +130,9 @@ struct EnrollmentView: View {
             if code.isEmpty {
                 Form {
                     if mode == .join {
+                        Section {
+                            NavigationLink("Join by Domain with iCloud Keychain") { SyncedIdentities() }
+                        }
                         Section("Invite") {
                             if DataScannerViewController.isSupported {
                                 Button("Scan QR code", systemImage: "qrcode.viewfinder") { scanning = true }

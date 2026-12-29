@@ -97,6 +97,51 @@ pub fn join(base: &Path, ticket: &str, device: String, store: Arc<dyn KeyStore>)
     Ok(nfc(&name))
 }
 
+pub fn pending_devices(base: &Path, store: Arc<dyn KeyStore>) -> Result<std::collections::HashMap<String, String>> {
+    let mut pending = std::collections::HashMap::new();
+    let root = base.join("pools");
+    if !root.try_exists()? { return Ok(pending) }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue }
+        let dir = entry.path();
+        let stage = dir.join("enrolling");
+        if stage.is_symlink() || !stage.join("config.json").try_exists()? ||
+            dir.join("config.json").try_exists()? || leave::is_leaving(&dir) { continue }
+        let _lock = lock(&dir)?;
+        if dir.join("config.json").try_exists()? || leave::is_leaving(&dir) { continue }
+        let id = config::staged_device(&stage, store.clone(), None)?;
+        pending.insert(nfc(&entry.file_name().to_string_lossy()), id.to_string());
+    }
+    Ok(pending)
+}
+
+pub fn cancel_enrollment(base: &Path, name: &str, device: &str, store: Arc<dyn KeyStore>) -> Result<()> {
+    let dir = home(base, name)?;
+    let _lock = lock(&dir)?;
+    let stage = dir.join("enrolling");
+    ensure!(!stage.is_symlink() && !dir.join("config.json").try_exists()? && !leave::is_leaving(&dir), Problem::Exists);
+    config::staged_device(&stage, store, Some(device.parse()?))?;
+    Ok(())
+}
+
+pub async fn enroll_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+    identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
+    crate::discovery::owner(domain)?;
+    let name = domain.trim_end_matches('.').to_ascii_lowercase();
+    let pool = pool.parse()?;
+    let admin = admin.parse()?;
+    ensure!(pool != admin, Problem::BadInvite);
+    let dir = vacant(base, &name, &device, Some(pool))?;
+    // The app resolves through DNS-SD so system and VPN DNS policy apply.
+    let (_, hints) = crate::discovery::records(txt.into_iter().map(|s| vec![s].into()), Some(pool))?;
+    let peer = crate::discovery::select_admin(&hints, admin, &relay)?;
+    let mut cfg = Config::new(pool, name.clone(), device_name(Some(device))?);
+    cfg.peers = vec![peer];
+    node::enroll_with(&dir, identity, cfg, relay, Discovery::default(), Some(store)).await?;
+    Ok(name)
+}
+
 pub async fn recover(base: &Path, address: &str, code: &str, device: String, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
     ensure!(address.len() <= 64 * 1024, Problem::BadInvite);
     let ticket = config::Ticket::decode(address).map_err(|_| Problem::BadInvite)?;

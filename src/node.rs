@@ -58,8 +58,11 @@ use crate::{
     wire::{self, Announcement, GossipMsg, Holds, MAX_BUCKET, MAX_ROOT, Peer, Root, Signed},
 };
 pub use join::recover;
+pub(crate) use join::enroll_with;
 #[cfg(feature = "cli")]
-pub use join::{enroll, pending_enrollment};
+pub use join::enroll;
+#[cfg(feature = "cli")]
+pub use join::pending_enrollment;
 #[cfg(feature = "cli")]
 pub use share::get;
 pub use storage::export;

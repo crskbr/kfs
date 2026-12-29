@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, RelayUrl, dns::TxtRecordData};
-use kfs::cli::config::Ticket;
+use crate::config::Ticket;
+use iroh::{EndpointAddr, RelayMode, dns::DnsResolver};
+use std::time::Duration;
 
 const PREFIX: &str = "v=kfs1;pool=";
 const MAX_RECORDS: usize = 4;
@@ -190,5 +192,48 @@ mod tests {
             let bad = s.replace("https://relay.example.org./", url);
             assert!(parse(&txt(&bad)).is_err(), "{url}");
         }
+    }
+}
+
+type Hints = BTreeMap<EndpointId, RelayUrl>;
+
+pub async fn lookup(domain: &str, expect: Option<EndpointId>) -> Result<(String, EndpointId, Hints)> {
+    let name = owner(domain)?;
+    let resolver = DnsResolver::builder().with_system_defaults().disable_fallback().build();
+    let txt = resolver.lookup_txt(&name, Duration::from_secs(5)).await
+        .with_context(|| format!("cannot look up TXT records for {name}"))?;
+    let (pool, peers) = records(txt, expect)?;
+    Ok((name, pool, peers))
+}
+
+pub(crate) fn select_admin(peers: &Hints, admin: EndpointId, relay: &RelayMode) -> Result<EndpointAddr> {
+    let url = peers.get(&admin).context("the expected admin is missing from DNS")?;
+    ensure!(relay.relay_map().contains(url), "the admin's relay is not in the configured relay list");
+    Ok(EndpointAddr::new(admin).with_relay_url(url.clone()))
+}
+
+pub async fn address(domain: &str, pool: EndpointId, admin: EndpointId, relay: &RelayMode) -> Result<Ticket> {
+    let name = domain.trim_end_matches('.').to_ascii_lowercase();
+    crate::layout::validate(&name)?;
+    let (_, _, hints) = lookup(domain, Some(pool)).await?;
+    let peer = select_admin(&hints, admin, relay)?;
+    Ok(Ticket { pool, name, peers: vec![peer], invite: None })
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_only_contacts_the_chosen_admin_at_a_configured_relay() {
+        let admin = iroh::SecretKey::generate().public();
+        let other = iroh::SecretKey::generate().public();
+        let relay: RelayUrl = "https://relay.example.org/".parse().unwrap();
+        let peers = Hints::from([(admin, relay.clone())]);
+        let mode = RelayMode::Custom(relay.clone().into());
+        assert_eq!(select_admin(&peers, admin, &mode).unwrap().id, admin);
+        assert!(select_admin(&peers, other, &mode).is_err());
+        assert!(select_admin(&peers, admin, &RelayMode::Disabled).is_err());
+        assert!(select_admin(&peers, admin, &RelayMode::Default).is_err());
     }
 }

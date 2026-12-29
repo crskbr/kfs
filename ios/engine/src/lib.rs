@@ -142,6 +142,32 @@ impl Engine {
         })
     }
 
+    pub fn pending_devices(&self) -> Result<HashMap<String, String>> {
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(embedded::pending_devices(&self.base, self.keys.clone())?)
+        })
+    }
+
+    pub fn cancel_enrollment(&self, name: String, device: String) -> Result<()> {
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(embedded::cancel_enrollment(&self.base, &name, &device, self.keys.clone())?)
+        })
+    }
+
+    pub fn enroll_domain(&self, domain: String, pool: String, admin: String, device: String,
+                         user: String, record: Vec<u8>, txt: Vec<String>) -> Result<String> {
+        let record = Zeroizing::new(record);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let identity = kfs::identity::Identity::decode(&record)?;
+            if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
+            Ok(self.runtime.block_on(embedded::enroll_domain(&self.base, &domain, &pool, &admin,
+                txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone()))?)
+        })
+    }
+
     pub fn recover(&self, address: String, code: String, device: String) -> Result<String> {
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());

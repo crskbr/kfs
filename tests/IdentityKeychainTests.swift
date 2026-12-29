@@ -100,10 +100,56 @@ struct IdentityKeychainTests {
         precondition(mock.rows == [b: second])
         #if MAC_IDENTITY_TEST
         try roundTrip()
+        try domains()
         #endif
     }
 
     #if MAC_IDENTITY_TEST
+    final class MockDomains: IdentityKeychain.Items, @unchecked Sendable {
+        var services: [String: [String: Data]] = [:]
+        func service(_ q: [CFString: Any]) -> String {
+            precondition(q[kSecAttrAccessGroup] as? String == "test.domains")
+            precondition(q[kSecAttrSynchronizable] as? Bool == true)
+            precondition(q[kSecUseDataProtectionKeychain] as? Bool == true)
+            return q[kSecAttrService] as! String
+        }
+        func copy(_ q: [CFString: Any]) throws -> Any? {
+            precondition(q[kSecReturnData] as? Bool == true && q[kSecReturnAttributes] as? Bool == true)
+            return services[service(q)]?.map { [kSecAttrAccount: $0.key as Any, kSecValueData: $0.value as Any] }
+        }
+        func add(_ q: [CFString: Any]) throws {
+            precondition(q[kSecAttrAccessible] as? String == kSecAttrAccessibleWhenUnlocked as String)
+            let key = service(q)
+            services[key, default: [:]][q[kSecAttrAccount] as! String] = q[kSecValueData] as? Data
+        }
+        func delete(_ q: [CFString: Any]) throws {
+            let key = service(q)
+            services[key]?[q[kSecAttrAccount] as! String] = nil
+        }
+    }
+
+    static func domains() throws {
+        let a = String(repeating: "a", count: 64), b = String(repeating: "b", count: 64)
+        let mock = MockDomains()
+        let first = DomainStore(user: a, group: "test.domains", items: mock)
+        let other = DomainStore(user: b, group: "test.domains", items: mock)
+        let mac = try PoolDomain(verification: "docs.example.org \(a) \(b)")
+        let entry = try TrustedDomain(mac.verification)
+        try first.save(entry)
+        try first.require(entry)
+        let secondList = try other.list()
+        precondition(secondList.isEmpty)
+        let imported = try PoolDomain(verification: first.list()[0].verification)
+        precondition(imported == mac)
+        let service = mock.services.keys.first!
+        mock.services[service]?[entry.id] = Data("docs.example.org \(b) \(a)".utf8)
+        do { _ = try first.list(); fatalError("accepted changed IDs under an existing account") }
+        catch DomainStore.Failure.invalid {}
+        try first.remove(entry)
+        let after = try first.list()
+        precondition(after.isEmpty)
+    }
+
     static func roundTrip() throws {
         let binary = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

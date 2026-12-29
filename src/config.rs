@@ -214,7 +214,8 @@ impl Config {
         let Some(_lock) = crate::leave::try_lock(home)? else {
             bail!("this pool home is already in use");
         };
-        anyhow::ensure!(!home.join("pending-enrollment.json").try_exists()?,
+        anyhow::ensure!(!home.join("pending-enrollment.json").try_exists()?
+            && !home.join("enrolling/config.json").try_exists()?,
             "a device enrollment is pending here, retry it or see kfs enrollment pending");
         self.init_locked(home, log)
     }
@@ -319,6 +320,29 @@ impl Config {
     }
 }
 
+/// The caller holds the pool lock and has ruled out a published or retiring pool.
+/// Verify the device key reference before deleting it. A crash after deletion
+/// can leave only the metadata, which can still be cleared by exact device ID.
+pub(crate) fn staged_device(dir: &Path, store: Arc<dyn KeyStore>, cancel: Option<EndpointId>) -> Result<EndpointId> {
+    let cfg: ExternalConfig = config_json(dir, &read_config(dir)?)?;
+    if let Some(expected) = cancel {
+        anyhow::ensure!(expected == cfg.node_id, "pending device changed");
+        match Config::load_with(dir, Some(store.clone())) {
+            Ok(loaded) => {
+                anyhow::ensure!(loaded.key().public() == expected, "pending device changed");
+                store.delete(&cfg.key_store_id)?;
+            }
+            Err(e) if e.is::<MissingKeys>() => {}
+            Err(e) => return Err(e),
+        }
+        fs::remove_file(path(dir))?;
+        File::open(dir)?.sync_all()?;
+        let _ = fs::remove_file(dir.join("owner"));
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(cfg.node_id)
+}
+
 fn read_config(home: &Path) -> Result<Zeroizing<Vec<u8>>> {
     fs::read(path(home)).map(Zeroizing::new).with_context(|| {
         format!("no pool in {}; run `kfs create` or `kfs join` first", home.display())
@@ -356,6 +380,17 @@ pub(crate) fn delete_external_config(home: &Path, store: Option<&dyn KeyStore>) 
     }
     File::open(home)?.sync_all()?;
     let id = meta.key_store_id.context("missing key store id")?;
+    // A crash just after admission may leave the same reference staged.
+    // Remove only our metadata, never a whole directory or an unrelated key.
+    let stage = home.join("enrolling");
+    if !stage.is_symlink() && path(&stage).try_exists()?
+        && metadata(&stage)?.key_store_id.as_ref() == Some(&id)
+    {
+        fs::remove_file(path(&stage))?;
+        let _ = fs::remove_file(stage.join("owner"));
+        File::open(&stage)?.sync_all()?;
+        let _ = fs::remove_dir(stage);
+    }
     store.delete(&id).map_err(|_| anyhow::anyhow!("could not delete this pool's keys"))
 }
 
@@ -613,6 +648,94 @@ mod tests {
             }
         }
         Ok(false)
+    }
+
+    #[test]
+    fn retiring_published_device_clears_leftover_pending_reference() -> Result<()> {
+        let dirs = TestDir::new();
+        let store = Arc::new(MemoryStore::default());
+        let home = dirs.0.join("pools/docs.example.org");
+        let stage = home.join("enrolling");
+        create_home(&stage)?;
+        let cfg = Config::new(SecretKey::generate().public(), "docs.example.org".into(), "phone".into()).with_store(Some(store.clone()));
+        cfg.save(&stage)?;
+        cfg.save(&home)?;
+        fs::write(stage.join("unrelated"), b"keep")?;
+        delete_external_config(&home, Some(store.as_ref()))?;
+        assert!(!path(&stage).exists());
+        assert_eq!(fs::read(stage.join("unrelated"))?, b"keep");
+        assert!(crate::embedded::pending_devices(&dirs.0, store)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn staged_device_requires_exact_cancellation_and_cannot_replace_a_pool() -> Result<()> {
+        use crate::embedded::{pending_devices, cancel_enrollment};
+        let dirs = TestDir::new();
+        let store = Arc::new(MemoryStore::default());
+        let name = "docs.example.org";
+        let home = dirs.0.join("pools").join(name);
+        let stage = home.join("enrolling");
+        create_home(&stage)?;
+        let cfg = Config::new(SecretKey::generate().public(), name.into(), "phone".into()).with_store(Some(store.clone()));
+        cfg.save(&stage)?;
+        let device = cfg.key().public().to_string();
+        assert_eq!(pending_devices(&dirs.0, store.clone())?[name], device);
+        assert!(crate::embedded::create(&dirs.0, name, "other".into(), store.clone()).is_err());
+        assert!(cancel_enrollment(&dirs.0, name, &cfg.pool.to_string(), store.clone()).is_err());
+        cfg.save(&home)?;
+        assert!(cancel_enrollment(&dirs.0, name, &device, store.clone()).is_err());
+        assert!(pending_devices(&dirs.0, store.clone())?.is_empty());
+        fs::remove_file(path(&home))?;
+        cancel_enrollment(&dirs.0, name, &device, store.clone())?;
+        assert!(pending_devices(&dirs.0, store.clone())?.is_empty());
+        assert!(store.entries.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_with_device_only_keys() -> Result<()> {
+        use crate::{identity::Identity, node::{self, Discovery, Settings}, Saved};
+        let dirs = TestDir::new();
+        let admin_home = dirs.0.join("admin");
+        let home = dirs.0.join("phone");
+        let store = Arc::new(MemoryStore::default());
+        crate::create_pool(&admin_home, None, "family", Some("admin".into()), None)?;
+        let admin = Config::load_with(&admin_home, None)?;
+        let person = Identity::generate("Chris")?;
+        let members = admin_home.join("members.bin");
+        let mut log = Log::decode(admin.pool, &fs::read(&members)?)?;
+        log.set_enrollment(&admin.key(), person.id(), Some(Role::Reader), node::now_ms())?;
+        let (grant, _) = log.view().enrollment(admin.key().public(), person.id()).unwrap();
+        let enabled = std::collections::BTreeMap::from([(person.id(), grant)]);
+        write_durable(&admin_home.join("enrollments.bin"), &postcard::to_stdvec(&enabled)?)?;
+        write_durable(&members, &log.encode())?;
+        let settings = Settings::new(admin_home.clone(), crate::layout::work(&admin_home)?,
+            iroh::RelayMode::Disabled, Discovery::default(), Saved::default());
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let server = node::start(admin.clone(), settings, &mut stop).await?.unwrap();
+        let attempt = || {
+            let mut cfg = Config::new(admin.pool, "docs.example.org".into(), "phone".into());
+            cfg.peers = vec![server.addr()];
+            node::enroll_with(&home, &person, cfg, iroh::RelayMode::Disabled, Discovery::default(), Some(store.clone()))
+        };
+        // Fail after admission, before publishing config.json.
+        fs::create_dir_all(home.join("members.bin"))?;
+        assert!(attempt().await.is_err());
+        let staged = Config::load_with(&home.join("enrolling"), Some(store.clone()))?;
+        assert!(!home.join("config.json").exists());
+        for key in [&staged.node_key, &staged.seal_key, &person.signing_key().to_bytes()] {
+            assert!(!contains_secret(&home, key)?);
+        }
+        fs::remove_dir(home.join("members.bin"))?;
+        assert_eq!(attempt().await?, Role::Reader);
+        let saved = Config::load_with(&home, Some(store.clone()))?;
+        assert!(saved.node_key == staged.node_key);
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        assert!(!home.join("enrolling").exists());
+        assert!(!contains_secret(&home, &saved.node_key)?);
+        server.stop(std::time::Instant::now()).await;
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-mod discovery;
+use kfs::discovery;
 mod discovery_cli;
 mod domains;
 

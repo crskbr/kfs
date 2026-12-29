@@ -462,6 +462,23 @@ matches the displayed selection when enrollment starts. A DNS answer alone never
 authorizes enrollment or updates the saved IDs. These local bindings are independent
 of pool membership and survive leaving a pool.
 
+The Apple apps can explicitly save a domain in a separate synchronizable Keychain
+service scoped to a personal ID. Each account identifies the full canonical domain,
+pool and issuing admin tuple. Concurrent saves with different IDs coexist. The
+apps refuse to use a synced binding until conflicts are resolved. Mac imports use
+the same local trust command. Removing a synced binding leaves local pins intact.
+
+On iOS the app checks the selected tuple again and loads the selected identity
+before asking the system DNS-SD resolver for TXT records. The app rechecks
+the binding after lookup. Rust checks the personal ID again before contacting
+the admin and uses the same TXT parser and relay rules as the CLI. Enrollment
+runs outside the queue used to stop open pools when the app backgrounds.
+During admission, `enrolling/` contains
+only public metadata, the owner and issuer IDs, and a device-only Keychain
+reference. The final pool config reuses that reference. A retry after a lost
+reply uses the original device keys. Discarding them requires the pending device
+ID and refuses a published or retiring pool.
+
 The optional Bash and Zsh function maps an explicit `cd /kfs/DOMAIN` to
 `kfs path DOMAIN`. Lookup matches local pool metadata by saved pool ID and rejects
 duplicate matches or a conflicting local name. The running daemon checks membership,
