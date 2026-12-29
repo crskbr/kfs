@@ -3216,7 +3216,7 @@ mod tests {
         {
             let dir = home.join("blobs");
             let mut opts = Options::new(&dir);
-            opts.gc = Some(GcConfig { interval: Duration::from_millis(50), add_protected: None });
+            opts.gc = Some(collect_every(Duration::from_millis(50)));
             let store: Store = FsStore::load_with_opts(dir.join("blobs.db"), opts).await?.into();
             store.tags().delete(blob_tag(&target.hash)).await?;
             tokio::time::timeout(Duration::from_secs(5), async {

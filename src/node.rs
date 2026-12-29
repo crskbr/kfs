@@ -36,7 +36,7 @@ use iroh_blobs::{
     BlobFormat, Hash, HashAndFormat,
     api::Store,
     store::{
-        GcConfig,
+        GcConfig, ProtectOutcome,
         fs::{FsStore, options::{CrashConsistency, Options}},
     },
 };
@@ -578,12 +578,24 @@ fn listing_key(pool_key: &Key) -> Key {
     crypto::derive(pool_key, "listing")
 }
 
+/// The store always lists the empty blob and never deletes it. Not kept, it would have
+/// each collection commit a change of nothing, and write to the disk of an idle pool.
+fn collect_every(interval: Duration) -> GcConfig {
+    GcConfig {
+        interval,
+        add_protected: Some(Arc::new(|live| {
+            live.insert(Hash::EMPTY);
+            Box::pin(async { ProtectOutcome::Continue })
+        })),
+    }
+}
+
 pub async fn open_store(home: &std::path::Path, collect: bool) -> Result<Store> {
     let dir = home.join("blobs");
     std::fs::create_dir_all(&dir)?;
     let mut opts = Options::new(&dir);
     opts.crash_consistency = CrashConsistency::PowerLoss;
-    opts.gc = collect.then(|| GcConfig { interval: Duration::from_secs(30), add_protected: None });
+    opts.gc = collect.then(|| collect_every(Duration::from_secs(30)));
     let store = FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await
         .context("opening the blob store (is another kfs using this --home?)")?;
@@ -2687,6 +2699,35 @@ mod tests {
         assert_eq!(alice_status.files, 3, "alice holds three blobs");
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collecting_nothing_writes_nothing() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("kfs-collect-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let db = dir.join("blobs.db");
+        let mut opts = Options::new(&dir);
+        opts.gc = Some(collect_every(Duration::from_millis(50)));
+        let store: Store = FsStore::load_with_opts(db.clone(), opts).await?.into();
+        let kept = store.blobs().add_bytes("kept").with_named_tag("kept").await?.hash;
+        let garbage = store.blobs().add_bytes("garbage").temp_tag().await?;
+        let hash = garbage.hash();
+        assert!(store.blobs().has(hash).await?);
+        drop(garbage);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while store.blobs().has(hash).await? { tokio::time::sleep(Duration::from_millis(20)).await }
+            anyhow::Ok(())
+        }).await??;
+        // The write that removed it stays open for up to half a second.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let written = || std::fs::metadata(&db).unwrap().modified().unwrap();
+        let before = written();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(written(), before, "wrote to the database with nothing to collect");
+        assert!(store.blobs().has(kept).await? && store.blobs().has(Hash::EMPTY).await?);
+        store.shutdown().await?;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
