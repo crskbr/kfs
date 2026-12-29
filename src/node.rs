@@ -8,6 +8,7 @@ mod info;
 mod join;
 pub(crate) mod light;
 mod offline;
+pub mod overwrites;
 mod share;
 mod stop;
 #[cfg(test)]
@@ -467,6 +468,8 @@ pub struct Core {
     checkout: RwLock<Option<control::Checkout>>,
     /// Files deleted here lately. Taken before the tree, and let go of before the rest.
     deletes: Mutex<deletes::Deletes>,
+    /// Files changed here lately. Locked in the same order as `deletes`.
+    overwrites: Mutex<overwrites::Overwrites>,
     /// Links made on this device. Holding it, take no other lock.
     shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
@@ -928,6 +931,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         tree: Tracked::new(Tree::empty()),
         checkout: Default::default(),
         deletes: Mutex::new(deletes),
+        overwrites: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
         imports: tokio::sync::Semaphore::new(4),
@@ -2060,6 +2064,7 @@ impl Core {
         let now = now_ms();
         let waiting = self.waiting();
         let deletes_paused = self.deletes.lock().unwrap().paused();
+        let overwrites_paused = self.overwrites.lock().unwrap().paused();
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
@@ -2269,6 +2274,7 @@ impl Core {
             recent: self.set.recent(),
             history_days: m.view.keep().days(),
             deletes_paused,
+            overwrites_paused,
             peers,
         }
     }
@@ -2389,6 +2395,9 @@ pub struct Status {
     pub history_days: Option<u32>,
     /// How many files were deleted here before kfs stopped to ask. None if it did not.
     pub deletes_paused: Option<usize>,
+    /// How many files were changed here before kfs stopped to ask. None if it did not.
+    #[serde(default)]
+    pub overwrites_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
 }
 

@@ -1500,6 +1500,67 @@ def mass_deletion(t):
     t.ok("once allowed, everything can be deleted")
 
 
+
+def mass_overwrite(t):
+    """Changing much of the pool stops until the user answers, and can be taken back."""
+    a = t.node("alice", mount=True)
+    names = [f"photos/{i:03}" for i in range(130)]
+    (a.work / "photos").mkdir()
+    for name in names:
+        (a.work / name).write_text(name)
+    a.create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    until("both have the files", lambda: a.status()["files"] == b.status()["files"] == 130)
+    a.settled()
+
+    def scramble(i, name):
+        """In place, by a rename over it, or in place and then under another name."""
+        if i % 3 == 1:
+            (a.mnt / "photos/new").write_text(f"scrambled {name}")
+            (a.mnt / "photos/new").rename(a.mnt / name)
+        else:
+            (a.mnt / name).write_text(f"scrambled {name}")
+            if i % 3 == 2:
+                (a.mnt / name).rename(a.mnt / f"{name}.locked")
+
+    denied = {errno.EPERM, errno.EACCES}
+    for i, name in enumerate(names[:100]):
+        scramble(i, name)
+    for name in names[100:]:
+        refuses(lambda: (a.mnt / name).write_text("scrambled"), denied)
+    until("the pause shows", lambda: a.status()["overwrites_paused"] == 100)
+    refuses(lambda: (a.mnt / "photos/new").write_text("x") and (a.mnt / "photos/new").rename(a.mnt / names[-1]), denied)
+    assert (a.mnt / names[-1]).read_text() == names[-1], "a refused change must not empty the file"
+    (a.mnt / names[0]).write_text("changed once more")
+    (a.mnt / "photos/added").write_text("a new file")
+    (a.mnt / names[-1]).rename(a.mnt / "photos/renamed")
+    (a.mnt / names[-2]).unlink()
+    assert "Changing files is paused" in a.cli("overwrites")
+    t.ok("changing files stops after 100; new files, renames and deletions go on")
+
+    until("the other device has the changes", lambda: (b.mnt / names[0]).read_text() == "changed once more", 60)
+    a.settled()
+    until("they are shared", lambda: b.status()["files"] == a.status()["files"], 60)
+    (b.mnt / names[3]).write_text("edited by bob")
+    until("alice sees an edit made there", lambda: (a.mnt / names[3]).read_text() == "edited by bob", 60)
+    said = a.cli("overwrites", "undo")
+    assert "Put back 99 files. 1 were left" in said, said
+    kept = [n for n in names[:100] if n != names[3]]
+    for node in [a, b]:
+        until("the old contents are back", lambda: all((node.mnt / n).exists() and (node.mnt / n).read_text() == n for n in kept), 60)
+        assert (node.mnt / names[3]).read_text() == "edited by bob"
+    assert "changed" not in (a.mnt / names[0]).read_text()
+    assert len(json.loads(a.cli("history", names[0], "--json"))["versions"]) >= 2
+    until("nothing is paused", lambda: a.status()["overwrites_paused"] is None)
+    t.ok("undo puts back what the files held, also after a rename, and keeps an edit made elsewhere")
+
+    a.cli("overwrites", "allow")
+    for name in names[:-2]:
+        (a.mnt / name).write_text("on purpose")
+    until("the changes are shared", lambda: (b.mnt / names[-3]).read_text() == "on purpose", 60)
+    t.ok("once allowed, everything can be changed")
+
+
 # ---- snapshots ----
 
 def snapshots(t):
@@ -2594,7 +2655,7 @@ def chunked(t):
 
 SCENARIOS = [chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
-             offline_files, offline_partial, storage_full, settings, mass_deletion]
+             offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
 SCENARIOS.append(storage_recovery)

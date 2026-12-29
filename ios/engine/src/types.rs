@@ -33,7 +33,7 @@ impl From<files::Error> for EngineError {
             NotFolder => Self::NotFolder, NotEmpty => Self::NotEmpty, ReadOnly => Self::ReadOnly,
             DeletesPaused => Self::DeletesPaused, Unavailable => Self::Unavailable,
             NoSpace => Self::NoSpace, BadName => Self::BadName,
-            Io(_) | CrossDevice => Self::other("File operation failed"),
+            Io(_) | CrossDevice | OverwritesPaused => Self::other("File operation failed"),
         }
     }
 }

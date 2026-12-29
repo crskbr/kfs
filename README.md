@@ -168,8 +168,21 @@ device refuses to delete more until you answer. The Mac app asks. On the command
     kfs deletes undo     # bring them back
     kfs deletes allow    # delete what you like for 10 minutes
 
-Files deleted before the pause are gone on every device until you bring them back. Files
-that are overwritten do not count, but their old versions are in the history.
+Files deleted before the pause are gone on every device until you bring them back.
+
+kfs also stops a program that changes many files, such as ransomware, at the same limit.
+Each file counts once. New files, renames and files that were already counted go on. Saving any other
+file fails until you answer. The Mac app asks. On the command line:
+
+    kfs overwrites          # how many files were changed on this device lately
+    kfs overwrites undo     # put back what they held before
+    kfs overwrites allow    # change what you like for 10 minutes
+
+`undo` also puts back a file that was renamed or deleted after it was changed. It leaves files that
+another device has changed since. What it replaces goes into the history. Answer before you
+quit kfs: a restart ends the pause and forgets which files to put back. After that, bring each back with
+`kfs restore`. Run `allow` first if you are about to change many files yourself, for example
+when you edit the tags of a photo collection.
 
 If two members change the same file before either sees the other's change, kfs keeps
 both. The version with the newest modification time keeps the name. The other appears

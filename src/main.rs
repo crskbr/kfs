@@ -163,6 +163,14 @@ enum Cmd {
         #[command(subcommand)]
         answer: Option<Answer>,
     },
+    /// Show how many files were changed on this device lately, put them back, or allow more
+    ///
+    /// After a quarter of the pool (at least 100 files, at most 1000) is changed on this
+    /// device within 10 minutes, no others can be until you choose `undo` or `allow`.
+    Overwrites {
+        #[command(subcommand)]
+        answer: Option<OverwriteAnswer>,
+    },
     /// Print an invite for one device (admins only)
     ///
     /// Send it over something private: whoever has it can join until it is used or expires.
@@ -261,6 +269,14 @@ enum Answer {
     /// Bring back the files deleted on this device in the last 10 minutes or before the pause
     Undo,
     /// Allow deleting any number of files on this device for 10 minutes
+    Allow,
+}
+
+#[derive(Subcommand)]
+enum OverwriteAnswer {
+    /// Put back what files held before they were changed here in the last 10 minutes or before the pause
+    Undo,
+    /// Allow changing any number of files on this device for 10 minutes
     Allow,
 }
 
@@ -486,6 +502,14 @@ async fn main() -> Result<()> {
                 None => Request::Deletes,
                 Some(Answer::Undo) => Request::UndoDeletes,
                 Some(Answer::Allow) => Request::AllowDeletes,
+            };
+            say(request(&first, &ask).await?)
+        }
+        Cmd::Overwrites { answer } => {
+            let ask = match answer {
+                None => Request::Overwrites,
+                Some(OverwriteAnswer::Undo) => Request::UndoOverwrites,
+                Some(OverwriteAnswer::Allow) => Request::AllowOverwrites,
             };
             say(request(&first, &ask).await?)
         }
@@ -894,6 +918,9 @@ fn print_status(s: &node::Status) {
     }
     if let Some(n) = s.deletes_paused {
         println!("Deleting is paused after {n} files. Run `kfs deletes undo` to bring them back or `kfs deletes allow` to go on");
+    }
+    if let Some(n) = s.overwrites_paused {
+        println!("Changing files is paused after {n} files. Run `kfs overwrites undo` to put back what they held or `kfs overwrites allow` to go on");
     }
     if !storage {
         println!("Added {} files", s.shared);

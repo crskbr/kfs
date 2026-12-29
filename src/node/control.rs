@@ -46,6 +46,9 @@ pub enum Request {
     Deletes,
     AllowDeletes,
     UndoDeletes,
+    Overwrites,
+    AllowOverwrites,
+    UndoOverwrites,
     Status,
 }
 
@@ -200,6 +203,12 @@ impl Core {
                 Ok(json!("You can delete any number of files on this device for the next 10 minutes"))
             }
             Request::UndoDeletes => self.undo_deletes().await,
+            Request::Overwrites => Ok(self.show_overwrites()),
+            Request::AllowOverwrites => {
+                self.allow_overwrites()?;
+                Ok(json!("You can change any number of files on this device for the next 10 minutes"))
+            }
+            Request::UndoOverwrites => self.undo_overwrites_text().await,
             Request::Restore { path, version } => {
                 let paths = self.restore(&self.spelled(path.trim_matches('/')), version).await?;
                 Ok(json!(match paths.as_slice() {
