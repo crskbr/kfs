@@ -222,6 +222,17 @@ struct PoolRow: View {
                 .font(.callout)
                 .controlSize(.small)
             }
+            if let files = pool.status?.overwritesPaused {
+                HStack {
+                    Label("Changing files is paused after \(count(files, "file"))", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Put Them Back") { answerOverwrites(undo: true) }
+                    Button("Allow Changes") { answerOverwrites(undo: false) }
+                }
+                .font(.callout)
+                .controlSize(.small)
+            }
             if let safety {
                 Label(safety.text, systemImage: safety.symbol)
                     .font(.callout)
@@ -325,6 +336,12 @@ struct PoolRow: View {
     private func answerDeletes(undo: Bool) {
         Task {
             do { note = try await engine.answerDeletes(pool, undo: undo) } catch { note = error.localizedDescription }
+        }
+    }
+
+    private func answerOverwrites(undo: Bool) {
+        Task {
+            do { note = try await engine.answerOverwrites(pool, undo: undo) } catch { note = error.localizedDescription }
         }
     }
 

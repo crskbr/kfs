@@ -87,6 +87,15 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   start, a damaged file pauses deletions, and future times count as recent. An answer allowing
   more deletions expires on restart. Moving a file to a trash counts, since others
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
+- Overwritten files are counted too, apart from deletions and with the same limit, against programs
+  that scramble files. The change itself is refused, before the file is touched. Each file counts
+  once, when it is first written to or when another is renamed over it, and one that is
+  counted can still be changed, so that no program is stopped in the middle of a file. A program that
+  has many files open at that moment can go somewhat past the limit. Undoing puts back what each file
+  held first, unless another device changed it since, even if it was then renamed or deleted here. The
+  count is in memory, so a restart ends the pause and forgets what to put back; history still has
+  it. A program that writes new files and deletes the old ones meets the limit on deletions.
+  Phones do not count: they have no mount, and change one file at a time.
 - Dot names are shared like others, without a setting: people who keep a project here expect
   all of it on the other device. Versions before that kept them on one device. At the first
   start after the update they are added as new files, so different ones become conflicts.
@@ -493,7 +502,6 @@ Installing without asking was rejected: it would unmount pools while files in th
 | Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
-| Pausing after many files are overwritten | Only deletions are counted. History is the way back |
 | An ignore file | Only names that systems make for themselves stay on the device |
 | Forgetting old deletions | Their records stay in the index |
 | Files of about 60 TiB or more | A chunk list would be over 64 MiB. The index allows files up to 1 PiB |
