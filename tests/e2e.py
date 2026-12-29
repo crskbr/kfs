@@ -1141,6 +1141,22 @@ def enrollment(t):
     assert json.loads(a.cli("identity", "status", "--json")) is None
     user = json.loads(a.cli("identity", "create", "--json", "--", "Chris"))["id"]
     assert json.loads(a.cli("identity", "status", "--json")) == {"name": "Chris", "id": user}
+    # Native Keychain import uses a binary pipe and returns only public fields.
+    other = t.node("keychain")
+    def record(data, *args):
+        return subprocess.run([BIN, "--home", str(other.home), "identity", "keychain-record", "--json", *args],
+                              env=other.env(), input=data, capture_output=True, timeout=10)
+    raw = (a.home / "identity.bin").read_bytes()
+    inspected = record(raw)
+    assert json.loads(inspected.stdout) == {"name": "Chris", "id": user} and not inspected.stderr
+    mismatch = json.loads(t.node("different").cli("identity", "create", "Chris", "--json"))["id"]
+    for data, expected in [(raw, mismatch), (raw[:-1], user), (raw + bytes(200), user)]:
+        refused = record(data, "--install", expected)
+        assert refused.returncode and not refused.stdout and raw[4:36] not in refused.stderr
+    assert not (other.home / "identity.bin").exists()
+    assert json.loads(record(raw, "--install", user).stdout)["id"] == user
+    assert record(raw, "--install", user).returncode
+    assert (other.home / "identity.bin").read_bytes() == raw
     backup = a.dir / "personal-backup"
     a.cli("identity", "backup", str(backup))
     for n in (b, c):

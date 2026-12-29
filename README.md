@@ -151,7 +151,7 @@ answer is online, and keeps retrying if the member has not heard of the invite y
 
 This experimental feature needs a recent kfs on both the issuing admin and the
 new device. Regular invitations still work. See [the 0.1.0 design](docs/0.1.0.md)
-for the planned iCloud and filesystem integration.
+for the remaining work on enrollment and mounting.
 
 On a Mac, open **Personal Identity** in the toolbar to create an identity or restore
 a backup. Copy the public ID and verify it with the pool admin. On the admin Mac,
@@ -174,8 +174,28 @@ Create an identity once. `kfs identity` shows its name and full public ID. Add
 
 **Anyone with the backup can act as you.** The app and CLI share the secret in a private
 file named `identity.bin` in the kfs home. Both that file and the backup are
-unencrypted. Keep them outside all pools. The apps do not yet sync this identity.
-The pool recovery code remains separate.
+unencrypted. Keep them outside all pools. The pool recovery code remains separate.
+
+### Use the same identity with iCloud Keychain
+
+Enable Passwords & Keychain in iCloud on both devices using the same Apple Account.
+On a Mac with the shared Keychain entitlement, open **Personal Identity → iCloud
+Keychain** and choose **Save This Identity to iCloud Keychain**. On a second Mac
+without a local identity, open the same panel, compare the full public ID and choose
+**Use on This Mac**. This creates a local copy for the app and CLI. Enroll the new
+Mac separately in each pool. No pool, device or recovery keys are copied.
+
+On iPhone or iPad, tap the person icon in **Pools** to check and share the public
+ID or create an identity in Keychain. Joining a pool on iOS still uses an invitation.
+If an ID hasn't arrived, wait and choose **Refresh**. Saving on one device cannot
+confirm delivery to another. If two devices created identities offline, compare
+the IDs with the one your admin approved. KFS never switches your local identity
+automatically.
+
+**Remove** deletes the selected copy from iCloud Keychain across synced devices.
+It leaves local Mac copies and permissions in place. **Forget** on the Mac removes
+only that Mac’s local copy. Keep an offline backup before removing either copy.
+Mac builds without the shared signing profile offer backup transfer only.
 
 On a running admin device, verify the full ID with the person before granting
 permission. Use `--pool NAME` if you have several pools.

@@ -11,6 +11,7 @@
 # The pool mount is an FSKit extension. It can only mount pools when it is signed with the
 # FSKit entitlement, which Apple grants with a provisioning profile. Give that as
 # VOLUME_PROFILE, with the team ID (TEAM_ID, or the certificate's organizational unit).
+# IDENTITY_PROFILE optionally grants the main app shared personal Keychain access.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=27.0
@@ -38,7 +39,7 @@ rm -rf "$APP" dist/KFS.dmg
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 
 swiftc -O -swift-version 5 -parse-as-library -target "$ARCH-apple-macos27.0" \
-    macos/App.swift macos/InviteCode.swift macos/InviteScanner.swift macos/Alerts.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift \
+    ios/Shared/IdentityKeychain.swift macos/IdentitySync.swift macos/App.swift macos/InviteCode.swift macos/InviteScanner.swift macos/Alerts.swift macos/Engine.swift macos/MainView.swift macos/InfoWindow.swift \
     macos/Updater.swift -o "$APP/Contents/MacOS/KFSApp"
 # The Finder extension: its entry point is in the system, not in our code.
 FINDER="$APP/Contents/PlugIns/KFSFinder.appex"
@@ -104,7 +105,35 @@ else
 fi
 sign "$FINDER" --entitlements macos/Finder/KFSFinder.entitlements
 # Without this entitlement the hardened runtime denies the camera, which scans invites.
-sign "$APP" --entitlements macos/App.entitlements
+cp macos/App.entitlements "$WORK/App.entitlements"
+if [ -n "${IDENTITY_PROFILE:-}" ]; then
+    [ "$SIGN_ID" != - ] && [ -n "$TEAM_ID" ] || { echo "IDENTITY_PROFILE needs a signing identity and team"; exit 1; }
+    group="$TEAM_ID.io.kmbr.kfs.identity"
+    # A profile for the volume or another team would leave a signed app unable to launch.
+    security cms -D -i "$IDENTITY_PROFILE" -o "$WORK/identity.plist"
+    python3 - "$WORK/identity.plist" "$TEAM_ID" "$group" <<'PYTHON'
+import datetime, plistlib, sys
+
+path, team, group = sys.argv[1:]
+with open(path, "rb") as f:
+    profile = plistlib.load(f)
+entitlements = profile["Entitlements"]
+def allows(pattern, value):
+    return pattern == value or (pattern.endswith(".*") and value.startswith(pattern[:-1]))
+if (profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        or team not in profile["TeamIdentifier"]
+        or not allows(entitlements.get("com.apple.application-identifier", ""), team + ".io.kmbr.kfs")
+        or not any(allows(pattern, group) for pattern in entitlements.get("keychain-access-groups", []))):
+    sys.exit("IDENTITY_PROFILE must authorize the main KFS app and its shared Keychain group")
+PYTHON
+    cp "$IDENTITY_PROFILE" "$APP/Contents/embedded.provisionprofile"
+    plutil -insert KFSIdentityGroup -string "$group" "$APP/Contents/Info.plist"
+    plutil -insert 'com\.apple\.application-identifier' -string "$TEAM_ID.io.kmbr.kfs" "$WORK/App.entitlements"
+    plutil -insert 'com\.apple\.developer\.team-identifier' -string "$TEAM_ID" "$WORK/App.entitlements"
+    plutil -insert keychain-access-groups -array "$WORK/App.entitlements"
+    plutil -insert keychain-access-groups.0 -string "$group" "$WORK/App.entitlements"
+fi
+sign "$APP" --entitlements "$WORK/App.entitlements"
 codesign --verify --deep --strict "$APP"
 
 mkdir "$WORK/dmg"

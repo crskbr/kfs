@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 <plist version="1.0">
 <dict>
+    <key>KFSIdentityGroup</key>
+    <string>$(DEVELOPMENT_TEAM).io.kmbr.kfs.identity</string>
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>UIBackgroundModes</key>

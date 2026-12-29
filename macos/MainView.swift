@@ -1145,6 +1145,7 @@ private struct IdentitySheet: View {
     @LocalState private var note: String?
     @LocalState private var showDomains = false
     @LocalState private var forgetting = false
+    @LocalState private var cloud = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1178,7 +1179,7 @@ private struct IdentitySheet: View {
                     }
                 }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             } else if loaded {
-                Text("Use one personal ID across pools. Your identity stays on this Mac until you transfer it with a backup.")
+                Text("Use one personal ID across pools. If you already have an identity, restore it before creating another.")
                 TextField("Your name", text: $name)
                 HStack {
                     Button("Create Identity") {
@@ -1189,7 +1190,11 @@ private struct IdentitySheet: View {
             } else if !busy {
                 Button("Try Again") { load() }
             }
-            Text("KFS stores the identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
+            if loaded && !IdentityKeychain.sharedGroup.isEmpty {
+                Button("iCloud Keychain…") { cloud = true }
+                    .sheet(isPresented: $cloud) { CloudIdentitySheet(identity: $identity) }
+            }
+            Text("KFS stores the local identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
                 .foregroundStyle(.secondary)
             if let note { Text(note).textSelection(.enabled) }
             HStack {
@@ -1488,6 +1493,95 @@ private struct TrustedDomainsSheet: View {
         Task {
             defer { busy = false }
             do { try await work() } catch { note = error.localizedDescription }
+        }
+    }
+}
+
+private struct CloudIdentitySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var identity: PersonalIdentity?
+    @LocalState private var ids: [String]?
+    @LocalState private var removing: String?
+    @LocalState private var busy = false
+    @LocalState private var note: String?
+    private let sync = IdentitySync.app
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("iCloud Keychain", systemImage: "icloud").font(.title2.bold())
+            Text("Enable Passwords & Keychain in iCloud on both devices. Anyone with this identity can enroll where permitted. Pool and device keys stay on this device.")
+            if let ids {
+                if ids.isEmpty {
+                    Text("No identity is visible yet. If you saved one elsewhere, allow time for sync and refresh.")
+                    if let id = identity?.id {
+                        Text(id).font(.body.monospaced()).textSelection(.enabled)
+                        Button("Save This Identity to iCloud Keychain") {
+                            perform { sync in try sync.publish(id: id); return nil }
+                        }
+                    }
+                } else {
+                    Text("Visible on this Mac. Check the full ID on the other device to confirm sync.")
+                    ScrollView {
+                        ForEach(ids, id: \.self) { id in
+                            VStack(alignment: .leading) {
+                                Text(id).font(.body.monospaced()).textSelection(.enabled)
+                                HStack {
+                                    if identity == nil {
+                                        Button("Use on This Mac") {
+                                            perform { sync in try sync.restore(id: id) }
+                                        }
+                                    } else {
+                                        Text(identity?.id == id ? "Matches this Mac" : "Different from this Mac")
+                                    }
+                                    Spacer()
+                                    Button("Remove…", role: .destructive) { removing = id }
+                                }
+                            }.padding(.bottom, 10)
+                        }
+                    }.frame(height: 150)
+                }
+            }
+            if let note { Text(note) }
+            HStack {
+                Button("Refresh") { refresh() }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 460)
+        .disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { refresh() }
+        .alert("Remove from iCloud Keychain on all synced devices?",
+               isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { id in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                perform { sync in try sync.store.delete(id: id); return nil }
+            }
+        } message: { id in
+            Text("Keep a backup first. Local copies, devices and enrollment permissions remain active.\n\n\(id)")
+        }
+    }
+
+    private func refresh() { perform { _ in nil } }
+
+    private func perform(_ work: @escaping @Sendable (IdentitySync) throws -> PersonalIdentity?) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        ids = nil
+        let client = sync
+        Task {
+            defer { busy = false }
+            do {
+                if let restored = try await Task.detached(operation: { try work(client) }).value {
+                    identity = restored
+                    dismiss()
+                    return
+                }
+                ids = try await Task.detached { try client.store.accounts() }.value
+            } catch { note = error.localizedDescription }
         }
     }
 }

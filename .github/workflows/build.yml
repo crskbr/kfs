@@ -136,7 +136,7 @@ jobs:
         run: |
           mkdir -p target
           for test in AlertTests TransferTests DiagnosticsTests InviteCodeTests SettingsTests; do
-            swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
+            swiftc ios/Shared/IdentityKeychain.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
       - name: Build and test the iOS app on Simulator
@@ -156,6 +156,7 @@ jobs:
           KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+          IDENTITY_PROFILE_B64: ${{ secrets.IDENTITY_PROFILE_B64 }}
           VOLUME_PROFILE_B64: ${{ secrets.VOLUME_PROFILE_B64 }}
           SIGN_ID: Developer ID Application
         run: |
@@ -178,8 +179,16 @@ jobs:
           # Lets codesign use the key without a dialog.
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
-          unset CERT_P12 CERT_PASSWORD KEY_P8 VOLUME_PROFILE_B64
+          if [ -n "$IDENTITY_PROFILE_B64" ]; then
+            export IDENTITY_PROFILE="$keys/identity.provisionprofile"
+            printf %s "$IDENTITY_PROFILE_B64" | base64 -D > "$IDENTITY_PROFILE"
+          fi
+          unset IDENTITY_PROFILE_B64 CERT_P12 CERT_PASSWORD KEY_P8 VOLUME_PROFILE_B64
           macos/build.sh
+      - name: Test Mac identity transfer against the bundled helper
+        run: |
+          swiftc -D MAC_IDENTITY_TEST ios/Shared/IdentityKeychain.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/IdentityKeychainTests.swift -o target/IdentitySyncTests
+          HOME=$(mktemp -d) target/IdentitySyncTests dist/KFS.app/Contents/Helpers/kfs
       - run: python3 tests/e2e.py
         env:
           KFS_BIN: dist/KFS.app/Contents/Helpers/kfs

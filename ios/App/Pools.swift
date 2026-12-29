@@ -66,6 +66,13 @@ struct PoolsView: View {
                 }
             }
             .navigationTitle("Pools")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink { SyncedIdentities() } label: {
+                        Label("Personal Identity", systemImage: "person.crop.circle")
+                    }
+                }
+            }
             .navigationDestination(for: Location.self) { location in
                 if let row = model.rows.first(where: { $0.id == location.pool }) {
                     Browser(row: row, folder: location.folder)

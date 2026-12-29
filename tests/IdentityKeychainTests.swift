@@ -98,5 +98,43 @@ struct IdentityKeychainTests {
         try expect(.invalidRecord) { _ = try sync.load(id: a) }
         try sync.delete(id: a)
         precondition(mock.rows == [b: second])
+        #if MAC_IDENTITY_TEST
+        try roundTrip()
+        #endif
     }
+
+    #if MAC_IDENTITY_TEST
+    static func roundTrip() throws {
+        let binary = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let items = Mock()
+        items.cloud = true
+        let first = IdentitySync(binary: binary, home: dir.appendingPathComponent("one"), group: "test.identities", items: items)
+        let second = IdentitySync(binary: binary, home: dir.appendingPathComponent("two"), group: "test.identities", items: items)
+        let process = Process(), output = Pipe()
+        process.executableURL = binary
+        process.arguments = ["--home", first.home.path, "identity", "create", "Test", "--json"]
+        process.standardOutput = output
+        try process.run()
+        process.waitUntilExit()
+        let local = try JSONDecoder().decode(PersonalIdentity.self, from: output.fileHandleForReading.readDataToEndOfFile())
+        let wrong = String(repeating: "0", count: 64)
+        try expect(.invalidRecord) { try first.publish(id: wrong) }
+        precondition(items.rows.isEmpty)
+        try first.publish(id: local.id)
+        try expect(.alreadyExists) { try first.publish(id: local.id) }
+        items.rows[wrong] = items.rows[local.id]
+        try expect(.invalidRecord) { _ = try second.restore(id: wrong) }
+        let restored = try second.restore(id: local.id)
+        precondition(restored.id == local.id && restored.name == "Test")
+        do {
+            _ = try second.restore(id: local.id)
+            fatalError("overwrote an existing identity")
+        } catch is CommandError {}
+        try first.store.delete(id: local.id)
+        let copy = try Data(contentsOf: second.home.appendingPathComponent("identity.bin"))
+        precondition(items.rows[wrong] == copy && items.rows[local.id] == nil)
+    }
+    #endif
 }

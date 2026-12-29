@@ -431,6 +431,23 @@ for it over the control socket, so nothing is written for it. An older kfs write
 Older versions can omit the transfer counters, and the peer protocol and disk formats are
 independent of this data.
 
+## Personal identity sync
+
+The main Mac and iOS apps share the team-prefixed Keychain group
+`io.kmbr.kfs.identity`. The CLI, volume and Files extensions do not get that
+entitlement. The synchronizable generic password service uses one account per
+public ID. Only the personal credential is synchronized. The app adds a new
+item only when the service appears empty and never updates an existing item.
+Concurrent creations can arrive as distinct accounts. A missing account can
+mean a delayed sync. The user chooses which ID to restore.
+
+The Mac app reads the private local record without following symlinks. The
+bundled helper checks the binary record from a pipe and returns only public
+fields. Installation verifies the selected ID again before publishing a new
+file exclusively. The CLI and app continue using that local copy offline.
+Deleting the synchronized item leaves independent local copies in place.
+iOS uses the same Rust record decoder through the engine bindings.
+
 ## Domain discovery
 
 Only explicit commands look up `_kfs.<domain>.`. Each TXT record identifies a pool,
@@ -565,7 +582,7 @@ Installing without asking was rejected: it would unmount pools while files in th
 
 | Missing | Notes |
 | --- | --- |
-| Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
+| Desktop pool keys in the Keychain or a keyring | Desktop pool keys remain in `config.json`, readable only by the user |
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
 | An ignore file | Only names that systems make for themselves stay on the device |

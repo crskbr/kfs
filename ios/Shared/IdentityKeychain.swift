@@ -81,7 +81,7 @@ struct IdentityKeychain: Sendable {
     }
 
     /// Only fetch metadata when looking for offline creations that later synchronized.
-    private func accounts() throws -> [String] {
+    func accounts() throws -> [String] {
         var q = try query()
         q[kSecMatchLimit] = kSecMatchLimitAll
         q[kSecReturnAttributes] = true
@@ -151,3 +151,20 @@ extension IdentityKeychain {
     }
 }
 #endif
+
+extension IdentityKeychain.Failure: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(errSecMissingEntitlement): "This build is missing the shared KFS Keychain entitlement."
+        case .unavailable(let code): "Keychain is unavailable (\(code)). Unlock this device and try again."
+        case .invalidRecord: "The identity could not be verified. No replacement was made."
+        case .alreadyExists, .chooseIdentity: "An identity already exists in Keychain. Refresh to see the available IDs."
+        }
+    }
+}
+
+extension IdentityKeychain {
+    static var sharedGroup: String {
+        Bundle.main.object(forInfoDictionaryKey: "KFSIdentityGroup") as? String ?? ""
+    }
+}

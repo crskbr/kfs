@@ -38,6 +38,9 @@ enum EnrollmentAction {
 
 #[derive(Subcommand)]
 enum IdentityAction {
+    /// Validate a binary Keychain record from stdin. Install only by exact public ID.
+    #[command(hide = true)]
+    KeychainRecord { #[arg(long)] install: Option<iroh::EndpointId> },
     /// Show the local identity if present, or null with --json
     Status,
     /// Show the name and public ID
@@ -963,6 +966,23 @@ fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
                 return Ok(());
             }
         },
+        IdentityAction::KeychainRecord { install } => {
+            use std::io::Read;
+            let mut record = zeroize::Zeroizing::new([0u8; 133]);
+            let mut input = std::io::stdin().lock().take(record.len() as u64);
+            let mut n = 0;
+            while n < record.len() {
+                let count = input.read(&mut record[n..])?;
+                if count == 0 { break }
+                n += count;
+            }
+            let identity = Identity::decode(&record[..n])?;
+            if let Some(id) = install {
+                ensure!(identity.id() == id, "Keychain identity does not match the selected ID");
+                identity.save(base)?;
+            }
+            identity
+        }
         IdentityAction::Show => Identity::load(base)?,
         IdentityAction::Create { name } => {
             let identity = Identity::generate(&name)?;
