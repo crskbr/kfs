@@ -8,6 +8,7 @@ mod info;
 mod join;
 pub(crate) mod light;
 mod offline;
+pub mod overwrites;
 mod share;
 mod stop;
 #[cfg(test)]
@@ -62,9 +63,12 @@ pub use share::get;
 pub use storage::export;
 
 /// What a device whose key is withheld tells its user.
-const WITHHELD: &str = "the invite this device used had expired, was cancelled, or was used by others too, so it gets no \
+const WITHHELD: &str = "the invite this device used had expired, was cancelled, was used by others too, or came from a device without access, so it gets no \
     access to the files; leave this pool and join again with a new invite";
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How old the times in `peers.bin` may get. After a crash, a device whose clock is wrong
+/// goes by them until it hears from someone.
+const PEERS_SAVED_AFTER: Duration = Duration::from_secs(3600);
 /// How long after a device first announces that its copies do not count it may drop one.
 /// By the end of the first `OFFLINE_AFTER` every member has heard that, or takes the device
 /// for offline. A member that dropped a copy just before then has announced so by the end
@@ -162,6 +166,11 @@ impl Settings {
         !self.recent() || self.flags.cache.or(self.saved.read().unwrap().cache).is_some()
     }
 
+    /// Whether the pool should be mounted, where `kfs start` does not decide that.
+    pub fn mount(&self) -> bool {
+        self.saved.read().unwrap().mount.unwrap_or(true)
+    }
+
     /// Whether to tell other members not to count on the copies here.
     pub fn uncounted(&self) -> bool {
         self.transient || self.offload()
@@ -206,6 +215,13 @@ struct State {
     published: u64,
     /// Every blob the pool needs, with its size. Empty until first computed.
     wanted: HashMap<Hash, u64>,
+    /// Those that only old versions need. On a storage device, as the online editors say.
+    past: HashSet<Hash>,
+    /// The storage devices of the pool.
+    storage: HashSet<EndpointId>,
+    /// On a storage device: editors heard from in an earlier run whose `wanted` list is not
+    /// loaded yet, with that announcement. It is None if `peers.bin` could not be read.
+    awaited: HashMap<EndpointId, Option<Signed>>,
     /// False while some listing or snapshot could not be read, so `wanted` has gaps.
     wanted_known: bool,
     /// The index version used for wanted and mine.
@@ -438,10 +454,15 @@ pub struct Core {
     marks: RwLock<offline::Marks>,
     tree: Tracked<Tree>,
     state: Tracked<State>,
+    /// What `peers.bin` says, and since when. Taken before `state`.
+    saved_peers: Mutex<Option<(Vec<String>, Instant)>>,
+    /// The last status, for the command line and the Mac app. Leaf lock only.
+    pub(crate) latest: Mutex<Option<serde_json::Value>>,
     /// Cached blob/file counts for `status()`, taken only as a leaf lock after `state`.
     status_counts: Mutex<Option<CachedCounts>>,
     /// Cached `cache_used` result: `(state_version, uncounted, bytes)`. Leaf lock only.
     cached_used: Mutex<Option<(u64, bool, u64)>>,
+    room: Mutex<storage::Room>,
     /// Decoded chunk lists for reading, bounded LRU by memory. Leaf lock only.
     chunk_lists: Mutex<storage::ListCache>,
     /// Sequential read-ahead state per chunked file `(next_offset, window_bytes)`. Leaf lock only.
@@ -454,6 +475,8 @@ pub struct Core {
     checkout: RwLock<Option<control::Checkout>>,
     /// Files deleted here lately. Taken before the tree, and let go of before the rest.
     deletes: Mutex<deletes::Deletes>,
+    /// Files changed here lately. Locked in the same order as `deletes`.
+    overwrites: Mutex<overwrites::Overwrites>,
     /// Links made on this device. Holding it, take no other lock.
     shares: Mutex<Vec<Made>>,
     /// File writes share this gate. Namespace changes and publication take it exclusively.
@@ -605,7 +628,7 @@ async fn save_wanted(store: &Store, home: &std::path::Path, hash: Hash) -> Resul
 
 /// Reload the last published `wanted` listing from the local store, so an editor restarting
 /// while some chunk list is unreadable never publishes a smaller wanted list.
-async fn load_wanted(store: &Store, home: &std::path::Path) -> Option<(HashMap<Hash, u64>, Hash, HashSet<Hash>)> {
+async fn load_wanted(store: &Store, home: &std::path::Path) -> Option<(Wanted, HashSet<Hash>)> {
     let raw = match std::fs::read(home.join("wanted.json")) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
@@ -618,14 +641,18 @@ async fn load_wanted(store: &Store, home: &std::path::Path) -> Option<(HashMap<H
         let root_hash: Hash = serde_json::from_slice(&raw).context("damaged wanted.json")?;
         let root: Root = wire::read(&store.blobs().get_bytes(root_hash).await?)?;
         ensure!(root.valid(), "malformed saved wanted listing");
-        let mut wanted = HashMap::new();
+        let (mut wanted, mut past) = (HashMap::new(), None);
         let mut blobs = HashSet::new();
         for hash in root.buckets.into_iter().flatten() {
             let bytes = store.blobs().get_bytes(hash).await?;
-            wanted.extend(wire::read::<Vec<(Hash, u64)>>(&bytes)?);
+            let (part, old) = wire::read_wanted(&bytes)?;
+            wanted.extend(part);
+            if let Some(old) = old {
+                past.get_or_insert_with(HashSet::new).extend(old);
+            }
             blobs.insert(hash);
         }
-        anyhow::Ok((wanted, root_hash, blobs))
+        anyhow::Ok((Wanted { blobs: wanted, past, hash: root_hash }, blobs))
     };
     match read.await {
         Ok(loaded) => Some(loaded),
@@ -774,8 +801,9 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
 }
 
 /// The latest announcement of every device heard from in earlier runs.
-fn saved_peers(home: &std::path::Path) -> Vec<Signed> {
-    std::fs::read(home.join("peers.bin")).ok().and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default()
+/// None if there is no readable list.
+fn saved_peers(home: &std::path::Path) -> Option<Vec<Signed>> {
+    std::fs::read(home.join("peers.bin")).ok().and_then(|b| postcard::from_bytes(&b).ok())
 }
 
 /// Notices vanished peers in seconds rather than half a minute.
@@ -848,7 +876,9 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         .spawn();
     let swarm = Swarm::new(store.clone(), ep.clone(), gate.clone(), blob_alpn);
 
-    let known = saved_peers(&set.home);
+    let saved = saved_peers(&set.home);
+    let peers_known = saved.is_some();
+    let known = saved.unwrap_or_default();
     let view = log.view();
     let mut boot: HashSet<EndpointId> = cfg.peers.iter().map(|p| p.id).collect();
     for a in known.iter().filter_map(|s| s.open(&pool).ok()) {
@@ -896,8 +926,11 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         ep,
         store,
         state: Default::default(),
+        saved_peers: Default::default(),
+        latest: Default::default(),
         status_counts: Default::default(),
         cached_used: Default::default(),
+        room: Default::default(),
         chunk_lists: Mutex::new(storage::ListCache::new()),
         chunk_reads: Default::default(),
         list_skip: Default::default(),
@@ -907,6 +940,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         tree: Tracked::new(Tree::empty()),
         checkout: Default::default(),
         deletes: Mutex::new(deletes),
+        overwrites: Default::default(),
         shares: Mutex::new(made),
         mount_gate: Default::default(),
         imports: tokio::sync::Semaphore::new(4),
@@ -941,6 +975,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         result = async {
             core.load_marks()?;
             core.load_storage().await?;
+            core.await_lists(&known, peers_known);
             core.load_persisted_wanted().await;
             core.refresh_wanted().await;
             core.rebuild();
@@ -1107,12 +1142,18 @@ impl Core {
                         }
                     }
                 }
+                // Nobody knows what a departed editor needed if its list was never read.
+                if st.awaited.keys().any(|id| !members.contains(id)) {
+                    departed_any = true;
+                    st.departed_damaged = true;
+                }
                 if departed_any {
                     // Never move the departure time backwards if the local clock stepped back.
                     st.departed_since = st.departed_since.max(now_ms());
                 }
             }
             st.peers.retain(|id, _| members.contains(id));
+            st.awaited.retain(|id, _| members.contains(id));
             st.unconfirmed.retain(|id, _| members.contains(id));
             departed_any.then(|| (st.departed_wanted.clone(), st.departed_since, st.departed_damaged))
         };
@@ -1148,7 +1189,7 @@ impl Core {
             }
             let (rotate, lacking) = {
                 let m = self.members.read().unwrap();
-                (m.view.needs_rotation() && m.role == Some(Role::Admin), m.view.without_key(now_ms()))
+                (m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
             };
             let result = if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
@@ -1271,7 +1312,7 @@ impl Core {
         self.tasks.spawn(async move {
             let seq = a.seq;
             let res = this.load_peer(&a, live, via).await;
-            let mut relay = None;
+            let (mut relay, mut save) = (None, false);
             {
                 let mut st = this.state.write().unwrap();
                 match st.loads.get_mut(&id) {
@@ -1291,12 +1332,21 @@ impl Core {
                             if !live {
                                 relay = Some(s.clone());
                             }
+                            let first = old.is_none();
+                            if wanted.is_some() {
+                                st.awaited.remove(&id);
+                            }
+                            let (wanted, past) = wanted.or(old.map(|p| (p.wanted, p.past))).unwrap_or_default();
+                            // Saved at once: after a crash this device has to know that it
+                            // had this list, or it could drop what only this peer needs.
+                            save = first && !wanted.is_empty();
                             let peer = Peer {
                                 ann: a,
                                 signed: s,
                                 complete: holds.0,
                                 partial: holds.1,
-                                wanted: wanted.or(old.map(|p| p.wanted)).unwrap_or_default(),
+                                wanted,
+                                past,
                                 last_seen: heard.or(seen),
                             };
                             st.confirmed(id, seq);
@@ -1310,6 +1360,9 @@ impl Core {
                     // The next heartbeat carries a newer seq and triggers a retry.
                     Err(e) => tracing::debug!(peer = %id.fmt_short(), "listing unavailable: {e:#}"),
                 }
+            }
+            if save {
+                this.save_peers();
             }
             this.dirty.notify_one();
             if let Some(s) = relay {
@@ -1326,7 +1379,7 @@ impl Core {
         a: &Announcement,
         live: bool,
         via: Vec<EndpointId>,
-    ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
+    ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<(HashMap<Hash, u64>, Option<HashSet<Hash>>)>)> {
         let id = a.addr.id;
         let mut keep = HashSet::new();
         let result = self.load_listings(a, live, via, &mut keep).await;
@@ -1357,7 +1410,7 @@ impl Core {
         live: bool,
         via: Vec<EndpointId>,
         keep: &mut HashSet<Hash>,
-    ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<HashMap<Hash, u64>>)> {
+    ) -> Result<((HashSet<Hash>, HashSet<Hash>), Option<(HashMap<Hash, u64>, Option<HashSet<Hash>>)>)> {
         let id = a.addr.id;
         let mut from: Vec<EndpointId> = Vec::new();
         // The author may be a member this device has not heard of yet. Whoever passed
@@ -1446,13 +1499,17 @@ impl Core {
             && role == Role::Storage
         {
             let root: Root = wire::read(&self.fetch(root, &from, MAX_ROOT, &id, keep).await?)?;
-            let mut all = HashMap::new();
+            let (mut all, mut past) = (HashMap::new(), None);
             self.buckets(&root, &from, &id, keep, MAX_LIST, |_| true, |_, part| {
-                all.extend(wire::read::<Vec<(Hash, u64)>>(&part)?);
+                let (blobs, old) = wire::read_wanted(&part)?;
+                all.extend(blobs);
+                if let Some(old) = old {
+                    past.get_or_insert_with(HashSet::new).extend(old);
+                }
                 Ok(())
             })
             .await?;
-            wanted = Some(all);
+            wanted = Some((all, past));
         }
         Ok(((complete, holds.partial.into_iter().collect()), wanted))
     }
@@ -1568,9 +1625,9 @@ impl Core {
     // ---- announcing ----
 
     async fn load_persisted_wanted(&self) {
-        if let Some((wanted, hash, blobs)) = load_wanted(&self.store, &self.set.home).await {
+        if let Some((wanted, blobs)) = load_wanted(&self.store, &self.set.home).await {
             let mut last = self.last.lock().await;
-            last.wanted = Some((wanted, hash));
+            last.wanted = Some(wanted);
             last.wanted_blobs = blobs;
         }
     }
@@ -1705,17 +1762,21 @@ impl Core {
                 if last.wanted_state == Some(state_ver) {
                     None
                 } else if st.wanted_known {
-                    let changed = last.wanted.as_ref().is_none_or(|(w, _)| w.len() != st.wanted.len() || *w != st.wanted);
+                    let changed = last.wanted.as_ref()
+                        .is_none_or(|w| w.blobs != st.wanted || w.past.as_ref() != Some(&st.past));
                     if !changed {
                         last.wanted_state = Some(state_ver);
                     }
-                    changed.then(|| (st.wanted.clone(), state_ver))
-                } else if let Some((prev, _)) = &last.wanted {
-                    let has_new = st.wanted.iter().any(|(h, s)| prev.get(h) != Some(s));
-                    if has_new {
-                        let mut union = prev.clone();
+                    changed.then(|| (st.wanted.clone(), Some(st.past.clone()), state_ver))
+                } else if let Some(prev) = &last.wanted {
+                    let has_new = st.wanted.iter().any(|(h, s)| prev.blobs.get(h) != Some(s));
+                    // An old version may have been restored.
+                    let back = prev.past.iter().flatten().any(|h| st.wanted.contains_key(h) && !st.past.contains(h));
+                    if has_new || back {
+                        let mut union = prev.blobs.clone();
                         union.extend(st.wanted.iter().map(|(h, s)| (*h, *s)));
-                        Some((union, state_ver))
+                        // An unread list may name any of them, so do not call any of them old.
+                        Some((union, None, state_ver))
                     } else {
                         last.wanted_state = Some(state_ver);
                         None
@@ -1725,12 +1786,12 @@ impl Core {
                     None
                 }
             };
-            if let Some((wanted, state_ver)) = wanted {
-                let sorted = wanted.iter().map(|(h, s)| (*h, *s)).collect();
-                let (root, hash) = self.store_root(wire::split(&sorted), &mut used).await?;
+            if let Some((blobs, past, state_ver)) = wanted {
+                let sorted = blobs.iter().map(|(h, s)| (*h, *s)).collect();
+                let (root, hash) = self.store_root(wire::split_wanted(&sorted, past.as_ref()), &mut used).await?;
                 save_wanted(&self.store, &self.set.home, hash).await?;
                 last.wanted_blobs = root.buckets.iter().flatten().copied().collect();
-                last.wanted = Some((wanted, hash));
+                last.wanted = Some(Wanted { blobs, past, hash });
                 last.wanted_state = Some(state_ver);
             }
         }
@@ -1742,7 +1803,7 @@ impl Core {
             let current = self.pool_key().map(|k| k.0);
             ann.index = last.index.filter(|i| Some(i.1) == current).map(|(_, id, hash)| (id, hash));
             ann.older = last.older.filter(|_| ann.index.is_some());
-            ann.wanted = last.wanted.as_ref().map(|w| w.1);
+            ann.wanted = last.wanted.as_ref().map(|w| w.hash);
         }
         ann.transient = uncounted;
         ann.free = self.free();
@@ -1769,7 +1830,7 @@ impl Core {
 
         // Drop what this announcement no longer refers to, one announcement later, so
         // that peers still fetching the previous one can finish.
-        let mut now: HashSet<Hash> = [Some(log), Some(holds), last.index.map(|i| i.2), last.older, last.wanted.as_ref().map(|w| w.1)]
+        let mut now: HashSet<Hash> = [Some(log), Some(holds), last.index.map(|i| i.2), last.older, last.wanted.as_ref().map(|w| w.hash)]
             .into_iter()
             .flatten()
             .collect();
@@ -1896,17 +1957,65 @@ impl Core {
             }
             if saved.elapsed() > Duration::from_secs(5) {
                 saved = Instant::now();
-                self.save_peers();
+                self.save_changed_peers();
             }
         }
     }
 
+    /// On a storage device: wait for the lists of all editors it heard from in earlier runs
+    /// before it drops anything as unneeded. What only one of them needs is in no other list.
+    fn await_lists(&self, saved: &[Signed], readable: bool) {
+        let m = self.members.read().unwrap();
+        if m.role != Some(Role::Storage) {
+            return;
+        }
+        let editors = m.view.members.iter().filter(|(id, m)| **id != self.pool && m.role.edits()).map(|(id, _)| *id);
+        let mut st = self.state.write().unwrap();
+        st.awaited = if readable {
+            let editors: HashSet<_> = editors.collect();
+            saved.iter().filter_map(|s| Some((s.open(&self.pool).ok()?.addr.id, Some(s.clone()))))
+                .filter(|(id, _)| editors.contains(id)).collect()
+        } else if st.blobs.is_empty() {
+            HashMap::new()
+        } else {
+            tracing::warn!("the list of other devices is unreadable; nothing is removed until every editor was heard from");
+            editors.map(|id| (id, None)).collect()
+        };
+    }
+
     pub fn save_peers(&self) {
-        let known: Vec<Signed> =
-            self.state.read().unwrap().peers.values().map(|p| p.signed.clone()).collect();
+        self.write_peers(true);
+    }
+
+    /// Save them only if that would tell the next start something new.
+    fn save_changed_peers(&self) {
+        self.write_peers(false);
+    }
+
+    fn write_peers(&self, always: bool) {
+        // Held until the file is written, so that an older list never replaces a newer one.
+        let mut saved = self.saved_peers.lock().unwrap();
+        let (known, says): (Vec<Signed>, Vec<String>) = {
+            let st = self.state.read().unwrap();
+            // The next start must know that some lists were never read.
+            if st.awaited.values().any(Option::is_none) {
+                return;
+            }
+            let awaited = st.awaited.iter().filter(|(id, _)| !st.peers.contains_key(*id))
+                .filter_map(|(id, s)| Some((s.clone()?, id.to_string())));
+            // Each heartbeat has a new time, and the free space hardly ever stays the same.
+            let says = |p: &Peer| format!("{:?}", Announcement { seq: 0, free: 0, ..p.ann.clone() });
+            let mut all: Vec<_> = st.peers.values().map(|p| (p.signed.clone(), says(p))).chain(awaited).collect();
+            all.sort_by(|a, b| a.1.cmp(&b.1));
+            all.into_iter().unzip()
+        };
+        if !always && saved.as_ref().is_some_and(|(s, at)| *s == says && at.elapsed() < PEERS_SAVED_AFTER) {
+            return;
+        }
         let bytes = postcard::to_stdvec(&known).expect("serializes");
-        if let Err(e) = write_private(&self.set.home.join("peers.bin"), &bytes) {
-            tracing::warn!("saving peers: {e:#}");
+        match write_private(&self.set.home.join("peers.bin"), &bytes) {
+            Ok(()) => *saved = Some((says, Instant::now())),
+            Err(e) => tracing::warn!("saving peers: {e:#}"),
         }
     }
 
@@ -1984,6 +2093,7 @@ impl Core {
         let now = now_ms();
         let waiting = self.waiting();
         let deletes_paused = self.deletes.lock().unwrap().paused();
+        let overwrites_paused = self.overwrites.lock().unwrap().paused();
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
@@ -2174,6 +2284,7 @@ impl Core {
             role: m.role.map(|r| r.to_string()),
             waiting,
             mount: None,
+            mount_on: None,
             files: counts.files,
             conflicts: tree.conflicts.len(),
             shared: counts.shared,
@@ -2187,10 +2298,12 @@ impl Core {
             cache_limit: self.set.cache_limit(),
             cache_limited: self.set.cache_limited(),
             replicas: self.set.replicas(),
+            no_room: self.room.lock().unwrap().blobs,
             offload: self.set.offload(),
             recent: self.set.recent(),
             history_days: m.view.keep().days(),
             deletes_paused,
+            overwrites_paused,
             peers,
         }
     }
@@ -2204,6 +2317,13 @@ struct HoldsKey {
     list_peers: Vec<EndpointId>,
 }
 
+/// A `wanted` listing: the blobs, those only old versions need if that is known, and its root.
+struct Wanted {
+    blobs: HashMap<Hash, u64>,
+    past: Option<HashSet<Hash>>,
+    hash: Hash,
+}
+
 /// What the last announcement was made of.
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
@@ -2215,7 +2335,7 @@ struct Published {
     holds: Option<(BTreeMap<Hash, ()>, Vec<Hash>, Hash)>,
     holds_key: Option<HoldsKey>,
     holds_blobs: HashSet<Hash>,
-    wanted: Option<(HashMap<Hash, u64>, Hash)>,
+    wanted: Option<Wanted>,
     wanted_state: Option<u64>,
     wanted_blobs: HashSet<Hash>,
     /// Every listing blob stored for announcements, and those in the latest one.
@@ -2263,6 +2383,11 @@ pub struct Status {
     pub waiting: Option<String>,
     /// Where the pool is mounted, if it is.
     pub mount: Option<PathBuf>,
+    /// Whether `kfs set --mount` has it mounted. It can differ from `mount` for a while, as a
+    /// pool in use stays until its files are closed. None if `kfs start` decides, or if this
+    /// device cannot read the pool.
+    #[serde(default)]
+    pub mount_on: Option<bool>,
     pub files: usize,
     /// Unresolved conflict copies in the mounted tree.
     #[serde(default)]
@@ -2283,6 +2408,9 @@ pub struct Status {
     pub cached: u64,
     pub cache_limit: u64,
     pub replicas: usize,
+    /// On a storage device: blobs of current files that do not fit here.
+    #[serde(default)]
+    pub no_room: usize,
     /// Copies leave this device once a storage device has them.
     #[serde(default)]
     pub offload: bool,
@@ -2296,6 +2424,9 @@ pub struct Status {
     pub history_days: Option<u32>,
     /// How many files were deleted here before kfs stopped to ask. None if it did not.
     pub deletes_paused: Option<usize>,
+    /// How many files were changed here before kfs stopped to ask. None if it did not.
+    #[serde(default)]
+    pub overwrites_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
 }
 
@@ -2324,7 +2455,7 @@ fn holder(hash: Hash, transient: bool) -> Peer {
     Peer {
         signed: Signed::new(&ann, &key, &key.public()),
         ann, complete: HashSet::from([hash]), partial: HashSet::new(),
-        wanted: HashMap::new(), last_seen: Some(Instant::now()),
+        wanted: HashMap::new(), past: None, last_seen: Some(Instant::now()),
     }
 }
 
@@ -2554,6 +2685,7 @@ mod tests {
                 complete: HashSet::from([list_h, c1, c2]),
                 partial: HashSet::new(),
                 wanted,
+                past: None,
                 last_seen: Some(Instant::now()),
             });
         }
@@ -2567,6 +2699,138 @@ mod tests {
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn heartbeats_do_not_rewrite_the_list_of_peers() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let home = std::env::temp_dir().join(format!("kfs-peers-{}", rand::random::<u64>()));
+        let work = crate::layout::work(&home)?;
+        crate::create_pool(&home, None, "test", Some("one".into()), None)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")?;
+        let key = SecretKey::generate();
+        let hear = |seq: u64, free: u64, holds: &str| {
+            let mut ann = Announcement::new(EndpointAddr::new(key.public()), seq, Hash::new("log"), Hash::new(holds));
+            ann.free = free;
+            let signed = Signed::new(&ann, &key, &core.pool);
+            core.state.write().unwrap().peers.insert(key.public(), Peer { ann, signed, ..holder(Hash::new("x"), false) });
+        };
+        let file = || std::fs::metadata(home.join("peers.bin")).unwrap().ino();
+        let saved = || saved_peers(&home).unwrap()[0].open(&core.pool).unwrap();
+        hear(1, 10, "a");
+        core.save_changed_peers();
+        let first = file();
+        hear(2, 20, "a");
+        core.save_changed_peers();
+        assert!(file() == first && saved().seq == 1, "rewritten for a heartbeat");
+        hear(3, 20, "b");
+        core.save_changed_peers();
+        assert_eq!((saved().seq, saved().holds), (3, Hash::new("b")));
+        // Its times must not get too old, and stopping always saves the latest.
+        hear(4, 20, "b");
+        core.saved_peers.lock().unwrap().as_mut().unwrap().1 -= PEERS_SAVED_AFTER;
+        core.save_changed_peers();
+        assert_eq!(saved().seq, 4);
+        hear(5, 20, "b");
+        core.save_peers();
+        assert_eq!(saved().seq, 5);
+        core.state.write().unwrap().peers.clear();
+        core.save_changed_peers();
+        assert!(saved_peers(&home).unwrap().is_empty(), "a removed device stays in the list");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_waits_for_every_known_list_after_a_restart() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("kfs-awaited-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let [alice, bob, box_cfg] = ["alice", "bob", "box"].map(|n| Config::new(root.public(), "test".into(), n.into()));
+        let now = now_ms();
+        let (mut log, key) = Log::create(&root, alice.as_device(), now)?;
+        let ring = Ring::from([(crate::members::key_id(&key), key)]);
+        log.add(&root, bob.as_device(), Role::Editor, now + 1)?;
+        log.grant(&root, bob.key().public(), &ring, now + 2)?;
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 3)?;
+        box_cfg.init(&home, &log)?;
+        let open_box = async || {
+            let work = crate::layout::work(&home)?;
+            let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+            let (_tx, mut stop) = watch::channel(false);
+            start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+        };
+        let peer = |cfg: &Config, wanted: Hash| {
+            let k = cfg.key();
+            let mut ann = Announcement::new(EndpointAddr::new(k.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
+            ann.wanted = Some(Hash::new("root"));
+            Peer {
+                signed: Signed::new(&ann, &k, &root.public()), ann, complete: HashSet::new(), partial: HashSet::new(),
+                wanted: HashMap::from([(wanted, 100)]), past: None, last_seen: Some(Instant::now()),
+            }
+        };
+        let (a, b) = (Hash::new("alice's"), Hash::new("bob's"));
+        let fill = async |core: &Core| {
+            for h in [a, b] {
+                core.store.blobs().add_bytes(if h == a { "alice's" } else { "bob's" }).with_named_tag(storage::blob_tag(&h)).await?;
+                core.state.write().unwrap().blobs.insert(h, storage::Item {
+                    bytes: 100, complete: true, used: Instant::now() - Duration::from_secs(600),
+                });
+            }
+            anyhow::Ok(())
+        };
+        let has_bobs = |core: &Core| core.state.read().unwrap().blobs.contains_key(&b);
+
+        let core = open_box().await?;
+        assert!(core.state.read().unwrap().awaited.is_empty(), "a new storage device waits for nobody");
+        fill(&core).await?;
+        for (cfg, h) in [(&alice, a), (&bob, b)] {
+            core.state.write().unwrap().peers.insert(cfg.key().public(), peer(cfg, h));
+        }
+        core.save_peers();
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+
+        // Bob's list cannot be loaded, now or after another start. The test's lists do not exist.
+        for _ in 0..2 {
+            let core = open_box().await?;
+            fill(&core).await?;
+            {
+                let mut st = core.state.write().unwrap();
+                st.peers.insert(alice.key().public(), peer(&alice, a));
+            }
+            core.refresh_wanted().await;
+            core.evict().await?;
+            assert!(has_bobs(&core), "dropped a blob that only a list not loaded yet names");
+            core.save_peers();
+            core.stop(Instant::now() + Duration::from_secs(2)).await;
+        }
+
+        // With no readable list of peers, any editor may be missing, until each was heard from.
+        std::fs::write(home.join("peers.bin"), b"\xff\xff")?;
+        let core = open_box().await?;
+        fill(&core).await?;
+        core.state.write().unwrap().peers.insert(alice.key().public(), peer(&alice, a));
+        core.refresh_wanted().await;
+        core.evict().await?;
+        assert!(has_bobs(&core));
+        core.save_peers();
+        assert_eq!(std::fs::read(home.join("peers.bin"))?, b"\xff\xff", "the next start must wait for bob too");
+        // Removing bob does not make his list known. It waits for the others as for any departed editor.
+        core.change_members(|log, _| log.remove(&root, bob.key().public(), &join::root_ring(&log.view(), &root), now_ms()))?;
+        core.refresh_wanted().await;
+        core.evict().await?;
+        assert!(has_bobs(&core) && core.state.read().unwrap().departed_damaged);
+        // Then what nobody wants can go.
+        core.state.write().unwrap().departed_damaged = false;
+        core.refresh_wanted().await;
+        core.evict().await?;
+        assert!(!has_bobs(&core));
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home)?;
         Ok(())
     }
 
@@ -2607,6 +2871,7 @@ mod tests {
                 complete: HashSet::new(),
                 partial: HashSet::new(),
                 wanted,
+                past: None,
                 last_seen: Some(Instant::now()),
             }
         };
@@ -2771,6 +3036,7 @@ mod tests {
                 complete: HashSet::new(),
                 partial: HashSet::new(),
                 wanted,
+                past: None,
                 last_seen: Some(Instant::now()),
             }
         };

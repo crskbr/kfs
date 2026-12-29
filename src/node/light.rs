@@ -89,7 +89,7 @@ impl Light {
         for p in &cfg.peers {
             lookup.add_endpoint_info(p.clone());
         }
-        for a in saved_peers(&home).iter().filter_map(|s| s.open(&pool).ok()) {
+        for a in saved_peers(&home).iter().flatten().filter_map(|s| s.open(&pool).ok()) {
             lookup.add_endpoint_info(a.addr);
         }
         let gate = Gate::new(alpn(&pool, "join"), alpn(&pool, "share"));

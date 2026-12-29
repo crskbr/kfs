@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use super::*;
 
 /// Deletions this far apart do not belong together. Also how long an answer to go on holds.
-const WINDOW: Duration = Duration::from_secs(600);
+pub(super) const WINDOW: Duration = Duration::from_secs(600);
 
 /// A quarter of the pool. In a small pool that is soon reached by tidying up, and in a
 /// large one it is too much to lose.
-fn limit(files: usize) -> usize {
+pub(super) fn limit(files: usize) -> usize {
     (files / 4).clamp(100, 1000)
 }
 

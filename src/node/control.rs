@@ -46,7 +46,13 @@ pub enum Request {
     Deletes,
     AllowDeletes,
     UndoDeletes,
+    Overwrites,
+    AllowOverwrites,
+    UndoOverwrites,
+    /// Counted again for the one who asks, unlike `Latest`.
     Status,
+    /// The status as of the last second, with the mount.
+    Latest,
 }
 
 /// A snapshot shown instead of the live pool.
@@ -78,6 +84,22 @@ pub async fn request(home: &Path, request: &Request) -> Result<Value> {
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await?;
     let reply: Result<Value, String> = serde_json::from_slice(&reply).context("kfs stopped before it answered")?;
+    reply.map_err(anyhow::Error::msg)
+}
+
+/// Ask a running pool for its latest status.
+#[cfg(feature = "cli")]
+pub fn latest_status(home: &Path) -> Result<Status> {
+    use std::io::{Read, Write};
+    let mut stream = std::os::unix::net::UnixStream::connect(socket_path(home)?)?;
+    let limit = Some(Duration::from_secs(10));
+    stream.set_read_timeout(limit)?;
+    stream.set_write_timeout(limit)?;
+    stream.write_all(&serde_json::to_vec(&Request::Latest)?)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply)?;
+    let reply: Result<Status, String> = serde_json::from_slice(&reply)?;
     reply.map_err(anyhow::Error::msg)
 }
 
@@ -132,6 +154,9 @@ impl Core {
                 status.unindexed = self.unshared().await?;
             }
             return Ok(serde_json::to_value(status)?);
+        }
+        if matches!(request, Request::Latest) {
+            return self.latest.lock().unwrap().clone().context("kfs is still starting");
         }
         ensure!(self.role().is_some(), "{}", self.waiting().unwrap_or_else(|| "this device is not in the pool yet".into()));
         let trusted = self.role().is_some_and(Role::trusted);
@@ -200,6 +225,12 @@ impl Core {
                 Ok(json!("You can delete any number of files on this device for the next 10 minutes"))
             }
             Request::UndoDeletes => self.undo_deletes().await,
+            Request::Overwrites => Ok(self.show_overwrites()),
+            Request::AllowOverwrites => {
+                self.allow_overwrites()?;
+                Ok(json!("You can change any number of files on this device for the next 10 minutes"))
+            }
+            Request::UndoOverwrites => self.undo_overwrites_text().await,
             Request::Restore { path, version } => {
                 let paths = self.restore(&self.spelled(path.trim_matches('/')), version).await?;
                 Ok(json!(match paths.as_slice() {

@@ -1183,6 +1183,37 @@ def recovery(t):
     t.ok("the recovered admin removes the lost creator with the code")
 
 
+def storage_full(t):
+    """A full storage member gives up old versions that are elsewhere for the sake of current files."""
+    if not knows("KFS_TEST_RECENT_SECS"):
+        raise Skip("needs a debug build, or it would wait a minute for each file")
+    a = t.node("alice", flags=[])
+    one, two, three = (os.urandom(3 * MB) for _ in range(3))
+    (a.work / "video").write_bytes(one)
+    a.create().start()
+    box = t.node("box", flags=[])
+    box.extra_env["KFS_TEST_RECENT_SECS"] = "2"
+    t.admit(a, box, "storage")
+    until("the storage member holds the video", lambda: box.status()["cached"] == sealed(len(one)) and a.status()["shared"] == 1, 60)
+    box.cli("set", "--cache", "5M")
+    until("the limit applies", lambda: box.status()["cache_limit"] == 5 * MB)
+    (a.work / "video").write_bytes(two)
+    until("it makes room for the new version", lambda: box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 0
+          and a.status()["shared"] == 1 and box.status()["files"] == 2, 60)
+    assert a.status()["cached"] == sealed(len(one)), a.status()  # its own current file is not counted
+    t.ok("a full storage member swaps an old version for the current one, and the old one stays with its editor")
+    # Both are current now, so neither may go.
+    (a.work / "other").write_bytes(three)
+    until("it says that there is no room", lambda: box.status()["no_room"] == 1, 60)
+    assert "No room here for 1 blob" in box.cli("status")
+    time.sleep(8)
+    assert box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 1, (a.status(), box.status())
+    t.ok("it never gives up a current file, and says that it is full")
+    box.cli("set", "--cache", "20M")
+    until("everything fits", lambda: box.status()["cached"] == 3 * sealed(len(one)) and box.status()["no_room"] == 0, 60)
+    t.ok("with more room it holds every version again")
+
+
 def storage_recovery(t):
     """Only a restarted storage device and the paper recovery code survive."""
     need_volume()  # the replacement mounts at the end; skip before the first ok line
@@ -1469,6 +1500,67 @@ def mass_deletion(t):
     t.ok("once allowed, everything can be deleted")
 
 
+
+def mass_overwrite(t):
+    """Changing much of the pool stops until the user answers, and can be taken back."""
+    a = t.node("alice", mount=True)
+    names = [f"photos/{i:03}" for i in range(130)]
+    (a.work / "photos").mkdir()
+    for name in names:
+        (a.work / name).write_text(name)
+    a.create().start().wait_mounted()
+    b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
+    until("both have the files", lambda: a.status()["files"] == b.status()["files"] == 130)
+    a.settled()
+
+    def scramble(i, name):
+        """In place, by a rename over it, or in place and then under another name."""
+        if i % 3 == 1:
+            (a.mnt / "photos/new").write_text(f"scrambled {name}")
+            (a.mnt / "photos/new").rename(a.mnt / name)
+        else:
+            (a.mnt / name).write_text(f"scrambled {name}")
+            if i % 3 == 2:
+                (a.mnt / name).rename(a.mnt / f"{name}.locked")
+
+    denied = {errno.EPERM, errno.EACCES}
+    for i, name in enumerate(names[:100]):
+        scramble(i, name)
+    for name in names[100:]:
+        refuses(lambda: (a.mnt / name).write_text("scrambled"), denied)
+    until("the pause shows", lambda: a.status()["overwrites_paused"] == 100)
+    refuses(lambda: (a.mnt / "photos/new").write_text("x") and (a.mnt / "photos/new").rename(a.mnt / names[-1]), denied)
+    assert (a.mnt / names[-1]).read_text() == names[-1], "a refused change must not empty the file"
+    (a.mnt / names[0]).write_text("changed once more")
+    (a.mnt / "photos/added").write_text("a new file")
+    (a.mnt / names[-1]).rename(a.mnt / "photos/renamed")
+    (a.mnt / names[-2]).unlink()
+    assert "Changing files is paused" in a.cli("overwrites")
+    t.ok("changing files stops after 100; new files, renames and deletions go on")
+
+    until("the other device has the changes", lambda: (b.mnt / names[0]).read_text() == "changed once more", 60)
+    a.settled()
+    until("they are shared", lambda: b.status()["files"] == a.status()["files"], 60)
+    (b.mnt / names[3]).write_text("edited by bob")
+    until("alice sees an edit made there", lambda: (a.mnt / names[3]).read_text() == "edited by bob", 60)
+    said = a.cli("overwrites", "undo")
+    assert "Put back 99 files. 1 were left" in said, said
+    kept = [n for n in names[:100] if n != names[3]]
+    for node in [a, b]:
+        until("the old contents are back", lambda: all((node.mnt / n).exists() and (node.mnt / n).read_text() == n for n in kept), 60)
+        assert (node.mnt / names[3]).read_text() == "edited by bob"
+    assert "changed" not in (a.mnt / names[0]).read_text()
+    assert len(json.loads(a.cli("history", names[0], "--json"))["versions"]) >= 2
+    until("nothing is paused", lambda: a.status()["overwrites_paused"] is None)
+    t.ok("undo puts back what the files held, also after a rename, and keeps an edit made elsewhere")
+
+    a.cli("overwrites", "allow")
+    for name in names[:-2]:
+        (a.mnt / name).write_text("on purpose")
+    until("the changes are shared", lambda: (b.mnt / names[-3]).read_text() == "on purpose", 60)
+    t.ok("once allowed, everything can be changed")
+
+
 # ---- snapshots ----
 
 def snapshots(t):
@@ -1603,6 +1695,32 @@ def every_pool(t):
             until("Finder releases the volume for eject", eject, 10)
             until("ejected pool mounts again", lambda: (mnt / "e2e/note").read_text() == "from alice")
             t.ok("a pool ejected in Finder comes back")
+        mine = lambda: next((s for s in json.loads(b.cli("status", "--json")) if s["pool"] == "e2e"), {})
+        with open(mnt / "e2e/note") as held:
+            assert "Not mounted" in b.cli("--pool", "e2e", "set", "--mount", "off")
+            until("the setting reaches the pool", lambda: mine().get("mount_on") is False, 10)
+            time.sleep(4)  # more than one attempt
+            assert held.read() == "from alice" and mine()["mount"], "a pool in use was unmounted"
+        until("the pool is unmounted", lambda: mine().get("mount", "") is None and not (mnt / "e2e").exists())
+        (a.work / "later").write_text("while unmounted")
+        until("an unmounted pool still syncs", lambda: mine().get("files") == 2)
+        b.stop()
+        start()
+        until("the pool runs again", lambda: mine().get("files") == 2)
+        time.sleep(3)
+        assert mine()["mount"] is None and not (mnt / "e2e").exists(), "a restart mounted the pool"
+        b.cli("--pool", "e2e", "set", "--mount", "on")
+        until("the pool is mounted again", lambda: (mnt / "e2e/later").read_text() == "while unmounted")
+        t.ok("set --mount off waits for open files, lasts through a restart, and the pool keeps syncing")
+        b.stop(signal.SIGKILL)
+        b.cli("--pool", "e2e", "set", "--mount", "off")
+        start()
+        # List the parent, since even stat on a dead mount can fail.
+        until("restart clears the dead mount", lambda: mine().get("mount_on") is False and not folders())
+        assert mine()["mount"] is None
+        b.cli("--pool", "e2e", "set", "--mount", "on")
+        until("the pool mounts after the crash", lambda: (mnt / "e2e/later").read_text() == "while unmounted")
+        t.ok("a pool switched off after a crash leaves no dead mount on restart")
         (mnt / "blocked").mkdir()
         (mnt / "blocked/file").touch()
         b.cli("create", "blocked", "--name", "bob")
@@ -1993,6 +2111,7 @@ def offloading(t):
     server = t.admit(a, t.node("server", flags=[]), "storage")
     server.refusal("set", "--offload", "on", contains="storage device")
     server.refusal("set", "--offload", "recent", contains="storage device")
+    server.refusal("set", "--mount", "on", contains="storage device")
     until("the server holds every file", lambda: server.status()["cached"] == total, 60)
     until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
     until("bob keeps nothing", lambda: b.status()["cached"] == 0, 60)
@@ -2545,7 +2664,7 @@ def chunked(t):
 
 SCENARIOS = [chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
-             offline_files, offline_partial, settings, mass_deletion]
+             offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
 SCENARIOS.append(storage_recovery)

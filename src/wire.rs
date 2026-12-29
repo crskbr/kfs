@@ -179,6 +179,34 @@ pub fn split<T: Serialize>(items: &BTreeMap<Hash, T>) -> Vec<Option<Vec<u8>>> {
         .collect()
 }
 
+/// The buckets of a `wanted` listing. After its blobs each has one bit for every blob, set if
+/// only old versions need it, unless `past` is None because that is not known. An older kfs
+/// does not read the bits.
+pub fn split_wanted(items: &BTreeMap<Hash, u64>, past: Option<&HashSet<Hash>>) -> Vec<Option<Vec<u8>>> {
+    let mut parts = split(items);
+    let Some(past) = past else { return parts };
+    for part in parts.iter_mut().flatten() {
+        let blobs = read::<Vec<(Hash, u64)>>(part).expect("just written");
+        let mut bits = vec![0u8; blobs.len().div_ceil(8)];
+        for (i, _) in blobs.iter().enumerate().filter(|(_, (h, _))| past.contains(h)) {
+            bits[i / 8] |= 1 << (i % 8);
+        }
+        part.extend(postcard::to_stdvec(&bits).expect("bits serialize"));
+    }
+    parts
+}
+
+/// Reads one bucket made by `split_wanted`.
+#[allow(clippy::type_complexity)]
+pub fn read_wanted(bytes: &[u8]) -> Result<(Vec<(Hash, u64)>, Option<Vec<Hash>>)> {
+    let (blobs, rest): (Vec<(Hash, u64)>, _) = postcard::take_from_bytes(bytes)?;
+    let bits = read::<Vec<u8>>(rest).ok().filter(|b| b.len() == blobs.len().div_ceil(8));
+    let past = bits.map(|bits| {
+        blobs.iter().enumerate().filter(|(i, _)| bits[i / 8] & (1 << (i % 8)) != 0).map(|(_, (h, _))| *h).collect()
+    });
+    Ok((blobs, past))
+}
+
 pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(postcard::take_from_bytes(bytes)?.0)
 }
@@ -191,6 +219,8 @@ pub struct Peer {
     pub partial: HashSet<Hash>,
     /// Filled in only on storage members, which cannot read the index.
     pub wanted: HashMap<Hash, u64>,
+    /// Those that only old versions need. None if this peer did not say.
+    pub past: Option<HashSet<Hash>>,
     pub last_seen: Option<Instant>,
 }
 
@@ -208,6 +238,30 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wanted_listing_says_which_blobs_are_old() {
+        for n in [0u32, 1, 7, 8, 9, 500, 3000] {
+            let items: BTreeMap<Hash, u64> = (0..n).map(|i| (Hash::new(i.to_le_bytes()), u64::from(i))).collect();
+            let old: HashSet<Hash> = items.iter().filter(|(_, i)| **i % 3 == 0).map(|(h, _)| *h).collect();
+            let (mut blobs, mut past) = (BTreeMap::new(), HashSet::new());
+            for part in split_wanted(&items, Some(&old)).into_iter().flatten() {
+                // What an older kfs reads.
+                let before: Vec<(Hash, u64)> = read(&part).unwrap();
+                let (all, bits) = read_wanted(&part).unwrap();
+                assert_eq!(before, all);
+                blobs.extend(all);
+                past.extend(bits.unwrap());
+            }
+            assert_eq!((blobs, past), (items.clone(), old));
+            // What an older kfs sends, and bits of the wrong length, mean that it is not known.
+            for mut part in split(&items).into_iter().flatten() {
+                assert!(read_wanted(&part).unwrap().1.is_none());
+                part.extend(postcard::to_stdvec(&vec![255u8; 4000]).unwrap());
+                assert!(read_wanted(&part).unwrap().1.is_none());
+            }
+        }
+    }
 
     #[test]
     fn forged_announcements_are_rejected() {

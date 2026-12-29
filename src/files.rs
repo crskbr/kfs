@@ -27,6 +27,8 @@ pub enum Error {
     NotEmpty,
     ReadOnly,
     DeletesPaused,
+    /// Many files were changed through this device's mount. Never on a phone.
+    OverwritesPaused,
     Unavailable,
     NoSpace,
     BadName,
@@ -338,6 +340,11 @@ impl Files {
         self.core.may_delete(record, plain).map_err(|_| Error::DeletesPaused)
     }
 
+    /// Ask to replace what a file holds, if there is one at this path.
+    pub(crate) fn may_overwrite(&self, path: &str) -> Result<()> {
+        self.core.may_overwrite(path).map_err(|_| Error::OverwritesPaused)
+    }
+
     pub(crate) fn delete_current(&self, path: &str) -> Result<()> {
         let item = self.look(path)?.ok_or(Error::NotFound)?;
         let counted = if item.is_dir() || hidden(path) { None } else { self.may_delete(path)? };
@@ -384,12 +391,14 @@ impl Files {
                 if self.local(to)?.is_some() {
                     fs::remove_file(self.work(to))?;
                 }
+                self.core.overwriting(to);
                 self.core.rename(from, to);
                 self.core.unstage(to);
             }
             Item::Local { path, .. } => {
                 let base = self.core.seen(to).1;
                 fs::rename(&path, self.make_way(to)?)?;
+                self.core.overwriting(to);
                 if !hidden(from) {
                     self.core.delete(from);
                 }
@@ -448,10 +457,11 @@ impl Files {
         }
         if item.is_dir() {
             self.move_folder(from, to)?;
-            Ok(None)
-        } else {
-            self.move_file(from, to, item)
+            return Ok(None);
         }
+        // Programs that save safely write a new file and rename it over the old one.
+        self.may_overwrite(to)?;
+        self.move_file(from, to, item)
     }
 }
 

@@ -39,7 +39,7 @@ Turn on **Pool Notifications** in the menu bar and allow notifications when macO
 KFS warns you about conflicting edits and less than 512 MiB free on the pool disk.
 It waits an hour before warning that this Mac appears to have the only copy of some
 files, and a day before warning that a storage device is offline. Open the KFS window
-to see which pool needs attention and expand Devices to check connections.
+to see which pool needs attention and choose **Devices** from the pool's ⋯ menu to check connections.
 Alerts leave out pool, file and device names. Each warning appears once until the
 problem clears. Turn the same switch off to stop notifications and forget the timers.
 
@@ -47,8 +47,8 @@ The app stays in the menu bar with the window closed. Quitting it stops every po
 uses the same pools as the command line. Snapshots are only on the command line.
 
 The app looks for a newer alpha release on GitHub when it starts and every six hours, and
-shows it in the window and the menu bar. To look right away, click Check for Updates in
-the window, or choose it in the KFS menu or the menu bar icon's menu. It installs one only
+shows it in the window and the menu bar. To look right away, choose Check for
+Updates in the KFS menu or the menu bar icon's menu. It installs one only
 when you choose Update and Restart, because your pools close for a moment. Turn the checks
 off with Check for Updates Automatically in the menu bar icon's menu. A copy from before
 this was added has to be replaced by hand once. A `kfs` you built for the command line is
@@ -79,7 +79,14 @@ This runs every pool you have created or joined, and mounts each at `~/Library/K
 a Mac and `~/kfs/<pool>` on Linux. Finder shows a pool as a volume with its name. To keep one
 at hand, open it from the KFS app and drag its icon to the sidebar. For a shorter path in
 Terminal, run `ln -s ~/Library/KFS ~/kfs`; the examples here use `~/kfs`. A pool you eject
-comes back in a few seconds: quit kfs, or leave the pool, to remove it.
+comes back in a few seconds. To keep it away, unmount it:
+
+    kfs --pool family set --mount off    # keeps syncing, but no longer shows as a folder
+    kfs --pool family set --mount on     # mount it again, the default
+
+The Mac app has this as **Unmount** in the pool's ⋯ menu. It lasts through restarts and is only for
+this device. A pool in use is unmounted once no program has a file or folder in it open.
+`--mount` and `--no-mount` given to `kfs start` take precedence.
 
 Leave it running. Pools you create or join later are mounted within a few seconds.
 Stop everything with Ctrl-C. Only one `kfs start` can run for each kfs home. If one pool
@@ -163,8 +170,21 @@ device refuses to delete more until you answer. The Mac app asks. On the command
     kfs deletes undo     # bring them back
     kfs deletes allow    # delete what you like for 10 minutes
 
-Files deleted before the pause are gone on every device until you bring them back. Files
-that are overwritten do not count, but their old versions are in the history.
+Files deleted before the pause are gone on every device until you bring them back.
+
+kfs also stops a program that changes many files, such as ransomware, at the same limit.
+Each file counts once. New files, renames and files that were already counted go on. Saving any other
+file fails until you answer. The Mac app asks. On the command line:
+
+    kfs overwrites          # how many files were changed on this device lately
+    kfs overwrites undo     # put back what they held before
+    kfs overwrites allow    # change what you like for 10 minutes
+
+`undo` also puts back a file that was renamed or deleted after it was changed. It leaves files that
+another device has changed since. What it replaces goes into the history. Answer before you
+quit kfs: a restart ends the pause and forgets which files to put back. After that, bring each back with
+`kfs restore`. Run `allow` first if you are about to change many files yourself, for example
+when you edit the tags of a photo collection.
 
 If two members change the same file before either sees the other's change, kfs keeps
 both. The version with the newest modification time keeps the name. The other appears
@@ -413,7 +433,9 @@ A storage device keeps encrypted copies of files for the other members. It canno
 file names, folder names or contents, and it never gets the pool key. It can see how large
 each stored part is, including each part of a large file. Run one on a server
 that is always on, so the pool stays available while your laptops are off. It keeps as
-many files as its cache allows (5G by default).
+many files as its cache allows (5G by default). Once that is full, it gives up old versions
+that an online device also has, to make room for current files. If there is still no room,
+`kfs status` there says so.
 
 On an admin device, `kfs invite --role storage`. On the storage device,
 `kfs join <ticket> --name server`. The repository's `compose.yaml` runs one in Docker

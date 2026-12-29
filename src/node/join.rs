@@ -118,7 +118,7 @@ impl Core {
                     let view = log.view();
                     let role = view.role(&from).context("the request was not accepted")?;
                     let have = view.epoch().is_some_and(|(_, id)| ring.contains_key(&id));
-                    if role.trusted() && have && !view.needs_rotation() {
+                    if role.trusted() && have && !view.needs_rotation() && !view.withheld(&from, now_ms()) {
                         log.grant(&self.key, from, ring, now_ms())?;
                     }
                     Ok(())

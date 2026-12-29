@@ -163,6 +163,14 @@ enum Cmd {
         #[command(subcommand)]
         answer: Option<Answer>,
     },
+    /// Show how many files were changed on this device lately, put them back, or allow more
+    ///
+    /// After a quarter of the pool (at least 100 files, at most 1000) is changed on this
+    /// device within 10 minutes, no others can be until you choose `undo` or `allow`.
+    Overwrites {
+        #[command(subcommand)]
+        answer: Option<OverwriteAnswer>,
+    },
     /// Print an invite for one device (admins only)
     ///
     /// Send it over something private: whoever has it can join until it is used or expires.
@@ -204,8 +212,8 @@ enum Cmd {
     },
     /// Show or change a pool's settings; a running pool applies them within seconds
     ///
-    /// With no options, prints the current values. --cache, --replicas and --offload are for
-    /// this device. A --cache or --replicas given to `kfs start` takes precedence until that
+    /// With no options, prints the current values. --cache, --replicas, --offload and --mount
+    /// are for this device. A --cache or --replicas given to `kfs start` takes precedence until that
     /// kfs stops.
     /// --history is for the whole pool.
     Set {
@@ -228,6 +236,13 @@ enum Cmd {
         /// storage device removes nothing.
         #[arg(long, value_name = "on|off|recent")]
         offload: Option<settings::Offload>,
+        /// "off" unmounts the pool on this device and leaves it running, "on" mounts it again
+        /// [default: on]
+        ///
+        /// A pool in use is unmounted once no program has a file or folder in it open. --mount
+        /// and --no-mount given to `kfs start` take precedence.
+        #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+        mount: Option<bool>,
         /// Days every device in the pool keeps replaced and deleted versions, 1 to 3650, or
         /// "forever" [default: 90]. Admins only, while kfs is running
         ///
@@ -254,6 +269,14 @@ enum Answer {
     /// Bring back the files deleted on this device in the last 10 minutes or before the pause
     Undo,
     /// Allow deleting any number of files on this device for 10 minutes
+    Allow,
+}
+
+#[derive(Subcommand)]
+enum OverwriteAnswer {
+    /// Put back what files held before they were changed here in the last 10 minutes or before the pause
+    Undo,
+    /// Allow changing any number of files on this device for 10 minutes
     Allow,
 }
 
@@ -297,7 +320,7 @@ struct StartArgs {
 #[derive(serde::Serialize)]
 struct PoolInfo {
     name: String,
-    /// Query the pool volume even when a full disk prevents writing status.json.
+    /// Known even when a full disk keeps the pool from running.
     low_disk: Option<bool>,
     /// Absent unless the pool is running.
     status: Option<node::Status>,
@@ -482,6 +505,14 @@ async fn main() -> Result<()> {
             };
             say(request(&first, &ask).await?)
         }
+        Cmd::Overwrites { answer } => {
+            let ask = match answer {
+                None => Request::Overwrites,
+                Some(OverwriteAnswer::Undo) => Request::UndoOverwrites,
+                Some(OverwriteAnswer::Allow) => Request::AllowOverwrites,
+            };
+            say(request(&first, &ask).await?)
+        }
         Cmd::Invite { role, uses, days } => {
             // Tell "no pool" apart from "not running".
             Config::load(&first)?;
@@ -570,14 +601,17 @@ async fn main() -> Result<()> {
                 running.iter().for_each(print_status);
             }
         }
-        Cmd::Set { cache, replicas, offload, history } => {
+        Cmd::Set { cache, replicas, offload, mount, history } => {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
-            if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent))
-                && log.view().role(&cfg.key().public()) == Some(Role::Storage)
-            {
-                bail!("a storage device is there to keep copies, so it cannot offload them");
+            if log.view().role(&cfg.key().public()) == Some(Role::Storage) {
+                if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent)) {
+                    bail!("a storage device is there to keep copies, so it cannot offload them");
+                }
+                if mount == Some(true) {
+                    bail!("a storage device cannot read the pool, so it cannot mount it");
+                }
             }
             // First, because it can be refused, and then nothing should have changed.
             if let Some(keep) = history {
@@ -590,9 +624,10 @@ async fn main() -> Result<()> {
                     _ => None,
                 },
                 replicas,
+                mount,
                 ..mode
             };
-            let changing = cache.is_some() || replicas.is_some() || offload.is_some();
+            let changing = cache.is_some() || replicas.is_some() || offload.is_some() || mount.is_some();
             if changing {
                 settings::save(&first, changes)?;
             }
@@ -608,6 +643,9 @@ async fn main() -> Result<()> {
                 if !storage {
                     println!("Nothing leaves this device until the pool has a storage device");
                 }
+            }
+            if saved.mount == Some(false) {
+                println!("Not mounted on this device (saved)");
             }
             // Read again, since --history changes it.
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
@@ -881,6 +919,9 @@ fn print_status(s: &node::Status) {
     if let Some(n) = s.deletes_paused {
         println!("Deleting is paused after {n} files. Run `kfs deletes undo` to bring them back or `kfs deletes allow` to go on");
     }
+    if let Some(n) = s.overwrites_paused {
+        println!("Changing files is paused after {n} files. Run `kfs overwrites undo` to put back what they held or `kfs overwrites allow` to go on");
+    }
     if !storage {
         println!("Added {} files", s.shared);
     }
@@ -893,6 +934,11 @@ fn print_status(s: &node::Status) {
         1 => println!("1 file from another member has its last copy on this device"),
         n if storage => println!("{n} blobs from other members have their last copy on this device"),
         n => println!("{n} files from other members have their last copy on this device"),
+    }
+    match s.no_room {
+        0 => {}
+        1 => println!("No room here for 1 blob of a current file. Raise --cache, free some disk space or keep a shorter history"),
+        n => println!("No room here for {n} blobs of current files. Raise --cache, free some disk space or keep a shorter history"),
     }
     match s.damaged {
         0 => {}
