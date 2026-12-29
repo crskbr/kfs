@@ -116,6 +116,7 @@ struct PoolStatus: Decodable {
     let historyDays: Int?
     /// Files deleted on this Mac before kfs stopped to ask. Nil while it has not.
     let deletesPaused: Int?
+    let overwritesPaused: Int?
 
     var offloadMode: OffloadMode {
         guard offload == true else { return .off }
@@ -325,6 +326,8 @@ final class Engine: ObservableObject {
     private var quitting = false
     /// Pools whose pause in deleting the user has been asked about.
     private var asked: Set<String> = []
+    /// The same for the pause in changing files.
+    private var askedOverwrites: Set<String> = []
 
     func start() {
         launch()
@@ -435,6 +438,11 @@ final class Engine: ObservableObject {
             } else if asked.insert(pool.name).inserted {
                 Task { await askAboutDeletes(pool) }
             }
+            if pool.status?.overwritesPaused == nil {
+                askedOverwrites.remove(pool.name)
+            } else if askedOverwrites.insert(pool.name).inserted {
+                Task { await askAboutOverwrites(pool) }
+            }
         }
     }
 
@@ -454,6 +462,31 @@ final class Engine: ObservableObject {
         } catch {
             await Updater.alert("KFS could not do that", error.localizedDescription)
         }
+    }
+
+    private func askAboutOverwrites(_ pool: Pool) async {
+        guard let files = pool.status?.overwritesPaused else { return }
+        let alert = Updater.makeAlert("Change more files in \(pool.name)?",
+                                      "\(files) files were changed on this Mac in a short time, so KFS stopped there. If you did not expect this, a program may be damaging your files. You can put back what they held before.")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Put Them Back")
+        alert.addButton(withTitle: "Allow Changes")
+        alert.addButton(withTitle: "Decide Later")
+        let answer = await Updater.onRunLoop { alert.runModal() }
+        guard answer != .alertThirdButtonReturn else { return }
+        do {
+            let text = try await answerOverwrites(pool, undo: answer == .alertFirstButtonReturn)
+            await Updater.alert(pool.name, text)
+        } catch {
+            await Updater.alert("KFS could not do that", error.localizedDescription)
+        }
+    }
+
+    /// Puts back what files held before they were changed on this Mac, or allows more changes for a while.
+    func answerOverwrites(_ pool: Pool, undo: Bool) async throws -> String {
+        let text = try await run("--pool=\(pool.name)", "overwrites", undo ? "undo" : "allow")
+        await refresh()
+        return text
     }
 
     /// Brings back the files deleted on this Mac, or allows more to be deleted for a while.

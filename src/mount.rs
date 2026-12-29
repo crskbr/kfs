@@ -161,7 +161,7 @@ impl From<FileError> for nfsstat3 {
             FileError::NotFolder => NFS3ERR_NOTDIR,
             FileError::NotEmpty => NFS3ERR_NOTEMPTY,
             FileError::ReadOnly => NFS3ERR_ROFS,
-            FileError::DeletesPaused => NFS3ERR_PERM,
+            FileError::DeletesPaused | FileError::OverwritesPaused => NFS3ERR_PERM,
             FileError::Unavailable => NFS3ERR_JUKEBOX,
             FileError::NoSpace => NFS3ERR_NOSPC,
             FileError::BadName => NFS3ERR_INVAL,
