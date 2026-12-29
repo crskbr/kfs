@@ -65,6 +65,7 @@ A change often works in one place and is missing in another. Check each of these
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
     python3 tests/scale.py --files 10000              # CPU, memory and disk after cargo build --release
     macos/build.sh                                    # dist/KFS.app and dist/KFS.dmg
+    scripts/check-apple.sh                            # type-check for macOS and iOS, also on Linux
 
 - For a longer local run use `python3 tests/random_pool.py --minutes 20`. Run it separately
   from the full suite. The seed repeats the operations, but crash timing can change.
@@ -110,7 +111,8 @@ files in `/var/tmp`. Tests that have to run there run alone, with `KFS_E2E_JOBS`
 ## CI
 
 Every push to any branch runs Linux tests, then the Docker image and the Mac tests and app
-side by side. Only a numbered release dispatched from `main` publishes the app and image
+side by side. The `apple-check` job type-checks the Rust code for macOS and iOS on Linux from
+the start; if it fails, `macos` fails too, without using a Mac runner. Only a numbered release dispatched from `main` publishes the app and image
 (see [docs/releases.md](docs/releases.md)). A new push cancels
 the same branch's older run. A branch that changes only Markdown files skips the tests and
 builds, and GitHub counts the skipped jobs as passed. `main` always runs everything.

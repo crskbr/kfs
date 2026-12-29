@@ -1,5 +1,6 @@
 # GitHub is often short of Mac runners and gives up on a job after 15 minutes in
-# the queue. So there is one Mac job, and it only queues once Linux has passed.
+# the queue. So there is one Mac job, and it only queues once Linux has passed. Linux also
+# type-checks the Rust code for macOS and iOS, which finds most mistakes there sooner.
 #
 # A branch that changes only Markdown files, compared with main, skips the tests and
 # builds. The jobs are skipped one by one because GitHub counts a skipped job as passed,
@@ -59,7 +60,8 @@ jobs:
           fi
       # main always runs everything: a push there cancels the run before it, which may
       # have had code in it. If the comparison itself fails, everything runs too.
-      - id: changes
+      - &changes
+        id: changes
         run: |
           code=true
           if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF" != refs/heads/main ] &&
@@ -89,10 +91,27 @@ jobs:
           cargo build --locked --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --target-dir "$PWD/target"
           KFS_BIN="$RUNNER_TEMP/candidate" KFS_PREVIOUS="$PWD/target/debug/kfs" python3 tests/e2e.py mixed_versions
 
+  apple-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - *changes
+      - if: steps.changes.outputs.code == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - if: steps.changes.outputs.code == 'true'
+        run: scripts/check-apple.sh
+
+  # A required job that is skipped counts as passed. So when apple-check fails, this one
+  # still runs and fails, but on Linux, to leave the Mac runners alone.
   macos:
-    needs: linux
-    if: needs.linux.outputs.code == 'true'
-    runs-on: xcode-27
+    needs: [linux, apple-check]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.linux.outputs.code == 'true' }}
+    runs-on: ${{ needs.apple-check.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     # Holds the signing secrets, and only lets main have them.
     environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
@@ -100,6 +119,10 @@ jobs:
       # The same as in macos/build.sh, so that it reuses what the tests compiled.
       MACOSX_DEPLOYMENT_TARGET: "27.0"
     steps:
+      - if: needs.apple-check.result != 'success'
+        run: |
+          echo "::error::The Rust code does not compile for macOS or iOS. See the apple-check job."
+          exit 1
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
@@ -111,10 +134,11 @@ jobs:
             swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
+      # Branches build the engine for the simulator only. main also builds it for devices.
       - name: Build and test the iOS app on Simulator
         run: |
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-          DEVELOPER_DIR="$(xcode-select -p)" ios/build.sh
+          DEVELOPER_DIR="$(xcode-select -p)" ios/build.sh ${{ github.ref != 'refs/heads/main' && '--simulator-only' || '' }}
       # Linux tests the debug build. This tests the one that ships, compiled once.
       - run: cargo test --release --locked
       - if: github.event_name == 'push'
