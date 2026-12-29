@@ -1204,11 +1204,14 @@ impl Core {
             if self.leaving.load(Ordering::Relaxed) || !self.role().is_some_and(Role::trusted) {
                 continue;
             }
-            let (rotate, lacking) = {
+            let (revoke, rotate, lacking) = {
                 let m = self.members.read().unwrap();
-                (m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
+                (!m.view.revocation_targets(self.ep.id()).is_empty(),
+                    m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
             };
-            let result = if rotate {
+            let result = if revoke {
+                self.change_members(|log, ring| log.finish_revocations(&self.key, ring, now_ms()))
+            } else if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
             } else if !lacking.is_empty() && self.pool_key().is_some() && !self.needs_rotation() {
                 self.change_members(|log, ring| {

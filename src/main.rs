@@ -34,6 +34,8 @@ enum EnrollmentAction {
     Allow { id: iroh::EndpointId, #[arg(long)] role: Role },
     /// Stop new enrollments here. Existing devices remain members.
     Disable { id: iroh::EndpointId },
+    /// Remove this identity's enrolled devices. Rotating the key ends all permissions and invites.
+    Revoke { id: iroh::EndpointId },
     /// Show active permissions issued by this admin device
     List { #[arg(long)] json: bool },
 }
@@ -632,6 +634,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 EnrollmentAction::Allow { id, role } => say(request(&home, &Request::SetEnrollment { user: id, role: Some(role) }).await?),
+                EnrollmentAction::Revoke { id } => say(request(&home, &Request::RevokeEnrollment { user: id }).await?),
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }

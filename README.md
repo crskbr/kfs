@@ -228,10 +228,27 @@ and issuing admin. Entries remain after disabling enrollment and disappear once 
 device is removed. Devices joined by invite or enrolled with an older kfs are
 omitted. Older supported kfs versions ignore the record. On Mac, open
 **Device Enrollment → Enrolled Devices** to see devices grouped by personal ID.
-Anyone with the signed member log, including storage peers, can see these links. Check `kfs members` and
-remove unwanted devices separately. Changing the pool key ends existing
-permissions. Forgetting a local identity with `kfs identity forget USER_ID` leaves
-devices, permissions and backups intact.
+Anyone with the signed member log, including storage peers, can see these links.
+
+### Revoke a personal identity in one pool
+
+Review `kfs enrollment devices`, then run `kfs enrollment revoke USER_ID` on
+an admin device outside that group. On Mac, use the revoke action for the group
+in **Enrolled Devices**. This removes all known devices linked to the ID across
+issuing admins. If you cannot remove every device, the command changes nothing.
+Use an admin that brought the affected admins into the pool.
+
+**The pool key changes. All outstanding invites and enrollment permissions
+expire for everyone.** Issue fresh ones where needed. A new permission can
+allow the same identity back in. If you suspect theft, use a new identity.
+
+Check `kfs members` for older or invited devices and remove those separately.
+Check again when offline admins reconnect. Updated peers withhold new keys from
+late enrollments made under older keys when the revoking admin has authority
+over the device. An authorized updated admin must be online to finish removal.
+Older peers may still share keys until they see that removal. Devices can
+keep files they already had. Forgetting a local identity with
+`kfs identity forget USER_ID` leaves devices, permissions and backups intact.
 
 ## Find a pool by domain
 

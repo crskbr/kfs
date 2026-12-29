@@ -74,6 +74,14 @@ struct SettingsTests {
         precondition(emptyRoster.isEmpty)
         precondition((try? decoder.decode([EnrolledDevice].self, from: Data(#"[{"user":"\#(user)","device":"\#(devA)","name":"Mac","role":"editor"}]"#.utf8))) == nil)
         precondition(EnrolledDevice.arguments(pool: "-work") == ["--pool=-work", "enrollment", "devices", "--json"])
+        let revokeDashPool = try EnrolledDevice.revokeArguments(pool: "-work", user: user)
+        precondition(revokeDashPool == ["--pool=-work", "enrollment", "revoke", user])
+        let revokeWork = try EnrolledDevice.revokeArguments(pool: "work", user: otherUser)
+        precondition(revokeWork == ["--pool=work", "enrollment", "revoke", otherUser])
+        for bad in ["", "--help", user.uppercased(), String(user.dropLast()), user + "a",
+                    String(repeating: "x", count: 64), "\(user)\n"] {
+            precondition((try? EnrolledDevice.revokeArguments(pool: "work", user: bad)) == nil)
+        }
         let gib = Int(PoolSettings.gigabyte)
 
         func decodeStatus(_ extra: String) throws -> PoolStatus {

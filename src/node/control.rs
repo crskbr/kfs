@@ -40,6 +40,7 @@ pub enum Request {
     MountedPath { pool: EndpointId },
     Enrollments,
     EnrolledDevices,
+    RevokeEnrollment { user: EndpointId },
     SetEnrollment { user: EndpointId, role: Option<Role> },
     Members,
     Remove { device: String, recovery: Option<String> },
@@ -199,6 +200,12 @@ impl Core {
                 let list: Vec<_> = m.view.enrollment_list(self.ep.id(), &enabled).into_iter()
                     .map(|(user, role)| json!({"id": user.to_string(), "role": role})).collect();
                 return Ok(json!(list));
+            }
+            Request::RevokeEnrollment { user } => {
+                let count = self.change_members(|log, ring| {
+                    log.revoke_enrollment(&self.key, user, ring, now_ms())
+                })?;
+                return Ok(json!(format!("Revoked {user}. Removed {count} enrolled device(s). The new pool key ends all enrollment permissions and outstanding invites. Check for older or invited devices separately and recheck after offline admins sync.")));
             }
             Request::SetEnrollment { user, role } => {
                 self.change_members(|log, ring| {

@@ -1288,11 +1288,50 @@ def enrollment(t):
     assert enrolled(a) == remaining
     until("second admin drops removed device", lambda: enrolled(stranger) == remaining)
     t.ok("rotating the pool key ends enrollment permissions and enrolled devices track active members")
+    invited.refusal("enrollment", "revoke", user, contains="only an admin")
+    stranger.refusal("enrollment", "revoke", other_user, contains="itself")
+    a.cli("enrollment", "allow", user, "--role", "reader")
+    fifth = t.node("fifth")
+    fifth.cli("identity", "recover", input=backup.read_text())
+    fifth.cli("enroll", address, "--name", "fifth", "--relay", "none", "--no-discovery")
+    assert "Removed 2" in a.cli("enrollment", "revoke", user)
+    assert enrolled(a) == [stranger_row]
+    until("both admins see the revocation", lambda: enrolled(stranger) == [stranger_row])
+    assert "invited" in [m["name"] for m in json.loads(a.cli("members", "--json"))]
+    a.refusal("enrollment", "revoke", user, contains="no active permission")
+    c.refusal(*args, contains="not enabled")
+    t.ok("revocation removes all linked devices and preserves unrelated members")
     abandoned = c.home / "pending-enrollment.json"
     abandoned.write_text(json.dumps([user, original]))
     c.cli("enrollment", "cancel", device)
     assert not abandoned.exists() and json.loads(c.cli("identity", "--json"))["id"] == user
     t.ok("discarding a pending enrollment needs its device ID and preserves the personal identity")
+
+    # Two admins operate apart. Only the issuer sees the new device before revocation.
+    owner = t.node("owner").create().start().wait_role("admin")
+    issuer = t.admit(owner, t.node("issuer"), "admin")
+    late = t.node("late")
+    person = json.loads(late.cli("identity", "create", "Late", "--json"))["id"]
+    for admin_node in (owner, issuer):
+        admin_node.cli("enrollment", "allow", person, "--role", "reader")
+    owner.stop()
+    late.cli("enroll", issuer.cli("address"), "--name", "late", "--relay", "none", "--no-discovery")
+    assert len(enrolled(issuer)) == 1
+    issuer.stop()
+    owner.start().wait_role("admin")
+    assert "Removed 0" in owner.cli("enrollment", "revoke", person)
+
+    # Both endpoints changed on restart. Seed just the owner's new address
+    # from an unused invite so they can meet without discovery or a relay.
+    bridge = t.node("bridge").join(owner.invite("reader"))
+    config = issuer.home / "config.json"
+    data = json.loads(config.read_text())
+    data["peers"] = json.loads((bridge.home / "config.json").read_text())["peers"]
+    config.write_text(json.dumps(data))
+    issuer.start().wait_role("admin").hears("owner")
+    until("late enrollment removed on both admins",
+          lambda: all(not enrolled(n) and not n.peer("late") for n in (owner, issuer)), 45)
+    t.ok("revocation catches a device enrolled by a disconnected admin")
 
 
 def invites(t):

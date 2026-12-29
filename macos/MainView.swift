@@ -1272,7 +1272,9 @@ private struct EnrollmentSheet: View {
     @LocalState private var rows: [EnrollmentPermission]?
     @LocalState private var roster: [EnrolledDevice]?
     @LocalState private var rosterError: String?
+    @LocalState private var rosterNote: String?
     @LocalState private var rosterBusy = false
+    @LocalState private var revoking: EnrolledDevice.Group?
     @LocalState private var entered = ""
     @LocalState private var role = DeviceRole.reader
     @LocalState private var busy = false
@@ -1414,21 +1416,46 @@ private struct EnrollmentSheet: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 160)
             }
-            Text("Older devices and devices added with an invite have no personal attribution and do not appear here. Remove existing devices in Devices.")
+            Text("Older devices and devices added with an invite have no personal attribution and do not appear here. Remove individual, older, or invited devices in Devices.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if roster != nil, let rosterError {
+                Text(rosterError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let rosterNote {
+                Text(rosterNote)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert("Revoke personally enrolled devices?",
+               isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }),
+               presenting: revoking) { group in
+            Button("Cancel", role: .cancel) {}
+            Button("Revoke", role: .destructive) { revoke(group) }
+        } message: { group in
+            let shown = group.devices.count == 1 ? "1 device shown" : "\(group.devices.count) devices shown"
+            Text("Removes all currently known personally enrolled devices for this personal ID in \(pool.name) (\(shown)). This rotates the pool key, ending all users’ enrollment permissions and all outstanding invites.\n\nIt does not cover older devices or devices added with an invite. Offline peers may still admit devices until they sync, so check this roster again after sync.\n\n\(group.user)")
         }
     }
 
     private func rosterGroup(_ group: EnrolledDevice.Group) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
                     Text("Personal ID").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
+                    Text("·").font(.caption).foregroundStyle(.secondary)
                     Text(group.devices.count == 1 ? "1 device" : "\(group.devices.count) devices")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Revoke…", role: .destructive) { revoking = group }
+                        .controlSize(.small)
+                        .disabled(busy || rosterBusy)
+                        .accessibilityLabel("Revoke enrolled devices for \(group.user)…")
                 }
                 Text(group.user)
                     .font(.system(.caption, design: .monospaced))
@@ -1491,6 +1518,7 @@ private struct EnrollmentSheet: View {
         guard !rosterBusy else { return }
         rosterBusy = true
         rosterError = nil
+        rosterNote = nil
         Task {
             defer { rosterBusy = false }
             do {
@@ -1498,6 +1526,43 @@ private struct EnrollmentSheet: View {
             } catch {
                 roster = nil
                 rosterError = error.localizedDescription
+            }
+        }
+    }
+
+    private func revoke(_ group: EnrolledDevice.Group) {
+        guard !busy, !rosterBusy else { return }
+        busy = true
+        rosterBusy = true
+        rosterError = nil
+        rosterNote = nil
+        note = nil
+        Task {
+            defer {
+                busy = false
+                rosterBusy = false
+            }
+            do {
+                let reply = try await engine.revokeEnrollment(pool, user: group.user)
+                rosterNote = reply.isEmpty ? "Revoked personally enrolled devices." : reply
+            } catch {
+                rosterError = error.localizedDescription
+                return
+            }
+            do {
+                rows = try await engine.permissions(pool)
+            } catch {
+                rows = nil
+                note = error.localizedDescription
+            }
+            do {
+                roster = try await engine.enrolledDevices(pool)
+            } catch {
+                roster = nil
+                rosterError = error.localizedDescription
+            }
+            if rosterError == nil, let note {
+                rosterError = note
             }
         }
     }

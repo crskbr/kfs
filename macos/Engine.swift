@@ -711,6 +711,11 @@ struct EnrolledDevice: Decodable, Identifiable, Equatable {
         ["--pool=\(pool)", "enrollment", "devices", "--json"]
     }
 
+    static func revokeArguments(pool: String, user: String) throws -> [String] {
+        guard PersonalIdentity.validID(user) else { throw CommandError(message: "Check the full personal ID.") }
+        return ["--pool=\(pool)", "enrollment", "revoke", user]
+    }
+
     static func grouped(_ devices: [EnrolledDevice]) -> [Group] {
         var byUser: [String: [EnrolledDevice]] = [:]
         for item in devices {
@@ -788,6 +793,12 @@ extension Engine {
     func enrolledDevices(_ pool: Pool) async throws -> [EnrolledDevice] {
         let text = try await run(EnrolledDevice.arguments(pool: pool.name))
         return try decode([EnrolledDevice].self, text)
+    }
+
+    func revokeEnrollment(_ pool: Pool, user: String) async throws -> String {
+        let text = try await run(EnrolledDevice.revokeArguments(pool: pool.name, user: user))
+        await refresh()
+        return text
     }
 }
 

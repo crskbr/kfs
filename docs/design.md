@@ -219,10 +219,22 @@ one before it by the same author.
 - **Personal devices.** Immediately after the ordinary Add, the issuing admin
   records the signed personal proof and permission hash. Replay links the
   device only if that Add won admission, the full device and role match, and
-  the grant was present on the issuer's chain. This evidence only supplies the
-  roster. It cannot admit a device or authorize a key grant. Disabling enrollment
-  preserves these links. Removing the device takes it off the active roster.
+  the grant was present on the issuer's chain. This evidence supplies the
+  roster and identifies revocation targets. It cannot admit a device or
+  authorize a key grant. Disabling enrollment preserves these links. Removing the device takes it off the active roster.
   Older readers that preserve unknown operations pass the evidence through.
+- **Personal revocation.** Under the membership writer lock, check every linked
+  device against the existing removal rules. Refuse self-removal or a partial
+  group. Write ordinary removals and rotate once, even for a permission with no
+  devices. Publish the batch together locally. Rotation expires every outstanding
+  invite and permission. A signed revocation immediately after the rotation
+  names the personal ID. Its cutoff is the preceding epoch number.
+  If another issuer admitted a device under an earlier key while disconnected,
+  updated peers withhold further keys when the revoker was a keyed admin with
+  removal authority over that device. An eligible online admin writes ordinary
+  removals and rotates again. A fresh permission under the new key remains usable.
+  The cutoff cannot cover a device with missing attribution or an admin outside
+  the revoker's authority. Check the member list after partitions heal.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
@@ -509,6 +521,11 @@ leaves the membership intact. No filesystem lookup performs enrollment.
   requests, and builds predating unknown operations reject the updated log. Upgrade
   those devices before enabling enrollment. Existing pools create no permissions
   automatically.
+
+- Peers that preserve unknown operations forward the personal revocation marker.
+  They enforce ordinary removals and rotations but can grant a new key to a late
+  enrollment until an updated admin completes its removal. Older daemons reject
+  the local revoke command. No new network request is required.
 
 - Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
   other instead of misreading each other.
