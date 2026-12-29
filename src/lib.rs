@@ -217,13 +217,6 @@ fn resolve(p: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
-/// Where this pool was mounted when it last ran.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn last_mount(home: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read(home.join("status.json")).ok()?;
-    serde_json::from_slice::<node::Status>(&raw).ok()?.mount
-}
-
 async fn run(
     cfg: Config, set: node::Settings, pool: &str, mut stop: watch::Receiver<bool>,
     #[cfg(any(target_os = "macos", target_os = "linux"))] mount: Option<PathBuf>,
@@ -241,9 +234,7 @@ async fn run(
     let mut next_try = std::time::Instant::now();
     // A kfs that crashed leaves a dead mount, which mounting would have cleared away.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(dir) = mount.as_ref().filter(|_| own && !core.set.mount())
-        && last_mount(&home).as_ref() == Some(dir)
-    {
+    if let Some(dir) = mount.as_ref().filter(|_| own && !core.set.mount()) {
         mount::clear_dead(dir).await;
     }
     let mut reporter = report::Reporter::default();
