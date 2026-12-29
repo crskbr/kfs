@@ -221,10 +221,17 @@ discards the pending keys. Use the same `--pool` selection as for enrollment, or
 `--pool NAME` for an additional pool.
 
 To stop future enrollments on the issuing admin, run
-`kfs enrollment disable USER_ID`. This leaves existing members in place. Check
-`kfs members` and remove unwanted devices separately. Changing the pool key ends
-existing permissions. Forgetting a local identity with `kfs identity forget USER_ID`
-leaves devices, permissions and backups intact.
+`kfs enrollment disable USER_ID`. This leaves existing members in place. On any
+running admin device, `kfs enrollment devices` (or `--json`) lists active devices
+enrolled with a personal identity, showing each personal ID, device ID, name, role
+and issuing admin. Entries remain after disabling enrollment and disappear once a
+device is removed. Devices joined by invite or enrolled with an older kfs are
+omitted. Older supported kfs versions ignore the record. On Mac, open
+**Device Enrollment → Enrolled Devices** to see devices grouped by personal ID.
+Anyone with the signed member log, including storage peers, can see these links. Check `kfs members` and
+remove unwanted devices separately. Changing the pool key ends existing
+permissions. Forgetting a local identity with `kfs identity forget USER_ID` leaves
+devices, permissions and backups intact.
 
 ## Find a pool by domain
 

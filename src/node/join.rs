@@ -12,7 +12,7 @@ use iroh::{
 use tokio::sync::Semaphore;
 
 use super::*;
-use crate::members::Device;
+use crate::members::{Device, check_enrollment, enrollment_message};
 use crate::{
     config::Invite,
     members::SignedOp,
@@ -135,7 +135,7 @@ impl Core {
                     let (current, role) = view.enrollment(admin, user).context("enrollment disabled")?;
                     ensure!(current == grant && !view.removed.contains(&from)
                         && self.enabled_grants()?.get(&user) == Some(&grant), "enrollment permission changed");
-                    log.add(&self.key, device, role, now_ms())?;
+                    log.add_enrolled(&self.key, device, role, user, grant, proof, now_ms())?;
                     log.grant(&self.key, from, ring, now_ms())
                 })?;
             }
@@ -261,17 +261,6 @@ async fn ask(ep: &Endpoint, pool: &EndpointId, to: EndpointAddr, request: &Reque
         anyhow::Ok(reply)
     };
     tokio::time::timeout(TIMEOUT, talk).await?
-}
-
-fn enrollment_message(pool: EndpointId, admin: EndpointId, device: &Device, grant: Option<[u8; 32]>) -> Result<Vec<u8>> {
-    Ok(postcard::to_stdvec(&("kfs-device-enrollment-v1", pool, admin, device, grant))?)
-}
-
-fn check_enrollment(pool: EndpointId, admin: EndpointId, user: EndpointId, device: &Device,
-                    grant: Option<[u8; 32]>, proof: &[u8]) -> Result<()> {
-    let bytes: [u8; 64] = proof.try_into().ok().context("bad enrollment signature")?;
-    user.verify(&enrollment_message(pool, admin, device, grant)?, &Signature::from_bytes(&bytes))
-        .map_err(|_| anyhow::anyhow!("bad enrollment signature"))
 }
 
 /// Add this device to a pool with the recovery code. One member must be online.

@@ -49,7 +49,9 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 ## What a storage device learns
 
 A storage device sees encrypted blobs, never a pool key. The member log also reveals
-public IDs used for enrollment, the issuing admins and the granted roles. Reusing an
+public IDs used for enrollment, the issuing admins, the granted roles and which
+devices enrolled under each personal ID. The roster command is admin-only, but
+anyone with the signed log can read these links even after a device leaves. Reusing an
 identity can link activity across pools. Its view still says things about the files:
 
 - **Sizes.** It sees the size of every blob. For a large file, that is the size of each chunk

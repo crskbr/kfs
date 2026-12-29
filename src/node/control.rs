@@ -39,6 +39,7 @@ pub enum Request {
     Address,
     MountedPath { pool: EndpointId },
     Enrollments,
+    EnrolledDevices,
     SetEnrollment { user: EndpointId, role: Option<Role> },
     Members,
     Remove { device: String, recovery: Option<String> },
@@ -175,6 +176,21 @@ impl Core {
                 let Some(status) = latest.as_ref() else { return Ok(Value::Null) };
                 ensure!(status["mount_on"] != false, "mounting is turned off for this pool");
                 return Ok(status["mount"].clone());
+            }
+            Request::EnrolledDevices => {
+                ensure!(self.role() == Some(Role::Admin), "only an admin can list enrolled devices");
+                let m = self.members.read().unwrap();
+                let mut rows = Vec::new();
+                for (id, &(user, admin)) in &m.view.enrolled {
+                    if let Some(member) = m.view.members.get(id) {
+                        rows.push((user.to_string(), id.to_string(), admin, member));
+                    }
+                }
+                rows.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+                return Ok(Value::Array(rows.into_iter().map(|(user, device, admin, member)| json!({
+                    "user": user, "device": device, "admin": admin.to_string(),
+                    "name": member.device.name, "role": member.role.to_string()
+                })).collect()));
             }
             Request::Enrollments => {
                 ensure!(self.role() == Some(Role::Admin), "only an admin can list enrollment permissions");

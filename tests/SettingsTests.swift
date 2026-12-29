@@ -48,6 +48,32 @@ struct SettingsTests {
         precondition(disable == ["--pool=work", "enrollment", "disable", user])
         precondition((try? EnrollmentPermission.arguments(pool: "work", id: user, role: .storage)) == nil)
         precondition((try? EnrollmentPermission.arguments(pool: "work", id: "--help", role: nil)) == nil)
+        let otherUser = String(repeating: "12", count: 32)
+        let otherAdmin = String(repeating: "34", count: 32)
+        let devA = String(repeating: "56", count: 32)
+        let devB = String(repeating: "78", count: 32)
+        let devC = String(repeating: "9a", count: 32)
+        let rosterJSON = """
+        [
+          {"user":"\(user)","device":"\(devB)","name":"MacBook","role":"editor","admin":"\(otherAdmin)"},
+          {"user":"\(otherUser)","device":"\(devC)","name":"iPad","role":"reader","admin":"\(adminID)"},
+          {"user":"\(user)","device":"\(devA)","name":"MacBook","role":"admin","admin":"\(adminID)"}
+        ]
+        """
+        let roster = try decoder.decode([EnrolledDevice].self, from: Data(rosterJSON.utf8))
+        precondition(roster.count == 3)
+        precondition(roster[0] == EnrolledDevice(user: user, device: devB, name: "MacBook", role: "editor", admin: otherAdmin))
+        precondition(roster[1].id == devC && roleTitle(roster[1].role) == "Reader")
+        precondition(roster[2].id == devA && roleTitle(roster[2].role) == "Admin")
+        let groups = EnrolledDevice.grouped(roster)
+        precondition(groups.map(\.user) == [otherUser, user])
+        precondition(groups[0].devices.map(\.device) == [devC])
+        precondition(groups[1].devices.map(\.device) == [devA, devB])
+        precondition(groups[1].devices.map(\.admin) == [adminID, otherAdmin])
+        let emptyRoster = try decoder.decode([EnrolledDevice].self, from: Data("[]".utf8))
+        precondition(emptyRoster.isEmpty)
+        precondition((try? decoder.decode([EnrolledDevice].self, from: Data(#"[{"user":"\#(user)","device":"\#(devA)","name":"Mac","role":"editor"}]"#.utf8))) == nil)
+        precondition(EnrolledDevice.arguments(pool: "-work") == ["--pool=-work", "enrollment", "devices", "--json"])
         let gib = Int(PoolSettings.gigabyte)
 
         func decodeStatus(_ extra: String) throws -> PoolStatus {

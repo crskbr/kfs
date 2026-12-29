@@ -216,6 +216,13 @@ one before it by the same author.
   role and seals the pool key to it. The client verifies the signed log and opens
   the current key before making the pool visible. A lost reply can be retried with
   the same device. The resulting membership lasts independently of the permission.
+- **Personal devices.** Immediately after the ordinary Add, the issuing admin
+  records the signed personal proof and permission hash. Replay links the
+  device only if that Add won admission, the full device and role match, and
+  the grant was present on the issuer's chain. This evidence only supplies the
+  roster. It cannot admit a device or authorize a key grant. Disabling enrollment
+  preserves these links. Removing the device takes it off the active roster.
+  Older readers that preserve unknown operations pass the evidence through.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.

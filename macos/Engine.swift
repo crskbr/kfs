@@ -692,6 +692,41 @@ struct EnrollmentPermission: Decodable, Identifiable {
     }
 }
 
+/// One active personally enrolled device from `kfs --pool NAME enrollment devices --json`.
+struct EnrolledDevice: Decodable, Identifiable, Equatable {
+    let user: String
+    let device: String
+    let name: String
+    let role: String
+    let admin: String
+    var id: String { device }
+
+    struct Group: Identifiable, Equatable {
+        let user: String
+        let devices: [EnrolledDevice]
+        var id: String { user }
+    }
+
+    static func arguments(pool: String) -> [String] {
+        ["--pool=\(pool)", "enrollment", "devices", "--json"]
+    }
+
+    static func grouped(_ devices: [EnrolledDevice]) -> [Group] {
+        var byUser: [String: [EnrolledDevice]] = [:]
+        for item in devices {
+            byUser[item.user, default: []].append(item)
+        }
+        return byUser.keys.sorted().map { user in
+            let sorted = (byUser[user] ?? []).sorted {
+                let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+                if order != .orderedSame { return order == .orderedAscending }
+                return $0.device < $1.device
+            }
+            return Group(user: user, devices: sorted)
+        }
+    }
+}
+
 extension Engine {
     func personalIdentity() async throws -> PersonalIdentity? {
         let text = try await run("identity", "status", "--json")
@@ -748,6 +783,11 @@ extension Engine {
 
     func setPermission(_ pool: Pool, id: String, role: DeviceRole?) async throws {
         _ = try await run(EnrollmentPermission.arguments(pool: pool.name, id: id, role: role))
+    }
+
+    func enrolledDevices(_ pool: Pool) async throws -> [EnrolledDevice] {
+        let text = try await run(EnrolledDevice.arguments(pool: pool.name))
+        return try decode([EnrolledDevice].self, text)
     }
 }
 

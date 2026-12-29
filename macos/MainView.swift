@@ -1259,23 +1259,90 @@ private struct IdentitySheet: View {
 }
 
 private struct EnrollmentSheet: View {
+    private enum Tab: String, CaseIterable, Identifiable {
+        case permissions = "Permissions"
+        case devices = "Enrolled Devices"
+        var id: String { rawValue }
+    }
+
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
     let pool: Pool
+    @LocalState private var tab = Tab.permissions
     @LocalState private var rows: [EnrollmentPermission]?
+    @LocalState private var roster: [EnrolledDevice]?
+    @LocalState private var rosterError: String?
+    @LocalState private var rosterBusy = false
     @LocalState private var entered = ""
     @LocalState private var role = DeviceRole.reader
     @LocalState private var busy = false
     @LocalState private var note: String?
     @LocalState private var domainSetup = false
+    @LocalState private var showDevices = false
     @LocalState private var confirming = false
 
     private var id: String { entered.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var livePool: Pool { engine.pools.first(where: { $0.id == pool.id }) ?? pool }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Device Enrollment").font(.title2.bold())
+            Picker("Enrollment section", selection: $tab) {
+                ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            if tab == .permissions {
+                permissionsView
+            } else {
+                rosterView
+            }
+            HStack {
+                if tab == .permissions {
+                    Button("Copy Address") {
+                        busy = true
+                        Task {
+                            defer { busy = false }
+                            do {
+                                copyToClipboard(try await engine.address(pool))
+                                note = "Address copied. Send it to the person you approved."
+                            } catch { note = error.localizedDescription }
+                        }
+                    }
+                    Button("Domain Setup…") { domainSetup = true }
+                    Button("Refresh") { refresh() }
+                    if busy { ProgressView().controlSize(.small) }
+                } else {
+                    Button("Devices…") { showDevices = true }
+                        .disabled(livePool.status == nil)
+                    Button("Refresh") { refreshRoster() }
+                        .disabled(rosterBusy)
+                    if rosterBusy { ProgressView().controlSize(.small) }
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 540)
+        .disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { refresh() }
+        .onChange(of: tab) { _, selected in
+            if selected == .devices { refreshRoster() }
+        }
+        .sheet(isPresented: $domainSetup) { DomainSetupSheet(pool: pool) }
+        .sheet(isPresented: $showDevices, onDismiss: { refreshRoster() }) { DevicesSheet(pool: livePool) }
+        .alert("Allow unlimited \(role.title) devices?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Allow", role: role == .admin ? .destructive : nil) { refresh(change: id, to: role) }
+        } message: {
+            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(id)")
+        }
+    }
+
+    private var permissionsView: some View {
+        VStack(alignment: .leading, spacing: 12) {
             Text("Allow a person to add devices to \(pool.name) while this Mac is online. Check their full personal ID with them first.")
+                .fixedSize(horizontal: false, vertical: true)
             TextField("Personal ID", text: $entered)
                 .font(.system(.callout, design: .monospaced))
             HStack {
@@ -1311,35 +1378,94 @@ private struct EnrollmentSheet: View {
             }
             Text("Disabling stops new enrollments here. Remove existing devices separately in Devices. Changing the pool key ends all current permissions.")
                 .foregroundStyle(.secondary)
-            if let note { Text(note).textSelection(.enabled) }
-            HStack {
-                Button("Copy Address") {
-                    busy = true
-                    Task {
-                        defer { busy = false }
-                        do {
-                            copyToClipboard(try await engine.address(pool))
-                            note = "Address copied. Send it to the person you approved."
-                        } catch { note = error.localizedDescription }
+                .fixedSize(horizontal: false, vertical: true)
+            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+
+    private var rosterView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Active devices in \(pool.name) enrolled with a personal identity, grouped by public personal ID. Includes devices from disabled permissions and other admins.")
+                .fixedSize(horizontal: false, vertical: true)
+            if let roster {
+                let groups = EnrolledDevice.grouped(roster)
+                if groups.isEmpty {
+                    Text("No active personally enrolled devices.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(groups) { group in
+                                rosterGroup(group)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 280)
+                }
+            } else if let rosterError {
+                Text(rosterError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            }
+            Text("Older devices and devices added with an invite have no personal attribution and do not appear here. Remove existing devices in Devices.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func rosterGroup(_ group: EnrolledDevice.Group) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack {
+                    Text("Personal ID").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(group.devices.count == 1 ? "1 device" : "\(group.devices.count) devices")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Text(group.user)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(group.devices) { item in
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(item.name).fontWeight(.medium)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Text(roleTitle(item.role)).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Device ID").font(.caption2).foregroundStyle(.secondary)
+                        Text(item.device)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Issued by admin device")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(item.admin)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Button("Domain Setup…") { domainSetup = true }
-                    .sheet(isPresented: $domainSetup) { DomainSetupSheet(pool: pool) }
-                Button("Refresh") { refresh() }
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .font(.callout).padding(22).frame(width: 500)
-        .disabled(busy).interactiveDismissDisabled(busy)
-        .onAppear { refresh() }
-        .alert("Allow unlimited \(role.title) devices?", isPresented: $confirming) {
-            Button("Cancel", role: .cancel) {}
-            Button("Allow", role: role == .admin ? .destructive : nil) { refresh(change: id, to: role) }
-        } message: {
-            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(id)")
-        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func refresh(change: String? = nil, to newRole: DeviceRole? = nil) {
@@ -1357,6 +1483,21 @@ private struct EnrollmentSheet: View {
             } catch {
                 rows = nil
                 note = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshRoster() {
+        guard !rosterBusy else { return }
+        rosterBusy = true
+        rosterError = nil
+        Task {
+            defer { rosterBusy = false }
+            do {
+                roster = try await engine.enrolledDevices(pool)
+            } catch {
+                roster = nil
+                rosterError = error.localizedDescription
             }
         }
     }

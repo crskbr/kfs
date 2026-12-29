@@ -1192,6 +1192,18 @@ def enrollment(t):
     t.ok("domain enrollment requires the saved pool and admin, and forgetting removes trust")
     (a.work / "first").write_text("the original")
     a.create().start().wait_role("admin")
+    def enrolled(n):
+        rows = json.loads(n.cli("enrollment", "devices", "--json"))
+        for row in rows:
+            for field in ("admin", "device", "user"):
+                assert re.fullmatch("[0-9a-f]{64}", row[field]), row
+        return rows
+
+    assert enrolled(a) == []
+    assert a.cli("enrollment", "devices") == ""
+    invited = t.admit(a, t.node("invited"), "reader")
+    assert enrolled(a) == []
+    invited.refusal("enrollment", "devices", "--json", contains="only an admin")
     pool = json.loads((a.home / "config.json").read_text())["pool"]
     a.cli("domain", "trust", "docs.example.org", pool, peer_id)
     a.refusal(*path, "--enroll", contains="not mounted")
@@ -1201,11 +1213,13 @@ def enrollment(t):
     a.refusal("enrollment", "allow", user, "--role", "storage", contains="storage")
     a.cli("enrollment", "allow", user, "--role", "editor")
     assert json.loads(a.cli("enrollment", "list", "--json")) == [{"id": user, "role": "editor"}]
+    assert enrolled(a) == []
     stranger = t.node("stranger")
-    stranger.cli("identity", "create", "Chris")
+    other_user = json.loads(stranger.cli("identity", "create", "Chris", "--json"))["id"]
     stranger.refusal(*args, "--identity-id", user, contains="identity changed")
     stranger.refusal(*args, contains="not enabled")
     assert not (stranger.home / "config.json").exists()
+    assert enrolled(a) == []
     t.ok("same name with a different key is refused")
     guard = a.home / "enrollments.bin"
     guard.rename(a.dir / "saved-guard")
@@ -1223,16 +1237,26 @@ def enrollment(t):
     cfg.rename(pending)
     pending.write_text(json.dumps([user, original]))
     device = b.cli("enrollment", "pending").split()[-1]
+    admin = enrolled(a)[0]["admin"]
+    assert admin.startswith(a.status()["id"])
+    second_row = {"user": user, "device": device, "name": "second", "role": "editor", "admin": admin}
+    assert enrolled(a) == [second_row]
+    text = a.cli("enrollment", "devices")
+    assert all(part in text for part in (user, device, "editor", "second", admin)), text
     b.refusal("enrollment", "cancel", user, contains="does not match")
     b.refusal("create", POOL, contains="pending")
     assert pending.exists()
     a.cli("enrollment", "disable", user)
+    assert enrolled(a) == [second_row]
     b.cli(*args)
     assert json.loads(cfg.read_text())["node_key"] == original["node_key"]
     assert not pending.exists()
+    assert enrolled(a) == [second_row]
     t.ok("retry after a lost reply recovers the same device")
     b.start().wait_role("editor").hears("alice")
     b.refusal("enrollment", "allow", user, "--role", "admin", contains="only an admin")
+    b.refusal("enrollment", "devices", contains="only an admin")
+    b.refusal("enrollment", "devices", "--json", contains="only an admin")
     until("second has the index", lambda: b.status()["files"] == 1)
     assert not json.loads(a.cli("enrollment", "list", "--json"))
     c.refusal(*args, contains="not enabled")
@@ -1240,10 +1264,30 @@ def enrollment(t):
     until("first sees the edit", lambda: a.status()["files"] == 2)
     t.ok("disabling enrollment leaves the existing device working")
     a.cli("enrollment", "allow", user, "--role", "reader")
+    d = t.node("fourth")
+    d.cli("identity", "recover", input=backup.read_text())
+    d.cli("enroll", address, "--name", "fourth", "--relay", "none", "--no-discovery")
+    fourth = next(m["device"] for m in enrolled(a) if m["name"] == "fourth")
+    assert fourth.startswith(next(m["id"] for m in json.loads(a.cli("members", "--json")) if m["name"] == "fourth"))
+    a.cli("enrollment", "allow", other_user, "--role", "admin")
+    stranger.cli("enroll", address, "--name", "stranger", "--relay", "none", "--no-discovery")
+    stranger.start().wait_role("admin").hears("alice")
+    other_device = next(m["device"] for m in enrolled(a) if m["name"] == "stranger")
+    assert other_device.startswith(stranger.status()["id"])
+    fourth_row = {"user": user, "device": fourth, "name": "fourth", "role": "reader", "admin": admin}
+    stranger_row = {"user": other_user, "device": other_device, "name": "stranger", "role": "admin", "admin": admin}
+    expected = sorted([second_row, fourth_row, stranger_row], key=lambda r: (r["user"], r["device"]))
+    assert enrolled(a) == expected
+    until("second admin sees enrolled devices", lambda: enrolled(stranger) == expected)
+    a.cli("enrollment", "disable", other_user)
+    assert enrolled(a) == expected
     a.cli("remove", "second")
     assert not json.loads(a.cli("enrollment", "list", "--json"))
     c.refusal(*args, contains="not enabled")
-    t.ok("rotating the pool key ends enrollment permissions")
+    remaining = [r for r in expected if r["device"] != device]
+    assert enrolled(a) == remaining
+    until("second admin drops removed device", lambda: enrolled(stranger) == remaining)
+    t.ok("rotating the pool key ends enrollment permissions and enrolled devices track active members")
     abandoned = c.home / "pending-enrollment.json"
     abandoned.write_text(json.dumps([user, original]))
     c.cli("enrollment", "cancel", device)

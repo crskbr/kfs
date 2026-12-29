@@ -24,6 +24,8 @@ use tokio::sync::watch;
 
 #[derive(Subcommand)]
 enum EnrollmentAction {
+    /// Show active devices linked to personal identities across all issuing admins
+    Devices { #[arg(long)] json: bool },
     /// Show the local device ID saved for an interrupted enrollment
     Pending,
     /// Discard pending local keys. Remove the device separately if it was admitted.
@@ -606,6 +608,18 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Cancel { device } => {
                     node::pending_enrollment(&home, Some(device))?;
                     println!("Discarded local keys. If {device} was admitted, remove it on an admin device.");
+                }
+                EnrollmentAction::Devices { json } => {
+                    let rows = request(&home, &Request::EnrolledDevices).await?;
+                    if json {
+                        println!("{rows}");
+                    } else {
+                        for row in rows.as_array().context("invalid device list")? {
+                            println!("{}  {}  {}  {}  via {}", row["user"].as_str().unwrap_or_default(),
+                                row["device"].as_str().unwrap_or_default(), row["role"].as_str().unwrap_or_default(),
+                                row["name"].as_str().unwrap_or_default(), row["admin"].as_str().unwrap_or_default());
+                        }
+                    }
                 }
                 EnrollmentAction::List { json } => {
                     let rows = request(&home, &Request::Enrollments).await?;
