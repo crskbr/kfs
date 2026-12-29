@@ -143,6 +143,11 @@ and kfs does the rest. A write is answered only once it is in the `work` folder.
 file or folder changes on another device, kfs tells the extension, which drops what it had
 cached. Linux uses FUSE.
 
+`kfs set --mount off` unmounts a pool that keeps running (`mount` in `settings.json`). It is
+separate from ejecting, which macOS and other programs also do, and which kfs undoes. kfs
+never forces this unmount: a program with a file open could then not save it, so kfs keeps
+trying until the pool is no longer in use. An older kfs ignores the setting and mounts the pool.
+
 ## The Files app
 
 iOS stops a Files extension at 20 MiB of memory, which is too little for the engine. So on an

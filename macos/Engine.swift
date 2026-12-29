@@ -95,6 +95,9 @@ struct PoolStatus: Decodable {
     let uptime: Int
     let shared: Int
     let mount: String?
+    /// Whether kfs is set to mount the pool. Nil when that cannot be changed here: the kfs in
+    /// Terminal decides or is older, or this Mac cannot read the pool.
+    let mountOn: Bool?
     let peers: [Peer]
     // Missing from older versions of kfs, so optional.
     let conflicts: Int?
@@ -132,6 +135,8 @@ struct Pool: Decodable, Identifiable {
     let error: String?
     var id: String { name }
     var folder: URL? { status?.mount.map { URL(fileURLWithPath: $0, isDirectory: true) } }
+    /// The user unmounted it. It keeps running, and may still be mounted while files in it are open.
+    var unmounted: Bool { status?.mountOn == false }
     /// The KFS file system extension is off, so kfs cannot mount the pool yet. kfs retries by itself.
     var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
 }
@@ -537,6 +542,12 @@ final class Engine: ObservableObject {
         let arguments = settingsArguments(pool: pool.name, from: original, to: updated)
         guard !arguments.isEmpty else { return }
         _ = try await run(arguments)
+        await refresh()
+    }
+
+    /// Shows the pool in Finder or takes it away. It keeps syncing either way.
+    func mount(_ pool: Pool, enabled: Bool) async throws {
+        _ = try await run("--pool=\(pool.name)", "set", "--mount", enabled ? "on" : "off")
         await refresh()
     }
 

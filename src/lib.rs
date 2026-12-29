@@ -185,7 +185,7 @@ pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receive
     set.control = options.control && !cfg!(target_os = "ios");
     let result = run(cfg, set, &pool, stop,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        mount.clone(),
+        mount.clone(), own,
         &report,
     ).await;
     // Left there, it would look like the pool, and take files that nobody else gets.
@@ -205,9 +205,18 @@ fn resolve(p: &Path) -> Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
+/// Where this pool was mounted when it last ran.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn last_mount(home: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read(home.join("status.json")).ok()?;
+    serde_json::from_slice::<node::Status>(&raw).ok()?.mount
+}
+
 async fn run(
     cfg: Config, set: node::Settings, pool: &str, mut stop: watch::Receiver<bool>,
     #[cfg(any(target_os = "macos", target_os = "linux"))] mount: Option<PathBuf>,
+    // Whether it is the usual place, where `kfs set --mount` applies.
+    #[cfg(any(target_os = "macos", target_os = "linux"))] own: bool,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_variables))]
     report: &impl Fn(Event<'_>),
 ) -> Result<()> {
@@ -216,6 +225,15 @@ async fn run(
     report(Event::FilesReady(Files::new(core.clone())));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut mounted: Option<mount::Mounted> = None;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let mut next_try = std::time::Instant::now();
+    // A kfs that crashed leaves a dead mount, which mounting would have cleared away.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(dir) = mount.as_ref().filter(|_| own && !core.set.mount())
+        && last_mount(&home).as_ref() == Some(dir)
+    {
+        mount::clear_dead(dir).await;
+    }
     let mut reporter = report::Reporter::default();
     let result = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -230,24 +248,52 @@ async fn run(
                         core.farewell().await;
                         break;
                     }
+                    core.set.reload();
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let wanted = !own || core.set.mount();
                     #[cfg(target_os = "macos")]
                     if let Some(m) = &mounted
                         && !m.is_live().await
                     {
-                        tracing::warn!(target: "kfs", "{pool:?} was unmounted; mounting it again");
+                        if wanted {
+                            tracing::warn!(target: "kfs", "{pool:?} was unmounted; mounting it again");
+                        }
                         mounted = None;
+                    }
+                    // Never by force: a program that has a file open could not save it.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if !wanted
+                        && let Some(m) = &mounted
+                        && next_try <= std::time::Instant::now()
+                    {
+                        let released = m.release().await.unwrap_or_else(|e| {
+                            tracing::warn!(target: "kfs", "unmounting {pool:?}: {e:#}");
+                            false
+                        });
+                        if released {
+                            mounted = None;
+                            tracing::info!(target: "kfs", "{pool:?} is no longer mounted");
+                        } else {
+                            next_try = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        }
+                    }
+                    // Left there, it would look like the pool. Fails while mounted, or with files in it.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if !wanted && mounted.is_none() && let Some(dir) = &mount {
+                        std::fs::remove_dir(dir).ok();
                     }
                     // Only once there is something to show: a device that is still joining
                     // cannot read the pool, and a storage device never will.
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    if let Some(dir) = mount.as_ref().filter(|_| mounted.is_none() && core.readable()) {
+                    if let Some(dir) = mount.as_ref().filter(|_| wanted && mounted.is_none() && core.readable()) {
                         mounted = Some(mount::mount(core.clone(), dir).await?);
                         report(Event::Mounted { pool, dir });
                     }
-                    core.set.reload();
                     let status = node::Status {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         mount: mount.clone().filter(|_| mounted.is_some()),
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        mount_on: (own && core.readable()).then_some(wanted),
                         ..core.status()
                     };
                     reporter.update(&status);

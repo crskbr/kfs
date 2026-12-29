@@ -428,6 +428,15 @@ pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
     platform::attach(Kfs::new(core, meta.uid(), meta.gid()), dir).await
 }
 
+/// Clears away a mount that a crashed kfs left behind.
+pub async fn clear_dead(dir: &Path) {
+    if platform::is_mounted(dir).await.unwrap_or(false)
+        && let Err(e) = platform::unmount(dir).await
+    {
+        tracing::warn!("{e:#}");
+    }
+}
+
 /// Clears away the folder an older kfs mounted a pool at. Files somebody put there while it
 /// was not mounted stay, and are pointed out.
 pub async fn clear_old(dir: &Path, has_files: impl FnOnce(&Path)) {

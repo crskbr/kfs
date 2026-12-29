@@ -35,7 +35,7 @@ struct MainView: View {
                     .background(.yellow.opacity(0.2))
             }
             if engine.needsFileSystemExtension {
-                // Cannot be dismissed: no pool works until the switch is on.
+                // Cannot be dismissed: no pool mounts until the switch is on.
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Turn on the KFS file system").font(.headline)
@@ -103,8 +103,6 @@ struct MainView: View {
             return !files.isEmpty
         }
         .toolbar {
-            // Once there is an update, the banner above has the button for it.
-            if updater.supported && !updater.available { UpdateButton() }
             Menu {
                 Button("New Pool…") { adding = .create }
                 Button("Join with Invite…") { adding = .join }
@@ -154,12 +152,12 @@ struct PoolRow: View {
     let pool: Pool
     let onLeave: (Pool) -> Void
     @LocalState private var note: String?
-    @LocalState private var showPeers = false
+    @LocalState private var showDevices = false
     @LocalState private var showSettings = false
     @LocalState private var showInvite = false
     @LocalState private var showHistory = false
-    /// The device waiting for confirmation of its removal.
-    @LocalState private var removing: Peer?
+    /// Set while kfs is told to mount or unmount the pool.
+    @LocalState private var switching = false
 
     private var role: String? { pool.status?.role }
 
@@ -175,12 +173,23 @@ struct PoolRow: View {
                 if role == "admin" {
                     Button("Invite…") { showInvite = true }
                 }
-                Button("Open") {
-                    if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+                if pool.unmounted {
+                    Button("Mount") { mount(true) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(switching)
+                } else {
+                    Button("Open") {
+                        if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(pool.folder == nil)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(pool.folder == nil)
                 Menu {
+                    // Also while the extension is off, so that the pool can run without it.
+                    if pool.status?.mountOn == true || pool.waitsForExtension {
+                        Button("Unmount") { mount(false) }.disabled(switching)
+                    }
+                    Button("Devices…") { showDevices = true }.disabled(pool.status == nil)
                     Button("Settings…") { showSettings = true }
                     if role != nil && role != "storage" {
                         Button("File Info…", action: chooseFile).disabled(pool.folder == nil)
@@ -197,6 +206,12 @@ struct PoolRow: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .accessibilityLabel("More actions for \(pool.name)")
+            }
+            if pool.unmounted {
+                Label(pool.folder == nil ? "Not mounted, still syncing" : "Unmounts once no app has its files open",
+                      systemImage: pool.folder == nil ? "eject" : "hourglass")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             if pool.lowDisk == true {
                 Label("Disk almost full. Free up space on this Mac.", systemImage: "externaldrive.badge.exclamationmark")
@@ -263,63 +278,11 @@ struct PoolRow: View {
             if let note {
                 Text(note).font(.callout).foregroundStyle(.secondary)
             }
-            if let status = pool.status {
-                DisclosureGroup("Devices", isExpanded: $showPeers) {
-                    VStack(spacing: 0) {
-                        deviceLine(status.device, thisDevice: true, kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
-                        ForEach(status.peers) { peer in
-                            Divider().padding(.leading, 26)
-                            deviceLine(peer.name, withheld: peer.withheld == true, kfs: peer.kfs, role: peer.role, online: peer.online, files: peer.files,
-                                       remove: peer.removable ? { removing = peer } : nil)
-                        }
-                    }
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
-                    .padding(.top, 6)
-                }
-                .font(.callout)
-            }
         }
         .sheet(isPresented: $showSettings) { SettingsSheet(pool: pool) }
         .sheet(isPresented: $showInvite) { InviteSheet(pool: pool) }
         .sheet(isPresented: $showHistory) { HistorySheet(pool: pool, canRestore: role == "admin" || role == "editor") }
-        .alert("Remove device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { peer in
-            Button("Remove", role: .destructive) { remove(peer) }
-            Button("Cancel", role: .cancel) {}
-        } message: { peer in
-            Text("\(peer.name) gets no further changes and may keep the files it already has. Invites that have not been used stop working.")
-        }
-    }
-
-    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, kfs: KfsStatus?, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
-        var facts = [roleTitle(role)]
-        if role != nil { facts.append(online ? "Online" : "Offline") }
-        if let files { facts.append(count(files, "file")) }
-        return HStack(spacing: 10) {
-            // The dot sits beside the name. The words below say the same for VoiceOver.
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Circle().fill(online ? .green : .gray).frame(width: 8, height: 8).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(Text(name).fontWeight(.medium))\(Text(thisDevice ? " (this device)" : "").foregroundStyle(.secondary))")
-                    Text(facts.joined(separator: " · ")).foregroundStyle(.secondary)
-                    if withheld {
-                        Text("No access: remove it and invite it again").foregroundStyle(.orange)
-                    }
-                    if let kfs {
-                        Text(kfs.description).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityElement(children: .combine)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if let remove {
-                Button("Remove…", role: .destructive, action: remove)
-                    .controlSize(.small)
-                    .accessibilityLabel("Remove \(name)…")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .sheet(isPresented: $showDevices) { DevicesSheet(pool: pool) }
     }
 
     private func answerDeletes(undo: Bool) {
@@ -392,6 +355,107 @@ struct PoolRow: View {
             }
         }
     }
+
+    private func mount(_ enabled: Bool) {
+        guard !switching else { return }
+        switching = true
+        Task {
+            do {
+                try await engine.mount(pool, enabled: enabled)
+                note = nil
+            } catch {
+                note = error.localizedDescription
+            }
+            switching = false
+        }
+    }
+}
+
+struct DevicesSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var note: String?
+    /// The device waiting for confirmation of its removal.
+    @LocalState private var removing: Peer?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Devices in \(pool.name)").font(.title3.bold())
+            if let status = pool.status {
+                // Scrolls only once the list is too long.
+                ViewThatFits(in: .vertical) {
+                    list(status)
+                    ScrollView { list(status) }
+                }
+                .font(.callout)
+                .frame(maxHeight: 360)
+            } else {
+                Text("The pool is not running.").foregroundStyle(.secondary)
+            }
+            if let note {
+                Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .alert("Remove device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { peer in
+            Button("Remove", role: .destructive) { remove(peer) }
+            Button("Cancel", role: .cancel) {}
+        } message: { peer in
+            Text("\(peer.name) gets no further changes and may keep the files it already has. Invites that have not been used stop working.")
+        }
+    }
+
+    private func list(_ status: PoolStatus) -> some View {
+        VStack(spacing: 0) {
+            deviceLine(status.device, thisDevice: true, kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
+            ForEach(status.peers) { peer in
+                Divider().padding(.leading, 26)
+                deviceLine(peer.name, withheld: peer.withheld == true, kfs: peer.kfs, role: peer.role, online: peer.online, files: peer.files,
+                           remove: peer.removable ? { removing = peer } : nil)
+            }
+        }
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, kfs: KfsStatus?, role: String?, online: Bool, files: Int?, remove: (() -> Void)?) -> some View {
+        var facts = [roleTitle(role)]
+        if role != nil { facts.append(online ? "Online" : "Offline") }
+        if let files { facts.append(count(files, "file")) }
+        return HStack(spacing: 10) {
+            // The dot sits beside the name. The words below say the same for VoiceOver.
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Circle().fill(online ? .green : .gray).frame(width: 8, height: 8).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(Text(name).fontWeight(.medium))\(Text(thisDevice ? " (this device)" : "").foregroundStyle(.secondary))")
+                    Text(facts.joined(separator: " · ")).foregroundStyle(.secondary)
+                    if withheld {
+                        Text("No access: remove it and invite it again").foregroundStyle(.orange)
+                    }
+                    if let kfs {
+                        Text(kfs.description).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let remove {
+                Button("Remove…", role: .destructive, action: remove)
+                    .controlSize(.small)
+                    .accessibilityLabel("Remove \(name)…")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
 
     private func remove(_ peer: Peer) {
         Task {

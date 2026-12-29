@@ -29,6 +29,13 @@ struct SettingsTests {
         precondition(olderOn.offloadMode == .on)
         precondition(!PoolSettings(status: olderOn).limitSpace)
 
+        // Unmounting is offered only by a kfs that reports it.
+        precondition(oldest.mountOn == nil)
+        for (value, unmounted) in [("true", false), ("false", true), ("null", false)] {
+            let status = try decodeStatus("\"mount_on\":\(value),")
+            precondition(Pool(name: "docs", status: status, lowDisk: nil, error: nil).unmounted == unmounted)
+        }
+
         // New fields decode into all three modes and limitSpace only starts on in .recent.
         let newOff = try decodeStatus(#""offload":false,"recent":false,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
         precondition(newOff.offloadMode == .off)
