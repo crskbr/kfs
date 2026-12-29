@@ -874,6 +874,19 @@ impl Mounted {
         if self.attached { unmount(&self.dir).await } else { Ok(()) }
     }
 
+    /// Unmounts unless a program is using the pool. Returns whether it is unmounted.
+    pub async fn release(&self) -> Result<bool> {
+        if !self.attached {
+            return Ok(true);
+        }
+        let mut umount = Command::new("/sbin/umount");
+        umount.arg(&self.dir).kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(5), umount.output()).await {
+            Ok(Ok(out)) if out.status.success() => Ok(true),
+            _ => Ok(!is_mounted(&self.dir).await?),
+        }
+    }
+
     /// Whether the system still has it. It lets go when the user ejects the pool in Finder,
     /// and the extension can be stopped or crash.
     pub async fn is_live(&self) -> bool {

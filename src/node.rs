@@ -166,6 +166,11 @@ impl Settings {
         !self.recent() || self.flags.cache.or(self.saved.read().unwrap().cache).is_some()
     }
 
+    /// Whether the pool should be mounted, where `kfs start` does not decide that.
+    pub fn mount(&self) -> bool {
+        self.saved.read().unwrap().mount.unwrap_or(true)
+    }
+
     /// Whether to tell other members not to count on the copies here.
     pub fn uncounted(&self) -> bool {
         self.transient || self.offload()
@@ -2291,6 +2296,7 @@ impl Core {
             role: m.role.map(|r| r.to_string()),
             waiting,
             mount: None,
+            mount_on: None,
             files: counts.files,
             conflicts: tree.conflicts.len(),
             shared: counts.shared,
@@ -2389,6 +2395,11 @@ pub struct Status {
     pub waiting: Option<String>,
     /// Where the pool is mounted, if it is.
     pub mount: Option<PathBuf>,
+    /// Whether `kfs set --mount` has it mounted. It can differ from `mount` for a while, as a
+    /// pool in use stays until its files are closed. None if `kfs start` decides, or if this
+    /// device cannot read the pool.
+    #[serde(default)]
+    pub mount_on: Option<bool>,
     pub files: usize,
     /// Unresolved conflict copies in the mounted tree.
     #[serde(default)]

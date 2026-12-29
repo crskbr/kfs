@@ -55,8 +55,14 @@ struct KFSApp: App {
                 Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }
             }
         }
-        MenuBarExtra("KFS", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below") {
+        MenuBarExtra {
             MenuContent().environmentObject(engine).environmentObject(updater)
+        } label: {
+            if !updater.available, let mascot = NSImage(named: "MenuBar") {
+                Image(nsImage: mascot).accessibilityLabel("KFS")
+            } else {
+                Label("KFS", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below")
+            }
         }
     }
 }
@@ -70,10 +76,20 @@ struct MenuContent: View {
 
     var body: some View {
         ForEach(engine.pools) { pool in
-            Button("Open \(pool.name)") {
-                if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+            if pool.unmounted {
+                Button("Mount \(pool.name)") {
+                    Task {
+                        do { try await engine.mount(pool, enabled: true) } catch {
+                            await Updater.alert("KFS could not mount \(pool.name)", error.localizedDescription)
+                        }
+                    }
+                }
+            } else {
+                Button("Open \(pool.name)") {
+                    if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+                }
+                .disabled(pool.folder == nil)
             }
-            .disabled(pool.folder == nil)
         }
         Divider()
         Button("Show KFS Window") {

@@ -212,8 +212,8 @@ enum Cmd {
     },
     /// Show or change a pool's settings; a running pool applies them within seconds
     ///
-    /// With no options, prints the current values. --cache, --replicas and --offload are for
-    /// this device. A --cache or --replicas given to `kfs start` takes precedence until that
+    /// With no options, prints the current values. --cache, --replicas, --offload and --mount
+    /// are for this device. A --cache or --replicas given to `kfs start` takes precedence until that
     /// kfs stops.
     /// --history is for the whole pool.
     Set {
@@ -236,6 +236,13 @@ enum Cmd {
         /// storage device removes nothing.
         #[arg(long, value_name = "on|off|recent")]
         offload: Option<settings::Offload>,
+        /// "off" unmounts the pool on this device and leaves it running, "on" mounts it again
+        /// [default: on]
+        ///
+        /// A pool in use is unmounted once no program has a file or folder in it open. --mount
+        /// and --no-mount given to `kfs start` take precedence.
+        #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
+        mount: Option<bool>,
         /// Days every device in the pool keeps replaced and deleted versions, 1 to 3650, or
         /// "forever" [default: 90]. Admins only, while kfs is running
         ///
@@ -594,14 +601,17 @@ async fn main() -> Result<()> {
                 running.iter().for_each(print_status);
             }
         }
-        Cmd::Set { cache, replicas, offload, history } => {
+        Cmd::Set { cache, replicas, offload, mount, history } => {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
-            if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent))
-                && log.view().role(&cfg.key().public()) == Some(Role::Storage)
-            {
-                bail!("a storage device is there to keep copies, so it cannot offload them");
+            if log.view().role(&cfg.key().public()) == Some(Role::Storage) {
+                if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent)) {
+                    bail!("a storage device is there to keep copies, so it cannot offload them");
+                }
+                if mount == Some(true) {
+                    bail!("a storage device cannot read the pool, so it cannot mount it");
+                }
             }
             // First, because it can be refused, and then nothing should have changed.
             if let Some(keep) = history {
@@ -614,9 +624,10 @@ async fn main() -> Result<()> {
                     _ => None,
                 },
                 replicas,
+                mount,
                 ..mode
             };
-            let changing = cache.is_some() || replicas.is_some() || offload.is_some();
+            let changing = cache.is_some() || replicas.is_some() || offload.is_some() || mount.is_some();
             if changing {
                 settings::save(&first, changes)?;
             }
@@ -632,6 +643,9 @@ async fn main() -> Result<()> {
                 if !storage {
                     println!("Nothing leaves this device until the pool has a storage device");
                 }
+            }
+            if saved.mount == Some(false) {
+                println!("Not mounted on this device (saved)");
             }
             // Read again, since --history changes it.
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
