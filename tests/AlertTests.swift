@@ -1,4 +1,4 @@
-// Run with swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater}.swift tests/AlertTests.swift -o target/alerts && target/alerts
+// Run with swiftc macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/AlertTests.swift -o target/alerts && target/alerts
 import Foundation
 
 @main
