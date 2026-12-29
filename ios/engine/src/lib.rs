@@ -26,6 +26,19 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
+/// Keep personal credentials separate from the per-pool device key store.
+/// The returned private bytes go straight to the personal Keychain item.
+#[uniffi::export]
+pub fn new_personal_identity(name: String) -> Result<Vec<u8>> {
+    guarded(|| Ok(kfs::identity::Identity::generate(&name)?.encode().to_vec()))
+}
+
+#[uniffi::export]
+pub fn personal_identity_id(record: Vec<u8>) -> Result<String> {
+    let record = Zeroizing::new(record);
+    guarded(|| Ok(kfs::identity::Identity::decode(&record)?.id().to_string()))
+}
+
 /// Atomic replacement. Deleting an absent id succeeds. Called on arbitrary
 /// threads, including during startup and shutdown. Do not call back into kfs.
 #[uniffi::export(callback_interface)]

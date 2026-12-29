@@ -1079,6 +1079,70 @@ def links(t):
 
 # ---- invites ----
 
+def enrollment(t):
+    """A returning user gets a fresh device and keys under the issuing admin's policy."""
+    a, b, c = t.node("alice"), t.node("second"), t.node("third")
+    user = json.loads(a.cli("identity", "create", "Chris", "--json"))["id"]
+    backup = a.dir / "personal-backup"
+    a.cli("identity", "backup", str(backup))
+    for n in (b, c):
+        n.cli("identity", "recover", input=backup.read_text())
+    (a.work / "first").write_text("the original")
+    a.create().start().wait_role("admin")
+    address = a.cli("address")
+    args = ["enroll", address, "--name", "second", "--relay", "none", "--no-discovery"]
+    b.refusal(*args, contains="not enabled")
+    a.refusal("enrollment", "allow", user, "--role", "storage", contains="storage")
+    a.cli("enrollment", "allow", user, "--role", "editor")
+    assert json.loads(a.cli("enrollment", "list", "--json")) == [{"id": user, "role": "editor"}]
+    stranger = t.node("stranger")
+    stranger.cli("identity", "create", "Chris")
+    stranger.refusal(*args, contains="not enabled")
+    assert not (stranger.home / "config.json").exists()
+    t.ok("same name with a different key is refused")
+    guard = a.home / "enrollments.bin"
+    guard.rename(a.dir / "saved-guard")
+    assert not json.loads(a.cli("enrollment", "list", "--json"))
+    b.refusal(*args, contains="disabled")
+    (a.dir / "saved-guard").rename(guard)
+    b.cli(*args)
+    assert not (b.home / "pending-enrollment.json").exists()
+    # Model losing the reply after the admin accepted it. The pending device
+    # keys must be reused, even if enrollment is now disabled.
+    cfg = b.home / "config.json"
+    original = json.loads(cfg.read_text())
+    pending = b.home / "pending-enrollment.json"
+    cfg.rename(pending)
+    pending.write_text(json.dumps([user, original]))
+    device = b.cli("enrollment", "pending").split()[-1]
+    b.refusal("enrollment", "cancel", user, contains="does not match")
+    b.refusal("create", POOL, contains="pending")
+    assert pending.exists()
+    a.cli("enrollment", "disable", user)
+    b.cli(*args)
+    assert json.loads(cfg.read_text())["node_key"] == original["node_key"]
+    assert not pending.exists()
+    t.ok("retry after a lost reply recovers the same device")
+    b.start().wait_role("editor").hears("alice")
+    b.refusal("enrollment", "allow", user, "--role", "admin", contains="only an admin")
+    until("second has the index", lambda: b.status()["files"] == 1)
+    assert not json.loads(a.cli("enrollment", "list", "--json"))
+    c.refusal(*args, contains="not enabled")
+    (b.work / "second").write_text("an edit")
+    until("first sees the edit", lambda: a.status()["files"] == 2)
+    t.ok("disabling enrollment leaves the existing device working")
+    a.cli("enrollment", "allow", user, "--role", "reader")
+    a.cli("remove", "second")
+    assert not json.loads(a.cli("enrollment", "list", "--json"))
+    c.refusal(*args, contains="not enabled")
+    t.ok("rotating the pool key ends enrollment permissions")
+    abandoned = c.home / "pending-enrollment.json"
+    abandoned.write_text(json.dumps([user, original]))
+    c.cli("enrollment", "cancel", device)
+    assert not abandoned.exists() and json.loads(c.cli("identity", "--json"))["id"] == user
+    t.ok("discarding a pending enrollment needs its device ID and preserves the personal identity")
+
+
 def invites(t):
     """A used-up invite is refused, readers cannot write, editors cannot invite, addresses are not invites."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
@@ -2667,7 +2731,7 @@ def chunked(t):
     t.ok("restored older version saved byte for byte by `kfs leave`")
 
 
-SCENARIOS = [chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [enrollment, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

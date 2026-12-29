@@ -147,6 +147,71 @@ key is removed. Tickets start with `kfs2`.
 On the new device, `kfs join <ticket> --name laptop`. It waits until a member that can
 answer is online, and keeps retrying if the member has not heard of the invite yet.
 
+## Enroll another device with a personal identity
+
+This experimental CLI feature needs a recent kfs on both the issuing admin and the
+new device. Regular invitations still work. [The 0.1.0 design](docs/0.1.0.md)
+covers the planned app and filesystem integration.
+
+Create an identity once. `kfs identity` shows its name and full public ID. Add
+`--json` for a script. Choose a new backup file on private removable storage.
+
+    kfs identity create Chris
+    kfs identity
+    kfs identity backup /path/to/private/backup
+
+**Anyone with the backup can act as you.** The CLI stores the secret in a private
+file named `identity.bin` in the kfs home. Both that file and the backup are
+unencrypted. Keep them outside all pools. The apps do not yet sync this identity.
+The pool recovery code remains separate.
+
+On a running admin device, verify the full ID with the person before granting
+permission. Use `--pool NAME` if you have several pools.
+
+    kfs enrollment allow USER_ID --role editor
+    kfs enrollment list
+    kfs address
+
+Choose reader, editor or admin. Keep using invitations for storage. The permission
+allows any number of new devices through this admin while it is online. Obtain its
+address directly from the admin. On the new device, restore the identity if needed,
+then enroll using the address.
+
+    kfs identity recover < /path/to/private/backup
+    kfs enroll ADDRESS --name laptop
+
+Start kfs if it isn't running. If the reply was lost, run the same enrollment command
+again to reuse the device keys. To abandon a pending attempt, run
+`kfs enrollment pending` on the new device, check with the admin whether that device
+was already admitted and remove it if so. Then `kfs enrollment cancel DEVICE_ID`
+discards the pending keys. Use the same `--pool` selection as for enrollment, or
+`--pool NAME` for an additional pool.
+
+To stop future enrollments on the issuing admin, run
+`kfs enrollment disable USER_ID`. This leaves existing members in place. Check
+`kfs members` and remove unwanted devices separately. Changing the pool key ends
+existing permissions. Forgetting a local identity with `kfs identity forget USER_ID`
+leaves devices, permissions and backups intact.
+
+## Find a pool by domain
+
+On a running device with an HTTPS relay, `kfs dns kmbr.io` prints a TXT record to
+publish at `_kfs.kmbr.io.` with your DNS provider. It exposes the pool ID, this
+device's ID and its relay. Anyone can read those. Nothing is published automatically.
+
+    kfs resolve kmbr.io
+    kfs resolve kmbr.io --expect POOL_ID
+
+A lookup uses the system DNS resolver and shows unverified contact details. For
+enrollment, publish the issuing admin's record and obtain **both** IDs from that
+admin over a trusted channel. The relay must be in the configured relay list.
+
+    kfs enroll kmbr.io --expect POOL_ID --admin ADMIN_DEVICE_ID --name laptop
+
+This uses the domain as the local pool name. The pool ID and admin device ID differ
+from the personal ID. Once enrolled, the device uses its saved membership. Opening
+a folder does not trigger DNS lookups or enrollment.
+
 ## Editing, deleting and conflicts
 
 A changed file is shared when it has stayed the same for a few seconds. One that never

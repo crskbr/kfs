@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
+mod discovery;
+mod discovery_cli;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +21,34 @@ use kfs::{
 use serde_json::Value;
 use tokio::sync::watch;
 
+#[derive(Subcommand)]
+enum EnrollmentAction {
+    /// Show the local device ID saved for an interrupted enrollment
+    Pending,
+    /// Discard pending local keys. Remove the device separately if it was admitted.
+    Cancel { device: iroh::EndpointId },
+    /// Permit new devices until disabled or the pool key changes
+    Allow { id: iroh::EndpointId, #[arg(long)] role: Role },
+    /// Stop new enrollments here. Existing devices remain members.
+    Disable { id: iroh::EndpointId },
+    /// Show active permissions issued by this admin device
+    List { #[arg(long)] json: bool },
+}
+
+#[derive(Subcommand)]
+enum IdentityAction {
+    /// Show the name and public ID
+    Show,
+    /// Create a new personal identity
+    Create { name: String },
+    /// Write a private recovery code to a new file. Keep it offline.
+    Backup { file: PathBuf },
+    /// Read a personal recovery code from standard input
+    Recover,
+    /// Forget the specified local identity. This does not revoke any device.
+    Forget { id: String },
+}
+
 /// A peer-to-peer pool of files, encrypted and mounted as one folder.
 #[derive(Parser)]
 #[command(version, after_help = "Mozilla Public License 2.0. Source code: https://github.com/crskbr/kfs")]
@@ -34,6 +65,36 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage automatic enrollment on this admin device
+    Enrollment {
+        #[command(subcommand)]
+        action: EnrollmentAction,
+    },
+    /// Join with your personal identity and a public address from the authorizing admin
+    Enroll {
+        /// Public address, or a DNS domain when both IDs are supplied
+        address: String,
+        /// Independently verified pool ID for a DNS lookup
+        #[arg(long, requires = "admin")]
+        expect: Option<iroh::EndpointId>,
+        /// Independently verified admin device ID for a DNS lookup
+        #[arg(long, requires = "expect")]
+        admin: Option<iroh::EndpointId>,
+        #[arg(long = "name")]
+        device: Option<String>,
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[command(flatten)]
+        discovery: node::Discovery,
+    },
+    /// Manage the personal identity shared by this home's pools
+    Identity {
+        #[command(subcommand)]
+        action: Option<IdentityAction>,
+        /// Print only public fields as JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Create a new pool and print its recovery code
     ///
     /// Write the code down and keep it offline. It is the only way back in if you lose
@@ -187,6 +248,23 @@ enum Cmd {
     },
     /// Print where to find this pool, for `kfs recover --from` (lets nobody in by itself)
     Address,
+    /// Print a public TXT record for this device and its HTTPS relay
+    ///
+    /// Publishing it reveals the pool ID, this device's ID and its relay.
+    Dns {
+        domain: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Look up an unverified pool address without connecting or joining
+    Resolve {
+        domain: String,
+        /// Fail if DNS gives a different pool ID from the one an admin supplied
+        #[arg(long, value_name = "POOL_ID")]
+        expect: Option<iroh::EndpointId>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List the devices in a pool
     Members {
         #[arg(long)]
@@ -382,8 +460,16 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
 
     let cli = Cli::parse();
+    if let Cmd::Resolve { domain, expect, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "resolve takes a domain, omit --pool");
+        return discovery_cli::resolve(&domain, expect, json).await;
+    }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
+    if let Cmd::Identity { action, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "a personal identity applies to the whole home, omit --pool");
+        return identity(&base, action.unwrap_or(IdentityAction::Show), json);
+    }
     // Without a selection, start and status cover every pool.
     let all = cli.pool.is_none();
     let home = if let Some(name) = &cli.pool {
@@ -399,6 +485,49 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
+        Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::Enrollment { action } => {
+            let local = matches!(action, EnrollmentAction::Pending | EnrollmentAction::Cancel { .. });
+            let home = if all && !local { only_pool(&base)? } else { home };
+            match action {
+                EnrollmentAction::Pending => {
+                    let (name, id) = node::pending_enrollment(&home, None)?;
+                    println!("Pending enrollment in {name:?} for device {id}");
+                }
+                EnrollmentAction::Cancel { device } => {
+                    node::pending_enrollment(&home, Some(device))?;
+                    println!("Discarded local keys. If {device} was admitted, remove it on an admin device.");
+                }
+                EnrollmentAction::List { json } => {
+                    let rows = request(&home, &Request::Enrollments).await?;
+                    if json {
+                        println!("{rows}");
+                    } else {
+                        for row in rows.as_array().context("invalid enrollment list")? {
+                            println!("{}  {}", row["id"].as_str().unwrap_or_default(), row["role"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+                EnrollmentAction::Allow { id, role } => say(request(&home, &Request::SetEnrollment { user: id, role: Some(role) }).await?),
+                EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
+            }
+        }
+        Cmd::Enroll { address, expect, admin, device, relay, discovery } => {
+            let identity = kfs::identity::Identity::load(&base)?;
+            ensure!(address.len() <= 16384, "address too long");
+            let t = match (expect, admin) {
+                (Some(pool), Some(admin)) => discovery_cli::address(&address, pool, admin, &relay).await?,
+                (None, None) => Ticket::decode(&address)?,
+                _ => bail!("domain enrollment requires --expect and --admin"),
+            };
+            ensure!(t.invite.is_none(), "use a public address from kfs address");
+            layout::validate(&t.name)?;
+            let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
+            let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
+            cfg.peers = t.peers;
+            let role = node::enroll(&home, &identity, cfg, relay, discovery).await?;
+            println!("Enrolled in {:?} as {role}. {}", t.name, next_step(&base, &t.name));
+        }
         Cmd::Create { name, device, json } => {
             let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device, None)?;
             if json {
@@ -539,6 +668,9 @@ async fn main() -> Result<()> {
             ensure!(reply["ok"] == true, "local verification failed");
         }
         Cmd::Address => say(request(&first, &Request::Address).await?),
+        Cmd::Dns { domain, json } => {
+            discovery_cli::dns(if all { only_pool(&base)? } else { home }, &domain, json).await?;
+        }
         Cmd::Members { json } => {
             let mut reply = request(&first, &Request::Members).await?;
             let s = read_status(&first)?;
@@ -704,6 +836,53 @@ fn say(reply: Value) {
     println!("{}", reply.as_str().map_or_else(|| reply.to_string(), str::to_string));
 }
 
+fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
+    use kfs::identity::Identity;
+    let identity = match action {
+        IdentityAction::Show => Identity::load(base)?,
+        IdentityAction::Create { name } => {
+            let identity = Identity::generate(&name)?;
+            identity.save(base)?;
+            if !json {
+                println!("Save a private copy with `kfs identity backup FILE` and keep it offline.");
+            }
+            identity
+        }
+        IdentityAction::Backup { file } => {
+            let identity = Identity::load(base)?;
+            identity.backup(&file)?;
+            if !json {
+                println!("Anyone with this file can use your identity. Keep it offline.");
+            }
+            identity
+        }
+        IdentityAction::Recover => {
+            let identity = Identity::recover(std::io::stdin().lock())?;
+            identity.save(base)?;
+            identity
+        }
+        IdentityAction::Forget { id } => {
+            Identity::forget(base, &id)?;
+            if json {
+                println!("{}", serde_json::json!({ "forgotten": id }));
+            } else {
+                println!("Forgot the local identity. Pool memberships and other copies are unchanged.");
+            }
+            return Ok(());
+        }
+    };
+    if json {
+        println!("{}", public_identity(&identity));
+    } else {
+        println!("{}  {}", identity.name(), identity.id());
+    }
+    Ok(())
+}
+
+fn public_identity(identity: &kfs::identity::Identity) -> Value {
+    serde_json::json!({ "name": identity.name(), "id": identity.id().to_string() })
+}
+
 fn read_code() -> Result<String> {
     use std::io::{IsTerminal, Write};
     if std::io::stdin().is_terminal() {
@@ -839,7 +1018,7 @@ fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
     bail!("{path:?} is not in a pool that is mounted now")
 }
 
-/// The pool `kfs leave` acts on when no --pool is given: only if there is exactly one.
+/// Without --pool, require an unambiguous selection for `kfs leave` and `kfs dns`.
 fn only_pool(base: &Path) -> Result<PathBuf> {
     let mut homes = layout::private_homes(base)?;
     match homes.len() {
@@ -1004,14 +1183,28 @@ fn stop_signal(stdin: bool) -> Result<watch::Receiver<bool>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn personal_identity_json_only_contains_public_fields() {
+        use super::{Cli, Cmd, Parser, public_identity};
+        for command in ["identity", "identity show", "identity create Chris", "identity backup copy", "identity recover"] {
+            let args = format!("kfs {command} --json");
+            let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Identity { json: true, .. }));
+        }
+        let identity = kfs::identity::Identity::generate("Chris").unwrap();
+        assert_eq!(public_identity(&identity), serde_json::json!({
+            "name": "Chris", "id": identity.id().to_string()
+        }));
+    }
+
+    #[test]
     fn discovery_is_opt_in_for_every_network_command() {
         use super::{Cli, Cmd, Parser};
-        for command in ["start", "get link", "recover --from address"] {
+        for command in ["start", "get link", "recover --from address", "enroll address"] {
             let parse = |flags: &str| {
                 let args = format!("kfs {command} {flags}");
                 Cli::try_parse_from(args.split_whitespace()).map(|cli| match cli.cmd {
                     Cmd::Start(args) => args.discovery,
-                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } => discovery,
+                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } => discovery,
                     _ => unreachable!(),
                 })
             };

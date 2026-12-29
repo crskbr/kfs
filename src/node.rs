@@ -59,6 +59,8 @@ use crate::{
 };
 pub use join::recover;
 #[cfg(feature = "cli")]
+pub use join::{enroll, pending_enrollment};
+#[cfg(feature = "cli")]
 pub use share::get;
 pub use storage::export;
 

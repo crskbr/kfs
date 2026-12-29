@@ -106,6 +106,8 @@ pub enum Body {
     Grant { key: KeyId, to: EndpointId, sealed: Vec<u8> },
     /// How long the whole pool keeps old versions. The highest number wins.
     KeepHistory { number: u32, keep: Keep },
+    /// Only the author can exercise the permission by issuing an ordinary Add.
+    Enrollment { user: EndpointId, role: Option<Role>, epoch: KeyId },
     /// From a newer kfs. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
@@ -113,7 +115,7 @@ pub enum Body {
 }
 
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 7;
+const KINDS: u32 = 8;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -174,6 +176,7 @@ pub struct View {
     /// Devices with a valid removal. Never active again.
     pub removed: BTreeSet<EndpointId>,
     nodes: BTreeMap<EndpointId, Node>,
+    enrollments: BTreeMap<(EndpointId, EndpointId), (KeyId, OpHash, Role)>,
     invites: BTreeMap<EndpointId, InviteRec>,
     invite_uses: BTreeMap<EndpointId, u32>,
     /// The invite each device used, and when it says it did.
@@ -243,7 +246,7 @@ fn grant_ctx(pool: &EndpointId, key: &KeyId, to: &EndpointId) -> Vec<u8> {
     [b"kfs-member-grant".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
 }
 
-fn check_device(device: &Device) -> Result<()> {
+pub(crate) fn check_device(device: &Device) -> Result<()> {
     ensure!(
         !device.name.is_empty()
             && device.name.len() <= MAX_NAME
@@ -255,6 +258,7 @@ fn check_device(device: &Device) -> Result<()> {
 
 fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
     match &op.body {
+        Body::Enrollment { role, .. } => ensure!(*role != Some(Role::Storage), "storage joins separately"),
         Body::Add { device, .. } => check_device(device)?,
         Body::Invite { uses, .. } => ensure!(*uses >= 1, "an invite needs at least one use"),
         Body::Join { invite, device, proof } => {
@@ -481,6 +485,22 @@ impl Log {
         self.push(me, Body::Add { device, role }, now).map(drop)
     }
 
+    pub(crate) fn set_enrollment(&mut self, me: &SecretKey, user: EndpointId, role: Option<Role>, now: u64) -> Result<()> {
+        let view = self.view();
+        let by = me.public();
+        ensure!(view.role(&by) == Some(Role::Admin), "only an admin can allow enrollment");
+        ensure!(view.keyed.contains(&by), NO_KEY_YET);
+        ensure!(role != Some(Role::Storage), "storage devices require an invite");
+        let (_, epoch) = view.epoch().context(NO_KEY_YET)?;
+        if role.is_some() {
+            ensure!(!view.needs_rotation(), "wait for the pool key to change");
+            ensure!(view.enrollment(by, user).is_none(), "disable the existing permission first");
+        } else {
+            ensure!(view.enrollments.contains_key(&(by, user)), "no permission on this admin");
+        }
+        self.push(me, Body::Enrollment { user, role, epoch }, now).map(drop)
+    }
+
     /// Admin only. Returns the invite's secret seed, which is shown to the invitee.
     pub fn invite(&mut self, me: &SecretKey, role: Role, uses: u32, expires: u64, now: u64) -> Result<[u8; 32]> {
         let view = self.view();
@@ -678,6 +698,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     // target -> (author, cut), from admins already read
     let mut candidates: BTreeMap<EndpointId, Vec<(EndpointId, Cut)>> = BTreeMap::new();
     let mut removed = BTreeSet::new();
+    let mut enrollments = BTreeMap::new();
     let mut invites: BTreeMap<EndpointId, InviteRec> = BTreeMap::new();
     let mut invite_uses: BTreeMap<EndpointId, u32> = BTreeMap::new();
     let mut joined: BTreeMap<EndpointId, (EndpointId, u64)> = BTreeMap::new();
@@ -742,6 +763,12 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     grants.push(GrantRec { author: x, key: *key, to: *to, sealed: sealed.clone() })
                 }
                 Body::KeepHistory { number, keep } => keeps.push((x, (*number, s.hash, *keep))),
+                Body::Enrollment { user, role, epoch } => {
+                    match role {
+                        Some(role) => { enrollments.insert((x, *user), (*epoch, s.hash, *role)); }
+                        None => { enrollments.remove(&(x, *user)); }
+                    }
+                }
                 Body::Join { .. } | Body::Unknown => {}
             }
         }
@@ -809,7 +836,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         .map(|(_, k)| k)
         .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
 
-    View { pool, members, removed, nodes, invites, invite_uses, joined, epochs, grants, keyed, keep }
+    View { pool, members, removed, nodes, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -837,6 +864,21 @@ fn keyed(pool: EndpointId, epochs: &[EpochRec], grants: &[GrantRec]) -> BTreeSet
 impl View {
     pub fn role(&self, id: &EndpointId) -> Option<Role> {
         self.members.get(id).map(|m| m.role)
+    }
+
+    pub(crate) fn enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(OpHash, Role)> {
+        let &(epoch, grant, role) = self.enrollments.get(&(admin, user))?;
+        (self.role(&admin) == Some(Role::Admin) && self.keyed.contains(&admin)
+            && self.epoch()?.1 == epoch && !self.needs_rotation()).then_some((grant, role))
+    }
+
+    pub(crate) fn enrollment_list(&self, admin: EndpointId, enabled: &BTreeMap<EndpointId, OpHash>) -> BTreeMap<EndpointId, Role> {
+        let Some((_, current)) = self.epoch() else { return BTreeMap::new() };
+        if self.role(&admin) != Some(Role::Admin) || !self.keyed.contains(&admin) || self.needs_rotation() {
+            return BTreeMap::new();
+        }
+        self.enrollments.iter().filter_map(|(&(by, user), &(epoch, grant, role))|
+            (by == admin && epoch == current && enabled.get(&user) == Some(&grant)).then_some((user, role))).collect()
     }
 
     /// How long old versions are kept, if an admin has set it.
@@ -1533,9 +1575,43 @@ mod tests {
     }
 
     #[test]
+    fn enrollment_is_scoped_to_the_issuer_and_key_epoch() {
+        let (_, creator, mut log, _) = pool();
+        let admin = creator.device.id;
+        let user = who("personal").device.id;
+        let other = join(&mut log, &creator.key, Role::Admin, "other");
+        assert!(log.set_enrollment(&other.key, user, Some(Role::Editor), NOW).is_err());
+        give_key(&mut log, &creator, &other);
+        assert!(log.set_enrollment(&creator.key, user, Some(Role::Storage), NOW).is_err());
+        log.set_enrollment(&creator.key, user, Some(Role::Editor), NOW).unwrap();
+        let old = log.view().enrollment(admin, user).unwrap();
+        assert_eq!(old.1, Role::Editor);
+        assert_eq!(log.view().enrollment(other.device.id, user), None);
+        assert!(log.set_enrollment(&creator.key, user, Some(Role::Admin), NOW).is_err());
+        log.set_enrollment(&creator.key, user, None, NOW + 4).unwrap();
+        assert_eq!(log.view().enrollment(admin, user), None);
+        log.set_enrollment(&creator.key, user, Some(Role::Editor), NOW - 1).unwrap();
+        let new = log.view().enrollment(admin, user).unwrap();
+        assert_ne!(old.0, new.0);
+        let mut replay = Log::new(log.pool);
+        for op in log.ops().into_iter().rev() {
+            replay.merge(vec![op]);
+        }
+        assert_eq!(replay.view().enrollment(admin, user), Some(new));
+        let enabled = BTreeMap::from([(user, new.0)]);
+        assert_eq!(replay.view().enrollment_list(admin, &enabled).get(&user), Some(&Role::Editor));
+        assert!(replay.view().enrollment_list(admin, &BTreeMap::from([(user, old.0)])).is_empty());
+        let ring = ring_of(&log, &creator);
+        log.rotate(&creator.key, &ring, NOW).unwrap();
+        replay.merge(log.ops());
+        assert_eq!(replay.view().enrollment(admin, user), None);
+        assert!(replay.view().enrollment_list(admin, &enabled).is_empty());
+    }
+
+    #[test]
     fn operations_from_a_newer_kfs_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
-        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::KeepHistory { number: 1, keep: Keep::Forever } };
+        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::Enrollment { user: who("user").device.id, role: None, epoch: [0; 16] } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();
@@ -1575,7 +1651,7 @@ mod tests {
         long.body.extend([0x87, 0]);
         long.sig = creator.key.sign(&sig_message(&log.pool, &long.body)).to_bytes().to_vec();
         // A kind that is known, with contents that are not.
-        let damaged = newer(&log, &creator.key, KINDS - 1, &[0xff; 3]);
+        let damaged = newer(&log, &creator.key, FIRST_KINDS - 1, &[0xff; 3]);
         for bad in [forged, long, damaged] {
             assert!(verify(&log.pool, &bad).is_err());
             assert!(!log.merge(vec![bad]));

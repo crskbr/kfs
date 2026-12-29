@@ -24,6 +24,13 @@ final class Memory: KeyStore, @unchecked Sendable {
 struct Smoke {
     static func main() async throws {
         let dir = URL(fileURLWithPath: CommandLine.arguments[1])
+        let record = try newPersonalIdentity(name: "Chris")
+        let id = try personalIdentityId(record: record)
+        precondition(id.count == 64)
+        do {
+            _ = try personalIdentityId(record: Data(record.dropLast()))
+            fatalError("accepted a truncated identity")
+        } catch is EngineError {}
         let keys = Memory()
         let engine = try Engine(base: dir.path, keys: keys, relay: "none")
         _ = try engine.create(name: "test", device: "Swift")

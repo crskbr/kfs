@@ -27,6 +27,9 @@ if [ ! -d build/KfsEngine.xcframework ] || [ ! -s build/kfs_engine.swift ]; then
     echo "Run ios/build.sh without --skip-engine first." >&2
     exit 1
 fi
+# Exercise the macOS Keychain queries against an in-memory store.
+swiftc -swift-version 6 Shared/IdentityKeychain.swift ../tests/IdentityKeychainTests.swift -o build/IdentityKeychainTests
+build/IdentityKeychainTests
 if [ -z "${KFS_SIMULATOR:-}" ]; then
     # Some runtimes are for one device only, and can share an identifier with another one.
     runtime=$(xcrun simctl list runtimes -j | python3 -c '

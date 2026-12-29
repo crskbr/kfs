@@ -37,6 +37,8 @@ pub enum Request {
     Verify,
     Repair,
     Address,
+    Enrollments,
+    SetEnrollment { user: EndpointId, role: Option<Role> },
     Members,
     Remove { device: String, recovery: Option<String> },
     KeepHistory { keep: Keep },
@@ -163,6 +165,36 @@ impl Core {
         match request {
             Request::Verify => return Ok(self.verify(false).await),
             Request::Repair => return Ok(self.verify(true).await),
+            Request::Enrollments => {
+                ensure!(self.role() == Some(Role::Admin), "only an admin can list enrollment permissions");
+                let m = self.members.read().unwrap();
+                let enabled = self.enabled_grants()?;
+                let list: Vec<_> = m.view.enrollment_list(self.ep.id(), &enabled).into_iter()
+                    .map(|(user, role)| json!({"id": user.to_string(), "role": role})).collect();
+                return Ok(json!(list));
+            }
+            Request::SetEnrollment { user, role } => {
+                self.change_members(|log, ring| {
+                    if role.is_some() {
+                        ensure!(log.view().epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "missing pool key");
+                    }
+                    let mut enabled = self.enabled_grants()?;
+                    log.set_enrollment(&self.key, user, role, now_ms())?;
+                    if role.is_some() {
+                        let (grant, _) = log.view().enrollment(self.ep.id(), user).context("permission not recorded")?;
+                        enabled.insert(user, grant);
+                    } else {
+                        enabled.remove(&user);
+                    }
+                    // Persist before publishing the signed operation, under the member
+                    // writer lock. Authorization always requires both records to match.
+                    write_durable(&self.set.home.join("enrollments.bin"), &postcard::to_stdvec(&enabled)?)
+                })?;
+                return Ok(json!(match role {
+                    Some(role) => format!("This admin can now enroll devices for {user} as {role}."),
+                    None => format!("Enrollment disabled here for {user}. Existing devices remain members."),
+                }));
+            }
             Request::Address => return Ok(json!(self.ticket(None).encode())),
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
             Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),

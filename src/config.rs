@@ -214,6 +214,12 @@ impl Config {
         let Some(_lock) = crate::leave::try_lock(home)? else {
             bail!("this pool home is already in use");
         };
+        anyhow::ensure!(!home.join("pending-enrollment.json").try_exists()?,
+            "a device enrollment is pending here, retry it or see kfs enrollment pending");
+        self.init_locked(home, log)
+    }
+
+    pub(crate) fn init_locked(&self, home: &Path, log: &Log) -> Result<()> {
         if path(home).try_exists()? || crate::leave::is_leaving(home) {
             bail!("you already have a pool named {:?}", self.name);
         }
@@ -354,7 +360,7 @@ pub(crate) fn delete_external_config(home: &Path, store: Option<&dyn KeyStore>) 
 }
 
 // A sync inside a new directory does not persist its name in its parent.
-fn create_home(dir: &Path) -> Result<()> {
+pub(crate) fn create_home(dir: &Path) -> Result<()> {
     if !dir.try_exists()? {
         let parent = dir.parent().context("no parent for the pool home")?;
         create_home(parent)?;

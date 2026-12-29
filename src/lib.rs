@@ -7,6 +7,7 @@ mod crypto;
 mod enroll;
 pub mod files;
 mod gate;
+pub mod identity;
 mod index;
 mod layout;
 mod leave;
@@ -47,7 +48,7 @@ pub mod cli {
     pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, validate}; }
     pub mod members { pub use crate::members::{Log, Role}; }
     pub mod node {
-        pub use crate::node::{Discovery, KfsStatus, PeerStatus, Status, get, now_ms, recover};
+        pub use crate::node::{Discovery, KfsStatus, PeerStatus, Status, enroll, get, now_ms, pending_enrollment, recover};
         pub mod control { pub use crate::node::control::{Request, request}; }
     }
     pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, forget, load, save}; }

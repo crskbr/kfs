@@ -201,6 +201,21 @@ one before it by the same author.
 - **Connections.** The transport proves which device is at the other end. Each side checks it
   against the member list, which is what makes removal real. Only asking to join and
   downloading a file with a link are open to others.
+- **Personal enrollment.** An admin with the current key can authorize a personal
+  public key on that admin device. A signed operation records the role and current
+  key ID. Only the last permission in that author's valid chain counts. Disabling
+  it ends future enrollment through that admin. The issuer also keeps the active
+  operation hashes locally. If the log drops the end of a chain, an old permission
+  cannot become usable again without its matching local entry. Losing this file
+  stops enrollment. Disable and re-enable the permission to recreate it.
+- **Proof.** A new device connects as itself and presents a signed request bound to
+  the pool, issuer, device signing and sealing keys and device name. The issuer
+  returns the current permission hash. The client saves its device keys for a
+  retry before signing again with that hash included. Under the membership writer
+  lock the issuer checks the permission again, adds the device with the approved
+  role and seals the pool key to it. The client verifies the signed log and opens
+  the current key before making the pool visible. A lost reply can be retried with
+  the same device. The resulting membership lasts independently of the permission.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
@@ -416,7 +431,22 @@ for it over the control socket, so nothing is written for it. An older kfs write
 Older versions can omit the transfer counters, and the peer protocol and disk formats are
 independent of this data.
 
+## Domain discovery
+
+Only explicit commands look up `_kfs.<domain>.`. Each TXT record identifies a pool,
+a peer and a public HTTPS relay origin. Accept up to four records, each at most 255
+bytes, all for the same pool. Reject conflicting records. Domain enrollment requires
+an independently verified pool ID and admin endpoint ID, and selects only a configured
+relay. A DNS answer alone never authorizes an enrollment or updates saved membership.
+
 ## Compatibility
+
+- Personal enrollment uses an additional join request and a trailing member operation.
+  Peers that preserve unknown operations ignore the permission. They understand the
+  resulting ordinary admin add and key grant. Older servers cannot answer enrollment
+  requests, and builds predating unknown operations reject the updated log. Upgrade
+  those devices before enabling enrollment. Existing pools create no permissions
+  automatically.
 
 - Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
   other instead of misreading each other.
