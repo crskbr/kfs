@@ -559,7 +559,12 @@ leaves the membership intact. No filesystem lookup performs enrollment.
   removals. They cannot include these devices in identity-wide revocation.
   Upgrade admins before relying on the roster. Older desktop clients cannot
   resume the new three-field pending record. Automatic enrollment retains
-  its two-field record.
+  its two-field record. On iOS, the staged owner metadata includes the
+  approval mode alongside the personal and admin IDs. An older engine cannot
+  resume it as automatic enrollment. The device-only Keychain reference
+  survives approval and interrupted publication. Withdrawal deletes the
+  staged keys only after the admin acknowledges it. No peer format changes
+  are needed for iOS.
 
 - The encrypted name is a trailing operation. Peers supporting unknown kinds
   retain it without displaying it. Older daemons reject the new user commands.

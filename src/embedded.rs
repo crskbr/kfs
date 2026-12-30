@@ -127,6 +127,23 @@ pub fn cancel_enrollment(base: &Path, name: &str, device: &str, store: Arc<dyn K
 
 pub async fn enroll_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
     identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
+    let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
+    let name = cfg.name.clone();
+    node::enroll_with(&dir, identity, cfg, relay, Discovery::default(), Some(store)).await?;
+    Ok(name)
+}
+
+pub async fn approval_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+    identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>, withdraw: bool) -> Result<Option<String>> {
+    let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
+    match node::approval_with(&dir, identity, cfg, relay, Discovery::default(), withdraw, Some(store)).await? {
+        node::ApprovalResult::Pending(id) => Ok(Some(id.to_string())),
+        node::ApprovalResult::Enrolled(_) | node::ApprovalResult::Withdrawn => Ok(None),
+    }
+}
+
+fn domain_device(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+    relay: &RelayMode) -> Result<(PathBuf, Config)> {
     crate::discovery::owner(domain)?;
     let name = domain.trim_end_matches('.').to_ascii_lowercase();
     let pool = pool.parse()?;
@@ -135,11 +152,10 @@ pub async fn enroll_domain(base: &Path, domain: &str, pool: &str, admin: &str, t
     let dir = vacant(base, &name, &device, Some(pool))?;
     // The app resolves through DNS-SD so system and VPN DNS policy apply.
     let (_, hints) = crate::discovery::records(txt.into_iter().map(|s| vec![s].into()), Some(pool))?;
-    let peer = crate::discovery::select_admin(&hints, admin, &relay)?;
+    let peer = crate::discovery::select_admin(&hints, admin, relay)?;
     let mut cfg = Config::new(pool, name.clone(), device_name(Some(device))?);
     cfg.peers = vec![peer];
-    node::enroll_with(&dir, identity, cfg, relay, Discovery::default(), Some(store)).await?;
-    Ok(name)
+    Ok((dir, cfg))
 }
 
 pub async fn recover(base: &Path, address: &str, code: &str, device: String, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {

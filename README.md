@@ -256,8 +256,8 @@ alone does not withdraw a request.
 The queue belongs to the contacted admin. Pending requests expire after
 24 hours or a pool key change. Retrying after expiry can submit a new
 request. Merely looking up a domain or opening a folder never queues one.
-One-device requests are available on Mac and the CLI. iOS still uses
-automatic enrollment or invitations.
+On iPhone and iPad you can also request approval through a verified domain.
+Review incoming requests on the Mac or CLI that received them.
 
 ### Manage users in a pool
 
@@ -346,10 +346,15 @@ device or change a different local binding.
 On iPhone or iPad, choose **Join a pool → Join by Domain with iCloud Keychain**,
 then **Join by Domain** under your identity. Select a synced domain or paste the
 admin’s verification details under **Add a domain** and choose **Review**.
-Compare both IDs, set your device name, and choose **Enroll This Device**.
+Compare both IDs and set your device name. Choose **Enroll This Device** for
+automatic enrollment or **Request Approval** for one device. For approval,
+compare your full personal and pending device IDs with the admin. Return to
+the same domain and choose **Check Approval** to finish, or **Withdraw Request**
+before approval. Keep the original identity and domain until you finish.
+The device keys stay in this device’s Keychain while you wait.
 The issuing admin must be online. If a reply is lost, retry with the same identity
 and domain. **Pending Devices** shows the device ID to check with the admin
-before discarding pending keys. Discarding keys cannot remove an admitted device.
+before discarding pending keys. Discarding keys cannot withdraw a request or remove an admitted device.
 
 If two entries for the same domain disagree, verify both IDs with the admin.
 Remove only the obsolete entry and refresh. **Remove from iCloud** affects all

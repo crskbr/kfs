@@ -62,6 +62,88 @@ private final class MemoryKeys: KeyStore, Sendable {
         XCTAssertTrue(keys.data.withLock { $0.isEmpty })
     }
 
+    func testApprovalRejectsBadIdentityPinAndDomain() throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keys = MemoryKeys()
+        let relay = "https://relay.example.org/"
+        let engine = try Engine(base: root.path, keys: keys, relay: relay)
+        let record = try newPersonalIdentity(name: "First")
+        let user = try personalIdentityId(record: record)
+        let pool = try personalIdentityId(record: newPersonalIdentity(name: "Pool"))
+        let admin = try personalIdentityId(record: newPersonalIdentity(name: "Admin"))
+        let other = try personalIdentityId(record: newPersonalIdentity(name: "Other"))
+        let validTXT = ["v=kfs1;pool=\(pool);peer=\(admin);relay=\(relay)"]
+
+        for withdraw in [false, true] {
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                           device: "Phone", user: other, record: record,
+                                                           txt: validTXT, withdraw: withdraw)) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Identity mismatch was not rejected") }
+            }
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                           device: "Phone", user: user, record: Data([0]),
+                                                           txt: validTXT, withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "bad.local", pool: pool, admin: admin,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: pool,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: withdraw)) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Equal pool and admin pin was not rejected") }
+            }
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: "not-a-key", admin: admin,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: "not-a-key",
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: other, admin: admin,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: other,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: [], withdraw: withdraw))
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: ["v=kfs1;pool=\(pool);peer=\(admin);relay=https://other.example.org/"],
+                                                           withdraw: withdraw))
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(component: "pools").path))
+        XCTAssertTrue(try engine.pendingDevices().isEmpty)
+        XCTAssertTrue(try engine.pools().isEmpty)
+        XCTAssertTrue(keys.data.withLock { $0.isEmpty })
+    }
+
+    func testApprovalRejectsWithdrawalWithoutPendingRequest() throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keys = MemoryKeys()
+        let relay = "https://relay.example.org/"
+        let engine = try Engine(base: root.path, keys: keys, relay: relay)
+        let record = try newPersonalIdentity(name: "First")
+        let user = try personalIdentityId(record: record)
+        let pool = try personalIdentityId(record: newPersonalIdentity(name: "Pool"))
+        let admin = try personalIdentityId(record: newPersonalIdentity(name: "Admin"))
+        let txt = ["v=kfs1;pool=\(pool);peer=\(admin);relay=\(relay)"]
+
+        XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                       device: "Phone", user: user, record: record,
+                                                       txt: txt, withdraw: true))
+
+        let home = root.appending(component: "pools").appending(component: "docs.example.org")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appending(component: "config.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appending(component: "enrolling").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appending(component: "pending-enrollment.json").path))
+        XCTAssertTrue(try engine.pendingDevices().isEmpty)
+        XCTAssertTrue(try engine.pools().isEmpty)
+        XCTAssertTrue(keys.data.withLock { $0.isEmpty })
+    }
+
     func testBatchAndRestart() async throws {
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

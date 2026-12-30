@@ -168,6 +168,18 @@ impl Engine {
         })
     }
 
+    pub fn approval_domain(&self, domain: String, pool: String, admin: String, device: String,
+                         user: String, record: Vec<u8>, txt: Vec<String>, withdraw: bool) -> Result<Option<String>> {
+        let record = Zeroizing::new(record);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let identity = kfs::identity::Identity::decode(&record)?;
+            if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
+            Ok(self.runtime.block_on(embedded::approval_domain(&self.base, &domain, &pool, &admin,
+                txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone(), withdraw))?)
+        })
+    }
+
     pub fn recover(&self, address: String, code: String, device: String) -> Result<String> {
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());

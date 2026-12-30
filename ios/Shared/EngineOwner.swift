@@ -186,15 +186,16 @@ final class EngineOwner: @unchecked Sendable {
         try await run { engine, _ in try engine.cancelEnrollment(name: name, device: device) }
     }
 
-    func performEnrollment(_ work: @escaping @Sendable (Engine) throws -> Void) async throws {
+    func performEnrollment<T: Sendable>(_ work: @escaping @Sendable (Engine) throws -> T) async throws -> T {
         let engine = try await run { engine, _ in engine }
-        try await enrollment.perform { [self] in
+        return try await enrollment.perform { [self] in
             guard enabled.withLock({ $0 }) else { throw CancellationError() }
-            try work(engine)
+            return try work(engine)
         }
     }
 
-    func enroll(_ entry: TrustedDomain, user: String, device: String) async throws {
+    private func domainEnrollment<T: Sendable>(_ entry: TrustedDomain, user: String,
+                                               _ work: @escaping @Sendable (Engine, Data, [String]) throws -> T) async throws -> T {
         try await performEnrollment { [self] engine in
             let domains = DomainStore(user: user)
             try domains.require(entry)
@@ -204,8 +205,21 @@ final class EngineOwner: @unchecked Sendable {
             let txt = try DomainDNS.lookup(entry)
             guard enabled.withLock({ $0 }) else { throw CancellationError() }
             try domains.require(entry)
-            _ = try engine.enrollDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
-                                        device: device, user: user, record: record, txt: txt)
+            return try work(engine, record, txt)
+        }
+    }
+
+    func enroll(_ entry: TrustedDomain, user: String, device: String) async throws {
+        _ = try await domainEnrollment(entry, user: user) { engine, record, txt in
+            try engine.enrollDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
+                                    device: device, user: user, record: record, txt: txt)
+        }
+    }
+
+    func approval(_ entry: TrustedDomain, user: String, device: String, withdraw: Bool = false) async throws -> String? {
+        try await domainEnrollment(entry, user: user) { engine, record, txt in
+            try engine.approvalDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
+                                      device: device, user: user, record: record, txt: txt, withdraw: withdraw)
         }
     }
 

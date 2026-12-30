@@ -161,7 +161,7 @@ impl Core {
         Ok(self.inbox()?.into_iter().filter(|p| !p.declined).collect())
     }
 
-    pub(super) fn decide(&self, id: EndpointId, expected: Option<EndpointId>, role: Option<Role>) -> Result<()> {
+    pub(crate) fn decide(&self, id: EndpointId, expected: Option<EndpointId>, role: Option<Role>) -> Result<()> {
         let _lock = self.approvals.lock().unwrap();
         let mut requests = self.inbox()?;
         let i = requests.iter().position(|p| p.device.id == id && !p.declined).context("no pending request for this device")?;
@@ -459,7 +459,6 @@ pub fn pending_enrollment(home: &std::path::Path, cancel: Option<EndpointId>) ->
     Ok((cfg.name, device))
 }
 
-#[cfg(feature = "cli")]
 pub enum ApprovalResult {
     Pending(EndpointId),
     Withdrawn,
@@ -467,19 +466,43 @@ pub enum ApprovalResult {
 }
 
 #[cfg(feature = "cli")]
-pub async fn request_approval(home: &std::path::Path, identity: &crate::identity::Identity, mut cfg: Config,
+pub async fn request_approval(home: &std::path::Path, identity: &crate::identity::Identity, cfg: Config,
     relay: RelayMode, discovery: Discovery, withdraw: bool) -> Result<ApprovalResult> {
+    approval_with(home, identity, cfg, relay, discovery, withdraw, None).await
+}
+
+pub(crate) async fn approval_with(home: &std::path::Path, identity: &crate::identity::Identity, mut cfg: Config,
+    relay: RelayMode, discovery: Discovery, withdraw: bool, store: Option<Arc<dyn crate::KeyStore>>) -> Result<ApprovalResult> {
     use crate::members::approval_message;
     use zeroize::Zeroizing;
     crate::config::create_home(&std::path::absolute(home)?)?;
     let _lock = crate::leave::try_lock(home)?.context("this pool home is already in use")?;
     ensure!(!home.join("config.json").try_exists()? && !crate::leave::is_leaving(home)
-        && !home.join("enrolling").try_exists()?, "this pool home is already in use");
+        && !cfg.external_keys(), "this pool home is already in use");
     let peer = cfg.peers.first().context("the address names no devices")?.clone();
     let pending = home.join("pending-enrollment.json");
     let user = identity.id();
-    if pending.try_exists()? {
-        let (saved_user, mut saved, admin) = pending_config(&pending)?;
+    let stage = home.join("enrolling");
+    let owner = stage.join("owner");
+    let staged = stage.join("config.json");
+    ensure!(!stage.is_symlink(), "invalid enrollment directory");
+    let previous = if let Some(keys) = store.clone() {
+        ensure!(!pending.try_exists()?, "unexpected desktop enrollment");
+        if staged.try_exists()? {
+            // The third field keeps automatic retries from using approval keys.
+            let (id, admin, approval): (EndpointId, EndpointId, bool) =
+                serde_json::from_slice(&std::fs::read(&owner)?).context("automatic enrollment is pending")?;
+            ensure!(approval, "wrong enrollment mode");
+            Some((id, Config::load_with(&stage, Some(keys))?, Some(admin)))
+        } else {
+            cfg = cfg.with_store(Some(keys));
+            None
+        }
+    } else {
+        ensure!(!staged.try_exists()?, "pending enrollment needs its device key store");
+        pending.try_exists()?.then(|| pending_config(&pending)).transpose()?
+    };
+    if let Some((saved_user, mut saved, admin)) = previous {
         let admin = admin.context("automatic enrollment is already pending here")?;
         ensure!(saved_user == user && saved.pool == cfg.pool && saved.name == cfg.name && admin == peer.id,
             "retry with the original identity, pool and admin");
@@ -488,9 +511,14 @@ pub async fn request_approval(home: &std::path::Path, identity: &crate::identity
     } else {
         ensure!(!withdraw, "no pending access request");
         crate::members::check_device(&cfg.as_device())?;
-        // Pin the issuer and retain keys even if the first reply is lost.
-        let bytes = Zeroizing::new(serde_json::to_vec(&(user, &cfg, peer.id))?);
-        write_durable(&pending, &bytes)?;
+        if store.is_some() {
+            crate::config::create_home(&stage)?;
+            write_durable(&owner, &serde_json::to_vec(&(user, peer.id, true))?)?;
+            cfg.save(&stage)?;
+        } else {
+            let bytes = Zeroizing::new(serde_json::to_vec(&(user, &cfg, peer.id))?);
+            write_durable(&pending, &bytes)?;
+        }
     }
     let device = cfg.as_device();
     let message = approval_message(cfg.pool, peer.id, &device, withdraw)?;
@@ -516,8 +544,20 @@ pub async fn request_approval(home: &std::path::Path, identity: &crate::identity
         cfg.init_locked(home, &log)?;
         ApprovalResult::Enrolled(me.role)
     };
-    std::fs::remove_file(&pending)?;
-    std::fs::File::open(home)?.sync_all()?;
+    if let Some(keys) = store {
+        if withdraw {
+            crate::config::staged_device(&stage, keys, Some(device.id))?;
+        } else {
+            // The published pool still uses this device-only Keychain record.
+            std::fs::remove_file(staged)?;
+            std::fs::remove_file(owner)?;
+            std::fs::File::open(&stage)?.sync_all()?;
+            let _ = std::fs::remove_dir(stage);
+        }
+    } else {
+        std::fs::remove_file(&pending)?;
+        std::fs::File::open(home)?.sync_all()?;
+    }
     Ok(result)
 }
 

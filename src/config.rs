@@ -694,6 +694,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_preserves_device_only_keys_across_retries() -> Result<()> {
+        use crate::{identity::Identity, node::{self, Discovery, Settings}, Saved};
+        let dirs = TestDir::new();
+        let admin_home = dirs.0.join("admin");
+        let home = dirs.0.join("phone");
+        let store = Arc::new(MemoryStore::default());
+        crate::create_pool(&admin_home, None, "family", Some("admin".into()), None)?;
+        let admin = Config::load_with(&admin_home, None)?;
+        let person = Identity::generate("Chris")?;
+        let settings = Settings::new(admin_home.clone(), crate::layout::work(&admin_home)?,
+            iroh::RelayMode::Disabled, Discovery::default(), Saved::default());
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        let server = node::start(admin.clone(), settings, &mut stop).await?.unwrap();
+        let config = || {
+            let mut cfg = Config::new(admin.pool, "docs.example.org".into(), "phone".into());
+            cfg.peers = vec![server.addr()];
+            cfg
+        };
+        let attempt = |withdraw| node::approval_with(&home, &person, config(), iroh::RelayMode::Disabled,
+            Discovery::default(), withdraw, Some(store.clone()));
+        use node::ApprovalResult::*;
+        assert!(attempt(true).await.is_err());
+        let Pending(first) = attempt(false).await? else { panic!() };
+        assert!(matches!(attempt(false).await?, Pending(id) if id == first));
+        assert!(node::enroll_with(&home, &person, config(), iroh::RelayMode::Disabled,
+            Discovery::default(), Some(store.clone())).await.is_err());
+        assert!(matches!(attempt(true).await?, Withdrawn));
+        assert!(store.entries.lock().unwrap().is_empty());
+        let Pending(id) = attempt(false).await? else { panic!() };
+        assert_ne!(first, id);
+        let staged = Config::load_with(&home.join("enrolling"), Some(store.clone()))?;
+        for key in [&staged.node_key, &staged.seal_key, &person.signing_key().to_bytes()] {
+            assert!(!contains_secret(&home, key)?);
+        }
+        assert!(!path(&home).exists() && !home.join("pending-enrollment.json").exists());
+        server.decide(id, Some(person.id()), Some(Role::Reader))?;
+        assert!(attempt(true).await.is_err());
+        fs::create_dir_all(home.join("members.bin"))?;
+        assert!(attempt(false).await.is_err());
+        fs::remove_dir(home.join("members.bin"))?;
+        assert!(matches!(attempt(false).await?, Enrolled(Role::Reader)));
+        let saved = Config::load_with(&home, Some(store.clone()))?;
+        assert_eq!(saved.key().public(), id);
+        assert!(!home.join("enrolling").exists());
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        assert!(!contains_secret(&home, &saved.node_key)?);
+        server.stop(std::time::Instant::now()).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn enrollment_retries_with_device_only_keys() -> Result<()> {
         use crate::{identity::Identity, node::{self, Discovery, Settings}, Saved};
         let dirs = TestDir::new();
