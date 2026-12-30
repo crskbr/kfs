@@ -126,6 +126,16 @@ struct AdvancedSettingsView: View {
                     }))
                     Text("Shows mounted pools and saved trusted domains together in Finder.")
                         .font(.callout).foregroundStyle(.secondary)
+                    Button("Add KFS to Finder Favorites") {
+                        guard let folder = root.folder else { return }
+                        Task {
+                            if !(await engine.finderFavorite.add(folder, manually: true)) {
+                                NSWorkspace.shared.open(folder)
+                                await Updater.alert("Couldn’t add KFS to Favorites",
+                                    "Drag the folder icon from the KFS window’s title bar to Favorites in Finder.")
+                            }
+                        }
+                    }.disabled(root.folder == nil)
                     RootShortcutSettings(root: root)
                 }
                 Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import AppKit
+import CoreServices
 import Darwin
 import Foundation
 import SwiftUI
@@ -152,6 +153,40 @@ struct RootEntry: Decodable, Identifiable, Equatable {
     let target: String?
     let pool: String?
     var id: String { name }
+}
+
+/// Add the shared volume once. Removing it in Finder is a user preference.
+actor FinderFavorite {
+    private let key = "addedSharedVolumeToFavorites"
+    private var attempted = false
+    private let defaults: UserDefaults
+    private let insert: @Sendable (URL) -> Bool
+
+    init(suite: String? = nil, insert: @escaping @Sendable (URL) -> Bool = { FinderFavorite.insertIfMissing($0) }) {
+        defaults = suite.map { UserDefaults(suiteName: $0)! } ?? .standard
+        self.insert = insert
+    }
+
+    func add(_ folder: URL, manually: Bool = false) -> Bool {
+        if !manually && (attempted || defaults.bool(forKey: key)) { return true }
+        attempted = true
+        guard insert(folder) else { return false }
+        defaults.set(true, forKey: key)
+        return true
+    }
+
+    // SharedFileList is deprecated. Keep this best-effort and never edit Finder's files.
+    private static func insertIfMissing(_ folder: URL) -> Bool {
+        guard let list = LSSharedFileListCreate(nil, kLSSharedFileListFavoriteItems.takeUnretainedValue(), nil)?.takeRetainedValue(),
+              let items = LSSharedFileListCopySnapshot(list, nil)?.takeRetainedValue() as? [LSSharedFileListItem] else { return false }
+        let flags = UInt32(kLSSharedFileListNoUserInteraction | kLSSharedFileListDoNotMountVolumes)
+        for item in items {
+            if let url = LSSharedFileListItemCopyResolvedURL(item, flags, nil)?.takeRetainedValue() as URL?,
+               url.standardizedFileURL.path == folder.standardizedFileURL.path { return true }
+        }
+        return LSSharedFileListInsertItemURL(list, kLSSharedFileListItemLast.takeUnretainedValue(),
+            "KFS" as CFString, nil, folder as CFURL, nil, nil) != nil
+    }
 }
 
 /// Live status of the shared KFS root volume (`kfs root status --json`).
@@ -553,6 +588,7 @@ final class Engine: ObservableObject {
     static let shared = Engine()
 
     @Published private(set) var pools: [Pool] = []
+    let finderFavorite = FinderFavorite()
     @Published private(set) var root: RootStatus?
     @Published private(set) var transfers: [String: TransferStatus] = [:]
     @Published private(set) var loaded = false
@@ -656,7 +692,11 @@ final class Engine: ObservableObject {
         let rootText = try? await run("root", "status", "--json")
         guard sequence > appliedRefresh else { return }
         appliedRefresh = sequence
+        let previousFolder = root?.folder
         root = rootText.flatMap { try? decode(RootStatus.self, $0) }
+        if let folder = root?.folder, folder != previousFolder {
+            Task { _ = await finderFavorite.add(folder) }
+        }
         guard let text, let list = try? decode([Pool].self, text) else {
             transfers = [:]
             transferSamples = [:]

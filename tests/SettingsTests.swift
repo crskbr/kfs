@@ -3,7 +3,7 @@ import Foundation
 
 @main
 struct SettingsTests {
-    static func main() throws {
+    static func main() async throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -277,6 +277,24 @@ struct SettingsTests {
         """
         let rootWaiting = try decoder.decode(RootStatus.self, from: Data(rootWaitingJSON.utf8))
         precondition(rootWaiting.waitsForExtension && rootWaiting.folder == nil)
+        // Simulate Finder without changing the real sidebar or app preferences.
+        let suite = "kfs.tests." + UUID().uuidString
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let unavailable = FinderFavorite(suite: suite) { _ in false }
+        let failed = await unavailable.add(mount)
+        precondition(!failed)
+        let favorite = FinderFavorite(suite: suite) { folder in
+            FileManager.default.createFile(atPath: folder.appendingPathComponent("favorite").path, contents: nil)
+        }
+        let marker = mount.appendingPathComponent("favorite")
+        let added = await favorite.add(mount)
+        precondition(added && FileManager.default.fileExists(atPath: marker.path))
+        try FileManager.default.removeItem(at: marker)
+        let relaunched = FinderFavorite(suite: suite) { _ in fatalError("Re-added a removed Favorite") }
+        _ = await relaunched.add(mount)
+        let restored = await favorite.add(mount, manually: true)
+        precondition(restored && FileManager.default.fileExists(atPath: marker.path))
+
         precondition(RootStatus.toggleArguments(enabled: true) == ["root", "on"])
         precondition(RootStatus.toggleArguments(enabled: false) == ["root", "off"])
 
