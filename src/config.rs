@@ -745,6 +745,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approval_via_storage_preserves_device_only_keys() -> Result<()> {
+        use crate::{identity::Identity, node::{self, Discovery, Settings}, Saved};
+        let dirs = TestDir::new();
+        let admin_home = dirs.0.join("admin");
+        let box_home = dirs.0.join("box");
+        let home = dirs.0.join("phone");
+        let store = Arc::new(MemoryStore::default());
+        crate::create_pool(&admin_home, None, "family", Some("admin".into()), None)?;
+        let admin = Config::load_with(&admin_home, None)?;
+        let person = Identity::generate("Chris")?;
+        let start = |dir: &Path, cfg: Config| {
+            let dir = dir.to_path_buf();
+            async move {
+                let settings = Settings::new(dir.clone(), crate::layout::work(&dir)?,
+                    iroh::RelayMode::Disabled, Discovery::default(), Saved::default());
+                let (_tx, mut stop) = tokio::sync::watch::channel(false);
+                Ok::<_, anyhow::Error>(node::start(cfg, settings, &mut stop).await?.unwrap())
+            }
+        };
+        let server = start(&admin_home, admin.clone()).await?;
+        let admin_addr = server.addr();
+        let invite = server.invite(Role::Storage, 1, 1)?;
+        let (ticket, invited) = crate::enroll::open(&invite)?;
+        crate::enroll::create(&box_home, None, ticket, invited, Some("box".into()), None)?;
+        let box_cfg = Config::load_with(&box_home, None)?;
+        let storage = start(&box_home, box_cfg).await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while storage.role() != Some(Role::Storage) || server.status().peers.iter().all(|p| !p.online) {
+            assert!(std::time::Instant::now() < deadline, "storage did not join");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let storage_addr = storage.addr();
+        server.stop(std::time::Instant::now()).await;
+
+        let config = || {
+            let mut cfg = Config::new(admin.pool, "docs.example.org".into(), "phone".into());
+            cfg.peers = vec![admin_addr.clone()];
+            cfg
+        };
+        let attempt = |via: Option<EndpointAddr>, withdraw| node::approval_with(
+            &home, &person, config(), iroh::RelayMode::Disabled,
+            Discovery::default(), withdraw, Some(store.clone()), via,
+        );
+        use node::ApprovalResult::*;
+        assert!(attempt(Some(storage_addr.clone()), true).await.is_err());
+        let Pending(id) = attempt(Some(storage_addr.clone()), false).await? else { panic!() };
+        assert!(matches!(attempt(Some(storage_addr.clone()), false).await?, Pending(same) if same == id));
+        let staged = Config::load_with(&home.join("enrolling"), Some(store.clone()))?;
+        for key in [&staged.node_key, &staged.seal_key, &person.signing_key().to_bytes()] {
+            assert!(!contains_secret(&home, key)?);
+        }
+        assert!(!path(&home).exists() && !home.join("pending-enrollment.json").exists());
+
+        // Restart admin, wait for storage to deliver the parcel, approve, and sync membership back.
+        let mut admin_back = Config::load_with(&admin_home, None)?;
+        admin_back.peers.push(storage_addr.clone());
+        let server = start(&admin_home, admin_back).await?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while server.status().peers.iter().all(|p| !p.online) {
+            assert!(std::time::Instant::now() < deadline, "admin did not reconnect to storage");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while server.decide(id, Some(person.id()), Some(Role::Reader)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "storage did not deliver request");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !storage.status().peers.iter().any(|p| p.name == "phone") {
+            assert!(std::time::Instant::now() < deadline, "storage did not learn of approved phone");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        server.stop(std::time::Instant::now()).await;
+
+        // Finish via storage while the admin is offline again; keys stay in KeyStore only.
+        assert!(matches!(attempt(Some(storage_addr), false).await?, Enrolled(Role::Reader)));
+        let saved = Config::load_with(&home, Some(store.clone()))?;
+        assert_eq!(saved.key().public(), id);
+        assert!(!home.join("enrolling").exists());
+        assert_eq!(store.entries.lock().unwrap().len(), 1);
+        assert!(!contains_secret(&home, &saved.node_key)?);
+        storage.stop(std::time::Instant::now()).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn enrollment_retries_with_device_only_keys() -> Result<()> {
         use crate::{identity::Identity, node::{self, Discovery, Settings}, Saved};
         let dirs = TestDir::new();

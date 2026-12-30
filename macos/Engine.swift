@@ -950,14 +950,34 @@ enum EnrollMode: Equatable {
         }
     }
 
-    func directArguments(address: String, identity: PersonalIdentity) throws -> [String] {
+    static func validatedStorage(_ storage: String?) throws -> String? {
+        guard let storage else { return nil }
+        let raw = storage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw.hasPrefix("kfs2"), raw.utf8.count <= 16384, !raw.contains(where: \.isWhitespace) else {
+            throw CommandError(message: "Ask for the storage device’s public address from kfs address.")
+        }
+        return raw
+    }
+
+    func directArguments(address: String, identity: PersonalIdentity, viaStorage: String? = nil) throws -> [String] {
         guard PersonalIdentity.validID(identity.id) else {
             throw CommandError(message: "Check the full personal ID.")
         }
-        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384 else {
+        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384, !address.contains(where: \.isWhitespace) else {
             throw CommandError(message: "Ask the admin for the address from Copy Address.")
         }
-        return ["enroll"] + flags + ["--identity-id", identity.id, "--", "-"]
+        var args = ["enroll"] + flags
+        if let storage = try Self.validatedStorage(viaStorage) {
+            guard self == .request else {
+                throw CommandError(message: "Storage forwarding is only available for Request Approval.")
+            }
+            guard storage != address else {
+                throw CommandError(message: "Use a separate storage device address, not the admin address.")
+            }
+            args += ["--via-storage", storage]
+        }
+        args += ["--identity-id", identity.id, "--", "-"]
+        return args
     }
 }
 
@@ -1046,8 +1066,8 @@ extension Engine {
         _ = try await run("identity", "forget", "--", id)
     }
 
-    func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll) async throws -> EnrollmentResult {
-        let arguments = try mode.directArguments(address: address, identity: identity)
+    func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
+        let arguments = try mode.directArguments(address: address, identity: identity, viaStorage: viaStorage)
         let text = try await run(arguments, input: address)
         let result = EnrollmentResult.parse(text)
         if mode != .withdraw && !result.isPending {
@@ -1145,8 +1165,16 @@ struct PoolDomain: Identifiable, Equatable {
         ["domain", forgetting ? "forget" : "trust", "--", id, ids.pool, ids.admin]
     }
 
-    func enrollment(identity: PersonalIdentity, mode: EnrollMode = .enroll) -> [String] {
-        ["enroll"] + mode.flags + ["--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
+    func enrollment(identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) throws -> [String] {
+        var args = ["enroll"] + mode.flags
+        if let storage = try EnrollMode.validatedStorage(viaStorage) {
+            guard mode == .request else {
+                throw CommandError(message: "Storage forwarding is only available for Request Approval.")
+            }
+            args += ["--via-storage", storage]
+        }
+        args += ["--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
+        return args
     }
 }
 
@@ -1175,11 +1203,11 @@ extension Engine {
         _ = try await run(domain.arguments(forgetting: forgetting))
     }
 
-    func enroll(domain: PoolDomain, identity: PersonalIdentity, mode: EnrollMode = .enroll) async throws -> EnrollmentResult {
+    func enroll(domain: PoolDomain, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
         guard PersonalIdentity.validID(identity.id) else {
             throw CommandError(message: "Check the full personal ID.")
         }
-        let text = try await run(domain.enrollment(identity: identity, mode: mode))
+        let text = try await run(try domain.enrollment(identity: identity, mode: mode, viaStorage: viaStorage))
         let result = EnrollmentResult.parse(text)
         if mode != .withdraw && !result.isPending {
             await refresh()

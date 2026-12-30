@@ -216,10 +216,21 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
-    func approval(_ entry: TrustedDomain, user: String, device: String, withdraw: Bool = false) async throws -> String? {
-        try await domainEnrollment(entry, user: user) { engine, record, txt in
+    static func validatedStorage(_ raw: String?, withdraw: Bool = false) throws -> String? {
+        guard let raw else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !withdraw, !value.isEmpty, value.hasPrefix("kfs2"), value.utf8.count <= 16384, !value.contains(where: \.isWhitespace) else {
+            throw EngineError.BadInvite
+        }
+        return value
+    }
+
+    func approval(_ entry: TrustedDomain, user: String, device: String, withdraw: Bool = false, viaStorage: String? = nil) async throws -> String? {
+        let storage = try Self.validatedStorage(viaStorage, withdraw: withdraw)
+        return try await domainEnrollment(entry, user: user) { engine, record, txt in
             try engine.approvalDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
-                                      device: device, user: user, record: record, txt: txt, withdraw: withdraw)
+                                      device: device, user: user, record: record, txt: txt,
+                                      withdraw: withdraw, storage: storage)
         }
     }
 

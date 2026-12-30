@@ -96,6 +96,8 @@ private struct DomainEnrollment: View {
     @State private var entries: [TrustedDomain] = []
     @State private var pending: [String: String] = [:]
     @State private var details = ""
+    @State private var useStorage = false
+    @State private var storageAddress = ""
     @State private var device = deviceKind
     @State private var busy = false
     @State private var issue: String?
@@ -106,6 +108,7 @@ private struct DomainEnrollment: View {
     private struct Prompt {
         let entry: TrustedDomain
         let action: Action
+        let viaStorage: String?
     }
 
     private enum Action: String, Sendable {
@@ -118,13 +121,25 @@ private struct DomainEnrollment: View {
     }
 
     private var trimmedDevice: String { device.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var activeStorage: String? { useStorage ? trimmedStorage : nil }
     private var canContactAdmin: Bool { model.ready && !trimmedDevice.isEmpty }
+    private var canRequestApproval: Bool { canContactAdmin && (!useStorage || !trimmedStorage.isEmpty) }
 
     var body: some View {
         Form {
             Section("Personal ID") {
                 Text(user).font(.footnote.monospaced()).textSelection(.enabled)
                 TextField("Device name", text: $device)
+            }
+            Section("Offline admin (optional)") {
+                Toggle("Queue via storage device", isOn: $useStorage)
+                if useStorage {
+                    TextField("Trusted storage address", text: $storageAddress, axis: .vertical)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Trusted domains in iCloud Keychain") {
                 ForEach(entries) { entry in
@@ -148,21 +163,23 @@ private struct DomainEnrollment: View {
                             Text("Conflicting IDs. Check with the admin before removing an entry.")
                         } else {
                             if pendingID != nil {
-                                Button("Check Approval") { refresh(entry, .check) }
-                                    .disabled(!canContactAdmin)
+                                Button(useStorage ? "Check via Storage" : "Check Approval") {
+                                    refresh(entry, .check, viaStorage: activeStorage)
+                                }.disabled(!canRequestApproval)
                             } else {
-                                Button("Request Approval") { prompt = Prompt(entry: entry, action: .request) }
-                                    .disabled(!canContactAdmin)
+                                Button(useStorage ? "Request via Storage" : "Request Approval") {
+                                    prompt = Prompt(entry: entry, action: .request, viaStorage: activeStorage)
+                                }.disabled(!canRequestApproval)
                             }
-                            Button("Enroll This Device") { prompt = Prompt(entry: entry, action: .join) }
-                                .disabled(!canContactAdmin)
+                            Button("Enroll This Device") { prompt = Prompt(entry: entry, action: .join, viaStorage: nil) }
+                                .disabled(!canContactAdmin || useStorage)
                             if pendingID != nil {
                                 Button("Withdraw Request", role: .destructive) {
-                                    prompt = Prompt(entry: entry, action: .withdraw)
+                                    prompt = Prompt(entry: entry, action: .withdraw, viaStorage: nil)
                                 }.disabled(!canContactAdmin)
                             }
                         }
-                        Button("Remove…", role: .destructive) { prompt = Prompt(entry: entry, action: .remove) }
+                        Button("Remove…", role: .destructive) { prompt = Prompt(entry: entry, action: .remove, viaStorage: nil) }
                     }.buttonStyle(.borderless)
                 }
                 Button("Refresh") { refresh() }
@@ -172,7 +189,7 @@ private struct DomainEnrollment: View {
                 TextField("Domain, pool ID and admin ID", text: $details, axis: .vertical)
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
                 Button("Review…") {
-                    do { prompt = Prompt(entry: try TrustedDomain(details), action: .save) }
+                    do { prompt = Prompt(entry: try TrustedDomain(details), action: .save, viaStorage: nil) }
                     catch { issue = error.localizedDescription }
                 }.disabled(details.isEmpty)
             }
@@ -195,7 +212,7 @@ private struct DomainEnrollment: View {
             Button("Cancel", role: .cancel) {}
             Button(item.action.rawValue,
                    role: (item.action == .remove || item.action == .withdraw) ? .destructive : nil) {
-                refresh(item.entry, item.action)
+                refresh(item.entry, item.action, viaStorage: item.viaStorage)
             }
         } message: { item in
             Text(alertMessage(for: item))
@@ -211,7 +228,9 @@ private struct DomainEnrollment: View {
         case .remove:
             "Removes the synced entry everywhere. Existing memberships stay active."
         case .request:
-            "Requests one-device approval from this admin. Check both IDs with the admin."
+            item.viaStorage != nil
+                ? "Queues one-device approval on the storage device for this admin. Verify the storage address and both IDs independently. Storage can delay or drop requests."
+                : "Requests one-device approval from this admin. Check both IDs with the admin."
         case .withdraw:
             "Withdraws the pending approval request from this admin and discards local pending keys."
         case .save, .join, .check:
@@ -227,7 +246,7 @@ private struct DomainEnrollment: View {
         }
     }
 
-    private func refresh(_ entry: TrustedDomain? = nil, _ operation: Action? = nil) {
+    private func refresh(_ entry: TrustedDomain? = nil, _ operation: Action? = nil, viaStorage: String? = nil) {
         guard !busy else { return }
         busy = true
         issue = nil
@@ -246,12 +265,18 @@ private struct DomainEnrollment: View {
                         enrolled = entry.name
                         return
                     case .request, .check:
-                        if let id = try await model.owner.approval(entry, user: user, device: deviceName) {
+                        if let id = try await model.owner.approval(entry, user: user, device: deviceName, viaStorage: viaStorage) {
                             pending[entry.name] = id
                             await reloadPending()
-                            status = operation == .check
-                                ? "Still pending approval for \(entry.name). Not joined yet. Confirm your full Personal ID and pending device ID with the admin."
-                                : "Approval requested for \(entry.name). Not joined yet. Confirm your full Personal ID and pending device ID with the admin, then tap Check Approval."
+                            if viaStorage != nil {
+                                status = operation == .check
+                                    ? "Still pending approval via storage for \(entry.name). Not joined yet. Confirm your full Personal ID and pending device ID with the admin."
+                                    : "Approval queued via storage for \(entry.name). Not joined yet. Confirm your full Personal ID and pending device ID with the admin, then tap Check via Storage after they approve."
+                            } else {
+                                status = operation == .check
+                                    ? "Still pending approval for \(entry.name). Not joined yet. Confirm your full Personal ID and pending device ID with the admin."
+                                    : "Approval requested for \(entry.name). Not joined yet. Confirm your full Personal ID and pending device ID with the admin, then tap Check Approval."
+                            }
                         } else {
                             pending[entry.name] = nil
                             await reloadPending()
@@ -290,13 +315,20 @@ private struct DomainEnrollment: View {
             } catch EngineError.BadName {
                 await reloadPending()
                 issue = "Check the device name and try again."
+            } catch EngineError.BadInvite {
+                await reloadPending()
+                issue = viaStorage != nil
+                    ? "Check the storage address. Use a public address from kfs address on a separate storage device for this pool."
+                    : "Check the domain verification details and selected identity."
             } catch is EngineError {
                 await reloadPending()
                 issue = switch operation {
                 case .withdraw:
                     "Could not withdraw the request. Check DNS and the admin’s availability, or tap Check Approval if the device was already admitted."
                 case .request, .check:
-                    "Could not complete the request. Check with the admin before retrying. If declined, discard the local keys in Pending Devices."
+                    viaStorage != nil
+                        ? "Could not complete the request through storage. Check DNS and the storage device’s availability, or check with the admin. If declined, discard the local keys in Pending Devices."
+                        : "Could not complete the request. Check with the admin before retrying. If declined, discard the local keys in Pending Devices."
                 default:
                     "Enrollment failed. Check DNS, the admin’s availability and your permission, then retry with the same identity."
                 }

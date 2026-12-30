@@ -1153,6 +1153,7 @@ private struct PendingEnrollmentState: Equatable {
     let targetLabel: String?
     let device: String?
     let message: String
+    let viaStorage: Bool
 }
 
 private struct PendingEnrollmentCard: View {
@@ -1164,13 +1165,20 @@ private struct PendingEnrollmentCard: View {
         VStack(alignment: .leading, spacing: 8) {
             Label(pending.targetLabel.map { "Pending approval for \($0)" } ?? "Pending approval", systemImage: "hourglass")
                 .font(.headline)
+            if pending.viaStorage {
+                Label("Queued via storage device", systemImage: "externaldrive.connected.to.line.below")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Text(pending.message)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             if let device = pending.device {
                 IDLine(title: "Pending Device ID", value: device)
             }
-            Text("Not joined yet. Confirm your full Personal ID and Pending Device ID with the admin, then check approval after they approve.")
+            Text(pending.viaStorage
+                 ? "Not joined yet. Confirm your full Personal ID and Pending Device ID with the admin, then check approval after they approve. Withdraw Request contacts the admin directly."
+                 : "Not joined yet. Confirm your full Personal ID and Pending Device ID with the admin, then check approval after they approve.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1178,7 +1186,7 @@ private struct PendingEnrollmentCard: View {
                 if let device = pending.device {
                     Button("Copy Device ID") { copyToClipboard(device) }
                 }
-                Button("Check Approval", action: onRetry)
+                Button(pending.viaStorage ? "Check via Storage" : "Check Approval", action: onRetry)
                 Spacer()
                 Button("Withdraw Request", role: .destructive, action: onWithdraw)
             }
@@ -1198,14 +1206,18 @@ private struct IdentitySheet: View {
     @LocalState private var busy = false
     @LocalState private var name = ""
     @LocalState private var address = ""
+    @LocalState private var useStorage = false
+    @LocalState private var storageAddress = ""
     @LocalState private var note: String?
     @LocalState private var pending: PendingEnrollmentState?
     @LocalState private var pendingAddress: String?
+    @LocalState private var pendingStorage: String?
     @LocalState private var showDomains = false
     @LocalState private var forgetting = false
     @LocalState private var cloud = false
 
     private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1229,26 +1241,36 @@ private struct IdentitySheet: View {
                             TrustedDomainsSheet(identity: identity) { dismiss() }
                         }
                 }
-                Text("Share your public ID with the admin and ask for the address from their online admin device. Use Enroll if they already allowed you, or Request Approval to ask for one-device approval.")
+                Text("Share your public ID with the admin and ask for the address from their admin device. Use Enroll if they already allowed you, or Request Approval to ask for one-device approval.")
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("Pool address", text: $address)
+                Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
+                if useStorage {
+                    TextField("Trusted storage address", text: $storageAddress)
+                    Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     Button("Enroll This Mac") {
-                        enrollDirect(mode: .enroll, value: trimmedAddress, identity: identity)
+                        enrollDirect(mode: .enroll, value: trimmedAddress, viaStorage: nil, identity: identity)
                     }
-                    Button("Request Approval") {
-                        enrollDirect(mode: .request, value: trimmedAddress, identity: identity)
+                    .disabled(trimmedAddress.isEmpty || useStorage)
+                    Button(useStorage ? "Request via Storage" : "Request Approval") {
+                        enrollDirect(mode: .request, value: trimmedAddress, viaStorage: useStorage ? trimmedStorage : nil, identity: identity)
                     }
+                    .disabled(trimmedAddress.isEmpty || (useStorage && trimmedStorage.isEmpty))
                     Button("Withdraw Request") {
-                        enrollDirect(mode: .withdraw, value: trimmedAddress, identity: identity)
+                        enrollDirect(mode: .withdraw, value: trimmedAddress, viaStorage: nil, identity: identity)
                     }
+                    .disabled(trimmedAddress.isEmpty)
                 }
-                .disabled(trimmedAddress.isEmpty)
                 if let pending, let pendingAddress {
                     PendingEnrollmentCard(
                         pending: pending,
-                        onRetry: { enrollDirect(mode: .request, value: pendingAddress, identity: identity) },
-                        onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, identity: identity) }
+                        onRetry: { enrollDirect(mode: .request, value: pendingAddress, viaStorage: pendingStorage, identity: identity) },
+                        onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, viaStorage: nil, identity: identity) }
                     )
                 }
             } else if loaded {
@@ -1288,9 +1310,12 @@ private struct IdentitySheet: View {
                     try await engine.forgetIdentity(id)
                     identity = nil
                     address = ""
+                    useStorage = false
+                    storageAddress = ""
                     name = ""
                     pending = nil
                     pendingAddress = nil
+                    pendingStorage = nil
                 }
             }
         } message: {
@@ -1298,13 +1323,14 @@ private struct IdentitySheet: View {
         }
     }
 
-    private func enrollDirect(mode: EnrollMode, value: String, identity: PersonalIdentity) {
+    private func enrollDirect(mode: EnrollMode, value: String, viaStorage: String?, identity: PersonalIdentity) {
         perform {
-            let result = try await engine.enroll(address: value, identity: identity, mode: mode)
+            let result = try await engine.enroll(address: value, identity: identity, mode: mode, viaStorage: viaStorage)
             if mode == .withdraw {
                 if pendingAddress == value {
                     pending = nil
                     pendingAddress = nil
+                    pendingStorage = nil
                 }
                 note = result.message.isEmpty ? "Request withdrawn." : result.message
                 return
@@ -1312,12 +1338,14 @@ private struct IdentitySheet: View {
             switch result {
             case let .pending(device, message):
                 pendingAddress = value
-                pending = PendingEnrollmentState(targetLabel: nil, device: device, message: message)
+                pendingStorage = viaStorage
+                pending = PendingEnrollmentState(targetLabel: nil, device: device, message: message, viaStorage: viaStorage != nil)
                 note = nil
             case let .enrolled(message):
                 if pendingAddress == value {
                     pending = nil
                     pendingAddress = nil
+                    pendingStorage = nil
                 }
                 if mode == .enroll {
                     dismiss()
@@ -1328,6 +1356,7 @@ private struct IdentitySheet: View {
                 if pendingAddress == value {
                     pending = nil
                     pendingAddress = nil
+                    pendingStorage = nil
                 }
                 note = message
             }
@@ -2295,6 +2324,7 @@ private struct DomainSetupSheet: View {
 private struct TrustedDomainsSheet: View {
     private struct PendingDomainRequest {
         let domain: PoolDomain
+        let viaStorage: String?
         let state: PendingEnrollmentState
     }
 
@@ -2304,11 +2334,15 @@ private struct TrustedDomainsSheet: View {
     let joined: () -> Void
     @LocalState private var domains: [PoolDomain] = []
     @LocalState private var details = ""
+    @LocalState private var useStorage = false
+    @LocalState private var storageAddress = ""
     @LocalState private var proposed: PoolDomain?
     @LocalState private var pendingDomain: PendingDomainRequest?
     @LocalState private var cloudDomains = false
     @LocalState private var note: String?
     @LocalState private var busy = false
+
+    private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -2322,6 +2356,14 @@ private struct TrustedDomainsSheet: View {
                 }.disabled(details.isEmpty)
             }
             Divider()
+            Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
+            if useStorage {
+                TextField("Trusted storage address", text: $storageAddress)
+                Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Text("Saved on this Mac").font(.headline)
                 Spacer()
@@ -2343,7 +2385,11 @@ private struct TrustedDomainsSheet: View {
                                     Text(item.id).fontWeight(.medium).textSelection(.enabled)
                                     Spacer()
                                     Button("Enroll") { enrollDomain(item, mode: .enroll) }
-                                    Button("Request Approval") { enrollDomain(item, mode: .request) }
+                                        .disabled(useStorage)
+                                    Button(useStorage ? "Request via Storage" : "Request Approval") {
+                                        enrollDomain(item, mode: .request, viaStorage: useStorage ? trimmedStorage : nil)
+                                    }
+                                    .disabled(useStorage && trimmedStorage.isEmpty)
                                 }
                                 HStack {
                                     if pendingDomain?.domain.id == item.id {
@@ -2366,7 +2412,7 @@ private struct TrustedDomainsSheet: View {
             if let pendingDomain {
                 PendingEnrollmentCard(
                     pending: pendingDomain.state,
-                    onRetry: { enrollDomain(pendingDomain.domain, mode: .request) },
+                    onRetry: { enrollDomain(pendingDomain.domain, mode: .request, viaStorage: pendingDomain.viaStorage) },
                     onWithdraw: { enrollDomain(pendingDomain.domain, mode: .withdraw) }
                 )
             }
@@ -2390,9 +2436,9 @@ private struct TrustedDomainsSheet: View {
         }
     }
 
-    private func enrollDomain(_ item: PoolDomain, mode: EnrollMode) {
+    private func enrollDomain(_ item: PoolDomain, mode: EnrollMode, viaStorage: String? = nil) {
         perform {
-            let result = try await engine.enroll(domain: item, identity: identity, mode: mode)
+            let result = try await engine.enroll(domain: item, identity: identity, mode: mode, viaStorage: viaStorage)
             if mode == .withdraw {
                 if pendingDomain?.domain.id == item.id {
                     pendingDomain = nil
@@ -2404,7 +2450,8 @@ private struct TrustedDomainsSheet: View {
             case let .pending(device, message):
                 pendingDomain = PendingDomainRequest(
                     domain: item,
-                    state: PendingEnrollmentState(targetLabel: item.id, device: device, message: message)
+                    viaStorage: viaStorage,
+                    state: PendingEnrollmentState(targetLabel: item.id, device: device, message: message, viaStorage: viaStorage != nil)
                 )
                 note = nil
             case let .enrolled(message):

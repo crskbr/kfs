@@ -78,39 +78,62 @@ private final class MemoryKeys: KeyStore, Sendable {
         for withdraw in [false, true] {
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                            device: "Phone", user: other, record: record,
-                                                           txt: validTXT, withdraw: withdraw)) { error in
+                                                           txt: validTXT, withdraw: withdraw, storage: nil)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Identity mismatch was not rejected") }
             }
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                            device: "Phone", user: user, record: Data([0]),
-                                                           txt: validTXT, withdraw: withdraw))
+                                                           txt: validTXT, withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "bad.local", pool: pool, admin: admin,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw))
+                                                           txt: validTXT, withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: pool,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw)) { error in
+                                                           txt: validTXT, withdraw: withdraw, storage: nil)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Equal pool and admin pin was not rejected") }
             }
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: "not-a-key", admin: admin,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw))
+                                                           txt: validTXT, withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: "not-a-key",
                                                            device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw))
+                                                           txt: validTXT, withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: other, admin: admin,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw))
+                                                           txt: validTXT, withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: other,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw))
+                                                           txt: validTXT, withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: [], withdraw: withdraw))
+                                                           txt: [], withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                            device: "Phone", user: user, record: record,
                                                            txt: ["v=kfs1;pool=\(pool);peer=\(admin);relay=https://other.example.org/"],
-                                                           withdraw: withdraw))
+                                                           withdraw: withdraw, storage: nil))
+        }
+
+        XCTAssertNil(try EngineOwner.validatedStorage(nil))
+        XCTAssertEqual(try EngineOwner.validatedStorage("  kfs2storage  "), "kfs2storage")
+        XCTAssertThrowsError(try EngineOwner.validatedStorage("kfs2storage", withdraw: true)) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Storage withdrawal was not rejected") }
+        }
+        for badStorage in ["", "   \n", "not-a-ticket", "kfs1old", "kfs2 bad", "kfs2" + String(repeating: "a", count: 16381)] {
+            XCTAssertThrowsError(try EngineOwner.validatedStorage(badStorage)) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Bad storage address was not rejected") }
+            }
+        }
+        for badStorage in ["", "   ", "not-a-ticket", "kfs2invalid!"] {
+            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                           device: "Phone", user: user, record: record,
+                                                           txt: validTXT, withdraw: false, storage: badStorage)) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Engine did not reject bad storage address") }
+            }
+        }
+        XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
+                                                       device: "Phone", user: user, record: record,
+                                                       txt: validTXT, withdraw: true, storage: "kfs2storage")) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Engine did not reject withdraw with storage") }
         }
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appending(component: "pools").path))
@@ -133,7 +156,7 @@ private final class MemoryKeys: KeyStore, Sendable {
 
         XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                        device: "Phone", user: user, record: record,
-                                                       txt: txt, withdraw: true))
+                                                       txt: txt, withdraw: true, storage: nil))
 
         let home = root.appending(component: "pools").appending(component: "docs.example.org")
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appending(component: "config.json").path))

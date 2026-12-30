@@ -261,26 +261,28 @@ Review incoming requests on the Mac or CLI that received them.
 
 ### Queue a request while the admin is offline
 
-With the CLI, use a trusted storage device as a temporary mailbox. Obtain
-its public address from `kfs address` on that device. Verify it independently
-before sending your public IDs and device name. A storage address is separate
-from the admin address or trusted domain.
+Use a trusted storage device as a temporary mailbox when the admin is offline.
+Obtain its public address from `kfs address` on that device. Verify it
+independently before sending your public IDs and device name. A storage address
+is separate from the admin address or trusted domain.
 
     kfs enroll --request kmbr.io --via-storage STORAGE_ADDRESS --name laptop
 
-You can substitute the admin’s public address for the domain. A pending
-reply means the storage peer accepted the request. Leave storage running.
-When the selected admin and storage peer reconnect, the request appears
-in the admin’s **Requests** list. Verify both IDs and approve as usual.
-After the membership change syncs to storage, repeat the same command to
-finish, even if the admin is offline again.
+You can substitute the admin’s public address for the domain. On Mac, enable
+**Queue via storage device (admin offline)** in **Personal Identity** or
+**Join by Domain**. On iPhone and iPad, enable **Queue via storage device** in
+**Join by Domain**. A pending reply means the storage peer accepted the request.
+Leave storage running. When the selected admin and storage peer reconnect, the
+request appears in the admin’s **Requests** list. Verify both IDs and approve as
+usual. After the membership change syncs to storage, repeat the request or tap
+**Check via Storage** to finish, even if the admin is offline again.
 
 Only the selected admin can approve. Storage cannot grant access or read
 pool files. It can delay or discard the request. To check for a decline or
 withdraw a request, contact the original admin directly when online, omitting
-`--via-storage`. Pending requests expire after 24 hours or a pool key change.
-Keep the requester’s clock accurate. Use updated versions on all three devices.
-This option is explicit and currently available on the CLI.
+`--via-storage` (or using **Withdraw Request** in the apps). Pending requests
+expire after 24 hours or a pool key change. Keep the requester’s clock accurate.
+Use updated versions on all three devices.
 
 ### Manage users in a pool
 

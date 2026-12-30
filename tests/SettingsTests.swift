@@ -34,20 +34,40 @@ struct SettingsTests {
         precondition(saved.id == "team.example.org" && saved.ids.pool == poolID && saved.ids.admin == adminID)
         precondition(saved.arguments(forgetting: false) == ["domain", "trust", "--", saved.id, poolID, adminID])
         precondition(saved.arguments(forgetting: true) == ["domain", "forget", "--", saved.id, poolID, adminID])
-        precondition(saved.enrollment(identity: identity) == ["enroll", "--identity-id", user, "--require-saved",
+        let domainEnroll = try saved.enrollment(identity: identity)
+        precondition(domainEnroll == ["enroll", "--identity-id", user, "--require-saved",
             "--expect", poolID, "--admin", adminID, "--", saved.id])
-        precondition(saved.enrollment(identity: identity, mode: .request) == ["enroll", "--request", "--identity-id", user, "--require-saved",
+        let domainRequest = try saved.enrollment(identity: identity, mode: .request)
+        precondition(domainRequest == ["enroll", "--request", "--identity-id", user, "--require-saved",
             "--expect", poolID, "--admin", adminID, "--", saved.id])
-        precondition(saved.enrollment(identity: identity, mode: .withdraw) == ["enroll", "--withdraw", "--identity-id", user, "--require-saved",
+        let domainWithdraw = try saved.enrollment(identity: identity, mode: .withdraw)
+        precondition(domainWithdraw == ["enroll", "--withdraw", "--identity-id", user, "--require-saved",
             "--expect", poolID, "--admin", adminID, "--", saved.id])
+        let storageAddress = "kfs2storageaddress"
+        let domainViaStorage = try saved.enrollment(identity: identity, mode: .request, viaStorage: "  \(storageAddress)\n")
+        precondition(domainViaStorage == [
+            "enroll", "--request", "--via-storage", storageAddress, "--identity-id", user, "--require-saved",
+            "--expect", poolID, "--admin", adminID, "--", saved.id,
+        ])
+        precondition((try? saved.enrollment(identity: identity, mode: .enroll, viaStorage: storageAddress)) == nil)
+        precondition((try? saved.enrollment(identity: identity, mode: .withdraw, viaStorage: storageAddress)) == nil)
         let directAddress = "kfs2exampleaddress"
         let directEnroll = try EnrollMode.enroll.directArguments(address: directAddress, identity: identity)
         precondition(directEnroll == ["enroll", "--identity-id", user, "--", "-"])
         let directRequest = try EnrollMode.request.directArguments(address: directAddress, identity: identity)
         precondition(directRequest == ["enroll", "--request", "--identity-id", user, "--", "-"])
+        let directViaStorage = try EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: " \(storageAddress) ")
+        precondition(directViaStorage == ["enroll", "--request", "--via-storage", storageAddress, "--identity-id", user, "--", "-"])
         let directWithdraw = try EnrollMode.withdraw.directArguments(address: directAddress, identity: identity)
         precondition(directWithdraw == ["enroll", "--withdraw", "--identity-id", user, "--", "-"])
-        for badAddress in ["", "http://example.org", "kfs1old", "kfs2" + String(repeating: "a", count: 16381)] {
+        precondition((try? EnrollMode.enroll.directArguments(address: directAddress, identity: identity, viaStorage: storageAddress)) == nil)
+        precondition((try? EnrollMode.withdraw.directArguments(address: directAddress, identity: identity, viaStorage: storageAddress)) == nil)
+        precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: directAddress)) == nil)
+        for badStorage in ["", "   ", "http://example.org", "kfs1old", "kfs2 bad", "kfs2" + String(repeating: "a", count: 16381)] {
+            precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: badStorage)) == nil)
+            precondition((try? saved.enrollment(identity: identity, mode: .request, viaStorage: badStorage)) == nil)
+        }
+        for badAddress in ["", "http://example.org", "kfs1old", "kfs2 bad", "kfs2" + String(repeating: "a", count: 16381)] {
             precondition((try? EnrollMode.request.directArguments(address: badAddress, identity: identity)) == nil)
         }
         let badIdentity = try decoder.decode(PersonalIdentity.self, from: Data(#"{"name":"Bad","id":"--help"}"#.utf8))

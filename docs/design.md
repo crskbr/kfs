@@ -232,9 +232,9 @@ one before it by the same author.
   declines. The admin's clock expires local requests after 24 hours. Rotation
   invalidates requests on previous keys. Neither clock nor queue is consulted
   when replaying membership.
-- **Storage forwarding.** An explicit CLI option selects a storage endpoint
-  separately from the pinned admin. The requester signs the usual personal
-  proof and signs the envelope with the device key, binding both endpoints,
+- **Storage forwarding.** An explicit option in the CLI, Mac app and iOS app
+  selects a storage endpoint separately from the pinned admin. The requester
+  signs the usual personal proof and signs the envelope with the device key, binding both endpoints,
   the pool, epoch, time and personal proof. The storage peer checks device
   transport identity, signatures, membership, epoch and age before writing
   its own bounded queue. It retries delivery to online admins until acknowledged.
