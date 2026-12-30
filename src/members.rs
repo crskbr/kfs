@@ -114,6 +114,8 @@ pub enum Body {
     RevokeEnrollment { user: EndpointId },
     /// An encrypted label, or an empty payload to clear it. Never grants access.
     UserName { user: EndpointId, previous: Option<OpHash>, key: KeyId, sealed: Vec<u8> },
+    /// One device requested access. The issuing admin approved its preceding Add.
+    ApprovedDevice { user: EndpointId, device: Device, epoch: KeyId, proof: Vec<u8> },
     /// From a newer kfs. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
@@ -121,7 +123,7 @@ pub enum Body {
 }
 
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 11;
+const KINDS: u32 = 12;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -281,6 +283,18 @@ pub(crate) fn check_device(device: &Device) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn approval_message(pool: EndpointId, admin: EndpointId, device: &Device, withdraw: bool) -> Result<Vec<u8>> {
+    Ok(postcard::to_stdvec(&("kfs-approval-v1", pool, admin, device, withdraw))?)
+}
+
+pub(crate) fn check_approval(pool: EndpointId, admin: EndpointId, user: EndpointId,
+                             device: &Device, withdraw: bool, proof: &[u8]) -> Result<()> {
+    check_device(device)?;
+    let bytes: [u8; 64] = proof.try_into().ok().context("bad approval signature")?;
+    user.verify(&approval_message(pool, admin, device, withdraw)?, &Signature::from_bytes(&bytes))
+        .map_err(|_| anyhow::anyhow!("bad approval signature"))
+}
+
 pub(crate) fn enrollment_message(pool: EndpointId, admin: EndpointId, device: &Device, grant: Option<[u8; 32]>) -> Result<Vec<u8>> {
     Ok(postcard::to_stdvec(&("kfs-device-enrollment-v1", pool, admin, device, grant))?)
 }
@@ -294,6 +308,7 @@ pub(crate) fn check_enrollment(pool: EndpointId, admin: EndpointId, user: Endpoi
 
 fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
     match &op.body {
+        Body::ApprovedDevice { user, device, proof, .. } => check_approval(*pool, op.author, *user, device, false, proof)?,
         Body::EnrolledDevice { device, user, grant, proof } => {
             check_device(device)?;
             check_enrollment(*pool, op.author, *user, device, Some(*grant), proof)?;
@@ -535,6 +550,20 @@ impl Log {
         self.push(me, Body::EnrolledDevice { device, user, grant, proof }, now)?;
         ensure!(self.view().enrolled.get(&id) == Some(&(user, me.public())), "could not record enrollment");
         Ok(())
+    }
+
+    pub(crate) fn approve_device(&mut self, me: &SecretKey, user: EndpointId, device: Device,
+        proof: Vec<u8>, epoch: KeyId, role: Role, ring: &Ring, now: u64) -> Result<()> {
+        let view = self.view();
+        ensure!(view.may_rotate(&me.public()) && !view.needs_rotation(), "only an admin with the current key can approve");
+        ensure!(role.trusted(), "storage devices require an invite");
+        ensure!(view.epoch().is_some_and(|(_, id)| id == epoch) && ring.contains_key(&epoch), "request expired");
+        check_approval(self.pool, me.public(), user, &device, false, &proof)?;
+        let id = device.id;
+        self.add(me, device.clone(), role, now)?;
+        self.push(me, Body::ApprovedDevice { user, device, epoch, proof }, now)?;
+        ensure!(self.view().enrolled.get(&id) == Some(&(user, me.public())), "approval not recorded");
+        self.grant(me, id, ring, now)
     }
 
     pub(crate) fn name_user(&mut self, me: &SecretKey, user: EndpointId, name: Option<&str>, ring: &Ring, now: u64) -> Result<()> {
@@ -845,6 +874,14 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                 Body::Add { device, role } => {
                     if admit(&mut nodes, &mut queue, device, *role, x, 0) {
                         admission = Some((s.hash, device, *role));
+                    }
+                }
+                Body::ApprovedDevice { device, user, epoch, .. } => {
+                    if let Some((hash, added, role)) = admission
+                        && hash == s.op.prev && added == device && role.trusted()
+                    {
+                        enrolled.insert(device.id, (*user, x));
+                        admission_keys.insert(device.id, *epoch);
                     }
                 }
                 Body::EnrolledDevice { device, user, grant, .. } => {
@@ -1827,6 +1864,35 @@ mod tests {
         assert!(log.view().user_names(&ring).is_empty());
     }
 
+    #[test]
+    fn approval_is_bound_to_one_device_issuer_and_action_and_expires_on_rotation() {
+        let (_, a, mut log, _) = pool();
+        let u = who("person");
+        let phone = who("phone");
+        let admin = a.device.id;
+        let user = u.device.id;
+        let epoch = log.view().epoch().unwrap().1;
+        let ring = ring_of(&log, &a);
+        let msg = approval_message(log.pool, admin, &phone.device, false).unwrap();
+        let proof = u.key.sign(&msg).to_bytes().to_vec();
+        assert!(check_approval(log.pool, admin, user, &phone.device, true, &proof).is_err());
+        assert!(check_approval(admin, admin, user, &phone.device, false, &proof).is_err());
+        assert!(check_approval(log.pool, user, user, &phone.device, false, &proof).is_err());
+        assert!(check_enrollment(log.pool, admin, user, &phone.device, None, &proof).is_err());
+        let mut changed = phone.device.clone();
+        changed.seal = a.device.seal;
+        assert!(log.approve_device(&a.key, user, changed, proof.clone(), epoch, Role::Reader, &ring, NOW).is_err());
+        let mut old = log.clone();
+        old.rotate(&a.key, &ring, NOW).unwrap();
+        assert!(old.approve_device(&a.key, user, phone.device.clone(), proof.clone(), epoch, Role::Reader, &ring, NOW).is_err());
+        log.approve_device(&a.key, user, phone.device.clone(), proof, epoch, Role::Reader, &ring, NOW).unwrap();
+        let mut replay = Log::new(log.pool);
+        for op in log.ops().into_iter().rev() { replay.merge(vec![op]); }
+        assert_eq!(replay.view().enrolled.get(&phone.device.id), Some(&(user, admin)));
+        assert!(replay.view().enrollment(admin, user).is_none());
+        assert!(ring_of(&replay, &phone).contains_key(&epoch));
+    }
+
     fn enroll_person(log: &mut Log, admin: &Who, user: &Who, name: &str) -> Who {
         let d = who(name);
         let issuer = admin.device.id;
@@ -2002,7 +2068,7 @@ mod tests {
     #[test]
     fn operations_from_a_newer_kfs_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
-        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::UserName { user: who("user").device.id, previous: None, key: [0; 16], sealed: vec![] } };
+        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::ApprovedDevice { user: who("user").device.id, device: who("d").device, epoch: [0; 16], proof: vec![] } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();

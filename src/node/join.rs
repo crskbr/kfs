@@ -35,6 +35,7 @@ enum Request {
     Standing,
     /// Ask the issuing admin for the current permission, then sign its exact hash.
     Enroll { user: EndpointId, device: Device, grant: Option<[u8; 32]>, proof: Vec<u8> },
+    Approval { user: EndpointId, device: Device, withdraw: bool, proof: Vec<u8> },
 }
 
 /// Not an answer: another member has to give one.
@@ -103,6 +104,126 @@ impl ProtocolHandler for Joins {
     }
 }
 
+const MAX_PENDING: usize = 64;
+const REQUEST_LIFETIME: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Default)]
+pub(super) struct ApprovalRate(std::collections::VecDeque<Instant>);
+
+impl ApprovalRate {
+    fn admit(&mut self, now: Instant) -> Result<()> {
+        self.0.retain(|at| now.duration_since(*at) < Duration::from_secs(60));
+        ensure!(self.0.len() < 16, "too many access requests, try later");
+        self.0.push_back(now);
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Pending {
+    pub user: EndpointId,
+    pub device: Device,
+    proof: Vec<u8>,
+    epoch: KeyId,
+    created: u64,
+    declined: bool,
+}
+
+impl Pending {
+    fn current(&self, view: &View, now: u64) -> bool {
+        view.epoch().is_some_and(|(_, key)| key == self.epoch)
+            && now.checked_sub(self.created).is_some_and(|age| age < REQUEST_LIFETIME)
+            && view.role(&self.device.id).is_none() && !view.removed.contains(&self.device.id)
+    }
+}
+
+impl Core {
+    // Always take approvals before member_writer. No member lock is held while
+    // waiting for a human. Only the contacted admin keeps unapproved requests.
+    fn inbox(&self) -> Result<Vec<Pending>> {
+        let path = self.set.home.join("approvals.bin");
+        let mut requests: Vec<Pending> = if path.try_exists()? {
+            postcard::from_bytes(&std::fs::read(path)?).context("cannot read access requests")?
+        } else { Vec::new() };
+        let m = self.members.read().unwrap();
+        ensure!(m.view.role(&self.ep.id()) == Some(Role::Admin), "only an admin can manage access requests");
+        let now = now_ms();
+        requests.retain(|p| p.current(&m.view, now));
+        Ok(requests)
+    }
+
+    fn save_inbox(&self, requests: &[Pending]) -> Result<()> {
+        write_durable(&self.set.home.join("approvals.bin"), &postcard::to_stdvec(requests)?)
+    }
+
+    pub(super) fn access_requests(&self) -> Result<Vec<Pending>> {
+        let _lock = self.approvals.lock().unwrap();
+        Ok(self.inbox()?.into_iter().filter(|p| !p.declined).collect())
+    }
+
+    pub(super) fn decide(&self, id: EndpointId, expected: Option<EndpointId>, role: Option<Role>) -> Result<()> {
+        let _lock = self.approvals.lock().unwrap();
+        let mut requests = self.inbox()?;
+        let i = requests.iter().position(|p| p.device.id == id && !p.declined).context("no pending request for this device")?;
+        ensure!(expected == Some(requests[i].user) || (expected.is_none() && role.is_none()), "personal ID changed");
+        if let Some(role) = role {
+            let p = requests.remove(i);
+            self.change_members(|log, ring| {
+                let now = now_ms();
+                ensure!(p.current(&log.view(), now), "request expired");
+                log.approve_device(&self.key, p.user, p.device, p.proof, p.epoch, role, ring, now)
+            })?;
+            // An admitted device is always filtered on load, even after a crash.
+            if let Err(e) = self.save_inbox(&requests) {
+                tracing::warn!("cleaning up approved request: {e:#}");
+            }
+            Ok(())
+        } else {
+            requests[i].declined = true;
+            if requests.iter().filter(|p| p.declined).count() > MAX_PENDING {
+                requests.remove(requests.iter().position(|p| p.declined).unwrap());
+            }
+            self.save_inbox(&requests)
+        }
+    }
+
+    fn ask_approval(&self, from: EndpointId, user: EndpointId, device: Device, withdraw: bool, proof: Vec<u8>) -> Result<Vec<u8>> {
+        ensure!(from == device.id, "wrong device");
+        let admin = self.ep.id();
+        crate::members::check_approval(self.pool, admin, user, &device, withdraw, &proof)?;
+        let mut rate = self.approvals.lock().unwrap();
+        let epoch = {
+            let m = self.members.read().unwrap();
+            ensure!(!m.view.removed.contains(&from), REMOVED);
+            if let Some(member) = m.view.members.get(&from) {
+                ensure!(!withdraw, "already admitted, finish enrollment and leave or ask an admin to remove this device");
+                ensure!(member.device == device && m.view.enrolled.get(&from) == Some(&(user, admin)), "different admission");
+                return Ok(m.log.encode());
+            }
+            ensure!(m.view.may_rotate(&admin) && !m.view.needs_rotation(), "only an admin with the current key can take requests");
+            m.view.epoch().context("missing key")?.1
+        };
+        let mut requests = self.inbox()?;
+        if let Some(i) = requests.iter().position(|p| p.device.id == from) {
+            let p = &requests[i];
+            ensure!(p.user == user && p.device == device, "request does not match");
+            if withdraw {
+                requests.remove(i);
+                self.save_inbox(&requests)?;
+            } else {
+                ensure!(!p.declined, "request declined");
+            }
+        } else if !withdraw {
+            ensure!(requests.iter().filter(|p| !p.declined).count() < MAX_PENDING, "access request queue full");
+            ensure!(requests.iter().filter(|p| p.user == user && !p.declined).count() < 4, "too many pending devices");
+            rate.admit(Instant::now())?;
+            requests.push(Pending { user, device, proof, epoch, created: now_ms(), declined: false });
+            self.save_inbox(&requests)?;
+        }
+        Ok(Vec::new())
+    }
+}
+
 impl Core {
     // A capped log may lose the tail of an author's history, including a disable.
     // Only the issuing admin needs this extra local check. Missing state fails closed.
@@ -114,12 +235,16 @@ impl Core {
 
     fn let_in(&self, from: EndpointId, request: Request) -> Result<Vec<u8>> {
         ensure!(self.role().is_some() && !self.leaving.load(Ordering::Relaxed), "{NOT_A_MEMBER}");
+        if let Request::Approval { user, device, withdraw, proof } = request {
+            return self.ask_approval(from, user, device, withdraw, proof);
+        }
         // It may have been let in before and not have heard.
         if self.gate.allows(&from) {
             return Ok(self.members.read().unwrap().log.encode());
         }
         ensure!(!self.members.read().unwrap().view.removed.contains(&from), REMOVED);
         match request {
+            Request::Approval { .. } => unreachable!(),
             Request::Enroll { user, device, grant, proof } => {
                 let admin = self.ep.id();
                 ensure!(from == device.id, "wrong device");
@@ -307,9 +432,13 @@ pub(super) fn root_ring(view: &View, root: &SecretKey) -> Ring {
     view.unlock(&root.public(), &crate::members::root_seal(root))
 }
 
-fn pending_config(path: &std::path::Path) -> Result<(EndpointId, Config)> {
+fn pending_config(path: &std::path::Path) -> Result<(EndpointId, Config, Option<EndpointId>)> {
     let bytes = zeroize::Zeroizing::new(std::fs::read(path).context("no readable pending enrollment here")?);
-    serde_json::from_slice(&bytes).context("damaged pending enrollment")
+    if let Ok((user, cfg, admin)) = serde_json::from_slice::<(EndpointId, Config, EndpointId)>(&bytes) {
+        return Ok((user, cfg, Some(admin)))
+    }
+    let (user, cfg) = serde_json::from_slice(&bytes).context("damaged pending enrollment")?;
+    Ok((user, cfg, None))
 }
 
 /// A lost reply may mean this device was already admitted. Give the caller
@@ -320,7 +449,7 @@ pub fn pending_enrollment(home: &std::path::Path, cancel: Option<EndpointId>) ->
     ensure!(!home.join("config.json").try_exists()? && !crate::leave::is_leaving(home),
         "this pool home is already in use");
     let pending = home.join("pending-enrollment.json");
-    let (_, cfg) = pending_config(&pending)?;
+    let (_, cfg, _) = pending_config(&pending)?;
     let device = cfg.key().public();
     if let Some(id) = cancel {
         ensure!(id == device, "the pending device ID does not match");
@@ -328,6 +457,68 @@ pub fn pending_enrollment(home: &std::path::Path, cancel: Option<EndpointId>) ->
         std::fs::File::open(home)?.sync_all()?;
     }
     Ok((cfg.name, device))
+}
+
+#[cfg(feature = "cli")]
+pub enum ApprovalResult {
+    Pending(EndpointId),
+    Withdrawn,
+    Enrolled(Role),
+}
+
+#[cfg(feature = "cli")]
+pub async fn request_approval(home: &std::path::Path, identity: &crate::identity::Identity, mut cfg: Config,
+    relay: RelayMode, discovery: Discovery, withdraw: bool) -> Result<ApprovalResult> {
+    use crate::members::approval_message;
+    use zeroize::Zeroizing;
+    crate::config::create_home(&std::path::absolute(home)?)?;
+    let _lock = crate::leave::try_lock(home)?.context("this pool home is already in use")?;
+    ensure!(!home.join("config.json").try_exists()? && !crate::leave::is_leaving(home)
+        && !home.join("enrolling").try_exists()?, "this pool home is already in use");
+    let peer = cfg.peers.first().context("the address names no devices")?.clone();
+    let pending = home.join("pending-enrollment.json");
+    let user = identity.id();
+    if pending.try_exists()? {
+        let (saved_user, mut saved, admin) = pending_config(&pending)?;
+        let admin = admin.context("automatic enrollment is already pending here")?;
+        ensure!(saved_user == user && saved.pool == cfg.pool && saved.name == cfg.name && admin == peer.id,
+            "retry with the original identity, pool and admin");
+        saved.peers = cfg.peers;
+        cfg = saved;
+    } else {
+        ensure!(!withdraw, "no pending access request");
+        crate::members::check_device(&cfg.as_device())?;
+        // Pin the issuer and retain keys even if the first reply is lost.
+        let bytes = Zeroizing::new(serde_json::to_vec(&(user, &cfg, peer.id))?);
+        write_durable(&pending, &bytes)?;
+    }
+    let device = cfg.as_device();
+    let message = approval_message(cfg.pool, peer.id, &device, withdraw)?;
+    let proof = identity.signing_key().sign(&message).to_bytes().to_vec();
+    let request = Request::Approval { user, device: device.clone(), withdraw, proof };
+    let ep = endpoint(&cfg.key(), &MemoryLookup::new(), relay, discovery)?.bind().await.map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+    let reply = ask(&ep, &cfg.pool, peer.clone(), &request).await;
+    ep.close().await;
+    let bytes = reply?.map_err(anyhow::Error::msg)?;
+    let result = if withdraw {
+        ensure!(bytes.is_empty(), "unexpected withdrawal reply");
+        ApprovalResult::Withdrawn
+    } else if bytes.is_empty() {
+        return Ok(ApprovalResult::Pending(device.id))
+    } else {
+        let log = Log::decode(cfg.pool, &bytes)?;
+        let view = log.view();
+        ensure!(view.enrolled.get(&device.id) == Some(&(user, peer.id)), "wrong approval");
+        let me = view.members.get(&device.id).context("device was not admitted")?;
+        ensure!(me.device == device && me.role.trusted(), "wrong device or role in approval");
+        let ring = view.unlock(&device.id, &cfg.seal());
+        ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "current pool key unavailable");
+        cfg.init_locked(home, &log)?;
+        ApprovalResult::Enrolled(me.role)
+    };
+    std::fs::remove_file(&pending)?;
+    std::fs::File::open(home)?.sync_all()?;
+    Ok(result)
 }
 
 /// Enroll through the issuer of a public address. Never send the user's public ID
@@ -368,7 +559,11 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
         }
     } else {
         ensure!(!staged.try_exists()?, "pending enrollment needs its device key store");
-        pending.try_exists()?.then(|| pending_config(&pending)).transpose()?
+        pending.try_exists()?.then(|| -> Result<_> {
+            let (id, saved, admin) = pending_config(&pending)?;
+            ensure!(admin.is_none(), "approval pending, use enroll --request to finish or --withdraw to cancel");
+            Ok((id, saved))
+        }).transpose()?
     };
     if let Some((id, saved)) = previous {
         ensure!(id == user && saved.pool == cfg.pool && saved.name == cfg.name && saved.joining.is_none(),
@@ -427,6 +622,31 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
 #[cfg(test)]
 mod enrollment_tests {
     use super::*;
+
+    #[test]
+    fn approval_rate_recovers_after_one_minute() {
+        let mut rate = ApprovalRate::default();
+        let now = Instant::now();
+        for _ in 0..16 { rate.admit(now).unwrap(); }
+        assert!(rate.admit(now + Duration::from_secs(59)).is_err());
+        rate.admit(now + Duration::from_secs(60)).unwrap();
+    }
+
+    #[test]
+    fn pending_requests_expire_on_timeout_or_key_change() {
+        let root = SecretKey::generate();
+        let cfg = Config::new(root.public(), "pool".into(), "admin".into());
+        let (mut log, _) = Log::create(&root, cfg.as_device(), 1).unwrap();
+        let view = log.view();
+        let device = Config::new(root.public(), "pool".into(), "phone".into()).as_device();
+        let p = Pending { user: SecretKey::generate().public(), device, proof: vec![],
+            epoch: view.epoch().unwrap().1, created: 10, declined: false };
+        assert!(p.current(&view, 10));
+        assert!(!p.current(&view, 9));
+        assert!(!p.current(&view, 10 + REQUEST_LIFETIME));
+        log.rotate(&root, &root_ring(&view, &root), 11).unwrap();
+        assert!(!p.current(&log.view(), 11));
+    }
 
     #[test]
     fn proof_is_for_one_pool_admin_permission_and_complete_device() {

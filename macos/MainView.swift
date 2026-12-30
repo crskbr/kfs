@@ -1134,6 +1134,62 @@ struct HistorySheet: View {
     }
 }
 
+private struct IDLine: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct PendingEnrollmentState: Equatable {
+    let targetLabel: String?
+    let device: String?
+    let message: String
+}
+
+private struct PendingEnrollmentCard: View {
+    let pending: PendingEnrollmentState
+    let onRetry: () -> Void
+    let onWithdraw: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(pending.targetLabel.map { "Pending approval for \($0)" } ?? "Pending approval", systemImage: "hourglass")
+                .font(.headline)
+            Text(pending.message)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let device = pending.device {
+                IDLine(title: "Pending Device ID", value: device)
+            }
+            Text("Not joined yet. Confirm your full Personal ID and Pending Device ID with the admin, then check approval after they approve.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                if let device = pending.device {
+                    Button("Copy Device ID") { copyToClipboard(device) }
+                }
+                Button("Check Approval", action: onRetry)
+                Spacer()
+                Button("Withdraw Request", role: .destructive, action: onWithdraw)
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
 private struct IdentitySheet: View {
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
@@ -1143,9 +1199,13 @@ private struct IdentitySheet: View {
     @LocalState private var name = ""
     @LocalState private var address = ""
     @LocalState private var note: String?
+    @LocalState private var pending: PendingEnrollmentState?
+    @LocalState private var pendingAddress: String?
     @LocalState private var showDomains = false
     @LocalState private var forgetting = false
     @LocalState private var cloud = false
+
+    private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1169,15 +1229,28 @@ private struct IdentitySheet: View {
                             TrustedDomainsSheet(identity: identity) { dismiss() }
                         }
                 }
-                Text("Share your public ID with the admin. Once they allow enrollment, ask for the address from that same device. It must be online.")
+                Text("Share your public ID with the admin and ask for the address from their online admin device. Use Enroll if they already allowed you, or Request Approval to ask for one-device approval.")
+                    .fixedSize(horizontal: false, vertical: true)
                 TextField("Pool address", text: $address)
-                Button("Enroll This Mac") {
-                    let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
-                    perform {
-                        try await engine.enroll(address: value, identity: identity)
-                        dismiss()
+                HStack {
+                    Button("Enroll This Mac") {
+                        enrollDirect(mode: .enroll, value: trimmedAddress, identity: identity)
                     }
-                }.disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Request Approval") {
+                        enrollDirect(mode: .request, value: trimmedAddress, identity: identity)
+                    }
+                    Button("Withdraw Request") {
+                        enrollDirect(mode: .withdraw, value: trimmedAddress, identity: identity)
+                    }
+                }
+                .disabled(trimmedAddress.isEmpty)
+                if let pending, let pendingAddress {
+                    PendingEnrollmentCard(
+                        pending: pending,
+                        onRetry: { enrollDirect(mode: .request, value: pendingAddress, identity: identity) },
+                        onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, identity: identity) }
+                    )
+                }
             } else if loaded {
                 Text("Use one personal ID across pools. If you already have an identity, restore it before creating another.")
                 TextField("Your name", text: $name)
@@ -1196,14 +1269,15 @@ private struct IdentitySheet: View {
             }
             Text("KFS stores the local identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
                 .foregroundStyle(.secondary)
-            if let note { Text(note).textSelection(.enabled) }
+                .fixedSize(horizontal: false, vertical: true)
+            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .font(.callout).padding(22).frame(width: 460)
+        .font(.callout).padding(22).frame(width: 480)
         .disabled(busy).interactiveDismissDisabled(busy)
         .onAppear { load() }
         .alert("Forget this identity on this Mac?", isPresented: $forgetting) {
@@ -1215,10 +1289,48 @@ private struct IdentitySheet: View {
                     identity = nil
                     address = ""
                     name = ""
+                    pending = nil
+                    pendingAddress = nil
                 }
             }
         } message: {
             Text("Without a backup you may lose this identity permanently. Existing devices, permissions and other copies stay active.")
+        }
+    }
+
+    private func enrollDirect(mode: EnrollMode, value: String, identity: PersonalIdentity) {
+        perform {
+            let result = try await engine.enroll(address: value, identity: identity, mode: mode)
+            if mode == .withdraw {
+                if pendingAddress == value {
+                    pending = nil
+                    pendingAddress = nil
+                }
+                note = result.message.isEmpty ? "Request withdrawn." : result.message
+                return
+            }
+            switch result {
+            case let .pending(device, message):
+                pendingAddress = value
+                pending = PendingEnrollmentState(targetLabel: nil, device: device, message: message)
+                note = nil
+            case let .enrolled(message):
+                if pendingAddress == value {
+                    pending = nil
+                    pendingAddress = nil
+                }
+                if mode == .enroll {
+                    dismiss()
+                } else {
+                    note = message
+                }
+            case let .other(message):
+                if pendingAddress == value {
+                    pending = nil
+                    pendingAddress = nil
+                }
+                note = message
+            }
         }
     }
 
@@ -1261,6 +1373,7 @@ private struct IdentitySheet: View {
 private struct EnrollmentSheet: View {
     private enum Tab: String, CaseIterable, Identifiable {
         case permissions = "Permissions"
+        case requests = "Requests"
         case users = "Users"
         case devices = "Enrolled Devices"
         var id: String { rawValue }
@@ -1276,6 +1389,12 @@ private struct EnrollmentSheet: View {
     let pool: Pool
     @LocalState private var tab = Tab.permissions
     @LocalState private var rows: [EnrollmentPermission]?
+    @LocalState private var requests: [EnrollmentRequest]?
+    @LocalState private var requestsError: String?
+    @LocalState private var requestsNote: String?
+    @LocalState private var requestsBusy = false
+    @LocalState private var requestRoles: [String: DeviceRole] = [:]
+    @LocalState private var pendingApproval: EnrollmentRequest.ApprovalConfirmation?
     @LocalState private var users: [PoolUser]?
     @LocalState private var usersError: String?
     @LocalState private var usersNote: String?
@@ -1313,6 +1432,7 @@ private struct EnrollmentSheet: View {
             .labelsHidden()
             switch tab {
             case .permissions: permissionsView
+            case .requests: requestsView
             case .users: usersView
             case .devices: rosterView
             }
@@ -1322,6 +1442,12 @@ private struct EnrollmentSheet: View {
                     Button("Domain Setup…") { domainSetup = true }
                     Button("Refresh") { refresh() }
                     if busy { ProgressView().controlSize(.small) }
+                } else if tab == .requests {
+                    Button("Copy Address") { copyAddress() }
+                    Button("Domain Setup…") { domainSetup = true }
+                    Button("Refresh") { refreshRequests() }
+                        .disabled(requestsBusy)
+                    if requestsBusy { ProgressView().controlSize(.small) }
                 } else if tab == .users {
                     Button("Copy Address") { copyAddress() }
                     Button("Domain Setup…") { domainSetup = true }
@@ -1340,13 +1466,16 @@ private struct EnrollmentSheet: View {
             }
         }
         .font(.callout).padding(22).frame(width: 560)
-        .disabled(busy).interactiveDismissDisabled(busy || usersBusy)
+        .disabled(busy).interactiveDismissDisabled(busy || usersBusy || requestsBusy)
         .onAppear {
             refresh()
             refreshUsers(silent: true)
         }
         .onChange(of: tab) { _, selected in
-            if selected == .users {
+            if selected == .requests {
+                refreshRequests()
+                if users == nil { refreshUsers(silent: true) }
+            } else if selected == .users {
                 refreshUsers()
             } else if selected == .devices {
                 refreshRoster()
@@ -1419,6 +1548,107 @@ private struct EnrollmentSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
             if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
         }
+    }
+
+    private var requestsView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Pending device requests for \(pool.name) waiting on this Mac. Confirm both the full personal ID and full device ID independently with the requester before approving one device.")
+                .fixedSize(horizontal: false, vertical: true)
+            if let requests {
+                let sorted = EnrollmentRequest.sorted(requests)
+                if sorted.isEmpty {
+                    Text("No pending enrollment requests.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(sorted) { item in
+                                requestRow(item)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 280)
+                }
+            } else if let requestsError {
+                Text(requestsError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            }
+            Text("Approving adds only that one device. Declining removes the request from this Mac. Existing permissions and devices are unchanged.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if requests != nil, let requestsError {
+                Text(requestsError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let requestsNote {
+                Text(requestsNote)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert(pendingApproval?.title ?? "",
+               isPresented: Binding(get: { pendingApproval != nil }, set: { if !$0 { pendingApproval = nil } }),
+               presenting: pendingApproval) { confirmation in
+            Button("Cancel", role: .cancel) {}
+            Button(confirmation.confirmTitle, role: confirmation.role == .admin ? .destructive : nil) {
+                approveRequest(confirmation)
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+    }
+
+    private func requestRole(for device: String) -> Binding<DeviceRole> {
+        Binding(
+            get: { requestRoles[device] ?? .reader },
+            set: { requestRoles[device] = $0 }
+        )
+    }
+
+    private func requestRow(_ item: EnrollmentRequest) -> some View {
+        let label = userNames[item.user]
+        let chosen = requestRoles[item.device] ?? .reader
+        let validIDs = PersonalIdentity.validID(item.user) && PersonalIdentity.validID(item.device)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.name).fontWeight(.semibold)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Text(label ?? "Unnamed personal ID")
+                    .font(.caption)
+                    .foregroundStyle(label == nil ? .secondary : .primary)
+            }
+            IDLine(title: "Personal ID", value: item.user)
+            IDLine(title: "Device ID", value: item.device)
+            HStack(spacing: 8) {
+                Picker("Role", selection: requestRole(for: item.device)) {
+                    ForEach(EnrollmentPermission.roles) { Text($0.title).tag($0) }
+                }
+                .fixedSize()
+                Spacer()
+                Button("Decline", role: .destructive) { declineRequest(item) }
+                    .disabled(!PersonalIdentity.validID(item.device))
+                Button("Approve…") {
+                    pendingApproval = EnrollmentRequest.ApprovalConfirmation(request: item, role: chosen, userName: label)
+                }
+                .disabled(!validIDs)
+            }
+            .controlSize(.small)
+            .disabled(busy || requestsBusy)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var usersView: some View {
@@ -1677,22 +1907,8 @@ private struct EnrollmentSheet: View {
                         Spacer()
                         Text(roleTitle(item.role)).foregroundStyle(.secondary)
                     }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Device ID").font(.caption2).foregroundStyle(.secondary)
-                        Text(item.device)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Issued by admin device")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Text(item.admin)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    IDLine(title: "Device ID", value: item.device)
+                    IDLine(title: "Issued by admin device", value: item.admin)
                 }
             }
         }
@@ -1709,9 +1925,76 @@ private struct EnrollmentSheet: View {
             do {
                 copyToClipboard(try await engine.address(pool))
                 let copied = "Address copied. Send it to the person you approved."
-                if tab == .users { usersNote = copied } else { note = copied }
+                if tab == .users { usersNote = copied }
+                else if tab == .requests { requestsNote = copied }
+                else { note = copied }
             } catch {
-                if tab == .users { usersError = error.localizedDescription } else { note = error.localizedDescription }
+                if tab == .users { usersError = error.localizedDescription }
+                else if tab == .requests { requestsError = error.localizedDescription }
+                else { note = error.localizedDescription }
+            }
+        }
+    }
+
+    private func refreshRequests(silent: Bool = false) {
+        guard !requestsBusy else { return }
+        requestsBusy = true
+        if !silent {
+            requestsError = nil
+            requestsNote = nil
+        }
+        Task {
+            defer { requestsBusy = false }
+            do {
+                requests = try await engine.enrollmentRequests(pool)
+                requestsError = nil
+            } catch {
+                if !silent {
+                    requests = nil
+                    requestsError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func approveRequest(_ confirmation: EnrollmentRequest.ApprovalConfirmation) {
+        updateRequest(device: confirmation.request.device, fallback: "Approved device.") {
+            try await engine.approveEnrollmentRequest(pool, device: confirmation.request.device, user: confirmation.request.user, role: confirmation.role)
+        }
+    }
+
+    private func declineRequest(_ request: EnrollmentRequest) {
+        updateRequest(device: request.device, fallback: "Declined request.") {
+            try await engine.declineEnrollmentRequest(pool, device: request.device)
+        }
+    }
+
+    private func updateRequest(device: String, fallback: String, command: @escaping @MainActor () async throws -> String) {
+        guard !busy, !requestsBusy else { return }
+        busy = true
+        requestsBusy = true
+        requestsError = nil
+        requestsNote = nil
+        Task {
+            defer {
+                busy = false
+                requestsBusy = false
+            }
+            do {
+                let reply = try await command()
+                requestsNote = reply.isEmpty ? fallback : reply
+                requestRoles.removeValue(forKey: device)
+                requests = try await engine.enrollmentRequests(pool)
+                if let updated = try? await engine.users(pool) {
+                    users = updated
+                    usersError = nil
+                }
+                if roster != nil, let updatedRoster = try? await engine.enrolledDevices(pool) {
+                    roster = updatedRoster
+                    rosterError = nil
+                }
+            } catch {
+                requestsError = error.localizedDescription
             }
         }
     }
@@ -2010,6 +2293,11 @@ private struct DomainSetupSheet: View {
 }
 
 private struct TrustedDomainsSheet: View {
+    private struct PendingDomainRequest {
+        let domain: PoolDomain
+        let state: PendingEnrollmentState
+    }
+
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
     let identity: PersonalIdentity
@@ -2017,6 +2305,7 @@ private struct TrustedDomainsSheet: View {
     @LocalState private var domains: [PoolDomain] = []
     @LocalState private var details = ""
     @LocalState private var proposed: PoolDomain?
+    @LocalState private var pendingDomain: PendingDomainRequest?
     @LocalState private var cloudDomains = false
     @LocalState private var note: String?
     @LocalState private var busy = false
@@ -2047,34 +2336,51 @@ private struct TrustedDomainsSheet: View {
                 Text("No saved domains").foregroundStyle(.secondary)
             } else {
                 ScrollView {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 10) {
                         ForEach(domains) { item in
-                            HStack {
-                                Text(item.id).textSelection(.enabled)
-                                Spacer()
-                                Button("Forget") { update(item, forgetting: true) }
-                                Button("Enroll") {
-                                    perform {
-                                        try await engine.enroll(domain: item, identity: identity)
-                                        dismiss()
-                                        joined()
-                                    }
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(item.id).fontWeight(.medium).textSelection(.enabled)
+                                    Spacer()
+                                    Button("Enroll") { enrollDomain(item, mode: .enroll) }
+                                    Button("Request Approval") { enrollDomain(item, mode: .request) }
                                 }
+                                HStack {
+                                    if pendingDomain?.domain.id == item.id {
+                                        Label("Pending approval", systemImage: "hourglass")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Withdraw Request") { enrollDomain(item, mode: .withdraw) }
+                                    Button("Forget") { update(item, forgetting: true) }
+                                }
+                                .controlSize(.small)
                             }
+                            .padding(8)
+                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
                         }
                     }
-                }.frame(maxHeight: 180)
+                }.frame(maxHeight: 200)
             }
-            Text("Enroll contacts the saved admin as \(identity.name). Forget removes only the saved domain. Existing devices stay connected.")
+            if let pendingDomain {
+                PendingEnrollmentCard(
+                    pending: pendingDomain.state,
+                    onRetry: { enrollDomain(pendingDomain.domain, mode: .request) },
+                    onWithdraw: { enrollDomain(pendingDomain.domain, mode: .withdraw) }
+                )
+            }
+            Text("Enroll or Request Approval contacts the saved admin as \(identity.name). Request Approval asks for one-device approval. Repeat it to finish, or use Withdraw Request to cancel. Forget removes only the saved domain.")
                 .font(.callout).foregroundStyle(.secondary)
-            if let note { Text(note).textSelection(.enabled) }
+                .fixedSize(horizontal: false, vertical: true)
+            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
             HStack {
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }
-        .padding(22).frame(width: 490).disabled(busy).interactiveDismissDisabled(busy)
+        .padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
         .onAppear { perform { domains = try await engine.domains() } }
         .alert(item: $proposed) { item in
             Alert(title: Text("Trust \(item.id)?"),
@@ -2084,10 +2390,47 @@ private struct TrustedDomainsSheet: View {
         }
     }
 
+    private func enrollDomain(_ item: PoolDomain, mode: EnrollMode) {
+        perform {
+            let result = try await engine.enroll(domain: item, identity: identity, mode: mode)
+            if mode == .withdraw {
+                if pendingDomain?.domain.id == item.id {
+                    pendingDomain = nil
+                }
+                note = result.message.isEmpty ? "Request withdrawn." : result.message
+                return
+            }
+            switch result {
+            case let .pending(device, message):
+                pendingDomain = PendingDomainRequest(
+                    domain: item,
+                    state: PendingEnrollmentState(targetLabel: item.id, device: device, message: message)
+                )
+                note = nil
+            case let .enrolled(message):
+                if pendingDomain?.domain.id == item.id {
+                    pendingDomain = nil
+                }
+                if mode == .enroll {
+                    dismiss()
+                    joined()
+                } else {
+                    note = message
+                }
+            case let .other(message):
+                if pendingDomain?.domain.id == item.id {
+                    pendingDomain = nil
+                }
+                note = message
+            }
+        }
+    }
+
     private func update(_ item: PoolDomain, forgetting: Bool) {
         perform {
             try await engine.saveDomain(item, forgetting: forgetting)
             if !forgetting { details = "" }
+            if forgetting && pendingDomain?.domain.id == item.id { pendingDomain = nil }
             domains = try await engine.domains()
         }
     }

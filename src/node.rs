@@ -60,7 +60,7 @@ use crate::{
 pub use join::recover;
 pub(crate) use join::enroll_with;
 #[cfg(feature = "cli")]
-pub use join::enroll;
+pub use join::{enroll, request_approval, ApprovalResult};
 #[cfg(feature = "cli")]
 pub use join::pending_enrollment;
 #[cfg(feature = "cli")]
@@ -455,6 +455,7 @@ pub struct Core {
     // state. Any other order can end in a deadlock.
     members: RwLock<Membership>,
     member_writer: Mutex<()>,
+    approvals: Mutex<join::ApprovalRate>,
     cache_gate: tokio::sync::Mutex<()>,
     marks: RwLock<offline::Marks>,
     tree: Tracked<Tree>,
@@ -931,6 +932,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         swarm: swarm.clone(),
         gossip: sender,
         member_writer: Default::default(),
+        approvals: Default::default(),
         members: RwLock::new(Membership {
             role: view.role(&ep.id()),
             ring: view.unlock(&ep.id(), &seal),

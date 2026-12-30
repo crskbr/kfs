@@ -1438,6 +1438,165 @@ def enrollment(t):
     t.ok("revocation catches a device enrolled by a disconnected admin")
 
 
+def enrollment_approval(t):
+    """A device requests approval from an admin without automatic enrollment permission."""
+    a = t.node("alice")
+    (a.work / "first.txt").write_text("from alice")
+    a.create().start().wait_role("admin")
+    until("alice indexed first.txt", lambda: a.status()["files"] == 1)
+    address = a.cli("address")
+
+    def enrolled(n):
+        rows = json.loads(n.cli("enrollment", "devices", "--json"))
+        for row in rows:
+            for field in ("admin", "device", "user"):
+                assert re.fullmatch("[0-9a-f]{64}", row[field]), row
+        return rows
+
+    def requests(n):
+        rows = json.loads(n.cli("enrollment", "requests", "--json"))
+        for row in rows:
+            assert set(row) == {"user", "device", "name"}, row
+            assert re.fullmatch("[0-9a-f]{64}", row["user"]), row
+            assert re.fullmatch("[0-9a-f]{64}", row["device"]), row
+            assert isinstance(row["name"], str), row
+        return rows
+
+    def request_access(node, name):
+        out = node.cli("enroll", "--request", address, "--name", name, "--relay", "none", "--no-discovery")
+        m = re.search(r"Pending approval for device ([0-9a-f]{64})\b", out)
+        assert m, out
+        return m.group(1)
+
+    seed = t.node("person")
+    user = json.loads(seed.cli("identity", "create", "Sam", "--json"))["id"]
+    backup = seed.dir / "personal-backup"
+    seed.cli("identity", "backup", str(backup))
+    backup_text = backup.read_text()
+
+    def requester(name):
+        n = t.node(name)
+        n.cli("identity", "recover", input=backup_text)
+        return n
+
+    assert requests(a) == []
+    assert enrolled(a) == []
+    assert json.loads(a.cli("enrollment", "list", "--json")) == []
+
+    # Duplicate retry keeps one request and the same pending device; non-admins are refused; withdraw cancels both sides.
+    w = requester("withdrawn")
+    w_dev = request_access(w, "withdrawn")
+    # Restart before other peers join so they all get the new address.
+    a.stop()
+    a.start().wait_role("admin")
+    address = a.cli("address")
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+    invited = t.admit(a, t.node("invited"), "editor")
+    assert (w.home / "pending-enrollment.json").exists() and not (w.home / "config.json").exists()
+    assert w.cli("enrollment", "pending").split()[-1] == w_dev
+    w.refusal("enroll", address, "--relay", "none", "--no-discovery", contains="approval pending")
+    w.refusal("enroll", "--withdraw", invited.cli("address"), "--relay", "none", "--no-discovery",
+              contains="original identity, pool and admin")
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+    assert request_access(w, "withdrawn") == w_dev
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+
+    invited.refusal("enrollment", "requests", "--json", contains="only an admin")
+    invited.refusal("enrollment", "approve", w_dev, "--user", user, "--role", "reader", contains="only an admin")
+    invited.refusal("enrollment", "decline", w_dev, contains="only an admin")
+    requester("nonadmin-try").refusal(
+        "enroll", "--request", invited.cli("address"), "--name", "wrong", "--relay", "none", "--no-discovery",
+        contains="only an admin",
+    )
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+
+    w.cli("enroll", "--withdraw", address, "--name", "withdrawn", "--relay", "none", "--no-discovery")
+    assert requests(a) == []
+    assert not (w.home / "pending-enrollment.json").exists() and not (w.home / "config.json").exists()
+    assert enrolled(a) == []
+    t.ok("duplicate retry, non-admin denial and withdraw behave as expected")
+
+    # Declined requests fail on retry and keep local pending keys until cancelled explicitly.
+    d = requester("declined")
+    d_dev = request_access(d, "declined")
+    assert requests(a) == [{"user": user, "device": d_dev, "name": "declined"}]
+    a.cli("enrollment", "decline", d_dev)
+    assert requests(a) == [] and enrolled(a) == []
+    d.refusal("enroll", "--request", address, "--name", "declined", "--relay", "none", "--no-discovery",
+              contains="declined")
+    assert (d.home / "pending-enrollment.json").exists()
+    assert d.cli("enrollment", "pending").split()[-1] == d_dev
+    d.cli("enrollment", "cancel", d_dev)
+    assert not (d.home / "pending-enrollment.json").exists() and not (d.home / "config.json").exists()
+    t.ok("a declined request is refused on retry and cleared with enrollment cancel")
+
+    # Approval admits one device without creating automatic permission; withdraw fails once approved.
+    r = requester("reader")
+    r_dev = request_access(r, "reader")
+    assert requests(a) == [{"user": user, "device": r_dev, "name": "reader"}]
+    a.refusal("enrollment", "approve", r_dev, "--user", w_dev, "--role", "admin", contains="personal ID changed")
+    a.refusal("enrollment", "approve", r_dev, "--user", user, "--role", "storage", contains="storage")
+    assert requests(a) == [{"user": user, "device": r_dev, "name": "reader"}]
+    a.cli("enrollment", "approve", r_dev, "--user", user, "--role", "reader")
+    assert requests(a) == []
+    assert json.loads(a.cli("enrollment", "list", "--json")) == []
+    requester("no-auto").refusal("enroll", address, "--name", "no-auto", "--relay", "none", "--no-discovery",
+                                 contains="not enabled")
+    r.refusal("enroll", "--withdraw", address, "--name", "reader", "--relay", "none", "--no-discovery",
+              contains="already")
+    assert (r.home / "pending-enrollment.json").exists()
+    r.cli("enroll", "--request", address, "--name", "reader", "--relay", "none", "--no-discovery")
+    assert (r.home / "config.json").exists() and not (r.home / "pending-enrollment.json").exists()
+
+    admin_id = enrolled(a)[0]["admin"]
+    assert admin_id.startswith(a.status()["id"])
+    reader_row = {"user": user, "device": r_dev, "name": "reader", "role": "reader", "admin": admin_id}
+    assert enrolled(a) == [reader_row]
+    user_rows = {row["id"]: row for row in json.loads(a.cli("users", "list", "--json"))}
+    assert user_rows[user] == {"id": user, "name": None, "role": None, "devices": 1, "issuers": 0}
+
+    r.start().wait_role("reader").hears("alice")
+    until("reader has the index", lambda: r.status()["files"] == 1)
+    assert json.loads(r.cli("history", "first.txt", "--json"))["versions"]
+    r.refusal("share", "first.txt", contains="only admins and editors")
+    r.refusal("tag", "nope", contains="only read the pool")
+    r.refusal("invite", contains="only an admin")
+    r.refusal("enrollment", "requests", "--json", contains="only an admin")
+
+    e = requester("editor")
+    e_dev = request_access(e, "editor")
+    a.cli("enrollment", "approve", e_dev, "--user", user, "--role", "editor")
+    assert requests(a) == [] and json.loads(a.cli("enrollment", "list", "--json")) == []
+    e.cli("enroll", "--request", address, "--name", "editor", "--relay", "none", "--no-discovery")
+    assert (e.home / "config.json").exists() and not (e.home / "pending-enrollment.json").exists()
+
+    editor_row = {"user": user, "device": e_dev, "name": "editor", "role": "editor", "admin": admin_id}
+    assert enrolled(a) == sorted([reader_row, editor_row], key=lambda row: (row["user"], row["device"]))
+
+    e.start().wait_role("editor").hears("alice")
+    until("editor has the index", lambda: e.status()["files"] == 1)
+    (e.work / "from-editor.txt").write_text("approved editor")
+    until("everyone sees editor's file",
+          lambda: a.status()["files"] == 2 and r.status()["files"] == 2 and invited.status()["files"] == 2)
+    e.refusal("invite", contains="only an admin")
+    e.refusal("enrollment", "requests", "--json", contains="only an admin")
+    t.ok("approved reader and editor devices are attributed, grant no automatic permission, and enforce roles")
+
+    # Revoking the identity removes its approved devices and cuts them off without affecting other members.
+    assert "Removed 2" in a.cli("enrollment", "revoke", user)
+    assert enrolled(a) == []
+    assert "invited" in [m["name"] for m in json.loads(a.cli("members", "--json"))]
+    # Removed peers can still see each other on their old key. Check the
+    # active pool's membership and which devices learn about the next file.
+    until("the remaining editor drops both revoked devices",
+          lambda: not invited.peer("reader") and not invited.peer("editor") and invited.peer("alice"))
+    (a.work / "after-revoke.txt").write_text("after")
+    until("invited sees the file added after revocation", lambda: invited.status()["files"] == 3)
+    assert r.status()["files"] == 2 and e.status()["files"] == 2
+    a.refusal("enrollment", "revoke", user, contains="no active permission")
+    t.ok("revocation removes approved devices, cuts them off, and preserves unrelated members")
+
+
 def invites(t):
     """A used-up invite is refused, readers cannot write, editors cannot invite, addresses are not invites."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
@@ -3036,7 +3195,7 @@ def chunked(t):
     t.ok("restored older version saved byte for byte by `kfs leave`")
 
 
-SCENARIOS = [enrollment, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

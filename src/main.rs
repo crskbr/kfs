@@ -43,6 +43,12 @@ enum UserAction {
 
 #[derive(Subcommand)]
 enum EnrollmentAction {
+    /// List pending requests on this admin. Verify both full IDs independently.
+    Requests { #[arg(long)] json: bool },
+    /// Admit only this device after checking both full IDs
+    Approve { device: iroh::EndpointId, #[arg(long)] user: iroh::EndpointId, #[arg(long)] role: Role },
+    /// Decline one pending request
+    Decline { device: iroh::EndpointId, #[arg(long)] user: Option<iroh::EndpointId> },
     /// Show active devices linked to personal identities across all issuing admins
     Devices { #[arg(long)] json: bool },
     /// Show the local device ID saved for an interrupted enrollment
@@ -105,6 +111,12 @@ enum Cmd {
     },
     /// Join with your personal identity and a public address from the authorizing admin
     Enroll {
+        /// Request approval for this device, or finish an approved request
+        #[arg(long, conflicts_with = "withdraw")]
+        request: bool,
+        /// Withdraw a pending approval request from the original admin
+        #[arg(long)]
+        withdraw: bool,
         /// Fail if another command forgot the saved binding since it was displayed
         #[arg(long, requires = "expect", hide = true)]
         require_saved: bool,
@@ -645,6 +657,19 @@ async fn main() -> Result<()> {
             let local = matches!(action, EnrollmentAction::Pending | EnrollmentAction::Cancel { .. });
             let home = if all && !local { only_pool(&base)? } else { home };
             match action {
+                EnrollmentAction::Requests { json } => {
+                    let rows = request(&home, &Request::AccessRequests).await?;
+                    if json { println!("{rows}"); } else {
+                        for row in rows.as_array().context("invalid access requests")? {
+                            println!("{}  {}  {}", row["device"].as_str().unwrap_or_default(),
+                                row["user"].as_str().unwrap_or_default(), row["name"]);
+                        }
+                    }
+                }
+                EnrollmentAction::Approve { device, user, role } =>
+                    say(request(&home, &Request::DecideAccess { device, user: Some(user), role: Some(role) }).await?),
+                EnrollmentAction::Decline { device, user } =>
+                    say(request(&home, &Request::DecideAccess { device, user, role: None }).await?),
                 EnrollmentAction::Pending => {
                     let (name, id) = node::pending_enrollment(&home, None)?;
                     println!("Pending enrollment in {name:?} for device {id}");
@@ -680,7 +705,7 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }
-        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved } => {
+        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw } => {
             let identity = kfs::identity::Identity::load(&base)?;
             ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
             let stdin = address == "-" && expect.is_none();
@@ -704,7 +729,24 @@ async fn main() -> Result<()> {
             layout::validate(&t.name)?;
             let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
             let name = t.name.clone();
-            let role = enroll_device(&home, &identity, t, device, relay, discovery).await?;
+            let role = if request || withdraw {
+                ensure!(t.invite.is_none(), "use a public address from kfs address");
+                let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
+                cfg.peers = t.peers;
+                match node::request_approval(&home, &identity, cfg, relay, discovery, withdraw).await? {
+                    node::ApprovalResult::Pending(id) => {
+                        println!("Pending approval for device {id} in {name:?}. Verify personal ID {} and this device ID with the admin. Repeat the request to finish.", identity.id());
+                        return Ok(());
+                    }
+                    node::ApprovalResult::Withdrawn => {
+                        println!("Withdrew the access request for {name:?}.");
+                        return Ok(());
+                    }
+                    node::ApprovalResult::Enrolled(role) => role,
+                }
+            } else {
+                enroll_device(&home, &identity, t, device, relay, discovery).await?
+            };
             println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Create { name, device, json } => {

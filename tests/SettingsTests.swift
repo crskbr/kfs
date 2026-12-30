@@ -36,6 +36,22 @@ struct SettingsTests {
         precondition(saved.arguments(forgetting: true) == ["domain", "forget", "--", saved.id, poolID, adminID])
         precondition(saved.enrollment(identity: identity) == ["enroll", "--identity-id", user, "--require-saved",
             "--expect", poolID, "--admin", adminID, "--", saved.id])
+        precondition(saved.enrollment(identity: identity, mode: .request) == ["enroll", "--request", "--identity-id", user, "--require-saved",
+            "--expect", poolID, "--admin", adminID, "--", saved.id])
+        precondition(saved.enrollment(identity: identity, mode: .withdraw) == ["enroll", "--withdraw", "--identity-id", user, "--require-saved",
+            "--expect", poolID, "--admin", adminID, "--", saved.id])
+        let directAddress = "kfs2exampleaddress"
+        let directEnroll = try EnrollMode.enroll.directArguments(address: directAddress, identity: identity)
+        precondition(directEnroll == ["enroll", "--identity-id", user, "--", "-"])
+        let directRequest = try EnrollMode.request.directArguments(address: directAddress, identity: identity)
+        precondition(directRequest == ["enroll", "--request", "--identity-id", user, "--", "-"])
+        let directWithdraw = try EnrollMode.withdraw.directArguments(address: directAddress, identity: identity)
+        precondition(directWithdraw == ["enroll", "--withdraw", "--identity-id", user, "--", "-"])
+        for badAddress in ["", "http://example.org", "kfs1old", "kfs2" + String(repeating: "a", count: 16381)] {
+            precondition((try? EnrollMode.request.directArguments(address: badAddress, identity: identity)) == nil)
+        }
+        let badIdentity = try decoder.decode(PersonalIdentity.self, from: Data(#"{"name":"Bad","id":"--help"}"#.utf8))
+        precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: badIdentity)) == nil)
         for invalid in ["", record.line, "team.example.org \(poolID) \(poolID)", record.verification + " extra",
                         "/bad.example \(poolID) \(adminID)"] {
             precondition((try? PoolDomain(verification: invalid)) == nil)
@@ -53,6 +69,71 @@ struct SettingsTests {
         let devA = String(repeating: "56", count: 32)
         let devB = String(repeating: "78", count: 32)
         let devC = String(repeating: "9a", count: 32)
+
+        let requestsJSON = """
+        [
+          {"user":"\(user)","device":"\(devB)","name":"MacBook"},
+          {"user":"\(otherUser)","device":"\(devC)","name":"ipad"},
+          {"user":"\(otherUser)","device":"\(devA)","name":"MacBook"}
+        ]
+        """
+        let decodedRequests = try decoder.decode([EnrollmentRequest].self, from: Data(requestsJSON.utf8))
+        precondition(decodedRequests.count == 3)
+        precondition(decodedRequests[0] == EnrollmentRequest(user: user, device: devB, name: "MacBook"))
+        precondition(decodedRequests[0].id == devB)
+        let sortedRequests = EnrollmentRequest.sorted(decodedRequests)
+        precondition(sortedRequests.map(\.device) == [devC, devA, devB])
+        let emptyRequests = try decoder.decode([EnrollmentRequest].self, from: Data("[]".utf8))
+        precondition(emptyRequests.isEmpty)
+        precondition((try? decoder.decode([EnrollmentRequest].self, from: Data(#"[{"user":"\#(user)","device":"\#(devA)"}]"#.utf8))) == nil)
+        precondition(EnrollmentRequest.listArguments(pool: "-work") == ["--pool=-work", "enrollment", "requests", "--json"])
+        let approveReaderArgs = try EnrollmentRequest.approveArguments(pool: "-work", device: devA, user: user, role: .reader)
+        precondition(approveReaderArgs == ["--pool=-work", "enrollment", "approve", devA, "--user", user, "--role", "reader"])
+        let approveEditorArgs = try EnrollmentRequest.approveArguments(pool: "work", device: devA, user: user, role: .editor)
+        precondition(approveEditorArgs == ["--pool=work", "enrollment", "approve", devA, "--user", user, "--role", "editor"])
+        let approveAdminArgs = try EnrollmentRequest.approveArguments(pool: "work", device: devA, user: user, role: .admin)
+        precondition(approveAdminArgs == ["--pool=work", "enrollment", "approve", devA, "--user", user, "--role", "admin"])
+        precondition((try? EnrollmentRequest.approveArguments(pool: "work", device: devA, user: user, role: .storage)) == nil)
+        let declineArgs = try EnrollmentRequest.declineArguments(pool: "-work", device: devB)
+        precondition(declineArgs == ["--pool=-work", "enrollment", "decline", devB])
+        for bad in ["", "--help", devC.uppercased(), String(devA.dropLast()), devA + "a",
+                    String(repeating: "x", count: 64), "\(devA)\n"] {
+            precondition((try? EnrollmentRequest.approveArguments(pool: "work", device: bad, user: user, role: .reader)) == nil)
+            precondition((try? EnrollmentRequest.declineArguments(pool: "work", device: bad)) == nil)
+        }
+        let approveReader = EnrollmentRequest.ApprovalConfirmation(request: decodedRequests[0], role: .reader, userName: "Chris")
+        precondition(approveReader.title == "Approve this device as Reader?")
+        precondition(!approveReader.title.contains("MacBook"))
+        precondition(approveReader.message.contains("Confirm both full IDs independently"))
+        precondition(approveReader.message.contains("only this one device as Reader"))
+        precondition(!approveReader.message.contains("rotate the pool key"))
+        precondition(approveReader.message.contains("Chris\n\(user)"))
+        precondition(approveReader.message.contains(devB))
+        precondition(approveReader.message.contains("MacBook"))
+        let approveAdmin = EnrollmentRequest.ApprovalConfirmation(request: decodedRequests[1], role: .admin, userName: nil)
+        precondition(approveAdmin.title == "Approve this device as Admin?")
+        precondition(approveAdmin.message.contains("rotate the pool key"))
+        precondition(approveAdmin.message.contains(otherUser))
+        precondition(approveAdmin.message.contains(devC))
+
+        let pendingText = "Pending approval for device \(devA). Ask an admin to approve it, then repeat this command."
+        let parsedPending = EnrollmentResult.parse(pendingText)
+        precondition(parsedPending == .pending(device: devA, message: pendingText))
+        precondition(parsedPending.isPending && parsedPending.pendingDevice == devA && parsedPending.message == pendingText)
+        precondition(EnrollmentResult.parse("Pending approval for device \(devA)") == .pending(device: devA, message: "Pending approval for device \(devA)"))
+        precondition(EnrollmentResult.parse("  Pending approval for device \(devA) in \"work\"\n") == .pending(device: devA, message: "Pending approval for device \(devA) in \"work\""))
+        let badLongID = EnrollmentResult.parse("Pending approval for device \(devA)a")
+        precondition(badLongID == .pending(device: nil, message: "Pending approval for device \(devA)a") && badLongID.isPending)
+        let badCaseID = EnrollmentResult.parse("Pending approval for device \(devC.uppercased())")
+        precondition(badCaseID == .pending(device: nil, message: "Pending approval for device \(devC.uppercased())") && badCaseID.isPending)
+        let genericPending = EnrollmentResult.parse("Pending approval on admin")
+        precondition(genericPending == .pending(device: nil, message: "Pending approval on admin") && genericPending.isPending)
+        let enrolledText = "Enrolled in \"work\" as reader. Start kfs to mount it."
+        let parsedEnrolled = EnrollmentResult.parse(enrolledText)
+        precondition(parsedEnrolled == .enrolled(message: enrolledText) && !parsedEnrolled.isPending && parsedEnrolled.pendingDevice == nil)
+        let withdrawnText = "Withdrew pending request for device \(devA)."
+        let parsedWithdrawn = EnrollmentResult.parse(withdrawnText)
+        precondition(parsedWithdrawn == .other(message: withdrawnText) && !parsedWithdrawn.isPending && parsedWithdrawn.pendingDevice == nil)
         let rosterJSON = """
         [
           {"user":"\(user)","device":"\(devB)","name":"MacBook","role":"editor","admin":"\(otherAdmin)"},

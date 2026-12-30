@@ -41,6 +41,8 @@ pub enum Request {
     Users,
     NameUser { user: EndpointId, name: Option<String> },
     UserRole { user: EndpointId, role: Role, reset_devices: bool },
+    AccessRequests,
+    DecideAccess { device: EndpointId, user: Option<EndpointId>, role: Option<Role> },
     Enrollments,
     EnrolledDevices,
     RevokeEnrollment { user: EndpointId },
@@ -180,6 +182,18 @@ impl Core {
                 let Some(status) = latest.as_ref() else { return Ok(Value::Null) };
                 ensure!(status["mount_on"] != false, "mounting is turned off for this pool");
                 return Ok(status["mount"].clone());
+            }
+            Request::AccessRequests => {
+                return Ok(Value::Array(self.access_requests()?.into_iter().map(|p| json!({
+                    "user": p.user.to_string(), "device": p.device.id.to_string(), "name": p.device.name
+                })).collect()));
+            }
+            Request::DecideAccess { device, user, role } => {
+                self.decide(device, user, role)?;
+                return Ok(json!(match role {
+                    Some(role) => format!("Approved device {device} as {role}. Repeat the request on that device to finish."),
+                    None => format!("Declined request for device {device}."),
+                }));
             }
             Request::EnrolledDevices => {
                 ensure!(self.role() == Some(Role::Admin), "only an admin can list enrolled devices");

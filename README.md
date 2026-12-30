@@ -220,6 +220,45 @@ was already admitted and remove it if so. Then `kfs enrollment cancel DEVICE_ID`
 discards the pending keys. Use the same `--pool` selection as for enrollment, or
 `--pool NAME` for an additional pool.
 
+### Request approval for one device
+
+Use **Request Approval** on Mac with a saved, verified domain or an address
+from the admin. On the CLI, use a domain you already trust or substitute the
+admin's public address. Create or restore your personal identity first.
+
+    kfs enroll --request kmbr.io --name laptop
+
+The admin must be online to receive the request. Pending means the device
+has no access yet. Compare the full personal ID and device ID with the admin
+over an independent channel. A device name is supplied by the requester.
+
+On that admin Mac, open **Device Enrollment → Requests** and refresh. Verify
+both IDs, choose reader, editor or admin, and approve or decline. On the CLI,
+list pending requests, then choose one action.
+
+    kfs enrollment requests --json
+    kfs enrollment approve DEVICE_ID --user USER_ID --role reader
+    kfs enrollment decline DEVICE_ID
+
+Approval makes that device a member immediately. It creates no standing
+permission. To require approval for each new device, leave automatic
+enrollment disabled for the identity on every admin. Existing permissions
+continue to work independently. Use invitations for storage devices.
+
+Choose **Check Approval** or repeat the same request command to finish.
+If you closed the window, request again with the original identity and admin.
+To withdraw before approval, choose **Withdraw Request** or run
+`kfs enroll --withdraw kmbr.io`. Once approved, ask an admin to remove the
+device instead. After a decline, use `kfs enrollment pending` and
+`kfs enrollment cancel DEVICE_ID` to discard the local keys. Local cancellation
+alone does not withdraw a request.
+
+The queue belongs to the contacted admin. Pending requests expire after
+24 hours or a pool key change. Retrying after expiry can submit a new
+request. Merely looking up a domain or opening a folder never queues one.
+One-device requests are available on Mac and the CLI. iOS still uses
+automatic enrollment or invitations.
+
 ### Manage users in a pool
 
 On a running admin, open **Device Enrollment → Users** on Mac or use the CLI.
@@ -295,8 +334,7 @@ Verification Details** to send the domain and both public IDs directly to the
 person you approved. Never take the IDs from an unverified DNS lookup.
 
 On the new Mac, open **Personal Identity → Join by Domain**. Paste the details,
-check the IDs with the admin and choose **Trust and Save**. Select **Enroll** to
-contact that admin. **Forget** removes the saved domain from this Mac and leaves
+check the IDs with the admin and choose **Trust and Save**. Choose **Enroll** for an existing permission or **Request Approval** for one device. **Forget** removes the saved domain from this Mac and leaves
 existing memberships alone.
 
 To share a saved domain with your other devices, choose **iCloud Keychain** in

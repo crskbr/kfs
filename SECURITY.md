@@ -13,7 +13,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Who | Can | Cannot |
 | --- | --- | --- |
 | Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
-| Someone with a personal credential or its backup | Enroll devices through each admin that enabled that identity, with the role that admin chose | Join a pool solely by claiming the same name |
+| Someone with a personal credential or its backup | Ask an admin to approve one device, or enroll automatically through each admin that enabled that identity | Join a pool solely by claiming the same name |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
 | Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
 | Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, including the size of each chunk of a large file, when they change, device names, roles, kfs versions and builds, the transient flag and advertised holdings. For a large file whose link it serves, see which chunks make it up | Read file names, folders or contents, or hold a key |
@@ -45,6 +45,16 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Files opened from the Files app on an iPhone or iPad | No. iOS keeps a readable copy of each file opened there, and its list of names, protected by the device's passcode. Turning off "Show in Files app" removes them. Edits made there wait for the app encrypted. kfs's own list for the Files app is encrypted under a key in the Keychain, and shows only how many files there are and when they change |
 | An editor puts a symbolic link in the pool that leads to a file elsewhere on another member's computer | Yes. kfs neither makes nor follows a link that leads out of the pool. An older kfs shows it as a file |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
+
+## Access requests
+
+A request discloses the personal ID, device keys (public only) and device
+name to the contacted admin. Pending and declined requests stay in that
+admin’s local queue and confer no access. Expired entries are ignored and
+discarded on the next queue write. The queue is bounded but can fill.
+Verify both IDs independently before approving. Approval makes the device
+a member immediately, even if the requester never collects the reply.
+Declining a request leaves separate automatic permissions intact.
 
 ## What a storage device learns
 

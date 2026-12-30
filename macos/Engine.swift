@@ -869,6 +869,142 @@ struct PoolUser: Decodable, Identifiable, Equatable {
     }
 }
 
+/// One pending explicit-approval request from `kfs --pool=NAME enrollment requests --json`.
+struct EnrollmentRequest: Decodable, Identifiable, Equatable {
+    let user: String
+    let device: String
+    let name: String
+    var id: String { device }
+
+    struct ApprovalConfirmation: Identifiable, Equatable {
+        let request: EnrollmentRequest
+        let role: DeviceRole
+        let userName: String?
+        var id: String { "\(request.device)-\(role.rawValue)" }
+
+        var title: String {
+            role == .admin ? "Approve this device as Admin?" : "Approve this device as \(role.title)?"
+        }
+
+        var confirmTitle: String {
+            "Approve as \(role.title)"
+        }
+
+        var message: String {
+            var paragraphs = [
+                "Confirm both full IDs independently with the requester before approving. This approves only this one device as \(role.title) and does not allow other future devices."
+            ]
+            if role == .admin {
+                paragraphs.append("An admin can invite and remove devices, rotate the pool key and manage enrollment.")
+            }
+            let person = userName.map { "\($0)\n\(request.user)" } ?? request.user
+            paragraphs.append("Personal ID\n\(person)")
+            paragraphs.append("Device ID\n\(request.device)")
+            paragraphs.append("Claimed device name\n\(request.name)")
+            return paragraphs.joined(separator: "\n\n")
+        }
+    }
+
+    static func listArguments(pool: String) -> [String] {
+        ["--pool=\(pool)", "enrollment", "requests", "--json"]
+    }
+
+    static func approveArguments(pool: String, device: String, user: String, role: DeviceRole) throws -> [String] {
+        guard PersonalIdentity.validID(device) else {
+            throw CommandError(message: "Check the full device ID.")
+        }
+        guard EnrollmentPermission.roles.contains(role) else {
+            throw CommandError(message: "Use an invite for a storage device.")
+        }
+        guard PersonalIdentity.validID(user) else { throw CommandError(message: "Check the full personal ID.") }
+        return ["--pool=\(pool)", "enrollment", "approve", device, "--user", user, "--role", role.rawValue]
+    }
+
+    static func declineArguments(pool: String, device: String) throws -> [String] {
+        guard PersonalIdentity.validID(device) else {
+            throw CommandError(message: "Check the full device ID.")
+        }
+        return ["--pool=\(pool)", "enrollment", "decline", device]
+    }
+
+    static func sorted(_ requests: [EnrollmentRequest]) -> [EnrollmentRequest] {
+        requests.sorted { lhs, rhs in
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if order != .orderedSame { return order == .orderedAscending }
+            if lhs.user != rhs.user { return lhs.user < rhs.user }
+            return lhs.device < rhs.device
+        }
+    }
+}
+
+enum EnrollMode: Equatable {
+    case enroll
+    case request
+    case withdraw
+
+    var flags: [String] {
+        switch self {
+        case .enroll: return []
+        case .request: return ["--request"]
+        case .withdraw: return ["--withdraw"]
+        }
+    }
+
+    func directArguments(address: String, identity: PersonalIdentity) throws -> [String] {
+        guard PersonalIdentity.validID(identity.id) else {
+            throw CommandError(message: "Check the full personal ID.")
+        }
+        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384 else {
+            throw CommandError(message: "Ask the admin for the address from Copy Address.")
+        }
+        return ["enroll"] + flags + ["--identity-id", identity.id, "--", "-"]
+    }
+}
+
+enum EnrollmentResult: Equatable {
+    case enrolled(message: String)
+    case pending(device: String?, message: String)
+    case other(message: String)
+
+    static let pendingPrefix = "Pending approval for device "
+
+    static func parse(_ output: String) -> EnrollmentResult {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(pendingPrefix) {
+            let rest = trimmed.dropFirst(pendingPrefix.count)
+            let candidate = String(rest.prefix(64))
+            let after = rest.dropFirst(64).first
+            let boundary = after.map { !$0.isASCII || (!$0.isLetter && !$0.isNumber) } ?? true
+            let device = PersonalIdentity.validID(candidate) && boundary ? candidate : nil
+            return .pending(device: device, message: trimmed)
+        }
+        if trimmed.lowercased().hasPrefix("pending approval") {
+            return .pending(device: nil, message: trimmed)
+        }
+        if trimmed.hasPrefix("Enrolled ") {
+            return .enrolled(message: trimmed)
+        }
+        return .other(message: trimmed)
+    }
+
+    var pendingDevice: String? {
+        if case let .pending(device, _) = self { return device }
+        return nil
+    }
+
+    var isPending: Bool {
+        if case .pending = self { return true }
+        return false
+    }
+
+    var message: String {
+        switch self {
+        case let .enrolled(text), let .pending(_, text), let .other(text):
+            return text
+        }
+    }
+}
+
 extension Engine {
     func personalIdentity() async throws -> PersonalIdentity? {
         let text = try await run("identity", "status", "--json")
@@ -910,12 +1046,14 @@ extension Engine {
         _ = try await run("identity", "forget", "--", id)
     }
 
-    func enroll(address: String, identity: PersonalIdentity) async throws {
-        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384 else {
-            throw CommandError(message: "Ask the admin for the address from Copy Address.")
+    func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll) async throws -> EnrollmentResult {
+        let arguments = try mode.directArguments(address: address, identity: identity)
+        let text = try await run(arguments, input: address)
+        let result = EnrollmentResult.parse(text)
+        if mode != .withdraw && !result.isPending {
+            await refresh()
         }
-        _ = try await run(["enroll", "--identity-id", identity.id, "--", "-"], input: address)
-        await refresh()
+        return result
     }
 
     func permissions(_ pool: Pool) async throws -> [EnrollmentPermission] {
@@ -925,6 +1063,21 @@ extension Engine {
 
     func setPermission(_ pool: Pool, id: String, role: DeviceRole?) async throws {
         _ = try await run(EnrollmentPermission.arguments(pool: pool.name, id: id, role: role))
+    }
+
+    func enrollmentRequests(_ pool: Pool) async throws -> [EnrollmentRequest] {
+        let text = try await run(EnrollmentRequest.listArguments(pool: pool.name))
+        return try decode([EnrollmentRequest].self, text)
+    }
+
+    func approveEnrollmentRequest(_ pool: Pool, device: String, user: String, role: DeviceRole) async throws -> String {
+        let text = try await run(EnrollmentRequest.approveArguments(pool: pool.name, device: device, user: user, role: role))
+        await refresh()
+        return text
+    }
+
+    func declineEnrollmentRequest(_ pool: Pool, device: String) async throws -> String {
+        try await run(EnrollmentRequest.declineArguments(pool: pool.name, device: device))
     }
 
     func users(_ pool: Pool) async throws -> [PoolUser] {
@@ -992,8 +1145,8 @@ struct PoolDomain: Identifiable, Equatable {
         ["domain", forgetting ? "forget" : "trust", "--", id, ids.pool, ids.admin]
     }
 
-    func enrollment(identity: PersonalIdentity) -> [String] {
-        ["enroll", "--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
+    func enrollment(identity: PersonalIdentity, mode: EnrollMode = .enroll) -> [String] {
+        ["enroll"] + mode.flags + ["--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
     }
 }
 
@@ -1022,8 +1175,15 @@ extension Engine {
         _ = try await run(domain.arguments(forgetting: forgetting))
     }
 
-    func enroll(domain: PoolDomain, identity: PersonalIdentity) async throws {
-        _ = try await run(domain.enrollment(identity: identity))
-        await refresh()
+    func enroll(domain: PoolDomain, identity: PersonalIdentity, mode: EnrollMode = .enroll) async throws -> EnrollmentResult {
+        guard PersonalIdentity.validID(identity.id) else {
+            throw CommandError(message: "Check the full personal ID.")
+        }
+        let text = try await run(domain.enrollment(identity: identity, mode: mode))
+        let result = EnrollmentResult.parse(text)
+        if mode != .withdraw && !result.isPending {
+            await refresh()
+        }
+        return result
     }
 }

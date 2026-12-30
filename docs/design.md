@@ -216,6 +216,22 @@ one before it by the same author.
   revokes the group and writes a fresh grant under the new key in the same
   local transaction. This requires new device keys and expires unrelated grants
   and invites just like any rotation. Different issuers grant independently.
+- **One-device approval.** A separate signed request binds the personal ID
+  to the pool, admin, complete device and action. The transport proves device
+  possession. The client saves the keys and pins the admin before transmission.
+  Only that admin stores the queue. Pending requests receive an empty reply.
+  The queue lock serializes decisions and withdrawals. Under the membership
+  writer lock, recheck the current key and signature, write the ordinary Add,
+  a signed approval linking its predecessor to the personal proof and epoch,
+  and the key grant. Publish them together. Replay attributes only the winning
+  matching admission. The device retrieves the log on retry and verifies its
+  attribution and current key. No standing enrollment grant is created.
+  A withdrawal cannot discard keys once approval has won the race.
+  Limit new requests to 16 per minute per running admin, four pending per
+  identity and 64 pending per pool on that admin. Keep at most 64 recent
+  declines. The admin's clock expires local requests after 24 hours. Rotation
+  invalidates requests on previous keys. Neither clock nor queue is consulted
+  when replaying membership.
 - **Personal enrollment.** An admin with the current key can authorize a personal
   public key on that admin device. A signed operation records the role and current
   key ID. Only the last permission in that author's valid chain counts. Disabling
@@ -536,6 +552,14 @@ leaves the membership intact. No filesystem lookup performs enrollment.
   requests, and builds predating unknown operations reject the updated log. Upgrade
   those devices before enabling enrollment. Existing pools create no permissions
   automatically.
+
+- Explicit approval adds a trailing join request and a trailing member
+  operation. Older servers cannot answer the request. Peers supporting unknown
+  operations forward the attribution and enforce ordinary adds, grants and
+  removals. They cannot include these devices in identity-wide revocation.
+  Upgrade admins before relying on the roster. Older desktop clients cannot
+  resume the new three-field pending record. Automatic enrollment retains
+  its two-field record.
 
 - The encrypted name is a trailing operation. Peers supporting unknown kinds
   retain it without displaying it. Older daemons reject the new user commands.
