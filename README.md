@@ -31,6 +31,8 @@ the app adds **KFS** to Finder’s **Favorites** when the shared volume first mo
 Open it to see all your mounted pools, or choose **Open KFS in Finder** from the menu bar.
 You can close the app window and keep working in Finder.
 
+Click **+** in the KFS window to add a pool:
+
 - **Join Pool** accepts a domain, an invitation or an admin's public address.
   You can also scan an invitation QR code. A private pool needs no DNS record.
   To join by domain, check the pool and admin IDs with the admin first.
@@ -141,7 +143,7 @@ Once the running kfs reports that `family` is mounted, copy files in: `cp -R Pho
 
 Only admins can invite. Use `--pool NAME` if you have more than one pool.
 On Mac, choose **Invite** from the pool’s ⋯ menu to copy the invitation or show
-a QR code. On the other Mac, choose **Join Pool** and paste the invitation or
+a QR code. On the other Mac, choose **+ > Join Pool** and paste the invitation or
 scan its code with the camera.
 
 - `admin` reads and changes files, invites, and removes devices (see Members).
