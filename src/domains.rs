@@ -59,6 +59,16 @@ pub fn binding(base: &Path, domain: &str, pool: Option<EndpointId>, admin: Optio
     Ok(Some(saved))
 }
 
+/// A local pool name must not shadow a saved alias for a different pool or admin.
+pub fn check_local_name(base: &Path, name: &str, pool: EndpointId, admin: Option<EndpointId>) -> Result<()> {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(saved) = read(base)?.get(&name) {
+        ensure!(saved.pool == pool && admin.is_none_or(|id| id == saved.admin),
+            "local name conflicts with a saved domain, check kfs domain list");
+    }
+    Ok(())
+}
+
 pub fn run(base: &Path, action: Action) -> Result<()> {
     let (domain, ids, remove) = match action {
         Action::List { json } => {
@@ -112,6 +122,10 @@ mod tests {
         assert!(trust(other).is_err());
         assert!(binding(&path, domain, Some(other), None).is_err());
         assert!(binding(&path, domain, None, Some(other)).is_err());
+        assert!(check_local_name(&path, domain, pool_id, Some(admin_id)).is_ok());
+        assert!(check_local_name(&path, domain, other, None).is_err());
+        assert!(check_local_name(&path, domain, pool_id, Some(other)).is_err());
+        assert!(check_local_name(&path, "local folder", other, None).is_ok());
         let forget = |admin_id| run(&path, Action::Forget { domain: domain.into(), pool_id, admin_id });
         assert!(forget(other).is_err());
         assert_eq!(binding(&path, "work.example.org", None, None)?, Some(Binding { pool: pool_id, admin: admin_id }));

@@ -18,7 +18,16 @@ use crate::{
 
 /// Prepares a home for the pool that `ticket` invites to. A running kfs then asks to be let in.
 pub fn join(home: &Path, selected: Option<&str>, ticket: &str, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, Role)> {
-    let (ticket, invite) = open(ticket)?;
+    join_local(home, selected, ticket, device, store, None)
+}
+
+/// Join using an optional name for this device's pool folder.
+pub fn join_local(home: &Path, selected: Option<&str>, ticket: &str, device: Option<String>, store: Option<Arc<dyn KeyStore>>, local_name: Option<&str>) -> Result<(String, Role)> {
+    let (mut ticket, invite) = open(ticket)?;
+    if let Some(name) = local_name {
+        layout::validate(name)?;
+        ticket.name = name.to_owned();
+    }
     create(home, selected, ticket, invite, device, store)
 }
 

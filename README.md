@@ -26,16 +26,23 @@ newest numbered alpha for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
 
 Maintainers can follow the [alpha release instructions](docs/releases.md).
 
-Open it, then drag KFS to Applications and launch it. The app creates
-and joins pools, opens them in Finder, invites and removes devices, brings back old
-versions, shows where a file's copies are, changes settings and leaves pools. A new pool's recovery code is
-shown once, and the app asks for a part of it back to check that you saved it.
+Drag KFS to Applications and open it. Once the file system extension is on,
+choose **Open KFS in Finder** from the menu bar to see your mounted pools together.
+You can close the app window and keep working in Finder.
+
+- **Join Pool** accepts a domain, an invitation or an admin's public address.
+  You can also scan an invitation QR code. A private pool needs no DNS record.
+  To join by domain, check the pool and admin IDs with the admin first.
+- **Create Pool** makes a private pool. Give it a name such as `Family`.
+  Save the recovery code offline. KFS shows it once and asks for part of it
+  back to check that you saved it. You can invite others without publishing a domain.
 
 Pools mount through a file system extension, which macOS 27 starts turned off. Turn it
 on once in System Settings > General > Login Items & Extensions: choose By Category, then the ⓘ next
 to File System Extensions. The KFS switch under By App does not work. Until it is on, no pool mounts.
 
-Turn on **Pool Notifications** in the menu bar and allow notifications when macOS asks.
+Open **Advanced Settings** from the menu bar to start KFS at login or turn on
+**Pool notifications**. Allow notifications when macOS asks.
 KFS warns you about conflicting edits and less than 512 MiB free on the pool disk.
 It waits an hour before warning that this Mac appears to have the only copy of some
 files, and a day before warning that a storage device is offline. Open the KFS window
@@ -48,9 +55,9 @@ uses the same pools as the command line. Snapshots are only on the command line.
 
 The app looks for a newer alpha release on GitHub when it starts and every six hours, and
 shows it in the window and the menu bar. To look right away, choose Check for
-Updates in the KFS menu or the menu bar icon's menu. It installs one only
+Updates in the KFS menu. It installs one only
 when you choose Update and Restart, because your pools close for a moment. Turn the checks
-off with Check for Updates Automatically in the menu bar icon's menu. A copy from before
+off with **Check for updates automatically** in **Advanced Settings**. A copy from before
 this was added has to be replaced by hand once. A `kfs` you built for the command line is
 not updated.
 
@@ -66,7 +73,7 @@ pieces. A time estimate appears while a download is making measurable progress. 
 opened on demand can fetch just the pieces they need, so they may show receive speed
 without a whole-file progress bar.
 
-For troubleshooting, choose **Save Diagnostics** in the menu bar. Review the
+For troubleshooting, choose **Advanced Settings → Save Diagnostics**. Review the
 text file before sharing it. It includes app and macOS versions, roles, file
 counts and connection counts. KFS leaves out names, paths and logs and sends
 nothing automatically.
@@ -131,8 +138,9 @@ Once the running kfs reports that `family` is mounted, copy files in: `cp -R Pho
     kfs invite --role reader --uses 3 --days 14
 
 Only admins can invite. Use `--pool NAME` if you have more than one pool.
-The Mac app shows the invite as text to copy and as a QR code. To join there, paste the invite
-or scan its code with the camera.
+On Mac, choose **Invite** from the pool’s ⋯ menu to copy the invitation or show
+a QR code. On the other Mac, choose **Join Pool** and paste the invitation or
+scan its code with the camera.
 
 - `admin` reads and changes files, invites, and removes devices (see Members).
 - `editor` reads and changes files. It cannot invite or remove other devices.
@@ -148,13 +156,19 @@ key is removed. Tickets start with `kfs2`.
 On the new device, `kfs join <ticket> --name laptop`. It waits until a member that can
 answer is online, and keeps retrying if the member has not heard of the invite yet.
 
+To choose a folder name on this device, use `kfs join --local-name Family <ticket>`
+or `kfs enroll --local-name Family <admin-address>`. This leaves other devices’
+folders alone. The name appears in addresses and invitations you generate here,
+so choose one you can share. For a pending request, use the same local name
+when checking or withdrawing it. The separate `--name` flag names the device.
+
 ## Enroll another device with a personal identity
 
 This feature needs a recent kfs on both the issuing admin and the new device.
 Regular invitations still work. See [design.md](docs/design.md) for the protocol
 and security details.
 
-On a Mac, open **Personal Identity** in the toolbar to create an identity or restore
+On a Mac, open **Personal Identity** from the toolbar’s ⋯ menu to create an identity or restore
 a backup. Copy the public ID and verify it with the pool admin. On the admin Mac,
 open the pool’s ⋯ menu, choose **Device Enrollment**, enter the ID and choose a
 role. Select **Allow Enrollment** and confirm, then **Copy Address**. On the new
@@ -411,6 +425,19 @@ For a one-time enrollment without saving the IDs, use
 This uses the domain as the local pool name. The pool ID and admin device ID differ
 from the personal ID. Once enrolled, the device uses its saved membership.
 
+### Use /kfs in Finder, Terminal and other Mac apps
+
+The Finder volume works without a restart. For a shorter path, open
+**Advanced Settings** and turn on **Use /kfs shortcut**. This requires the
+default shared volume location, administrator approval and a restart. After
+restarting, open KFS and try `/kfs/Family` or `/kfs/kmbr.io` in Finder’s
+**Go → Go to Folder**.
+
+The shortcut is system-wide and points to one Mac user’s shared volume.
+On a shared Mac, use the Finder volume directly if each person needs their
+own path. To remove the shortcut, turn it off before uninstalling KFS and
+restart. Removing the shortcut leaves pools and their contents alone.
+
 ### Enter a saved domain from Bash or Zsh
 
 With kfs running and the domain saved using `kfs domain trust` or the Mac app,
@@ -442,14 +469,18 @@ function if you installed it.
 
 ### Browse pools and domains in one shared KFS volume
 
-Instead of opening each pool separately, you can mount a single read-only **KFS**
-root volume in Finder (macOS FSKit) or at `~/kfs-root` (Linux FUSE).
+The **KFS** volume groups your pools in Finder (macOS FSKit) or at `~/kfs-root`
+(Linux FUSE). The top level is read-only. Open a pool inside it to work with
+files according to your role. The Mac app turns the volume on if you have
+no saved preference. It keeps an existing custom path or explicit off setting.
+On the command line, use these commands to
+enable, disable or inspect the volume.
 
     kfs root on
     kfs root status
     kfs root off
 
-Or switch **Shared KFS Volume** on in the Mac app’s menu bar or main window, or
+You can also change **Shared KFS volume** in the Mac app’s **Advanced Settings**, or
 pass `kfs start --root` for a single session. On macOS, Finder shows it as a local
 volume named **KFS** (mounted at `~/Library/KFS-Root/KFS` by default); on Linux,
 it mounts at `~/kfs-root`. You can pass `--path PATH` to `kfs root on` or a path

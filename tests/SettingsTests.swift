@@ -420,5 +420,61 @@ struct SettingsTests {
         precondition(!recentOn.sendsCacheBytes(from: recentOn))
         precondition(!off.sendsCacheBytes(from: recentOn))
         precondition(off25.sendsCacheBytes(from: recentOn))
+
+        // The optional /kfs manifest plans without touching system files, and its exact
+        // privileged shell operation is exercised only in this temporary fixture.
+        let target = scratch.appendingPathComponent("user's shared root", isDirectory: true)
+        let manifest = try RootShortcutManifest.data(target: target)
+        let firstInstall = try RootShortcutManifest.checkInstall(target: target, syntheticConf: nil, otherManifests: [], managed: nil)
+        let repeatedInstall = try RootShortcutManifest.checkInstall(target: target, syntheticConf: nil, otherManifests: [], managed: manifest)
+        precondition(!firstInstall && repeatedInstall)
+        for other in [Data("kfs\t/other/root\n".utf8), Data("kfs\n".utf8)] {
+            precondition((try? RootShortcutManifest.checkInstall(target: target, syntheticConf: other, otherManifests: [], managed: nil)) == nil)
+            precondition((try? RootShortcutManifest.checkInstall(target: target, syntheticConf: nil, otherManifests: [other], managed: nil)) == nil)
+            precondition((try? RootShortcutManifest.checkInstall(target: target, syntheticConf: other, otherManifests: [], managed: manifest)) == nil)
+        }
+        let removable = try RootShortcutManifest.checkRemoval(target: target, managed: manifest)
+        precondition(removable)
+        precondition((try? RootShortcutManifest.checkRemoval(target: target, managed: Data("kfs\t/other/root\n".utf8))) == nil)
+
+        let fixtureDir = scratch.appendingPathComponent("synthetic.d ' $(touch injected)", isDirectory: true)
+        let fixtureFile = fixtureDir.appendingPathComponent(RootShortcutManifest.managedName)
+        func runShortcut(_ enabled: Bool, _ payload: String) -> Int32 {
+            let command = RootShortcutShell.command(enabled: enabled, directory: fixtureDir.path,
+                managedFile: fixtureFile.path, payload: payload)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", command]
+            try! process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+        let payload = String(decoding: manifest, as: UTF8.self)
+        precondition(runShortcut(true, payload) == 0)
+        let installedBytes = try Data(contentsOf: fixtureFile)
+        precondition(installedBytes == manifest)
+        precondition(runShortcut(true, payload) == 0) // idempotent only for exact ownership
+        let foreign = Data("another owner's entry\n".utf8)
+        try foreign.write(to: fixtureFile)
+        precondition(runShortcut(true, payload) != 0)
+        let clobberCheck = try Data(contentsOf: fixtureFile)
+        precondition(clobberCheck == foreign) // never clobber
+        precondition(runShortcut(false, payload) != 0)
+        let removalCheck = try Data(contentsOf: fixtureFile)
+        precondition(removalCheck == foreign) // never remove foreign data
+        try manifest.write(to: fixtureFile)
+        precondition(runShortcut(false, payload) == 0)
+        precondition(!FileManager.default.fileExists(atPath: fixtureFile.path))
+
+        let symlinkTarget = scratch.appendingPathComponent("foreign manifest")
+        try foreign.write(to: symlinkTarget)
+        try FileManager.default.createSymbolicLink(at: fixtureFile, withDestinationURL: symlinkTarget)
+        precondition(runShortcut(true, payload) != 0)
+        precondition(runShortcut(false, payload) != 0)
+        let symlinkTargetBytes = try Data(contentsOf: symlinkTarget)
+        let linkDestination = try FileManager.default.destinationOfSymbolicLink(atPath: fixtureFile.path)
+        precondition(symlinkTargetBytes == foreign)
+        precondition(URL(fileURLWithPath: linkDestination).standardizedFileURL == symlinkTarget.standardizedFileURL)
+        precondition(!FileManager.default.fileExists(atPath: scratch.appendingPathComponent("injected").path))
     }
 }

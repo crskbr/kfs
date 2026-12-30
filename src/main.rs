@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use iroh::{RelayMode, SecretKey};
 use kfs::{
-    Event, MountOptions, StartOptions, device_name, join, read_status, start_pool,
+    Event, MountOptions, StartOptions, device_name, read_status, start_pool,
     cli::{
         ago, crypto, human, layout, node, settings, supervisor, join_all,
         config::{Config, Ticket},
@@ -34,6 +34,8 @@ enum RootAction {
     },
     /// Disable and unmount the shared root volume
     Off,
+    /// Enable the default root only if no root preference has been saved yet
+    Default,
 }
 
 #[derive(Subcommand)]
@@ -114,6 +116,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Identify a public address or invitation read from standard input
+    #[command(hide = true)]
+    InspectTicket,
     /// Manage locally trusted domain names and their public IDs
     Domain { #[command(subcommand)] action: domains::Action },
     /// Manage named users and their enrollment permissions in a pool
@@ -140,6 +145,9 @@ enum Cmd {
         /// Require this local personal ID before contacting the admin
         #[arg(long)]
         identity_id: Option<iroh::EndpointId>,
+        /// Local folder name for this pool
+        #[arg(long)]
+        local_name: Option<String>,
         /// Public address (- reads it from stdin), or a DNS domain when both IDs are supplied
         address: String,
         /// Independently verified pool ID for a DNS lookup
@@ -199,6 +207,9 @@ enum Cmd {
     /// Join a pool using an invite from an admin
     Join {
         ticket: String,
+        /// Local folder name for this pool
+        #[arg(long)]
+        local_name: Option<String>,
         /// What other members see this device as [default: the computer's name]
         #[arg(long = "name")]
         device: Option<String>,
@@ -615,6 +626,15 @@ async fn main() -> Result<()> {
     } else {
         logs.init();
     }
+    if matches!(cli.cmd, Cmd::InspectTicket) {
+        use std::io::Read;
+        let mut text = String::new();
+        std::io::stdin().take(16386).read_to_string(&mut text)?;
+        ensure!(text.len() < 16386, "address too long");
+        let ticket = Ticket::decode(text.trim()).context("invalid address or invitation")?;
+        println!("{}", if ticket.invite.is_some() { "invite" } else { "address" });
+        return Ok(());
+    }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
     if let Cmd::Shell = cli.cmd {
@@ -663,7 +683,7 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
-        Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::InspectTicket | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
         Cmd::Users { action } => {
             let home = if all { only_pool(&base)? } else { home };
             let command = match action {
@@ -748,7 +768,7 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }
-        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw, via_storage } => {
+        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw, via_storage, local_name } => {
             let identity = kfs::identity::Identity::load(&base)?;
             ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
             let stdin = address == "-" && expect.is_none();
@@ -760,7 +780,7 @@ async fn main() -> Result<()> {
                 text.trim().to_owned()
             } else { address };
             ensure!(address.len() <= 16384, "address too long");
-            let t = if expect.is_some() || (!stdin && address.contains('.')) {
+            let mut t = if expect.is_some() || (!stdin && address.contains('.')) {
                 let saved = domains::binding(&base, &address, expect, admin)?;
                 ensure!(!require_saved || saved.is_some(), "domain is no longer saved, refresh the list");
                 let (pool, admin) = expect.zip(admin).or_else(|| saved.map(|s| (s.pool, s.admin)))
@@ -770,6 +790,11 @@ async fn main() -> Result<()> {
                 Ticket::decode(&address)?
             };
             layout::validate(&t.name)?;
+            if let Some(local) = local_name {
+                layout::validate(&local)?;
+                domains::check_local_name(&base, &local, t.pool, t.peers.first().map(|p| p.id))?;
+                t.name = local;
+            }
             let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
             let name = t.name.clone();
             let role = if request || withdraw {
@@ -813,8 +838,21 @@ async fn main() -> Result<()> {
                 next_step(&base, &name)
             );
         }
-        Cmd::Join { ticket, device } => {
-            let (name, role) = join(&home, cli.pool.as_deref(), &ticket, device, None)?;
+        Cmd::Join { ticket, device, local_name } => {
+            let ticket = if ticket == "-" {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin().take(16386).read_to_string(&mut text)?;
+                ensure!(text.len() < 16386, "invite too long");
+                text.trim().to_owned()
+            } else { ticket };
+            if let Some(local) = &local_name {
+                layout::validate(local)?;
+                let t = Ticket::decode(&ticket)?;
+                layout::validate(&t.name)?;
+                domains::check_local_name(&base, local, t.pool, None)?;
+            }
+            let (name, role) = kfs::join_local(&home, cli.pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Recover { from, device, relay, discovery } => {
@@ -1129,6 +1167,12 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                     println!("Shared KFS root disabled. The running kfs will unmount it once no program is using it.");
                 } else {
                     println!("Shared KFS root disabled.");
+                }
+            }
+            RootAction::Default => {
+                let enabled = root::enable_default_if_unconfigured(base)?;
+                if enabled {
+                    println!("Enabled the default shared KFS root volume.");
                 }
             }
             RootAction::Status { json: sub_json } => {

@@ -131,6 +131,25 @@ pub fn save_config(base: &Path, cfg: &RootConfig) -> Result<()> {
     config::write_durable(&base.join(CONFIG_FILE), &serde_json::to_vec(cfg)?)
 }
 
+/// Enable the default root only when no root preference exists yet. The same
+/// directory lock as save_config makes this race safely with explicit CLI changes.
+pub fn enable_default_if_unconfigured(base: &Path) -> Result<bool> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
+    let dir = File::open(base)?;
+    dir.lock()?;
+    let path = base.join(CONFIG_FILE);
+    match path.symlink_metadata() {
+        Ok(_) => {
+            load_config(base)?;
+            return Ok(false);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    config::write_durable(&path, &serde_json::to_vec(&RootConfig { enabled: true, path: None })?)?;
+    Ok(true)
+}
+
 pub fn load_runtime(base: &Path) -> Option<RootRuntime> {
     let path = base.join(RUNTIME_FILE);
     let info = path.symlink_metadata().ok()?;
@@ -738,6 +757,42 @@ mod tests {
         assert!(validate_path(&base, &user, &layout::mount_root(&user).join("KFS")).is_err());
         assert!(validate_path(&base, &user, &layout::old_mount_root(&user)).is_err());
         fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn default_root_is_created_once_and_never_overrides_saved_cli_preferences() -> Result<()> {
+        let dir = temp_dir("default");
+
+        let fresh = dir.join("fresh");
+        assert!(enable_default_if_unconfigured(&fresh)?);
+        assert_eq!(load_config(&fresh)?, RootConfig { enabled: true, path: None });
+        assert!(!enable_default_if_unconfigured(&fresh)?);
+
+        let off = dir.join("off");
+        save_config(&off, &RootConfig { enabled: false, path: None })?;
+        assert!(!enable_default_if_unconfigured(&off)?);
+        assert_eq!(load_config(&off)?, RootConfig { enabled: false, path: None });
+
+        let on = dir.join("on");
+        save_config(&on, &RootConfig { enabled: true, path: None })?;
+        assert!(!enable_default_if_unconfigured(&on)?);
+        assert_eq!(load_config(&on)?, RootConfig { enabled: true, path: None });
+
+        let custom = dir.join("custom");
+        let preferred = dir.join("custom-root");
+        save_config(&custom, &RootConfig { enabled: true, path: Some(preferred.clone()) })?;
+        assert!(!enable_default_if_unconfigured(&custom)?);
+        assert_eq!(load_config(&custom)?, RootConfig { enabled: true, path: Some(preferred) });
+
+        let damaged = dir.join("damaged");
+        fs::create_dir_all(&damaged)?;
+        let raw = b"not json";
+        fs::write(damaged.join(CONFIG_FILE), raw)?;
+        assert!(enable_default_if_unconfigured(&damaged).is_err());
+        assert_eq!(fs::read(damaged.join(CONFIG_FILE))?, raw);
+
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

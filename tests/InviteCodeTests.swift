@@ -6,6 +6,11 @@ import Vision
 @main
 struct InviteCodeTests {
     static func main() {
+        precondition(InviteCode.inputKind(" KFS2abc ") == .ticket)
+        precondition(InviteCode.inputKind("example.org") == .domain)
+        precondition(InviteCode.inputKind("example.org pool admin") == .domain)
+        precondition(InviteCode.inputKind("kfs2.example.org") == .domain)
+        precondition(InviteCode.inputKind("kfs2.example.org pool admin") == .domain)
         precondition(InviteCode.invite(from: "KFS2ABC234") == "kfs2abc234")
         precondition(InviteCode.invite(from: " \nKFS2ABC234\t") == "kfs2abc234")
         precondition(InviteCode.invite(from: "nopeabc") == nil)

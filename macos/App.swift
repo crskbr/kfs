@@ -38,12 +38,13 @@ struct KFSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var engine = Engine.shared
     @ObservedObject private var updater = Updater.shared
+    @StateObject private var actions = PoolActions.shared
 
     var body: some Scene {
         Window("KFS", id: "main") {
-            MainView().environmentObject(engine).environmentObject(updater)
+            MainView().environmentObject(engine).environmentObject(updater).environmentObject(actions)
         }
-        .defaultSize(width: 520, height: 460)
+        .defaultSize(width: 600, height: 520)
         // Links only open file info. Without this, SwiftUI also opens this window for each one.
         .handlesExternalEvents(matching: [])
         .commands {
@@ -55,8 +56,11 @@ struct KFSApp: App {
                 Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }
             }
         }
+        Settings {
+            AdvancedSettingsView().environmentObject(engine).environmentObject(updater)
+        }
         MenuBarExtra {
-            MenuContent().environmentObject(engine).environmentObject(updater)
+            MenuContent().environmentObject(engine).environmentObject(updater).environmentObject(actions)
         } label: {
             if !updater.available, let mascot = NSImage(named: "MenuBarTemplate") {
                 Image(nsImage: mascot).accessibilityLabel("KFS")
@@ -70,82 +74,92 @@ struct KFSApp: App {
 struct MenuContent: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var updater: Updater
+    @EnvironmentObject private var actions: PoolActions
     @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        if let folder = engine.root?.folder {
+            Button("Open KFS in Finder") { NSWorkspace.shared.open(folder) }
+        }
+        ForEach(engine.pools.filter { !$0.unmounted }) { pool in
+            Button("Open \(pool.name)") {
+                if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+            }
+            .disabled(pool.folder == nil)
+        }
+        if !engine.pools.isEmpty { Divider() }
+        Button("Join Pool…") { send(.join) }
+        Button("Create Pool…") { send(.create) }
+        Divider()
+        Button("Show KFS") {
+            openWindow(id: "main")
+            NSApp.activate()
+        }
+        SettingsLink { Text("Advanced Settings…") }
+        if updater.supported && updater.available { UpdateButton() }
+        Divider()
+        Button("Quit KFS") { NSApp.terminate(nil) }
+    }
+
+    private func send(_ mode: AddMode) {
+        actions.requestedMode = mode
+        openWindow(id: "main")
+        NSApp.activate()
+    }
+}
+
+struct AdvancedSettingsView: View {
+    @EnvironmentObject private var engine: Engine
+    @EnvironmentObject private var updater: Updater
     @ObservedObject private var alerts = PoolNotifications.shared
     @LocalState private var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
-        if let folder = engine.root?.folder {
-            Button("Open KFS Volume") { NSWorkspace.shared.open(folder) }
-            if !engine.pools.isEmpty { Divider() }
-        }
-        ForEach(engine.pools) { pool in
-            if pool.unmounted {
-                Button("Mount \(pool.name)") {
-                    Task {
-                        do { try await engine.mount(pool, enabled: true) } catch {
-                            await Updater.alert("KFS could not mount \(pool.name)", error.localizedDescription)
+        Form {
+            Section("Finder") {
+                if let root = engine.root {
+                    Toggle("Shared KFS volume", isOn: Binding(get: { root.enabled }, set: { enabled in
+                        Task {
+                            do { try await engine.setSharedRoot(enabled) }
+                            catch { await Updater.alert("KFS could not update the shared volume", error.localizedDescription) }
                         }
+                    }))
+                    Text("Shows mounted pools and saved trusted domains together in Finder.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    RootShortcutSettings(root: root)
+                }
+                Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }
+            }
+            Section("App") {
+                Toggle("Open KFS at login", isOn: $atLogin)
+                    .onChange(of: atLogin) { _, enabled in
+                        do { try enabled ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
+                        catch { NSAlert(error: error).runModal() }
+                        let actual = SMAppService.mainApp.status == .enabled
+                        if actual != atLogin { atLogin = actual }
+                    }
+                Toggle("Pool notifications", isOn: Binding(get: { alerts.enabled }, set: { _ in Task { await alerts.toggle() } }))
+                if updater.supported {
+                    Toggle("Check for updates automatically", isOn: $updater.automatic)
+                    if updater.available { UpdateButton() }
+                }
+            }
+            Section("Diagnostics") {
+                Button("Save Diagnostics…") {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "KFS Diagnostics.txt"
+                    panel.message = "Saves version information, pool roles, file counts and connection counts. Names, paths and logs are excluded."
+                    panel.begin { response in
+                        guard response == .OK, let url = panel.url else { return }
+                        do { try diagnostics(engine.pools).write(to: url, atomically: true, encoding: .utf8) }
+                        catch { NSAlert(error: error).runModal() }
                     }
                 }
-            } else {
-                Button("Open \(pool.name)") {
-                    if let folder = pool.folder { NSWorkspace.shared.open(folder) }
-                }
-                .disabled(pool.folder == nil)
+                Button("Show Log") { NSWorkspace.shared.open(Engine.log) }
             }
         }
-        Divider()
-        Button("Show KFS Window") {
-            openWindow(id: "main")
-            NSApp.activate()
-        }
-        if let root = engine.root {
-            Toggle("Shared KFS Volume", isOn: Binding(get: { root.enabled }, set: { on in
-                Task {
-                    do { try await engine.setSharedRoot(on) } catch {
-                        await Updater.alert("KFS could not update the shared volume", error.localizedDescription)
-                    }
-                }
-            }))
-        }
-        Toggle("Pool Notifications", isOn: Binding(get: { alerts.enabled }, set: { _ in
-            Task { await alerts.toggle() }
-        }))
-        Toggle("Open at Login", isOn: $atLogin)
-            .onChange(of: atLogin) { _, on in
-                do {
-                    try on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
-                } catch {
-                    NSAlert(error: error).runModal()
-                }
-                let actual = SMAppService.mainApp.status == .enabled
-                if actual != atLogin { atLogin = actual }
-            }
-        // macOS leaves a new Finder extension off until the user turns it on.
-        if !FIFinderSyncController.isExtensionEnabled {
-            Button("Turn On Finder Menu…") { FIFinderSyncController.showExtensionManagementInterface() }
-        }
-        if updater.supported {
-            UpdateButton()
-            Toggle("Check for Updates Automatically", isOn: $updater.automatic)
-        }
-        Button("Save Diagnostics…") {
-            NSApp.activate()
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "KFS Diagnostics.txt"
-            panel.message = "Save version information, pool roles, file counts and connection counts. Names, paths and logs are excluded."
-            panel.begin { response in
-                guard response == .OK, let url = panel.url else { return }
-                do {
-                    try diagnostics(engine.pools).write(to: url, atomically: true, encoding: .utf8)
-                } catch {
-                    NSAlert(error: error).runModal()
-                }
-            }
-        }
-        Button("Show Log") { NSWorkspace.shared.open(Engine.log) }
-        Divider()
-        Button("Quit KFS") { NSApp.terminate(nil) }
+        .formStyle(.grouped)
+        .padding(20)
+        .frame(width: 520, height: 500)
     }
 }

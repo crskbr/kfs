@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import AppKit
+import Darwin
 import Foundation
+import SwiftUI
 
 struct KfsStatus: Decodable {
     let version: String?
@@ -330,6 +332,220 @@ func copyToClipboard(_ text: String) {
     NSPasteboard.general.setString(text, forType: .string)
 }
 
+/// The /kfs synthetic link is a system-wide manifest entry, but its destination is
+/// deliberately the current user's default shared root. Keep planning separate from
+/// authorization so tests can exercise conflicts without touching /etc.
+enum RootShortcutManifest {
+    static let linkName = "kfs"
+    static let managedName = "com.kfs.root"
+
+    static func data(target: URL) throws -> Data {
+        let path = target.standardizedFileURL.path
+        guard path.hasPrefix("/"), !path.contains("\n"), !path.contains("\r"), !path.contains("\t") else {
+            throw CommandError(message: "The shared root path cannot be represented safely in macOS synthetic.d.")
+        }
+        return Data("kfs\t\(path)\n".utf8)
+    }
+
+    /// True means this exact dedicated file already owns the requested link.
+    static func checkInstall(target: URL, syntheticConf: Data?, otherManifests: [Data], managed: Data?) throws -> Bool {
+        let wanted = try data(target: target)
+        let sources = [syntheticConf].compactMap { $0 } + otherManifests
+        for bytes in sources {
+            guard let text = String(data: bytes, encoding: .utf8) else {
+                throw CommandError(message: "A macOS synthetic link manifest is not UTF-8. KFS left it untouched.")
+            }
+            for line in text.split(whereSeparator: \.isNewline) {
+                let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+                if fields.first == Substring(linkName) {
+                    throw CommandError(message: "Another macOS synthetic link already claims /kfs. KFS left it untouched.")
+                }
+            }
+        }
+        if let managed {
+            guard managed == wanted else {
+                throw CommandError(message: "KFS's synthetic.d entry exists but does not exactly match this user's shared root. It was left untouched.")
+            }
+            return true
+        }
+        return false
+    }
+
+    static func checkRemoval(target: URL, managed: Data?) throws -> Bool {
+        guard let managed else { return false }
+        guard managed == (try data(target: target)) else {
+            throw CommandError(message: "The /kfs manifest no longer exactly matches the entry installed by KFS. It was left untouched.")
+        }
+        return true
+    }
+}
+
+enum RootShortcutShell {
+    private static func quote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Fixed shell operations with every path and payload passed as a POSIX single-quoted
+    /// literal. SettingsTests exercises these exact commands against temporary directories.
+    static func command(enabled: Bool, directory: String, managedFile: String, payload: String) -> String {
+        let dir = quote(directory), file = quote(managedFile), data = quote(payload)
+        if enabled {
+            return "set -eu; if [ -e \(file) ] || [ -L \(file) ]; then [ -f \(file) ] && [ ! -L \(file) ] && printf %s \(data) | /usr/bin/cmp -s - \(file) || exit 73; exit 0; fi; if [ -L \(dir) ]; then exit 75; fi; /bin/mkdir -p \(dir); (umask 022; set -C; printf %s \(data) > \(file))"
+        }
+        return "set -eu; [ -f \(file) ] && [ ! -L \(file) ] && printf %s \(data) | /usr/bin/cmp -s - \(file) || exit 74; /bin/rm \(file)"
+    }
+}
+
+/// Settings row for the optional system-level /kfs shortcut. The admin prompt is
+/// shown only after the user accepts the explanation; the manifest contains one
+/// exact, app-owned file and removal checks that same exact content.
+struct RootShortcutSettings: View {
+    let root: RootStatus?
+    private let target = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/KFS-Root/KFS", isDirectory: true)
+    @LocalState private var installed = false
+    @LocalState private var message: String?
+    @LocalState private var busy = false
+
+    init(root: RootStatus? = nil) { self.root = root }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Use /kfs shortcut", isOn: Binding(get: { installed }, set: { enabled in
+                Task { await change(enabled) }
+            })).disabled(busy || (!installed && (root?.enabled != true || root?.path != target.path)))
+            Text("Creates the system-wide /kfs link to this Mac user's read-only shared KFS root. Administrator authorization is required. Restart your Mac to add or remove the link.")
+                .font(.caption).foregroundStyle(.secondary)
+            if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
+        }
+        .task { installed = Self.ownedEntryMatches(target: target) }
+    }
+
+    private static let manifestDirectory = URL(fileURLWithPath: "/etc/synthetic.d", isDirectory: true)
+    private static let syntheticConf = URL(fileURLWithPath: "/etc/synthetic.conf")
+    private static var managedFile: URL { manifestDirectory.appendingPathComponent(RootShortcutManifest.managedName) }
+
+    private static func readOptional(_ url: URL) throws -> Data? {
+        do { return try readRegular(url) }
+        catch {
+            let ns = error as NSError
+            if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) { return nil }
+            throw error
+        }
+    }
+
+    private static func readRegular(_ url: URL) throws -> Data {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            throw CommandError(message: "A synthetic link manifest is not a regular file. KFS left it untouched.")
+        }
+        return try Data(contentsOf: url)
+    }
+
+    private static func directoryEntries(_ url: URL) throws -> [URL] {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return [] }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            throw CommandError(message: "The macOS synthetic.d path is not a real directory. KFS left it untouched.")
+        }
+        return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+    }
+
+    private static func checkRootNameAvailable(target: URL, managedOwned: Bool) throws {
+        var info = stat()
+        if lstat("/kfs", &info) == 0 {
+            guard (info.st_mode & S_IFMT) == S_IFLNK else {
+                throw CommandError(message: "/kfs already exists and is not a symbolic link. KFS left it untouched.")
+            }
+            var bytes = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+            let n = readlink("/kfs", &bytes, bytes.count - 1)
+            guard n >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            guard managedOwned, String(cString: bytes) == target.path else {
+                throw CommandError(message: "/kfs already exists without KFS's exact matching manifest. KFS left it untouched.")
+            }
+        } else if errno != ENOENT {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+    }
+
+    private static func ownedEntryMatches(target: URL) -> Bool {
+        do { return try RootShortcutManifest.checkRemoval(target: target, managed: readOptional(managedFile)) }
+        catch { return false }
+    }
+
+    @MainActor
+    private func change(_ enabled: Bool) async {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let managed = try Self.readOptional(Self.managedFile)
+            if enabled {
+                guard root?.enabled == true, root?.path == target.path else {
+                    throw CommandError(message: "Enable the default Shared KFS Volume first. The /kfs shortcut cannot point to a disabled or custom root.")
+                }
+                let conf = try Self.readOptional(Self.syntheticConf)
+                let others = try Self.directoryEntries(Self.manifestDirectory)
+                let otherData = try others.filter { $0 != Self.managedFile }.map { try Self.readRegular($0) }
+                if try RootShortcutManifest.checkInstall(target: target, syntheticConf: conf, otherManifests: otherData, managed: managed) {
+                    try Self.checkRootNameAvailable(target: target, managedOwned: true)
+                    installed = true
+                    return
+                }
+                try Self.checkRootNameAvailable(target: target, managedOwned: false)
+            } else if try !RootShortcutManifest.checkRemoval(target: target, managed: managed) {
+                installed = false
+                return
+            }
+
+            let verb = enabled ? "add" : "remove"
+            let explanation = enabled
+                ? "KFS will add a single /kfs synthetic link for your account at:\n\n\(target.path)\n\nThis requires administrator authorization. The link is global, points to this user's read-only KFS root, and takes effect after a Mac restart."
+                : "KFS will remove only its exact /etc/synthetic.d/\(RootShortcutManifest.managedName) entry for this user's /kfs link. Administrator authorization is required. Restart your Mac to remove /kfs."
+            let alert = NSAlert()
+            alert.messageText = "\(verb.capitalized) the /kfs shortcut?"
+            alert.informativeText = explanation
+            alert.addButton(withTitle: enabled ? "Continue to Administrator Authorization" : "Continue to Administrator Authorization")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            try Self.authorizedChange(enabled: enabled, target: target)
+            installed = enabled
+            message = "Restart your Mac for /kfs to \(enabled ? "appear" : "be removed")."
+        } catch {
+            installed = Self.ownedEntryMatches(target: target)
+            message = error.localizedDescription
+        }
+    }
+
+    /// Pass only a prebuilt, POSIX-quoted command to the administrator prompt.
+    /// It never edits synthetic.conf and refuses to replace an existing manifest.
+    private static func authorizedChange(enabled: Bool, target: URL) throws {
+        let payload = String(decoding: try RootShortcutManifest.data(target: target), as: UTF8.self)
+        let command = RootShortcutShell.command(enabled: enabled,
+            directory: manifestDirectory.path, managedFile: managedFile.path, payload: payload)
+        let script = #"""
+        on run argv
+            do shell script (item 1 of argv) with administrator privileges
+        end run
+        """#
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script, command]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = output
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw CommandError(message: "Administrator authorization did not install the KFS /kfs shortcut (status \(process.terminationStatus)).")
+        }
+    }
+}
+
 /// Runs the bundled `kfs` and talks to it through its command line, so the app
 /// and the terminal always agree about which pools exist.
 @MainActor
@@ -364,6 +580,11 @@ final class Engine: ObservableObject {
     func start() {
         launch()
         Task {
+            do {
+                _ = try await run("root", "default")
+            } catch {
+                problem = "KFS could not set up its default Finder volume: \(error.localizedDescription)"
+            }
             while !quitting {
                 await refresh(checkAlerts: true)
                 try? await Task.sleep(for: .seconds(2))
@@ -545,9 +766,16 @@ final class Engine: ObservableObject {
         return pool
     }
 
-    func join(_ invite: String) async throws {
-        _ = try await run("join", "--", invite)
+    func join(_ invite: String, localName: String = "") async throws {
+        var args = ["join"]
+        if !localName.isEmpty { args += ["--local-name", localName] }
+        args += ["--", "-"]
+        _ = try await run(args, input: invite)
         await refresh()
+    }
+
+    func inspectTicket(_ value: String) async throws -> String {
+        try await run(["inspect-ticket"], input: value).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Adds this Mac to a pool as an admin. The code goes to kfs on standard input, never as an argument.
@@ -1127,8 +1355,9 @@ extension Engine {
         try await run(PendingEnrollment.cancelArguments(device: device))
     }
 
-    func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
-        let arguments = try mode.directArguments(address: address, identity: identity, viaStorage: viaStorage)
+    func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil, localName: String = "") async throws -> EnrollmentResult {
+        var arguments = try mode.directArguments(address: address, identity: identity, viaStorage: viaStorage)
+        if !localName.isEmpty { arguments.insert(contentsOf: ["--local-name", localName], at: 1) }
         let text = try await run(arguments, input: address)
         let result = EnrollmentResult.parse(text)
         if mode != .withdraw && !result.isPending {

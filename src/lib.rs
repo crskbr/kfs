@@ -27,7 +27,7 @@ mod swarm;
 mod wire;
 
 pub use config::{KeyStore, MissingKeys};
-pub use enroll::join;
+pub use enroll::{join, join_local};
 pub use files::Files;
 #[cfg(feature = "cli")]
 pub use leave::leave;
@@ -52,7 +52,7 @@ pub mod cli {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub mod root {
         pub use crate::mount::root::{
-            RootConfig, RootEntryInfo, RootStatus, load_config, load_runtime, offline_entries, save_config,
+            RootConfig, RootEntryInfo, RootStatus, enable_default_if_unconfigured, load_config, load_runtime, offline_entries, save_config,
             validate_path,
         };
     }

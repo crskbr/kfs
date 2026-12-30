@@ -553,8 +553,13 @@ pool. It requires a live all-pool supervisor advertising mount support under the
 start lock. After enrollment the CLI waits up to 12 seconds for a mount. A timeout
 leaves the membership intact. No filesystem lookup performs enrollment.
 
-The opt-in shared root volume (`kfs root on`, `kfs start --root`, or the Mac app’s
-**Shared KFS Volume** toggle) mounts a read-only filesystem (`~/Library/KFS-Root/KFS`
+The Mac app enables the shared root on first launch if the home has no saved
+root preference. It checks and writes the preference under the same lock as
+explicit changes. An existing `root.json`, including one that disables the
+volume or selects another path, takes precedence. The CLI alone still requires
+`kfs root on` or `kfs start --root`.
+
+The shared root mounts a read-only filesystem (`~/Library/KFS-Root/KFS`
 with Finder volume name **KFS** via FSKit on macOS, `~/kfs-root` via FUSE on Linux).
 It reads only the supervisor’s live mounted-pool registry, local pool metadata and
 `domains.json`. Mounted pools appear as symlinks under both their local name and
@@ -568,9 +573,23 @@ collisions. The FSKit root server uses the existing wire version 2 protocol, so
 `KFSVolume.appex` requires no changes. Storage devices never register mounted pools,
 and `--no-mount` disables the shared root.
 
+The optional Mac `/kfs` shortcut uses a dedicated `/etc/synthetic.d/com.kfs.root`
+manifest. macOS makes the link at boot. It has one target for the whole
+machine, so the app offers it only for the current user’s default shared
+volume and asks for administrator authorization. Removal checks the exact
+manifest contents. Neither operation edits `synthetic.conf`. The Finder
+volume works independently of the shortcut.
+
+The Mac join sheet classifies invitations and public addresses through the
+bundled helper’s ticket decoder before choosing a join flow. Both inspection
+and invitation joining accept the ticket over standard input. An explicit
+`--local-name` changes the name used to create the local pool configuration
+after validation. The pool ID stays the same. Addresses and invitations
+generated on this device carry that name in the existing ticket field.
+
 ## Compatibility
 
-- The shared root volume stores its opt-in setting in `root.json` and runtime
+- The shared root volume stores its setting in `root.json` and runtime
   summary in `root-mount.json` in the kfs home. Older builds ignore both files,
   and the existing FSKit wire version 2 extension serves the root volume without
   protocol changes. No peer message or pool format changes here.

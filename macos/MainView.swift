@@ -12,15 +12,20 @@ enum AddMode: String, Identifiable {
     var id: String { rawValue }
 }
 
+@MainActor
+final class PoolActions: ObservableObject {
+    static let shared = PoolActions()
+    @Published var requestedMode: AddMode?
+}
+
 struct MainView: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var updater: Updater
+    @EnvironmentObject private var actions: PoolActions
     @LocalState private var adding: AddMode?
-    /// Owned here, not by PoolRow, because the row disappears once the pool is left.
     @LocalState private var leaving: Pool?
     @LocalState private var showingIdentity = false
     @LocalState private var recovering = false
-    /// Filled by the Create sheet; its code is shown once that sheet has closed.
     @LocalState private var created: NewPool?
     @LocalState private var shownCode: NewPool?
     @LocalState private var finderMenuOn = FIFinderSyncController.isExtensionEnabled
@@ -30,27 +35,22 @@ struct MainView: View {
         VStack(spacing: 0) {
             if let problem = engine.problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(.yellow.opacity(0.2))
+                    .font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12).background(.yellow.opacity(0.2))
             }
             if engine.needsFileSystemExtension {
-                // Cannot be dismissed: no pool mounts until the switch is on.
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text("Turn on the KFS file system").font(.headline)
-                        Text("macOS asks for this once: under Login Items & Extensions, choose By Category, click the ⓘ next to File System Extensions and turn on KFS. The switch under By App does not work. Your pools then open by themselves.")
+                        Text("In System Settings, under Login Items & Extensions, choose By Category, open File System Extensions and turn on KFS. The switch under By App does not work.")
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
                     Button("Open System Settings") {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!)
                     }
-                    .help("Opens System Settings, where you switch on KFS.")
                 }
-                .font(.callout)
-                .padding(12)
-                .background(.yellow.opacity(0.2))
+                .font(.callout).padding(12).background(.yellow.opacity(0.2))
             }
             if updater.available {
                 HStack {
@@ -58,70 +58,61 @@ struct MainView: View {
                     Spacer()
                     Button(updater.busy ? "Updating…" : "Update and Restart") { Task { await updater.install() } }
                         .disabled(updater.busy)
-                        .help("Your pools close for a moment, so save open files first.")
                 }
-                .font(.callout)
-                .padding(12)
-                .background(.teal.opacity(0.15))
+                .font(.callout).padding(12).background(.teal.opacity(0.15))
             }
             if !finderMenuOn && !hideFinderMenuHint && !engine.pools.isEmpty {
                 HStack {
-                    Label("Right-click files in Finder to see their history.", systemImage: "contextualmenu.and.cursorarrow")
+                    Label("Turn on Finder Menu to see file history from Finder.", systemImage: "contextualmenu.and.cursorarrow")
                     Spacer()
                     Button("Not Now") { hideFinderMenuHint = true }
-                        .help("You can turn it on later with Finder Menu Settings in the KFS menu.")
                     Button("Turn On…") { FIFinderSyncController.showExtensionManagementInterface() }
-                        .help("Opens System Settings, where you switch on KFS.")
                 }
-                .font(.callout)
-                .padding(12)
-                .background(.teal.opacity(0.15))
+                .font(.callout).padding(12).background(.teal.opacity(0.15))
             }
             if !engine.loaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if engine.pools.isEmpty {
-                if let root = engine.root, root.enabled || !root.entries.isEmpty {
-                    SharedRootRow(root: root).padding(.horizontal, 16).padding(.vertical, 10)
-                    Divider()
-                }
-                welcome
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
                         if let root = engine.root {
-                            SharedRootRow(root: root).padding(.vertical, 12)
+                            SharedRootRow(root: root).padding(.vertical, 14)
                             Divider()
                         }
-                        ForEach(engine.pools) { pool in
-                            PoolRow(pool: pool, onLeave: { leaving = $0 }).padding(.vertical, 12)
-                            Divider()
+                        if engine.pools.isEmpty {
+                            welcome.padding(.vertical, 32)
+                        } else {
+                            ForEach(engine.pools) { pool in
+                                PoolRow(pool: pool, onLeave: { leaving = $0 }).padding(.vertical, 12)
+                                Divider()
+                            }
                         }
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 18)
                 }
             }
         }
-        .frame(minWidth: 440, minHeight: 400)
-        // The switch is in System Settings, so look again when the user comes back.
+        .frame(minWidth: 500, minHeight: 420)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             finderMenuOn = FIFinderSyncController.isExtensionEnabled
         }
+        .onAppear(perform: consumeRequestedMode)
+        .onChange(of: actions.requestedMode) { _, _ in consumeRequestedMode() }
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL).prefix(10)
             files.forEach { InfoWindow.show(path: $0.path) }
             return !files.isEmpty
         }
         .toolbar {
-            Button { showingIdentity = true } label: {
-                Label("Personal Identity", systemImage: "person.crop.circle")
-            }
-            .help("Manage your identity or join a pool with it.")
+            Button("Join Pool…") { adding = .join }
+            Button("Create Pool…") { adding = .create }.buttonStyle(.borderedProminent)
             Menu {
-                Button("New Pool…") { adding = .create }
-                Button("Join with Invite…") { adding = .join }
+                Button("Personal Identity…") { showingIdentity = true }
                 Button("Use Recovery Code…") { recovering = true }
+                Divider()
+                SettingsLink { Text("Advanced Settings…") }
             } label: {
-                Label("Add Pool", systemImage: "plus")
+                Label("Manage KFS", systemImage: "ellipsis.circle")
             }
         }
         .sheet(isPresented: $showingIdentity) { IdentitySheet() }
@@ -134,39 +125,33 @@ struct MainView: View {
     private var welcome: some View {
         VStack(spacing: 12) {
             if let mascot = NSImage(named: "Mascot") {
-                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 114).accessibilityHidden(true)
+                Image(nsImage: mascot).resizable().scaledToFit().frame(height: 112).accessibilityHidden(true)
             }
-            Text("Share a folder without the cloud").font(.title2.bold())
-            Text("A pool is a folder shared directly between your devices and people you invite. Files open without downloading everything first.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 360)
-            HStack {
-                Button("Create a Pool…") { adding = .create }.buttonStyle(.borderedProminent)
-                Button("Join with Invite…") { adding = .join }
+            Text("Your files, together in Finder").font(.title2.bold())
+            Text("Create a pool or join one to open its files from Finder. KFS keeps encrypted copies on your devices and syncs directly between them.")
+                .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
+            HStack(spacing: 16) {
+                Button("Set Up Personal Identity…") { showingIdentity = true }.buttonStyle(.link)
+                Button("Use a Recovery Code…") { recovering = true }.buttonStyle(.link)
             }
-            .controlSize(.large)
-            Button("Use Recovery Code…") { recovering = true }.buttonStyle(.link)
-            VStack(spacing: 6) {
+            VStack(spacing: 5) {
                 Label("Save your recovery code offline when you create a pool.", systemImage: "key.horizontal")
                 Text("Keep a separate backup of important files.")
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: 380)
+            .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 8)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(20).frame(maxWidth: .infinity)
+    }
+
+    private func consumeRequestedMode() {
+        guard let mode = actions.requestedMode else { return }
+        actions.requestedMode = nil
+        adding = mode
     }
 }
 
 private struct SharedRootRow: View {
-    @EnvironmentObject private var engine: Engine
     let root: RootStatus
-    @LocalState private var switching = false
-    @LocalState private var note: String?
-
     private var summary: String {
         if let err = root.error, !root.waitsForExtension {
             return err
@@ -180,7 +165,7 @@ private struct SharedRootRow: View {
         if root.enabled {
             return root.waitsForExtension ? "Waiting for KFS file system extension" : "Mounting in Finder…"
         }
-        return "Show mounted pools and saved trusted domains in one read-only Finder volume"
+        return "Shared Finder volume is off · change it in Advanced Settings"
     }
 
     var body: some View {
@@ -199,21 +184,6 @@ private struct SharedRootRow: View {
                     Button("Open in Finder") { NSWorkspace.shared.open(folder) }
                         .buttonStyle(.borderedProminent)
                 }
-                Toggle("Shared KFS Volume", isOn: Binding(get: { root.enabled }, set: { on in
-                    switching = true
-                    note = nil
-                    Task {
-                        defer { switching = false }
-                        do { try await engine.setSharedRoot(on) } catch { note = error.localizedDescription }
-                    }
-                }))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .disabled(switching)
-                .help("Mounts a read-only KFS volume in Finder listing your mounted pools and saved trusted domains.")
-            }
-            if let note {
-                Text(note).font(.caption).foregroundStyle(.red).textSelection(.enabled)
             }
         }
     }
@@ -237,25 +207,26 @@ struct PoolRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Image(systemName: "folder.fill").font(.title).foregroundStyle(.teal)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(pool.name).font(.headline)
-                    Text(summary).font(.callout).foregroundStyle(pool.error == nil || pool.waitsForExtension ? Color.secondary : Color.red)
+                Button {
+                    if let folder = pool.folder { NSWorkspace.shared.open(folder) }
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder.fill").font(.title).foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pool.name).font(.headline)
+                            Text(summary).font(.callout).foregroundStyle(pool.error == nil || pool.waitsForExtension ? Color.secondary : Color.red)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(pool.folder == nil)
+                .accessibilityHint(pool.folder == nil ? "Pool folder is not mounted" : "Opens this pool in Finder")
                 Spacer()
-                if role == "admin" {
-                    Button("Invite…") { showInvite = true }
-                }
                 if pool.unmounted {
                     Button("Mount") { mount(true) }
                         .buttonStyle(.borderedProminent)
                         .disabled(switching)
-                } else {
-                    Button("Open") {
-                        if let folder = pool.folder { NSWorkspace.shared.open(folder) }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(pool.folder == nil)
                 }
                 Menu {
                     // Also while the extension is off, so that the pool can run without it.
@@ -264,6 +235,7 @@ struct PoolRow: View {
                     }
                     Button("Devices…") { showDevices = true }.disabled(pool.status == nil)
                     if role == "admin" {
+                        Button("Invite…") { showInvite = true }
                         Button("Device Enrollment…") { showEnrollment = true }
                     }
                     Button("Settings…") { showSettings = true }
@@ -794,6 +766,10 @@ struct AddSheet: View {
     @LocalState private var error: String?
     @LocalState private var busy = false
     @LocalState private var scanning = false
+    @LocalState private var addressInput: String?
+    @LocalState private var domainInput: String?
+    @LocalState private var showingIdentity = false
+    @LocalState private var localName = ""
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -802,16 +778,19 @@ struct AddSheet: View {
             Text(mode == .create ? "New Pool" : "Join a Pool").font(.title3.bold())
             Text(mode == .create
                 ? "Choose a name. The pool appears as a folder in Finder, and you can invite others to it."
-                : "Paste or scan the invite you were sent. It starts with “kfs2”.")
+                : "Choose what the pool admin shared with you.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            TextField(mode == .create ? "Family photos" : "Invite", text: $text)
+            TextField(mode == .create ? "Family photos" : "Domain, verification details, address or invitation", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(submit)
             if mode == .join {
                 HStack {
                     Button("Paste") { text = NSPasteboard.general.string(forType: .string) ?? text }
                     Button("Scan QR Code…") { scanning = true }
+                }
+                if InviteCode.inputKind(trimmed) == .ticket {
+                    TextField("Local pool name for private joins (optional)", text: $localName)
                 }
             }
             if let error {
@@ -820,14 +799,22 @@ struct AddSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(mode == .create ? "Create" : "Join", action: submit)
+                Button(mode == .create ? "Create" : "Continue", action: submit)
                     .keyboardShortcut(.defaultAction)
                     .disabled(trimmed.isEmpty || busy)
             }
         }
         .padding(20)
         .frame(width: 380)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
         .sheet(isPresented: $scanning) { InviteScanner { text = $0 } }
+        .sheet(isPresented: $showingIdentity) {
+            IdentitySheet(initialAddress: addressInput ?? "",
+                          initialDomainDetails: domainInput,
+                          initialLocalName: localName.trimmingCharacters(in: .whitespacesAndNewlines),
+                          joined: { dismiss() })
+        }
     }
 
     private func submit() {
@@ -837,9 +824,24 @@ struct AddSheet: View {
             do {
                 if mode == .create {
                     onCreated(try await engine.create(trimmed))
+                } else if InviteCode.inputKind(trimmed) == .domain {
+                    domainInput = trimmed
+                    addressInput = nil
+                    busy = false
+                    showingIdentity = true
+                    return
                 } else {
-                    // An invite copied from a QR code is in capitals.
-                    try await engine.join(InviteCode.invite(from: trimmed) ?? trimmed)
+                    let ticket = InviteCode.invite(from: trimmed) ?? trimmed
+                    let kind = try await engine.inspectTicket(ticket)
+                    if kind == "address" {
+                        addressInput = ticket
+                        domainInput = nil
+                        busy = false
+                        showingIdentity = true
+                        return
+                    }
+                    guard kind == "invite" else { throw CommandError(message: "Could not identify that address or invitation.") }
+                    try await engine.join(ticket, localName: localName.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
                 dismiss()
             } catch {
@@ -1278,11 +1280,25 @@ private struct IdentitySheet: View {
     @LocalState private var pending: PendingEnrollmentState?
     @LocalState private var pendingAddress: String?
     @LocalState private var pendingStorage: String?
+    @LocalState private var pendingLocalName: String?
     @LocalState private var savedPending: [PendingEnrollment] = []
     @LocalState private var discardingPending: PendingEnrollment?
     @LocalState private var showDomains = false
     @LocalState private var forgetting = false
     @LocalState private var cloud = false
+    @LocalState private var localName: String
+    @LocalState private var openInitialDomain: Bool
+    private let initialDomainDetails: String?
+    private let joined: () -> Void
+
+    init(initialAddress: String = "", initialDomainDetails: String? = nil,
+         initialLocalName: String = "", joined: @escaping () -> Void = {}) {
+        _address = LocalState(initialValue: initialAddress)
+        _localName = LocalState(initialValue: initialLocalName)
+        _openInitialDomain = LocalState(initialValue: initialDomainDetails != nil)
+        self.initialDomainDetails = initialDomainDetails
+        self.joined = joined
+    }
 
     private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1306,12 +1322,16 @@ private struct IdentitySheet: View {
                     Spacer()
                     Button("Join by Domain…") { showDomains = true }
                         .sheet(isPresented: $showDomains, onDismiss: { reloadPending() }) {
-                            TrustedDomainsSheet(identity: identity) { dismiss() }
+                            TrustedDomainsSheet(identity: identity, initialDetails: initialDomainDetails ?? "") {
+                                dismiss()
+                                joined()
+                            }
                         }
                 }
                 Text("Share your public ID with the admin and ask for the address from their admin device. Use Enroll if they already allowed you, or Request Approval to ask for one-device approval.")
                     .fixedSize(horizontal: false, vertical: true)
                 TextField("Pool address", text: $address)
+                TextField("Local pool name (optional)", text: $localName)
                 Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
                 if useStorage {
                     TextField("Trusted storage address", text: $storageAddress)
@@ -1337,8 +1357,8 @@ private struct IdentitySheet: View {
                 if let pending, let pendingAddress {
                     PendingEnrollmentCard(
                         pending: pending,
-                        onRetry: { enrollDirect(mode: .request, value: pendingAddress, viaStorage: pendingStorage, identity: identity) },
-                        onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, viaStorage: nil, identity: identity) }
+                        onRetry: { enrollDirect(mode: .request, value: pendingAddress, viaStorage: pendingStorage, identity: identity, localName: pendingLocalName) },
+                        onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, viaStorage: nil, identity: identity, localName: pendingLocalName) }
                     )
                 }
                 if !savedPending.isEmpty {
@@ -1391,6 +1411,12 @@ private struct IdentitySheet: View {
         .font(.callout).padding(22).frame(width: 480)
         .disabled(busy).interactiveDismissDisabled(busy)
         .onAppear { load() }
+        .onChange(of: identity?.id) { _, id in
+            if id != nil && openInitialDomain {
+                openInitialDomain = false
+                showDomains = true
+            }
+        }
         .alert("Forget this identity on this Mac?", isPresented: $forgetting) {
             Button("Cancel", role: .cancel) {}
             Button("Forget", role: .destructive) {
@@ -1430,9 +1456,10 @@ private struct IdentitySheet: View {
         }
     }
 
-    private func enrollDirect(mode: EnrollMode, value: String, viaStorage: String?, identity: PersonalIdentity) {
+    private func enrollDirect(mode: EnrollMode, value: String, viaStorage: String?, identity: PersonalIdentity, localName: String? = nil) {
+        let chosenName = localName ?? self.localName.trimmingCharacters(in: .whitespacesAndNewlines)
         perform {
-            let result = try await engine.enroll(address: value, identity: identity, mode: mode, viaStorage: viaStorage)
+            let result = try await engine.enroll(address: value, identity: identity, mode: mode, viaStorage: viaStorage, localName: chosenName)
             if mode == .withdraw {
                 if pendingAddress == value {
                     pending = nil
@@ -1446,6 +1473,7 @@ private struct IdentitySheet: View {
             case let .pending(device, message):
                 pendingAddress = value
                 pendingStorage = viaStorage
+                pendingLocalName = chosenName
                 pending = PendingEnrollmentState(targetLabel: nil, device: device, message: message, viaStorage: viaStorage != nil)
                 note = nil
             case let .enrolled(message):
@@ -1456,6 +1484,7 @@ private struct IdentitySheet: View {
                 }
                 if mode == .enroll {
                     dismiss()
+                    joined()
                 } else {
                     note = message
                 }
@@ -1507,7 +1536,13 @@ private struct IdentitySheet: View {
         note = nil
         Task {
             defer { busy = false }
-            do { try await work() } catch { note = error.localizedDescription }
+            do {
+                try await work()
+                if identity != nil && openInitialDomain {
+                    openInitialDomain = false
+                    showDomains = true
+                }
+            } catch { note = error.localizedDescription }
         }
     }
 }
@@ -2444,9 +2479,12 @@ private struct TrustedDomainsSheet: View {
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
     let identity: PersonalIdentity
+    var initialDetails: String = ""
     let joined: () -> Void
     @LocalState private var domains: [PoolDomain] = []
     @LocalState private var details = ""
+    @LocalState private var poolID = ""
+    @LocalState private var adminID = ""
     @LocalState private var useStorage = false
     @LocalState private var storageAddress = ""
     @LocalState private var proposed: PoolDomain?
@@ -2466,9 +2504,17 @@ private struct TrustedDomainsSheet: View {
             HStack {
                 TextField("Domain, pool ID and admin device ID", text: $details)
                 Button("Verify…") {
-                    do { proposed = try PoolDomain(verification: details) }
+                    let value = details.split(whereSeparator: { $0.isWhitespace }).count == 1
+                        ? "\(details) \(poolID) \(adminID)" : details
+                    do { proposed = try PoolDomain(verification: value) }
                     catch { note = error.localizedDescription }
                 }.disabled(details.isEmpty)
+            }
+            if details.split(whereSeparator: { $0.isWhitespace }).count == 1 && !details.isEmpty {
+                Text("If this domain is saved below, use its Enroll or Request Approval button. Otherwise, enter both IDs from the admin.")
+                    .font(.callout).foregroundStyle(.secondary)
+                TextField("Pool ID", text: $poolID)
+                TextField("Admin device ID", text: $adminID)
             }
             Divider()
             Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
@@ -2551,6 +2597,7 @@ private struct TrustedDomainsSheet: View {
         }
         .padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
         .onAppear {
+            details = initialDetails
             perform {
                 domains = try await engine.domains()
                 savedPending = (try? await engine.pendingEnrollments()) ?? []

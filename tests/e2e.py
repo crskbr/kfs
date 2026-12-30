@@ -1483,6 +1483,42 @@ def enrollment_approval(t):
     assert enrolled(a) == []
     assert json.loads(a.cli("enrollment", "list", "--json")) == []
 
+    # Local names apply to invites and direct addresses, including stdin and withdrawal.
+    named = t.node("named-invite")
+    ticket = a.invite()
+    # Inspection reads only stdin and reports the kind, never the ticket itself.
+    assert named.cli("inspect-ticket", input=ticket + "\n") == "invite"
+    assert named.cli("inspect-ticket", input=address + "\n") == "address"
+    invalid = "kfs2invalidsecret"
+    result = named.run("inspect-ticket", input=invalid + "\n")
+    assert result.returncode != 0 and invalid not in result.stdout + result.stderr
+    named.refusal("inspect-ticket", input="x" * 16386, contains="address too long")
+    named.refusal("join", "-", input="x" * 16386, contains="invite too long")
+    occupied = t.node("occupied-name")
+    occupied.cli("create", "Local pool")
+    original = (occupied.home / "config.json").read_bytes()
+    occupied.refusal("join", ticket, "--local-name", "Local pool", contains="already have a pool")
+    assert (occupied.home / "config.json").read_bytes() == original
+    named.cli("join", "-", "--local-name", "Local pool", input=ticket + "\n")
+    assert json.loads((named.home / "config.json").read_text())["name"] == "Local pool"
+    before = (named.home / "config.json").read_bytes()
+    named.refusal("join", ticket, "--local-name", "Local pool", contains="already have a pool")
+    assert (named.home / "config.json").read_bytes() == before
+    named.refusal("join", ticket, "--local-name", "../bad", contains="folder name")
+
+    local = requester("local-request")
+    local.cli("enroll", "--request", "-", "--local-name", "Private pool",
+              "--relay", "none", "--no-discovery", input=address + "\n")
+    pending = (local.home / "pending-enrollment.json").read_bytes()
+    local.cli("enroll", "--request", address, "--local-name", "Private pool",
+              "--relay", "none", "--no-discovery")
+    assert (local.home / "pending-enrollment.json").read_bytes() == pending
+    local.cli("enroll", "--withdraw", "-", "--local-name", "Private pool",
+              "--relay", "none", "--no-discovery", input=address + "\n")
+    assert not (local.home / "pending-enrollment.json").exists()
+    assert requests(a) == []
+
+
     # Duplicate retry keeps one request and the same pending device; non-admins are refused; withdraw cancels both sides.
     w = requester("withdrawn")
     w_dev = request_access(w, "withdrawn")
