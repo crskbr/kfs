@@ -23,6 +23,20 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 #[derive(Subcommand)]
+enum RootAction {
+    /// Show shared root status, mount path and exposed entries
+    Status { #[arg(long)] json: bool },
+    /// Mount a shared read-only KFS root volume listing pools and trusted domains
+    On {
+        /// Optional custom mount point outside ~/.kfs and per-pool mount folders
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Disable and unmount the shared root volume
+    Off,
+}
+
+#[derive(Subcommand)]
 enum UserAction {
     /// Show labels, enrollment roles here, signed issuer counts and active device counts
     List { #[arg(long)] json: bool },
@@ -154,6 +168,14 @@ enum Cmd {
     },
     /// Print a Bash/Zsh function for cd /kfs/DOMAIN
     Shell,
+    /// Manage the shared KFS root volume listing mounted pools and trusted domains
+    Root {
+        #[command(subcommand)]
+        action: Option<RootAction>,
+        /// Print status as JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Manage the personal identity shared by this home's pools
     Identity {
         #[command(subcommand)]
@@ -435,6 +457,9 @@ struct StartArgs {
     /// Take part without mounting anything
     #[arg(long, conflicts_with = "mount")]
     no_mount: bool,
+    /// Mount the shared read-only KFS root volume for this session [default: ~/Library/KFS-Root/KFS on macOS, ~/kfs-root on Linux]
+    #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with = "no_mount")]
+    root: Option<Option<PathBuf>>,
     /// Disk space per pool for other members' files, e.g. 500M or 20G [default: 5G, or `kfs set`]
     ///
     /// A value given here takes precedence over `kfs set` until this kfs stops.
@@ -607,6 +632,10 @@ async fn main() -> Result<()> {
         ensure!(cli.pool.is_none(), "path selects the pool by domain, omit --pool");
         return domain_path(&base, &domain, enroll, relay, discovery).await;
     }
+    if let Cmd::Root { action, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "the shared root applies to the whole home, omit --pool");
+        return run_root(&base, &user, action.unwrap_or(RootAction::Status { json }), json).await;
+    }
     if let Cmd::Domain { action } = cli.cmd {
         ensure!(cli.pool.is_none(), "domain bindings apply to the whole home, omit --pool");
         return domains::run(&base, action);
@@ -634,7 +663,7 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
-        Cmd::Shell | Cmd::Path { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
         Cmd::Users { action } => {
             let home = if all { only_pool(&base)? } else { home };
             let command = match action {
@@ -1028,6 +1057,9 @@ async fn main() -> Result<()> {
             if all && args.mount.is_some() {
                 bail!("--mount applies to one pool; add --pool <name>");
             }
+            if !all && args.root.is_some() {
+                bail!("--root covers all pools; omit --pool");
+            }
             let stop = stop_signal(args.exit_with_stdin)?;
             println!("Press Ctrl-C to stop.");
             tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
@@ -1040,7 +1072,7 @@ async fn main() -> Result<()> {
                 settings: settings::Saved { cache: args.cache, replicas: args.replicas, ..Default::default() },
             };
             if all {
-                supervisor::run(base, options, args.join.as_deref(), stop, print_event).await?;
+                supervisor::run(base, options, args.join.as_deref(), args.root, stop, print_event).await?;
             } else {
                 if let Some(tickets) = &args.join {
                     join_all(&home, cli.pool.as_deref(), tickets, print_event);
@@ -1052,6 +1084,97 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> Result<()> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (base, user, action, json);
+        bail!("the shared root volume is unavailable on this platform");
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use kfs::cli::root;
+        match action {
+            RootAction::On { path } => {
+                let path = match path {
+                    Some(p) => Some(root::validate_path(base, user, &p)?),
+                    None => root::load_config(base)?.path,
+                };
+                if let Some(p) = &path {
+                    root::validate_path(base, user, p)?;
+                }
+                let shown = path.clone().unwrap_or_else(|| layout::shared_root(user));
+                root::save_config(base, &root::RootConfig { enabled: true, path })?;
+                if supervisor::running(base) {
+                    println!("Shared KFS root enabled at {}. The running kfs will mount it in a few seconds.", shown.display());
+                } else {
+                    println!("Shared KFS root enabled at {}. Run `kfs start` to mount it.", shown.display());
+                }
+            }
+            RootAction::Off => {
+                let mut cfg = root::load_config(base)?;
+                cfg.enabled = false;
+                root::save_config(base, &cfg)?;
+                if supervisor::running(base) {
+                    println!("Shared KFS root disabled. The running kfs will unmount it once no program is using it.");
+                } else {
+                    println!("Shared KFS root disabled.");
+                }
+            }
+            RootAction::Status { json: sub_json } => {
+                let json = json || sub_json;
+                let cfg = root::load_config(base)?;
+                let running = supervisor::running(base);
+                let rt = running.then(|| root::load_runtime(base)).flatten();
+                let path = rt
+                    .as_ref()
+                    .map(|r| r.path.clone())
+                    .or(cfg.path)
+                    .unwrap_or_else(|| layout::shared_root(user));
+                let no_attach = std::env::var("KFS_TEST_NO_ATTACH").as_deref() == Ok("1");
+                let mounted = match &rt {
+                    Some(r) if r.mounted => {
+                        if no_attach {
+                            true
+                        } else {
+                            kfs::cli::is_mounted(&r.path).await.unwrap_or(false)
+                        }
+                    }
+                    _ => false,
+                };
+                let error = rt.as_ref().and_then(|r| r.error.clone());
+                let entries = rt.map(|r| r.entries).unwrap_or_else(|| root::offline_entries(base));
+                let status = root::RootStatus { enabled: cfg.enabled, mounted, path, error, entries };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    let state = if status.mounted {
+                        format!("mounted at {}", status.path.display())
+                    } else if status.enabled {
+                        format!("enabled, not mounted ({})", status.path.display())
+                    } else {
+                        format!("disabled ({})", status.path.display())
+                    };
+                    println!("Shared KFS root: {state}");
+                    if let Some(err) = &status.error {
+                        println!("Error: {err}");
+                    }
+                    if status.entries.is_empty() {
+                        println!("No mounted pools or saved domains yet.");
+                    } else {
+                        for e in &status.entries {
+                            match &e.target {
+                                Some(target) => println!("  {}  ({}) -> {}", e.name, e.kind, target.display()),
+                                None => println!("  {}  ({})", e.name, e.kind),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn print_event(event: Event<'_>) {
     match event {
         Event::FilesReady(_) => {}
@@ -1059,7 +1182,10 @@ fn print_event(event: Event<'_>) {
         Event::InviteError(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
         Event::PoolError { home, error } => eprintln!("Pool in {} failed: {error}", home.display()),
         Event::OldMountHasFiles(dir) => eprintln!("{} holds files that are not in the pool. Move them into it", dir.display()),
-        Event::Mounted { pool, dir } => println!("Pool {pool:?} is mounted at {}", dir.display()),
+        Event::Mounted { pool, dir, .. } => println!("Pool {pool:?} is mounted at {}", dir.display()),
+        Event::Unmounted { pool } => println!("Pool {pool:?} was unmounted"),
+        Event::RootMounted { dir } => println!("Shared KFS root is mounted at {}", dir.display()),
+        Event::RootError { error } => eprintln!("Shared KFS root failed: {error}"),
         Event::UnmountError(e) => eprintln!("{e:#}"),
     }
 }
@@ -1257,11 +1383,12 @@ fn print_info(reply: &Value) {
 /// The running pool that shows a full path, and the path inside that pool.
 fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
     let given = Path::new(path);
-    // Follow links in the folder's name, but not a dead mount.
+    // Follow links in the folder's name (or a symlink inside the shared root), but not a dead mount.
     let real = given.parent().and_then(|p| p.canonicalize().ok()).zip(given.file_name()).map(|(p, n)| p.join(n));
+    let target = given.canonicalize().ok();
     for home in layout::private_homes(base)? {
         let Some(mount) = read_status(&home).ok().and_then(|s| s.mount) else { continue };
-        for p in [Some(given), real.as_deref()].into_iter().flatten() {
+        for p in [Some(given), real.as_deref(), target.as_deref()].into_iter().flatten() {
             let inside = p.strip_prefix(&mount).map(Path::to_path_buf).or_else(|_| {
                 let plain = |p: &Path| PathBuf::from(layout::nfc(&p.to_string_lossy()));
                 plain(p).strip_prefix(plain(&mount)).map(Path::to_path_buf)

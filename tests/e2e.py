@@ -3313,7 +3313,130 @@ def chunked(t):
     t.ok("restored older version saved byte for byte by `kfs leave`")
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+def shared_root(t):
+    """The shared read-only KFS root lists mounted pools and trusted domains without network joins."""
+    a = t.node("alice", flags=[])
+    (a.work / "note.txt").write_text("hello root")
+    a.create()
+    # Read pool and admin IDs via `kfs dns --json` after a brief start, or via a single pool start.
+    sockdir = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp")) if sys.platform == "darwin" else None
+    if sockdir is not None:
+        a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
+    log = a.dir / "root.log"
+
+    def start_supervisor():
+        a.proc = subprocess.Popen(
+            [BIN, "--home", str(a.home), "start", "--relay", "none", "--no-discovery"],
+            stdout=open(log, "a"), stderr=subprocess.STDOUT, env=a.env(),
+        )
+        until("supervisor holds its lock", lambda: (a.home / "start.lock").exists())
+
+    def root_status():
+        return json.loads(a.cli("root", "status", "--json"))
+
+    other_pool = "11" * 32
+    other_admin = "22" * 32
+    try:
+        before = root_status()
+        assert before["enabled"] is False and before["mounted"] is False, before
+
+        start_supervisor()
+        until("pool is mounted", lambda: (s := a.status()) and s.get("mount") is not None, 30)
+        pool_id = json.loads((a.home / "config.json").read_text())["pool"]
+        admin_id = "33" * 32
+        a.cli("domain", "trust", "kmbr.io", pool_id, admin_id)
+        a.cli("domain", "trust", "later.example.org", other_pool, other_admin)
+        a.cli("root", "on")
+
+        until("shared root is mounted", lambda: root_status()["mounted"], 20)
+        st = root_status()
+        by_name = {e["name"]: e for e in st["entries"]}
+        assert by_name[POOL]["kind"] == "pool" and by_name[POOL]["target"], by_name
+        assert by_name["kmbr.io"]["kind"] == "domain" and by_name["kmbr.io"]["target"] == by_name[POOL]["target"], by_name
+        assert by_name["later.example.org"]["kind"] == "not_joined" and by_name["later.example.org"]["target"] is None, by_name
+        t.ok("kfs root on mounts the shared root with local pools, domain aliases and unjoined domains")
+
+        if sys.platform == "darwin":
+            # Connect directly to the FSKit root socket (works even without the signed extension).
+            def find_root_volume():
+                for sock in sorted(sockdir.glob("*.sock")):
+                    try:
+                        v = Volume(str(sock))
+                        version, name, root_attr = v.hello()
+                        if version == 2 and name == "KFS" and root_attr.id == 1 and root_attr.dir:
+                            return v, sock
+                        v.close()
+                    except Exception:
+                        pass
+                return None
+
+            v, root_sock = until("root volume answers HELLO as KFS", find_root_volume, 20)
+            try:
+                assert stat.S_IMODE(os.stat(root_sock).st_mode) == 0o600
+                names = v.list(1)
+                assert {POOL, "kmbr.io", "later.example.org"}.issubset(names), names
+                err, _ = v.lookup(1, "stranger.example")
+                assert err == errno.ENOENT, err
+                err, _ = v.call(5, struct.pack(">Q", 1) + wire_str("blocked") + b"\x00" + struct.pack(">I", 0o644))
+                assert err == errno.EROFS, err
+
+                err, kmbr = v.lookup(1, "kmbr.io")
+                assert err == 0 and not kmbr.dir, (err, kmbr)
+                err, body = v.call(17, struct.pack(">Q", kmbr.id))
+                assert err == 0, err
+                r = Reader(body)
+                r.attr()
+                assert r.str() == by_name[POOL]["target"]
+
+                err, later = v.lookup(1, "later.example.org")
+                assert err == 0 and later.dir, (err, later)
+                err, notice = v.lookup(later.id, "Join this pool.txt")
+                assert err == 0 and not notice.dir, (err, notice)
+                err, data = v.read(notice.id)
+                assert err == 0 and b"kfs enroll later.example.org" in data and b"No network request" in data, (err, data)
+
+                v.pushes.clear()
+                a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
+                v.wait_push(2, later.id)
+                v.wait_push(1, 1)
+                assert "later.example.org" not in v.list(1)
+                t.ok("macOS FSKit root serves KFS volume, read-only notices, symlinks and live push updates")
+            finally:
+                v.close()
+        else:
+            root_path = pathlib.Path(st["path"])
+            assert os.path.ismount(root_path), root_path
+            assert (root_path / "kmbr.io/note.txt").read_text() == "hello root"
+            assert (root_path / POOL / "note.txt").read_text() == "hello root"
+            info_file = json.loads(a.cli("info", str(root_path / "kmbr.io/note.txt"), "--json"))
+            assert info_file["pool"] == POOL, info_file
+            info_dir = json.loads(a.cli("info", str(root_path / "kmbr.io"), "--json"))
+            assert info_dir["pool"] == POOL, info_dir
+            notice_text = (root_path / "later.example.org/Join this pool.txt").read_text()
+            assert "kfs enroll later.example.org" in notice_text and "No network request" in notice_text
+            assert not (root_path / "stranger.example").exists()
+            try:
+                (root_path / "blocked").write_text("no")
+                raise AssertionError("shared root accepted a write")
+            except OSError as e:
+                assert e.errno == errno.EROFS, e
+            a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
+            until("forgotten domain disappears from FUSE root",
+                  lambda: not (root_path / "later.example.org").exists(), 15)
+            t.ok("Linux FUSE root serves pool symlinks, kfs info, read-only notices and live updates")
+
+        a.cli("root", "off")
+        until("shared root unmounts on kfs root off", lambda: not root_status()["mounted"] and not root_status()["enabled"], 20)
+        if sys.platform != "darwin":
+            assert not os.path.ismount(st["path"]) and not pathlib.Path(st["path"]).exists()
+        t.ok("kfs root off cleanly unmounts and disables the shared root")
+    finally:
+        a.stop()
+        if sockdir is not None:
+            shutil.rmtree(sockdir, ignore_errors=True)
+
+
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

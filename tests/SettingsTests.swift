@@ -250,6 +250,33 @@ struct SettingsTests {
         let resetArgs = try PoolUser.roleArguments(pool: "work", id: user, role: .reader, resetDevices: true)
         precondition(resetArgs == ["--pool=work", "users", "role", user, "--role", "reader", "--reset-devices"])
         precondition(!PoolUser.validName("spoof\u{202e}"))
+
+        // Shared KFS root volume status JSON and CLI arguments.
+        let rootJSON = """
+        {
+          "enabled": true,
+          "mounted": true,
+          "path": "/Users/me/Library/KFS-Root/KFS",
+          "error": null,
+          "entries": [
+            {"name": "family", "kind": "pool", "target": "/Users/me/Library/KFS/family", "pool": "family"},
+            {"name": "kmbr.io", "kind": "domain", "target": "/Users/me/Library/KFS/family", "pool": "family"},
+            {"name": "photos.example.org", "kind": "not_joined", "target": null, "pool": null}
+          ]
+        }
+        """
+        let rootStatus = try decoder.decode(RootStatus.self, from: Data(rootJSON.utf8))
+        precondition(rootStatus.enabled && rootStatus.mounted && rootStatus.folder?.path == "/Users/me/Library/KFS-Root/KFS")
+        precondition(!rootStatus.waitsForExtension && rootStatus.entries.count == 3)
+        precondition(rootStatus.entries[1] == RootEntry(name: "kmbr.io", kind: "domain", target: "/Users/me/Library/KFS/family", pool: "family"))
+        precondition(rootStatus.entries[2].kind == "not_joined" && rootStatus.entries[2].target == nil)
+        let rootWaitingJSON = """
+        {"enabled":true,"mounted":false,"path":"/Users/me/Library/KFS-Root/KFS","error":"turn on the KFS file system extension in System Settings","entries":[]}
+        """
+        let rootWaiting = try decoder.decode(RootStatus.self, from: Data(rootWaitingJSON.utf8))
+        precondition(rootWaiting.waitsForExtension && rootWaiting.folder == nil)
+        precondition(RootStatus.toggleArguments(enabled: true) == ["root", "on"])
+        precondition(RootStatus.toggleArguments(enabled: false) == ["root", "off"])
         let grantAdmin = PoolUser.RoleConfirmation(user: decodedUsers[0], role: .admin)
         precondition(grantAdmin.title.contains("Admin"))
         precondition(grantAdmin.message.contains("rotate the pool key"))

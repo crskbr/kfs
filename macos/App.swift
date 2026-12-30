@@ -75,6 +75,10 @@ struct MenuContent: View {
     @LocalState private var atLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
+        if let folder = engine.root?.folder {
+            Button("Open KFS Volume") { NSWorkspace.shared.open(folder) }
+            if !engine.pools.isEmpty { Divider() }
+        }
         ForEach(engine.pools) { pool in
             if pool.unmounted {
                 Button("Mount \(pool.name)") {
@@ -95,6 +99,15 @@ struct MenuContent: View {
         Button("Show KFS Window") {
             openWindow(id: "main")
             NSApp.activate()
+        }
+        if let root = engine.root {
+            Toggle("Shared KFS Volume", isOn: Binding(get: { root.enabled }, set: { on in
+                Task {
+                    do { try await engine.setSharedRoot(on) } catch {
+                        await Updater.alert("KFS could not update the shared volume", error.localizedDescription)
+                    }
+                }
+            }))
         }
         Toggle("Pool Notifications", isOn: Binding(get: { alerts.enabled }, set: { _ in
             Task { await alerts.toggle() }

@@ -40,6 +40,7 @@ use tokio::{
 use super::{
     Item, Kfs, MAX_TRANSFER, Type,
     open::{Changes, Files, Opened, id},
+    root::{RootAttr, RootFs, RootKind},
 };
 use crate::index::ROOT;
 
@@ -215,7 +216,7 @@ fn put_str(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct Attr {
     id: u64,
     parent: u64,
@@ -246,6 +247,22 @@ impl Attr {
             used: a.used,
             secs: a.mtime.seconds.into(),
             nanos: a.mtime.nseconds,
+        }
+    }
+
+    fn from_root(a: &RootAttr) -> Self {
+        Self {
+            id: a.id,
+            parent: a.parent,
+            dir: a.kind == RootKind::Dir,
+            link: a.kind == RootKind::Link,
+            mode: a.mode & 0o7777,
+            uid: a.uid,
+            gid: a.gid,
+            size: a.size,
+            used: a.size.div_ceil(512) * 512,
+            secs: a.secs,
+            nanos: 0,
         }
     }
 
@@ -970,6 +987,244 @@ fn serve(server: Arc<Server>, socket: &Path) -> Result<JoinHandle<()>> {
     })))
 }
 
+/// Follows from where the shared root lives. Distinct domain from per-pool sockets.
+fn root_socket_name(base: &Path) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"kfs root volume").update(base.as_os_str().as_bytes());
+    format!("{}.sock", &hash.finalize().to_hex()[..16])
+}
+
+struct RootServer {
+    root: Arc<RootFs>,
+    name: String,
+    live: Arc<Live>,
+}
+
+async fn root_connection(server: Arc<RootServer>, stream: UnixStream, mut stop: tokio::sync::watch::Receiver<bool>) {
+    let (mut from, mut to) = stream.into_split();
+    let Ok(first) = read_frame(&mut from).await else { return };
+    let Some((tag, Request::Hello { version })) = parse(first) else { return };
+    if version != VERSION {
+        to.write_all(&reply(tag, Err(Errno::PROTONOSUPPORT))).await.ok();
+        return;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let _connected = Connected::new(server.live.clone());
+    let mut changes = server.root.changes();
+    let known: Arc<Mutex<HashMap<u64, Attr>>> = Default::default();
+    let hello = server.root.getattr(ROOT).map_err(errno).map(|root| {
+        let attr = Attr::from_root(&root);
+        known.lock().unwrap().insert(ROOT, attr);
+        let mut out = VERSION.to_be_bytes().to_vec();
+        put_str(&mut out, server.name.as_bytes());
+        attr.put(&mut out);
+        out
+    });
+    tx.send(reply(tag, hello)).ok();
+
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if to.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+    let watch_root = server.root.clone();
+    let watch_known = known.clone();
+    let watch_tx = tx.clone();
+    let mut watch_stop = stop.clone();
+    tasks.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = watch_stop.wait_for(|s| *s) => break,
+                r = changes.changed() => if r.is_err() { break },
+            }
+            tokio::time::sleep(SETTLE).await;
+            changes.borrow_and_update();
+            let ids: Vec<u64> = watch_known.lock().unwrap().keys().copied().collect();
+            let mut root_pushed = false;
+            for id in ids {
+                match watch_root.getattr(id) {
+                    Ok(a) => {
+                        let attr = Attr::from_root(&a);
+                        let mut map = watch_known.lock().unwrap();
+                        if id == ROOT {
+                            map.insert(ROOT, attr);
+                            root_pushed = true;
+                            watch_tx.send(push(CHANGED, ROOT)).ok();
+                        } else if map.get(&id).is_some_and(|old| old != &attr) {
+                            map.insert(id, attr);
+                            watch_tx.send(push(CHANGED, id)).ok();
+                        }
+                    }
+                    Err(NFS3ERR_STALE) => {
+                        watch_known.lock().unwrap().remove(&id);
+                        watch_tx.send(push(GONE, id)).ok();
+                    }
+                    _ => {}
+                }
+            }
+            if !root_pushed && watch_known.lock().unwrap().contains_key(&ROOT) {
+                watch_tx.send(push(CHANGED, ROOT)).ok();
+            }
+        }
+    });
+
+    loop {
+        let next = tokio::select! {
+            _ = stop.wait_for(|s| *s) => break,
+            r = read_frame(&mut from) => match r {
+                Ok(frame) => frame,
+                Err(_) => break,
+            },
+        };
+        let Some((tag, request)) = parse(next) else { break };
+        if matches!(request, Request::Hello { .. }) {
+            break;
+        }
+        let result: Result<Vec<u8>, Errno> = match request {
+            Request::Hello { .. } => Err(Errno::INVAL),
+            Request::Lookup { dir, name } => server.root.lookup(dir, &name).map_err(errno).map(|a| {
+                let attr = Attr::from_root(&a);
+                known.lock().unwrap().insert(attr.id, attr);
+                attrs(&[&attr])
+            }),
+            Request::Getattr { id } => server.root.getattr(id).map_err(errno).map(|a| {
+                let attr = Attr::from_root(&a);
+                known.lock().unwrap().insert(attr.id, attr);
+                attrs(&[&attr])
+            }),
+            Request::Setattr { .. }
+            | Request::Create { .. }
+            | Request::Remove { .. }
+            | Request::Rename { .. }
+            | Request::Write { .. }
+            | Request::Symlink { .. } => Err(Errno::ROFS),
+            Request::Open { id } => server.root.open(id).map_err(errno).map(|()| vec![]),
+            Request::Close { .. } | Request::Sync { .. } => Ok(vec![]),
+            Request::Read { id, offset, len } => {
+                if offset > i64::MAX as u64 {
+                    Err(Errno::INVAL)
+                } else {
+                    server.root.read(id, offset, len.min(MAX_TRANSFER)).map_err(errno).map(|(a, data)| {
+                        let attr = Attr::from_root(&a);
+                        let mut out = attrs(&[&attr]);
+                        put_str(&mut out, &data);
+                        out
+                    })
+                }
+            }
+            Request::Readlink { id } => server.root.readlink(id).map_err(errno).map(|(a, target)| {
+                let attr = Attr::from_root(&a);
+                let mut out = attrs(&[&attr]);
+                put_str(&mut out, &target);
+                out
+            }),
+            Request::List { dir, after } => server.root.list(dir).map_err(errno).map(|entries| {
+                let (mut more, mut count, mut list) = (false, 0u32, Vec::new());
+                for (id, name, a) in entries {
+                    if id <= after {
+                        continue;
+                    }
+                    let attr = Attr::from_root(&a);
+                    if list.len() + 4 + name.len() + Attr::LEN > MAX_LIST {
+                        more = true;
+                        break;
+                    }
+                    put_str(&mut list, name.as_bytes());
+                    attr.put(&mut list);
+                    count += 1;
+                }
+                [&[u8::from(more)][..], &count.to_be_bytes(), &list].concat()
+            }),
+            Request::Statfs => rustix::fs::statvfs(server.root.base()).map(|v| {
+                let mut out = (v.f_frsize as u32).to_be_bytes().to_vec();
+                for n in [v.f_blocks, v.f_bfree, v.f_bavail, v.f_files, v.f_ffree] {
+                    out.extend((n as u64).to_be_bytes());
+                }
+                out
+            }),
+            Request::Forget { id } => {
+                known.lock().unwrap().remove(&id);
+                Ok(vec![])
+            }
+        };
+        if tx.send(reply(tag, result)).is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+}
+
+fn serve_root(server: Arc<RootServer>, socket: &Path, mut stop: tokio::sync::watch::Receiver<bool>) -> Result<JoinHandle<()>> {
+    if socket.symlink_metadata().is_ok() {
+        std::fs::remove_file(socket)?;
+    }
+    let listener = UnixListener::bind(socket).context("starting the shared root file system server")?;
+    std::fs::set_permissions(socket, Permissions::from_mode(0o600))?;
+    let me = rustix::process::geteuid().as_raw();
+    Ok(tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            let accepted = tokio::select! {
+                _ = stop.wait_for(|s| *s) => break,
+                r = listener.accept() => r,
+            };
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    tracing::warn!("shared root file system server: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            match stream.peer_cred().map(|c| c.uid()) {
+                Ok(uid) if uid == me || uid == 0 => {}
+                other => {
+                    tracing::warn!("refused a shared root file system connection from {other:?}");
+                    continue;
+                }
+            }
+            connections.spawn(root_connection(server.clone(), stream, stop.clone()));
+            while connections.try_join_next().is_some() {}
+        }
+        connections.abort_all();
+    }))
+}
+
+pub(super) async fn attach_root(
+    root: Arc<RootFs>,
+    dir: &Path,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<Mounted> {
+    let base = root.base().canonicalize().unwrap_or_else(|_| root.base().to_owned());
+    let socket = socket_path(&root_socket_name(&base))?;
+    let live: Arc<Live> = Default::default();
+    let server = Arc::new(RootServer { root, name: "KFS".into(), live: live.clone() });
+    let server = serve_root(server, &socket, stop)?;
+    let attached = std::env::var("KFS_TEST_NO_ATTACH").as_deref() != Ok("1");
+    let mounted = Mounted { dir: dir.to_owned(), socket, server, live, attached };
+    if attached {
+        let mut mount = Command::new("/sbin/mount");
+        mount.args(["-F", "-t", "kfs", "-o", "nosuid,nodev,noexec,rdonly", "--"]).arg(&mounted.socket).arg(dir);
+        let out = tokio::time::timeout(Duration::from_secs(60), mount.kill_on_drop(true).output())
+            .await
+            .context("mounting took too long")??;
+        if !out.status.success() {
+            let said = [out.stdout, out.stderr].concat();
+            let said = String::from_utf8_lossy(&said);
+            if said.contains("is disabled") {
+                bail!("turn on the KFS file system extension in System Settings > General > Login Items & Extensions > By Category > File System Extensions");
+            }
+            bail!("mount failed: {}", said.trim());
+        }
+    }
+    Ok(mounted)
+}
+
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     let socket = socket_path(&socket_name(&fs.core.set.home.canonicalize()?))?;
     let live: Arc<Live> = Default::default();
@@ -1355,6 +1610,78 @@ mod tests {
         assert_eq!(total, 2998);
         assert_eq!(conn(1).known.lock().unwrap().len(), 1);
         core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_the_shared_root() {
+        use super::super::root::{MountedPool, RootRegistry};
+        let home = std::env::temp_dir().join(format!("kfs-fskit-root-{}", rand::random::<u64>()));
+        let base = home.join("home");
+        std::fs::create_dir_all(&base).unwrap();
+        let pool_id = iroh::SecretKey::generate().public();
+        let admin_id = iroh::SecretKey::generate().public();
+        let domains = serde_json::json!({ "kmbr.io": { "pool": pool_id, "admin": admin_id } });
+        std::fs::write(base.join("domains.json"), serde_json::to_vec(&domains).unwrap()).unwrap();
+
+        let reg = RootRegistry::new();
+        let root = RootFs::new(base.clone(), 501, 20, reg.clone());
+        let server = Arc::new(RootServer { root: root.clone(), name: "KFS".into(), live: Default::default() });
+        let (tx, stop) = tokio::sync::watch::channel(false);
+        let (a, b) = UnixStream::pair().unwrap();
+        tokio::spawn(root_connection(server, a, stop));
+        let mut c = Client { stream: b, tag: 0, pushes: Vec::new() };
+
+        let mut hello = c.call(HELLO, &VERSION.to_be_bytes()).await.ok().unwrap();
+        assert_eq!((hello.u32(), hello.str().as_deref()), (Some(VERSION), Some("KFS")));
+        let r = attr_from(&mut hello);
+        assert_eq!((r.id, r.parent, r.dir), (1, 1, true));
+
+        // Unknown name returns ENOENT without network; writes return EROFS.
+        assert_eq!(c.call(LOOKUP, &[&n(1)[..], &string("nope.example")].concat()).await.err(), Some(Errno::NOENT.raw_os_error() as u32));
+        let create = [&n(1)[..], &string("file"), &[0], &0o644u32.to_be_bytes()].concat();
+        assert_eq!(c.call(CREATE, &create).await.err(), Some(Errno::ROFS.raw_os_error() as u32));
+
+        // Unjoined domain appears as a directory with a readable Join this pool.txt file.
+        let mut kmbr = c.call(LOOKUP, &[&n(1)[..], &string("kmbr.io")].concat()).await.ok().unwrap();
+        let kmbr_dir = attr_from(&mut kmbr);
+        assert!(kmbr_dir.dir);
+        let mut notice = c.call(LOOKUP, &[&n(kmbr_dir.id)[..], &string("Join this pool.txt")].concat()).await.ok().unwrap();
+        let notice_attr = attr_from(&mut notice);
+        assert!(!notice_attr.dir && !notice_attr.link);
+        c.call(OPEN, &n(notice_attr.id)).await.ok().unwrap();
+        let mut data = c.call(READ, &[&n(notice_attr.id)[..], &n(0), &4096u32.to_be_bytes()].concat()).await.ok().unwrap();
+        attr_from(&mut data);
+        let text = String::from_utf8(data.bytes().unwrap().to_vec()).unwrap();
+        assert!(text.contains("kfs enroll kmbr.io"));
+        c.call(CLOSE, &n(notice_attr.id)).await.ok().unwrap();
+
+        // Mounting the pool transitions kmbr.io to a symlink and pushes GONE + CHANGED.
+        let mnt = home.join("mnt/family");
+        reg.set_mounted(base.join("pools/family"), MountedPool { name: "family".into(), pool_id, dir: mnt.clone() });
+        root.refresh();
+        c.pushed((GONE, kmbr_dir.id)).await;
+        c.pushed((CHANGED, 1)).await;
+
+        let mut kmbr2 = c.call(LOOKUP, &[&n(1)[..], &string("kmbr.io")].concat()).await.ok().unwrap();
+        let kmbr_link = attr_from(&mut kmbr2);
+        assert!(kmbr_link.link && kmbr_link.id != kmbr_dir.id);
+        let mut link = c.call(READLINK, &n(kmbr_link.id)).await.ok().unwrap();
+        attr_from(&mut link);
+        assert_eq!(link.str().as_deref(), mnt.to_str());
+
+        let mut list = c.call(LIST, &[n(1), n(0)].concat()).await.ok().unwrap();
+        assert_eq!(list.u8(), Some(0));
+        let count = list.u32().unwrap();
+        let mut names = Vec::new();
+        for _ in 0..count {
+            names.push(list.str().unwrap());
+            attr_from(&mut list);
+        }
+        names.sort();
+        assert_eq!(names, ["family", "kmbr.io"]);
+
+        tx.send(true).ok();
         std::fs::remove_dir_all(home).ok();
     }
 }

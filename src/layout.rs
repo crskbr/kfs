@@ -96,6 +96,14 @@ pub fn old_mount_root(user: &Path) -> PathBuf {
     user.join("kfs")
 }
 
+/// Default mount point of the shared root volume that lists local pools and
+/// saved trusted domains in one place. Kept outside `mount_root` so it never
+/// collides with a pool's own name.
+#[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
+pub fn shared_root(user: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") { user.join("Library/KFS-Root/KFS") } else { user.join("kfs-root") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,6 +111,8 @@ mod tests {
     fn mounts_under_home() {
         let root = if cfg!(target_os = "macos") { "/home/me/Library/KFS" } else { "/home/me/kfs" };
         assert_eq!(mount_root(Path::new("/home/me")), Path::new(root));
+        let shared = if cfg!(target_os = "macos") { "/home/me/Library/KFS-Root/KFS" } else { "/home/me/kfs-root" };
+        assert_eq!(shared_root(Path::new("/home/me")), Path::new(shared));
     }
 
     #[test]

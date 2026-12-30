@@ -439,6 +439,29 @@ and a real `/kfs` alone. Finder, other commands and tab completion see the usual
 mount locations and cannot trigger enrollment. Run `unset -f cd` to remove the
 function if you installed it.
 
+### Browse pools and domains in one shared KFS volume
+
+Instead of opening each pool separately, you can mount a single read-only **KFS**
+root volume in Finder (macOS FSKit) or at `~/kfs-root` (Linux FUSE).
+
+    kfs root on
+    kfs root status
+    kfs root off
+
+Or switch **Shared KFS Volume** on in the Mac app’s menu bar or main window, or
+pass `kfs start --root` for a single session. On macOS, Finder shows it as a local
+volume named **KFS** (mounted at `~/Library/KFS-Root/KFS` by default); on Linux,
+it mounts at `~/kfs-root`. You can pass `--path PATH` to `kfs root on` or a path
+to `kfs start --root PATH` to choose another location outside `~/.kfs` and the
+per-pool mount folder.
+
+The volume lists your mounted pools under both their local names and any saved
+trusted domain pointing to them. Saved domains that are not yet joined appear as
+read-only folders containing `Join this pool.txt` with explicit join instructions.
+Opening the volume, searching with Spotlight or using tab completion reads only
+local state and never sends DNS queries, access requests or approval prompts.
+Storage devices do not mount pools, and `--no-mount` never mounts the shared root.
+
 ## Editing, deleting and conflicts
 
 A changed file is shared when it has stayed the same for a few seconds. One that never

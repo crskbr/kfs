@@ -80,10 +80,18 @@ struct MainView: View {
             if !engine.loaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if engine.pools.isEmpty {
+                if let root = engine.root, root.enabled || !root.entries.isEmpty {
+                    SharedRootRow(root: root).padding(.horizontal, 16).padding(.vertical, 10)
+                    Divider()
+                }
                 welcome
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
+                        if let root = engine.root {
+                            SharedRootRow(root: root).padding(.vertical, 12)
+                            Divider()
+                        }
                         ForEach(engine.pools) { pool in
                             PoolRow(pool: pool, onLeave: { leaving = $0 }).padding(.vertical, 12)
                             Divider()
@@ -150,6 +158,64 @@ struct MainView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private struct SharedRootRow: View {
+    @EnvironmentObject private var engine: Engine
+    let root: RootStatus
+    @LocalState private var switching = false
+    @LocalState private var note: String?
+
+    private var summary: String {
+        if let err = root.error, !root.waitsForExtension {
+            return err
+        }
+        if root.mounted {
+            let count = root.entries.count
+            return count == 0
+                ? "Mounted in Finder · no pools or saved domains yet"
+                : "Mounted in Finder · \(count == 1 ? "1 entry" : "\(count) entries")"
+        }
+        if root.enabled {
+            return root.waitsForExtension ? "Waiting for KFS file system extension" : "Mounting in Finder…"
+        }
+        return "Show mounted pools and saved trusted domains in one read-only Finder volume"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "externaldrive.connected.to.line.below").font(.title2).foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Shared KFS Volume").font(.headline)
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(root.error == nil || root.waitsForExtension ? Color.secondary : Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if let folder = root.folder {
+                    Button("Open in Finder") { NSWorkspace.shared.open(folder) }
+                        .buttonStyle(.borderedProminent)
+                }
+                Toggle("Shared KFS Volume", isOn: Binding(get: { root.enabled }, set: { on in
+                    switching = true
+                    note = nil
+                    Task {
+                        defer { switching = false }
+                        do { try await engine.setSharedRoot(on) } catch { note = error.localizedDescription }
+                    }
+                }))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(switching)
+                .help("Mounts a read-only KFS volume in Finder listing your mounted pools and saved trusted domains.")
+            }
+            if let note {
+                Text(note).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+        }
     }
 }
 

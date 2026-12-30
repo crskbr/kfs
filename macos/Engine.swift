@@ -143,6 +143,31 @@ struct Pool: Decodable, Identifiable {
     var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
 }
 
+/// One entry exposed in the shared read-only KFS root volume (`kfs root status --json`).
+struct RootEntry: Decodable, Identifiable, Equatable {
+    let name: String
+    let kind: String
+    let target: String?
+    let pool: String?
+    var id: String { name }
+}
+
+/// Live status of the shared KFS root volume (`kfs root status --json`).
+struct RootStatus: Decodable, Equatable {
+    let enabled: Bool
+    let mounted: Bool
+    let path: String
+    let error: String?
+    let entries: [RootEntry]
+
+    var folder: URL? { mounted ? URL(fileURLWithPath: path, isDirectory: true) : nil }
+    var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
+
+    static func toggleArguments(enabled: Bool) -> [String] {
+        ["root", enabled ? "on" : "off"]
+    }
+}
+
 /// What `kfs create --json` prints. The code is shown once and never kept.
 struct NewPool: Decodable, Identifiable {
     let name: String
@@ -312,12 +337,13 @@ final class Engine: ObservableObject {
     static let shared = Engine()
 
     @Published private(set) var pools: [Pool] = []
+    @Published private(set) var root: RootStatus?
     @Published private(set) var transfers: [String: TransferStatus] = [:]
     @Published private(set) var loaded = false
     @Published private(set) var problem: String?
 
-    /// True while a pool waits for the user to turn on the KFS file system extension.
-    var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) }
+    /// True while a pool or the shared root waits for the user to turn on the KFS file system extension.
+    var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) || root?.waitsForExtension == true }
 
     private static let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kfs")
     static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KFS.log")
@@ -406,8 +432,10 @@ final class Engine: ObservableObject {
         refreshSequence += 1
         let sequence = refreshSequence
         let text = try? await run("pools", "--json")
+        let rootText = try? await run("root", "status", "--json")
         guard sequence > appliedRefresh else { return }
         appliedRefresh = sequence
+        root = rootText.flatMap { try? decode(RootStatus.self, $0) }
         guard let text, let list = try? decode([Pool].self, text) else {
             transfers = [:]
             transferSamples = [:]
@@ -1038,10 +1066,19 @@ extension Engine {
 
     func backupIdentity(to url: URL) async throws {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        let folders = pools.compactMap(\.folder) + [home.appendingPathComponent("Library/KFS"),
-            home.appendingPathComponent(".kfs"), home.appendingPathComponent("kfs")]
+        let folders = pools.compactMap(\.folder) + [root?.folder].compactMap { $0 } + [
+            home.appendingPathComponent("Library/KFS"),
+            home.appendingPathComponent("Library/KFS-Root"),
+            home.appendingPathComponent(".kfs"),
+            home.appendingPathComponent("kfs"),
+        ]
         try await Task.detached { try PersonalIdentity.checkBackup(url, outside: folders) }.value
         _ = try await run("identity", "backup", "--", url.path)
+    }
+
+    func setSharedRoot(_ enabled: Bool) async throws {
+        _ = try await run(RootStatus.toggleArguments(enabled: enabled))
+        await refresh()
     }
 
     func recoverIdentity(from url: URL) async throws -> PersonalIdentity {

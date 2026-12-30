@@ -49,10 +49,17 @@ pub mod cli {
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub use crate::mount::is_mounted;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub mod root {
+        pub use crate::mount::root::{
+            RootConfig, RootEntryInfo, RootStatus, load_config, load_runtime, offline_entries, save_config,
+            validate_path,
+        };
+    }
     pub mod config { pub use crate::config::{Config, Ticket, write_durable}; }
     pub mod crypto { pub use crate::crypto::recovery_decode; }
     pub mod index { pub use crate::index::Keep; }
-    pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, validate}; }
+    pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, shared_root, validate}; }
     pub mod members { pub use crate::members::{Log, Role}; }
     pub mod node {
         pub use crate::node::{Discovery, KfsStatus, PeerStatus, Status, ApprovalResult, request_approval, enroll, get, now_ms, pending_enrollment, recover};
@@ -160,7 +167,10 @@ pub enum Event<'a> {
     InviteError(&'a anyhow::Error),
     PoolError { home: &'a Path, error: &'a str },
     OldMountHasFiles(&'a Path),
-    Mounted { pool: &'a str, dir: &'a Path },
+    Mounted { pool: &'a str, id: iroh::EndpointId, dir: &'a Path },
+    Unmounted { pool: &'a str },
+    RootMounted { dir: &'a Path },
+    RootError { error: &'a str },
     UnmountError(&'a anyhow::Error),
 }
 
@@ -234,6 +244,8 @@ async fn run(
     report: &impl Fn(Event<'_>),
 ) -> Result<()> {
     let home = set.home.clone();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let pool_id = cfg.pool;
     let Some(core) = node::start(cfg, set, &mut stop).await? else { return Ok(()) };
     report(Event::FilesReady(Files::new(core.clone())));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -270,6 +282,7 @@ async fn run(
                             tracing::warn!(target: "kfs", "{pool:?} was unmounted; mounting it again");
                         }
                         mounted = None;
+                        report(Event::Unmounted { pool });
                     }
                     // Never by force: a program that has a file open could not save it.
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -283,6 +296,7 @@ async fn run(
                         });
                         if released {
                             mounted = None;
+                            report(Event::Unmounted { pool });
                             tracing::info!(target: "kfs", "{pool:?} is no longer mounted");
                         } else {
                             next_try = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -298,7 +312,7 @@ async fn run(
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     if let Some(dir) = mount.as_ref().filter(|_| wanted && mounted.is_none() && core.readable()) {
                         mounted = Some(mount::mount(core.clone(), dir).await?);
-                        report(Event::Mounted { pool, dir });
+                        report(Event::Mounted { pool, id: pool_id, dir });
                     }
                     let status = node::Status {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -318,10 +332,11 @@ async fn run(
     .await;
     // Unmount while the server still answers, or the kernel would hang on it.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(m) = mounted
-        && let Err(e) = m.unmount().await
-    {
-        report(Event::UnmountError(&e));
+    if let Some(m) = mounted {
+        report(Event::Unmounted { pool });
+        if let Err(e) = m.unmount().await {
+            report(Event::UnmountError(&e));
+        }
     }
     core.stop(std::time::Instant::now() + std::time::Duration::from_secs(2)).await;
     result

@@ -553,7 +553,27 @@ pool. It requires a live all-pool supervisor advertising mount support under the
 start lock. After enrollment the CLI waits up to 12 seconds for a mount. A timeout
 leaves the membership intact. No filesystem lookup performs enrollment.
 
+The opt-in shared root volume (`kfs root on`, `kfs start --root`, or the Mac app’s
+**Shared KFS Volume** toggle) mounts a read-only filesystem (`~/Library/KFS-Root/KFS`
+with Finder volume name **KFS** via FSKit on macOS, `~/kfs-root` via FUSE on Linux).
+It reads only the supervisor’s live mounted-pool registry, local pool metadata and
+`domains.json`. Mounted pools appear as symlinks under both their local name and
+matching saved domains, keeping file I/O direct to each pool’s mount and usable
+offline. Saved domains whose pool is not joined or not mounted appear as read-only
+folders containing a plain notice file directing the user to an explicit join or
+mount command. Unknown names return `ENOENT` immediately and mutations return
+`EROFS`. Inode IDs are monotonic and never reused when an entry changes kind, so
+FSKit push notifications (`GONE` and `CHANGED`) refresh Finder live without type
+collisions. The FSKit root server uses the existing wire version 2 protocol, so
+`KFSVolume.appex` requires no changes. Storage devices never register mounted pools,
+and `--no-mount` disables the shared root.
+
 ## Compatibility
+
+- The shared root volume stores its opt-in setting in `root.json` and runtime
+  summary in `root-mount.json` in the kfs home. Older builds ignore both files,
+  and the existing FSKit wire version 2 extension serves the root volume without
+  protocol changes. No peer message or pool format changes here.
 
 - Older supervisors leave the start lock empty and cannot opt into automatic
   enrollment. Older local daemons reject the new mount path request. Restart kfs
