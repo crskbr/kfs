@@ -184,8 +184,7 @@ actor FinderFavorite {
             if let url = LSSharedFileListItemCopyResolvedURL(item, flags, nil)?.takeRetainedValue() as URL?,
                url.standardizedFileURL.path == folder.standardizedFileURL.path { return true }
         }
-        return LSSharedFileListInsertItemURL(list, kLSSharedFileListItemLast.takeUnretainedValue(),
-            "KFS" as CFString, nil, folder as CFURL, nil, nil) != nil
+        return KFSAppendFavorite(list, folder as CFURL)
     }
 }
 

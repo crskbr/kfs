@@ -136,7 +136,7 @@ jobs:
         run: |
           mkdir -p target
           for test in AlertTests TransferTests DiagnosticsTests InviteCodeTests SettingsTests; do
-            swiftc ios/Shared/IdentityKeychain.swift ios/Shared/TrustedDomains.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
+            swiftc -import-objc-header macos/FinderFavorite.h ios/Shared/IdentityKeychain.swift ios/Shared/TrustedDomains.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
       - name: Build and test the iOS app on Simulator
@@ -187,7 +187,7 @@ jobs:
           macos/build.sh
       - name: Test Mac identity transfer against the bundled helper
         run: |
-          swiftc -D MAC_IDENTITY_TEST ios/Shared/IdentityKeychain.swift ios/Shared/TrustedDomains.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/IdentityKeychainTests.swift -o target/IdentitySyncTests
+          swiftc -import-objc-header macos/FinderFavorite.h -D MAC_IDENTITY_TEST ios/Shared/IdentityKeychain.swift ios/Shared/TrustedDomains.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/IdentityKeychainTests.swift -o target/IdentitySyncTests
           HOME=$(mktemp -d) target/IdentitySyncTests dist/KFS.app/Contents/Helpers/kfs
       - run: python3 tests/e2e.py
         env:
