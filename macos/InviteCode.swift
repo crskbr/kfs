@@ -6,6 +6,12 @@ import Vision
 /// An invite as a QR code. It is in capitals, which QR codes store more compactly than small
 /// letters, so whoever scans it has to turn it back.
 enum InviteCode {
+    enum InputKind { case ticket, domain }
+
+    static func inputKind(_ value: String) -> InputKind {
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return text.hasPrefix("kfs2") && !text.contains(".") && !text.contains(where: { $0.isWhitespace }) ? .ticket : .domain
+    }
     /// Fits the invite sheet.
     private static let width: CGFloat = 380
     /// More would make the squares smaller than 3 points, too small for a phone to read
