@@ -138,8 +138,10 @@ offered to peers is bounded by both the cache and the disk after reservations. A
 copy checks the disk again before asking for each piece.
 
 On a Mac, pools are mounted in `~/Library/KFS`, out of sight. Each pool is a file system
-extension (FSKit) volume with the pool's own name. Finder shows it as a local disk, and no
-server is involved. The earlier NFS mount always showed the socket path as the server's name.
+extension (FSKit) volume with the pool's own name. It is a local disk, and no server is
+involved. The earlier NFS mount always showed the socket path as the server's name.
+Both pools and the shared KFS volume mount with `nobrowse` to keep drive icons off the
+desktop without changing Finder preferences. The app opens the mount paths directly.
 A File Provider extension, as cloud drives use, was still rejected: macOS would keep readable
 copies of files on disk. While kfs is stopped the mount folder is removed, so that nobody saves
 files in what only looks like the pool.
