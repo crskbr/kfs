@@ -32,6 +32,8 @@ struct SettingsTests {
         precondition(record.line == "_kfs.team.example.org. 300 IN TXT \"public\"")
         let saved = try PoolDomain(verification: record.verification)
         precondition(saved.id == "team.example.org" && saved.ids.pool == poolID && saved.ids.admin == adminID)
+        let normalized = try PoolDomain(verification: "Team.Example.ORG. \(poolID) \(adminID)")
+        precondition(normalized == saved)
         precondition(saved.arguments(forgetting: false) == ["domain", "trust", "--", saved.id, poolID, adminID])
         precondition(saved.arguments(forgetting: true) == ["domain", "forget", "--", saved.id, poolID, adminID])
         let domainEnroll = try saved.enrollment(identity: identity)
@@ -277,6 +279,23 @@ struct SettingsTests {
         precondition(rootWaiting.waitsForExtension && rootWaiting.folder == nil)
         precondition(RootStatus.toggleArguments(enabled: true) == ["root", "on"])
         precondition(RootStatus.toggleArguments(enabled: false) == ["root", "off"])
+
+        // Pending enrollment JSON and cancel arguments.
+        let pendingJSON = """
+        [
+          {"pool":"kmbr.io","device":"\(devA)","user":"\(user)","admin":"\(adminID)"},
+          {"pool":"work","device":"\(devB)","user":"\(user)","admin":null}
+        ]
+        """
+        let decodedPending = try decoder.decode([PendingEnrollment].self, from: Data(pendingJSON.utf8))
+        precondition(decodedPending.count == 2)
+        precondition(decodedPending[0] == PendingEnrollment(pool: "kmbr.io", device: devA, user: user, admin: adminID))
+        precondition(decodedPending[1].admin == nil && decodedPending[1].id == devB)
+        let cancelArgs = try PendingEnrollment.cancelArguments(device: devA)
+        precondition(cancelArgs == ["enrollment", "cancel", devA])
+        for bad in ["", "--help", devC.uppercased(), String(devA.dropLast())] {
+            precondition((try? PendingEnrollment.cancelArguments(device: bad)) == nil)
+        }
         let grantAdmin = PoolUser.RoleConfirmation(user: decodedUsers[0], role: .admin)
         precondition(grantAdmin.title.contains("Admin"))
         precondition(grantAdmin.message.contains("rotate the pool key"))

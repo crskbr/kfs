@@ -9,6 +9,9 @@
 #
 # To join another pool later, add its invite after a space and run that again, or use
 #   docker compose exec kfs kfs join <invite>
+#
+# To print this storage device's public address for offline-admin approval forwarding:
+#   docker compose exec kfs kfs [--pool NAME] address
 services:
   kfs:
     build: .

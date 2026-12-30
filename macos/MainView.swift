@@ -1278,6 +1278,8 @@ private struct IdentitySheet: View {
     @LocalState private var pending: PendingEnrollmentState?
     @LocalState private var pendingAddress: String?
     @LocalState private var pendingStorage: String?
+    @LocalState private var savedPending: [PendingEnrollment] = []
+    @LocalState private var discardingPending: PendingEnrollment?
     @LocalState private var showDomains = false
     @LocalState private var forgetting = false
     @LocalState private var cloud = false
@@ -1303,7 +1305,7 @@ private struct IdentitySheet: View {
                     Text("Join a pool").font(.headline)
                     Spacer()
                     Button("Join by Domain…") { showDomains = true }
-                        .sheet(isPresented: $showDomains) {
+                        .sheet(isPresented: $showDomains, onDismiss: { reloadPending() }) {
                             TrustedDomainsSheet(identity: identity) { dismiss() }
                         }
                 }
@@ -1338,6 +1340,27 @@ private struct IdentitySheet: View {
                         onRetry: { enrollDirect(mode: .request, value: pendingAddress, viaStorage: pendingStorage, identity: identity) },
                         onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, viaStorage: nil, identity: identity) }
                     )
+                }
+                if !savedPending.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Pending on this Mac").font(.subheadline.weight(.semibold))
+                        ForEach(savedPending) { item in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(item.pool).fontWeight(.medium).textSelection(.enabled)
+                                    Spacer()
+                                    Button("Copy Device ID") { copyToClipboard(item.device) }
+                                    Button("Discard Keys…", role: .destructive) { discardingPending = item }
+                                }
+                                .controlSize(.small)
+                                Text(item.device).font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary).textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(8)
+                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
                 }
             } else if loaded {
                 Text("Use one personal ID across pools. If you already have an identity, restore it before creating another.")
@@ -1387,6 +1410,24 @@ private struct IdentitySheet: View {
         } message: {
             Text("Without a backup you may lose this identity permanently. Existing devices, permissions and other copies stay active.")
         }
+        .alert("Discard local pending keys?",
+               isPresented: Binding(get: { discardingPending != nil }, set: { if !$0 { discardingPending = nil } }),
+               presenting: discardingPending) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Discard Local Keys", role: .destructive) {
+                perform {
+                    note = try await engine.cancelPendingEnrollment(device: item.device)
+                    if pending?.device == item.device {
+                        pending = nil
+                        pendingAddress = nil
+                        pendingStorage = nil
+                    }
+                    savedPending = (try? await engine.pendingEnrollments()) ?? []
+                }
+            }
+        } message: { item in
+            Text("Pool: \(item.pool)\nPending Device ID:\n\(item.device)\n\nThis only discards local keys on this Mac. It does not withdraw an approval request from the admin, revoke membership, or remove your personal identity.")
+        }
     }
 
     private func enrollDirect(mode: EnrollMode, value: String, viaStorage: String?, identity: PersonalIdentity) {
@@ -1426,12 +1467,18 @@ private struct IdentitySheet: View {
                 }
                 note = message
             }
+            savedPending = (try? await engine.pendingEnrollments()) ?? []
         }
+    }
+
+    private func reloadPending() {
+        Task { savedPending = (try? await engine.pendingEnrollments()) ?? [] }
     }
 
     private func load() {
         perform {
             identity = try await engine.personalIdentity()
+            savedPending = (try? await engine.pendingEnrollments()) ?? []
             loaded = true
         }
     }
@@ -2404,6 +2451,8 @@ private struct TrustedDomainsSheet: View {
     @LocalState private var storageAddress = ""
     @LocalState private var proposed: PoolDomain?
     @LocalState private var pendingDomain: PendingDomainRequest?
+    @LocalState private var savedPending: [PendingEnrollment] = []
+    @LocalState private var discardingPending: PendingEnrollment?
     @LocalState private var cloudDomains = false
     @LocalState private var note: String?
     @LocalState private var busy = false
@@ -2446,6 +2495,7 @@ private struct TrustedDomainsSheet: View {
                 ScrollView {
                     VStack(spacing: 10) {
                         ForEach(domains) { item in
+                            let savedItem = savedPending.first(where: { $0.pool == item.id })
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack {
                                     Text(item.id).fontWeight(.medium).textSelection(.enabled)
@@ -2457,13 +2507,20 @@ private struct TrustedDomainsSheet: View {
                                     }
                                     .disabled(useStorage && trimmedStorage.isEmpty)
                                 }
+                                if let savedItem {
+                                    IDLine(title: "Pending Device ID", value: savedItem.device)
+                                }
                                 HStack {
-                                    if pendingDomain?.domain.id == item.id {
+                                    if pendingDomain?.domain.id == item.id || savedItem != nil {
                                         Label("Pending approval", systemImage: "hourglass")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
+                                    if let savedItem {
+                                        Button("Copy ID") { copyToClipboard(savedItem.device) }
+                                        Button("Discard Keys…", role: .destructive) { discardingPending = savedItem }
+                                    }
                                     Button("Withdraw Request") { enrollDomain(item, mode: .withdraw) }
                                     Button("Forget") { update(item, forgetting: true) }
                                 }
@@ -2493,12 +2550,31 @@ private struct TrustedDomainsSheet: View {
             }
         }
         .padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
-        .onAppear { perform { domains = try await engine.domains() } }
+        .onAppear {
+            perform {
+                domains = try await engine.domains()
+                savedPending = (try? await engine.pendingEnrollments()) ?? []
+            }
+        }
         .alert(item: $proposed) { item in
             Alert(title: Text("Trust \(item.id)?"),
                   message: Text("Check both IDs with the admin before saving.\n\nPool\n\(item.ids.pool)\n\nAdmin device\n\(item.ids.admin)"),
                   primaryButton: .default(Text("Trust and Save")) { update(item, forgetting: false) },
                   secondaryButton: .cancel())
+        }
+        .alert("Discard local pending keys?",
+               isPresented: Binding(get: { discardingPending != nil }, set: { if !$0 { discardingPending = nil } }),
+               presenting: discardingPending) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Discard Local Keys", role: .destructive) {
+                perform {
+                    note = try await engine.cancelPendingEnrollment(device: item.device)
+                    if pendingDomain?.domain.id == item.pool { pendingDomain = nil }
+                    savedPending = (try? await engine.pendingEnrollments()) ?? []
+                }
+            }
+        } message: { item in
+            Text("Domain: \(item.pool)\nPending Device ID:\n\(item.device)\n\nThis only discards local keys on this Mac. It does not withdraw an approval request from the admin, revoke membership, or remove your personal identity.")
         }
     }
 
@@ -2536,6 +2612,7 @@ private struct TrustedDomainsSheet: View {
                 }
                 note = message
             }
+            savedPending = (try? await engine.pendingEnrollments()) ?? []
         }
     }
 

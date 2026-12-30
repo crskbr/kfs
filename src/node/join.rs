@@ -465,22 +465,87 @@ fn pending_config(path: &std::path::Path) -> Result<(EndpointId, Config, Option<
     Ok((user, cfg, None))
 }
 
+/// Public summary of a locally staged desktop enrollment (`pending-enrollment.json`).
+#[cfg(feature = "cli")]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PendingSummary {
+    pub pool: String,
+    pub device: EndpointId,
+    pub user: EndpointId,
+    pub admin: Option<EndpointId>,
+}
+
 /// A lost reply may mean this device was already admitted. Give the caller
 /// its exact ID so an admin can check membership before discarding the keys.
 #[cfg(feature = "cli")]
-pub fn pending_enrollment(home: &std::path::Path, cancel: Option<EndpointId>) -> Result<(String, EndpointId)> {
+pub fn pending_enrollment(home: &std::path::Path, cancel: Option<EndpointId>) -> Result<PendingSummary> {
     let _lock = crate::leave::try_lock(home)?.context("this pool home is already in use")?;
     ensure!(!home.join("config.json").try_exists()? && !crate::leave::is_leaving(home),
         "this pool home is already in use");
     let pending = home.join("pending-enrollment.json");
-    let (_, cfg, _) = pending_config(&pending)?;
+    let (user, cfg, admin) = pending_config(&pending)?;
     let device = cfg.key().public();
     if let Some(id) = cancel {
         ensure!(id == device, "the pending device ID does not match");
         std::fs::remove_file(pending)?;
         std::fs::File::open(home)?.sync_all()?;
     }
-    Ok((cfg.name, device))
+    Ok(PendingSummary { pool: cfg.name, device, user, admin })
+}
+
+#[cfg(feature = "cli")]
+fn pending_homes(base: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut dirs = vec![base.to_owned()];
+    match std::fs::read_dir(base.join("pools")) {
+        Ok(list) => {
+            for entry in list {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        if dir.is_symlink() { continue }
+        if dir.join("config.json").try_exists()? || crate::leave::is_leaving(&dir) { continue }
+        if dir.join("pending-enrollment.json").is_file() {
+            out.push(dir);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+#[cfg(feature = "cli")]
+pub fn all_pending_enrollments(base: &std::path::Path) -> Result<Vec<PendingSummary>> {
+    let mut out = Vec::new();
+    for dir in pending_homes(base)? {
+        out.push(pending_enrollment(&dir, None)?);
+    }
+    out.sort_by(|a, b| a.pool.cmp(&b.pool).then_with(|| a.device.cmp(&b.device)));
+    Ok(out)
+}
+
+#[cfg(feature = "cli")]
+pub fn cancel_pending_enrollment(base: &std::path::Path, selected: Option<&std::path::Path>, device: EndpointId) -> Result<PendingSummary> {
+    if let Some(home) = selected {
+        return pending_enrollment(home, Some(device));
+    }
+    let dirs = pending_homes(base)?;
+    ensure!(!dirs.is_empty(), "no readable pending enrollment here");
+    if dirs.len() == 1 {
+        return pending_enrollment(&dirs[0], Some(device));
+    }
+    for dir in dirs {
+        if pending_enrollment(&dir, None).is_ok_and(|p| p.device == device) {
+            return pending_enrollment(&dir, Some(device));
+        }
+    }
+    anyhow::bail!("the pending device ID does not match")
 }
 
 pub enum ApprovalResult {
@@ -742,5 +807,42 @@ mod enrollment_tests {
         assert!(!accepts(pool, admin, &Device { name: "other".into(), ..device.clone() }, grant));
         assert!(!accepts(pool, admin, &Device { id: admin, ..device.clone() }, grant));
         assert!(!accepts(pool, admin, &Device { seal: [0; 32], ..device }, grant));
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn lists_and_cancels_pending_enrollments_across_multiple_pools() {
+        let base = std::env::temp_dir().join(format!("kfs-pending-multi-{:016x}", rand::random::<u64>()));
+        let first = base.clone();
+        let second = base.join("pools/kmbr.io");
+        let third = base.join("pools/work.example.org");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::create_dir_all(&third).unwrap();
+        // Occupy the first pool home with an active pool so pending pools live under pools/.
+        let active_cfg = Config::new(SecretKey::generate().public(), "home".into(), "mac".into());
+        active_cfg.save(&first).unwrap();
+
+        let user = SecretKey::generate().public();
+        let admin = SecretKey::generate().public();
+        let cfg_a = Config::new(SecretKey::generate().public(), "kmbr.io".into(), "mac".into());
+        let cfg_b = Config::new(SecretKey::generate().public(), "work.example.org".into(), "mac".into());
+        let dev_a = cfg_a.key().public();
+        let dev_b = cfg_b.key().public();
+        write_durable(&second.join("pending-enrollment.json"), &serde_json::to_vec(&(user, &cfg_a, admin)).unwrap()).unwrap();
+        write_durable(&third.join("pending-enrollment.json"), &serde_json::to_vec(&(user, &cfg_b)).unwrap()).unwrap();
+
+        let rows = all_pending_enrollments(&base).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], PendingSummary { pool: "kmbr.io".into(), device: dev_a, user, admin: Some(admin) });
+        assert_eq!(rows[1], PendingSummary { pool: "work.example.org".into(), device: dev_b, user, admin: None });
+
+        assert!(cancel_pending_enrollment(&base, None, user).is_err());
+        let gone = cancel_pending_enrollment(&base, None, dev_a).unwrap();
+        assert_eq!(gone.pool, "kmbr.io");
+        assert!(!second.join("pending-enrollment.json").exists());
+        assert_eq!(all_pending_enrollments(&base).unwrap().len(), 1);
+        cancel_pending_enrollment(&base, None, dev_b).unwrap();
+        assert!(all_pending_enrollments(&base).unwrap().is_empty());
+        std::fs::remove_dir_all(&base).ok();
     }
 }

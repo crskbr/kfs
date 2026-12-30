@@ -1053,6 +1053,21 @@ enum EnrollmentResult: Equatable {
     }
 }
 
+struct PendingEnrollment: Decodable, Identifiable, Equatable {
+    let pool: String
+    let device: String
+    let user: String
+    let admin: String?
+    var id: String { device }
+
+    static func cancelArguments(device: String) throws -> [String] {
+        guard PersonalIdentity.validID(device) else {
+            throw CommandError(message: "Check the full pending device ID.")
+        }
+        return ["enrollment", "cancel", device]
+    }
+}
+
 extension Engine {
     func personalIdentity() async throws -> PersonalIdentity? {
         let text = try await run("identity", "status", "--json")
@@ -1101,6 +1116,15 @@ extension Engine {
 
     func forgetIdentity(_ id: String) async throws {
         _ = try await run("identity", "forget", "--", id)
+    }
+
+    func pendingEnrollments() async throws -> [PendingEnrollment] {
+        let text = try await run("enrollment", "pending", "--json")
+        return try decode([PendingEnrollment].self, text)
+    }
+
+    func cancelPendingEnrollment(device: String) async throws -> String {
+        try await run(PendingEnrollment.cancelArguments(device: device))
     }
 
     func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
@@ -1181,12 +1205,14 @@ struct PoolDomain: Identifiable, Equatable {
     var verification: String { "\(id) \(ids.pool) \(ids.admin)" }
 
     init(name: String, ids: IDs) throws {
-        guard name.utf8.count <= 64, name.contains("."),
-              name.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }),
+        var canonical = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if canonical.hasSuffix(".") { canonical.removeLast() }
+        guard !canonical.isEmpty, canonical.utf8.count <= 64, canonical.contains("."),
+              canonical.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }),
               PersonalIdentity.validID(ids.pool), PersonalIdentity.validID(ids.admin), ids.pool != ids.admin else {
             throw CommandError(message: "Check the domain, pool ID and admin device ID.")
         }
-        id = name
+        id = canonical
         self.ids = ids
     }
 

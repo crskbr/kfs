@@ -102,8 +102,9 @@ By default, kfs uses addresses from invites, links, other members and previous c
 Relays stay enabled. The Mac app and Docker use the same defaults. If all known addresses
 stop working, devices may be unable to reconnect until a member becomes reachable again.
 
-For `kfs start`, `kfs get` and `kfs recover`, you can enable either or both kinds of discovery
-for that run. Both are off by default. Older commands with `--no-discovery` still work.
+For `kfs start`, `kfs get`, `kfs recover`, `kfs enroll` and `kfs path`, you can enable
+either or both kinds of discovery for that run. Both are off by default. Older commands
+with `--no-discovery` still work.
 
 - `--local-discovery` advertises this device and finds others on the local network using mDNS.
 - `--dht` publishes and looks up addresses on the public BitTorrent Mainline DHT. Other DHT
@@ -149,9 +150,9 @@ answer is online, and keeps retrying if the member has not heard of the invite y
 
 ## Enroll another device with a personal identity
 
-This experimental feature needs a recent kfs on both the issuing admin and the
-new device. Regular invitations still work. See [the 0.1.0 design](docs/0.1.0.md)
-for the remaining work on enrollment and mounting.
+This feature needs a recent kfs on both the issuing admin and the new device.
+Regular invitations still work. See [design.md](docs/design.md) for the protocol
+and security details.
 
 On a Mac, open **Personal Identity** in the toolbar to create an identity or restore
 a backup. Copy the public ID and verify it with the pool admin. On the admin Mac,
@@ -777,6 +778,14 @@ again. `docker compose exec kfs kfs join <ticket>` still works too.
 go offline, each file copied, and the totals at least every 10 minutes. To see failed
 connections too, add `KFS_LOG=error,kfs=debug` to `.env` and run `docker compose up -d`
 again. `docker compose exec kfs kfs status` prints the current state.
+
+To use a Docker storage device as a temporary mailbox for `--via-storage` offline-admin
+approval requests, print its public address with:
+
+    docker compose exec kfs kfs address
+    docker compose exec kfs kfs --pool family address   # when holding multiple pools
+
+Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 

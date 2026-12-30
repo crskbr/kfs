@@ -65,8 +65,8 @@ enum EnrollmentAction {
     Decline { device: iroh::EndpointId, #[arg(long)] user: Option<iroh::EndpointId> },
     /// Show active devices linked to personal identities across all issuing admins
     Devices { #[arg(long)] json: bool },
-    /// Show the local device ID saved for an interrupted enrollment
-    Pending,
+    /// Show the local device ID saved for an interrupted or pending enrollment
+    Pending { #[arg(long)] json: bool },
     /// Discard pending local keys. Remove the device separately if it was admitted.
     Cancel { device: iroh::EndpointId },
     /// Permit new devices until disabled or the pool key changes
@@ -686,7 +686,7 @@ async fn main() -> Result<()> {
             say(request(&home, &command).await?);
         }
         Cmd::Enrollment { action } => {
-            let local = matches!(action, EnrollmentAction::Pending | EnrollmentAction::Cancel { .. });
+            let local = matches!(action, EnrollmentAction::Pending { .. } | EnrollmentAction::Cancel { .. });
             let home = if all && !local { only_pool(&base)? } else { home };
             match action {
                 EnrollmentAction::Requests { json } => {
@@ -702,12 +702,23 @@ async fn main() -> Result<()> {
                     say(request(&home, &Request::DecideAccess { device, user: Some(user), role: Some(role) }).await?),
                 EnrollmentAction::Decline { device, user } =>
                     say(request(&home, &Request::DecideAccess { device, user, role: None }).await?),
-                EnrollmentAction::Pending => {
-                    let (name, id) = node::pending_enrollment(&home, None)?;
-                    println!("Pending enrollment in {name:?} for device {id}");
+                EnrollmentAction::Pending { json } => {
+                    let rows = if all {
+                        node::all_pending_enrollments(&base)?
+                    } else {
+                        vec![node::pending_enrollment(&home, None)?]
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else {
+                        ensure!(!rows.is_empty(), "no readable pending enrollment here");
+                        for row in rows {
+                            println!("Pending enrollment in {:?} for device {}", row.pool, row.device);
+                        }
+                    }
                 }
                 EnrollmentAction::Cancel { device } => {
-                    node::pending_enrollment(&home, Some(device))?;
+                    node::cancel_pending_enrollment(&base, (!all).then_some(home.as_path()), device)?;
                     println!("Discarded local keys. If {device} was admitted, remove it on an admin device.");
                 }
                 EnrollmentAction::Devices { json } => {

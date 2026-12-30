@@ -63,7 +63,7 @@ pub use join::ApprovalResult;
 #[cfg(feature = "cli")]
 pub use join::{enroll, request_approval};
 #[cfg(feature = "cli")]
-pub use join::pending_enrollment;
+pub use join::{PendingSummary, all_pending_enrollments, cancel_pending_enrollment, pending_enrollment};
 #[cfg(feature = "cli")]
 pub use share::get;
 pub use storage::export;

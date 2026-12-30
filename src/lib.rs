@@ -62,7 +62,11 @@ pub mod cli {
     pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, shared_root, validate}; }
     pub mod members { pub use crate::members::{Log, Role}; }
     pub mod node {
-        pub use crate::node::{Discovery, KfsStatus, PeerStatus, Status, ApprovalResult, request_approval, enroll, get, now_ms, pending_enrollment, recover};
+        pub use crate::node::{
+            ApprovalResult, Discovery, KfsStatus, PeerStatus, PendingSummary, Status,
+            all_pending_enrollments, cancel_pending_enrollment, enroll, get, now_ms, pending_enrollment, recover,
+            request_approval,
+        };
         pub mod control { pub use crate::node::control::{Request, request}; }
     }
     pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, forget, load, save}; }
