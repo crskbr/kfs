@@ -1056,6 +1056,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     spawn_loop(&core, |c| async move { c.tree_loop().await });
     spawn_loop(&core, |c| async move { c.rejoin_loop().await });
     spawn_loop(&core, |c| async move { c.storage_loop().await });
+    spawn_loop(&core, |c| async move { c.forward_loop().await });
     spawn_loop(&core, |c| async move { c.evict_loop().await });
     spawn_loop(&core, |c| async move { c.keys_loop().await });
     spawn_loop(&core, |c| async move { c.check_loop().await });

@@ -31,6 +31,7 @@ pub const OWN_FILES: &[&str] = &[
     "pending-enrollment.json",
     "enrollments.bin",
     "approvals.bin",
+    "forwarded.bin",
     "settings.json",
     "keep.json",
     "deletes.bin",

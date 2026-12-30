@@ -713,7 +713,7 @@ mod tests {
             cfg
         };
         let attempt = |withdraw| node::approval_with(&home, &person, config(), iroh::RelayMode::Disabled,
-            Discovery::default(), withdraw, Some(store.clone()));
+            Discovery::default(), withdraw, Some(store.clone()), None);
         use node::ApprovalResult::*;
         assert!(attempt(true).await.is_err());
         let Pending(first) = attempt(false).await? else { panic!() };

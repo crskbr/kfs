@@ -49,8 +49,10 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 ## Access requests
 
 A request discloses the personal ID, device keys (public only) and device
-name to the contacted admin. Pending and declined requests stay in that
-admin’s local queue and confer no access. Expired entries are ignored and
+name to the contacted admin. When you explicitly choose storage forwarding, that peer also sees the public
+IDs, device name and signed request. It can drop or delay delivery. The admin
+verifies both signatures and the current storage membership before queuing
+the request. Neither a pending request nor a decline grants access. Expired entries are ignored and
 discarded on the next queue write. The queue is bounded but can fill.
 Verify both IDs independently before approving. Approval makes the device
 a member immediately, even if the requester never collects the reply.

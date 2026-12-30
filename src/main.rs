@@ -114,6 +114,9 @@ enum Cmd {
         /// Request approval for this device, or finish an approved request
         #[arg(long, conflicts_with = "withdraw")]
         request: bool,
+        /// Queue or collect one-device approval through a trusted storage address
+        #[arg(long, requires = "request")]
+        via_storage: Option<String>,
         /// Withdraw a pending approval request from the original admin
         #[arg(long)]
         withdraw: bool,
@@ -705,7 +708,7 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }
-        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw } => {
+        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw, via_storage } => {
             let identity = kfs::identity::Identity::load(&base)?;
             ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
             let stdin = address == "-" && expect.is_none();
@@ -733,7 +736,15 @@ async fn main() -> Result<()> {
                 ensure!(t.invite.is_none(), "use a public address from kfs address");
                 let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
                 cfg.peers = t.peers;
-                match node::request_approval(&home, &identity, cfg, relay, discovery, withdraw).await? {
+                let storage = if let Some(address) = via_storage {
+                    ensure!(address.len() <= 16384, "storage address too long");
+                    let via = Ticket::decode(&address)?;
+                    ensure!(via.invite.is_none() && via.pool == cfg.pool, "use a storage address for this pool");
+                    let endpoint = via.peers.into_iter().next().context("empty storage address")?;
+                    ensure!(cfg.peers.first().is_some_and(|p| p.id != endpoint.id), "use a separate storage device");
+                    Some(endpoint)
+                } else { None };
+                match node::request_approval(&home, &identity, cfg, relay, discovery, withdraw, storage).await? {
                     node::ApprovalResult::Pending(id) => {
                         println!("Pending approval for device {id} in {name:?}. Verify personal ID {} and this device ID with the admin. Repeat the request to finish.", identity.id());
                         return Ok(());

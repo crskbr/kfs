@@ -219,7 +219,7 @@ one before it by the same author.
 - **One-device approval.** A separate signed request binds the personal ID
   to the pool, admin, complete device and action. The transport proves device
   possession. The client saves the keys and pins the admin before transmission.
-  Only that admin stores the queue. Pending requests receive an empty reply.
+  The recipient admin stores its own queue. Pending requests receive an empty reply.
   The queue lock serializes decisions and withdrawals. Under the membership
   writer lock, recheck the current key and signature, write the ordinary Add,
   a signed approval linking its predecessor to the personal proof and epoch,
@@ -232,6 +232,19 @@ one before it by the same author.
   declines. The admin's clock expires local requests after 24 hours. Rotation
   invalidates requests on previous keys. Neither clock nor queue is consulted
   when replaying membership.
+- **Storage forwarding.** An explicit CLI option selects a storage endpoint
+  separately from the pinned admin. The requester signs the usual personal
+  proof and signs the envelope with the device key, binding both endpoints,
+  the pool, epoch, time and personal proof. The storage peer checks device
+  transport identity, signatures, membership, epoch and age before writing
+  its own bounded queue. It retries delivery to online admins until acknowledged.
+  The admin authenticates the storage peer and rechecks the envelope before
+  adding it to the ordinary queue. Direct withdrawal leaves a bounded decline
+  record to suppress delayed copies. A decline outlives a request by ten minutes,
+  so a copy dated slightly ahead of the admin's clock cannot reopen it.
+  Expiry applies only to local queues.
+  The requester can collect the normal signed log from storage after admission
+  and must verify attribution and open the current key before publishing.
 - **Personal enrollment.** An admin with the current key can authorize a personal
   public key on that admin device. A signed operation records the role and current
   key ID. Only the last permission in that author's valid chain counts. Disabling
@@ -552,6 +565,11 @@ leaves the membership intact. No filesystem lookup performs enrollment.
   requests, and builds predating unknown operations reject the updated log. Upgrade
   those devices before enabling enrollment. Existing pools create no permissions
   automatically.
+
+- Storage forwarding appends three join requests. Older storage peers cannot
+  take deposits and older admins cannot receive them. Direct approval still
+  works between supporting peers. The storage queue is local and does not
+  change the membership log or file format.
 
 - Explicit approval adds a trailing join request and a trailing member
   operation. Older servers cannot answer the request. Peers supporting unknown

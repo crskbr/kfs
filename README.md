@@ -228,7 +228,7 @@ admin's public address. Create or restore your personal identity first.
 
     kfs enroll --request kmbr.io --name laptop
 
-The admin must be online to receive the request. Pending means the device
+For a direct request the admin must be online. Pending means the device
 has no access yet. Compare the full personal ID and device ID with the admin
 over an independent channel. A device name is supplied by the requester.
 
@@ -253,11 +253,34 @@ device instead. After a decline, use `kfs enrollment pending` and
 `kfs enrollment cancel DEVICE_ID` to discard the local keys. Local cancellation
 alone does not withdraw a request.
 
-The queue belongs to the contacted admin. Pending requests expire after
+The admin keeps a local request queue. Pending requests expire after
 24 hours or a pool key change. Retrying after expiry can submit a new
 request. Merely looking up a domain or opening a folder never queues one.
 On iPhone and iPad you can also request approval through a verified domain.
 Review incoming requests on the Mac or CLI that received them.
+
+### Queue a request while the admin is offline
+
+With the CLI, use a trusted storage device as a temporary mailbox. Obtain
+its public address from `kfs address` on that device. Verify it independently
+before sending your public IDs and device name. A storage address is separate
+from the admin address or trusted domain.
+
+    kfs enroll --request kmbr.io --via-storage STORAGE_ADDRESS --name laptop
+
+You can substitute the admin’s public address for the domain. A pending
+reply means the storage peer accepted the request. Leave storage running.
+When the selected admin and storage peer reconnect, the request appears
+in the admin’s **Requests** list. Verify both IDs and approve as usual.
+After the membership change syncs to storage, repeat the same command to
+finish, even if the admin is offline again.
+
+Only the selected admin can approve. Storage cannot grant access or read
+pool files. It can delay or discard the request. To check for a decline or
+withdraw a request, contact the original admin directly when online, omitting
+`--via-storage`. Pending requests expire after 24 hours or a pool key change.
+Keep the requester’s clock accurate. Use updated versions on all three devices.
+This option is explicit and currently available on the CLI.
 
 ### Manage users in a pool
 

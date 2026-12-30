@@ -1597,6 +1597,124 @@ def enrollment_approval(t):
     t.ok("revocation removes approved devices, cuts them off, and preserves unrelated members")
 
 
+def enrollment_via_storage(t):
+    """A device queues and finishes an approval request through storage while the admin is offline."""
+    secret_name = "storage-secret-zq7.txt"
+    secret_body = b"STORAGE-SECRET-CONTENT-zq7 " * 8
+    needles = [secret_name.encode(), secret_body, b"STORAGE-SECRET-CONTENT-zq7"]
+
+    a = t.node("alice")
+    (a.work / secret_name).write_bytes(secret_body)
+    assert leaks(a.work, [secret_body])
+    a.create().start().wait_role("admin")
+    until("alice indexed the file", lambda: a.status()["files"] == 1 and a.status()["unindexed"] == 0)
+
+    box = t.admit(a, t.node("box", flags=[]), "storage").wait_role("storage")
+    until("storage holds the file",
+          lambda: box.status()["cached"] >= sealed(len(secret_body)) and box.status()["files"] == 1, 60)
+    a.hears("box")
+    box.hears("alice")
+    admin_address = a.cli("address")
+    storage_address = box.cli("address")
+    found = leaks(box.home, needles)
+    assert not found, f"plain data on storage: {found}"
+
+    def requests(n):
+        rows = json.loads(n.cli("enrollment", "requests", "--json"))
+        for row in rows:
+            assert set(row) == {"user", "device", "name"}, row
+            assert re.fullmatch("[0-9a-f]{64}", row["user"]), row
+            assert re.fullmatch("[0-9a-f]{64}", row["device"]), row
+            assert isinstance(row["name"], str), row
+        return rows
+
+    phone = t.node("phone")
+    user = json.loads(phone.cli("identity", "create", "Sam", "--json"))["id"]
+    backup = phone.dir / "personal-backup"
+    phone.cli("identity", "backup", str(backup))
+
+    # Stop admin; only storage stays online to queue the request and deduplicate retries.
+    a.stop()
+    request_args = ("enroll", "--request", admin_address, "--via-storage", storage_address,
+                    "--name", "phone", "--relay", "none", "--no-discovery")
+    out = phone.cli(*request_args)
+    assert (phone.home / "pending-enrollment.json").exists() and not (phone.home / "config.json").exists()
+    dev = phone.cli("enrollment", "pending").split()[-1]
+    assert re.fullmatch("[0-9a-f]{64}", dev) and dev in out, (dev, out)
+
+    retry = phone.cli(*request_args)
+    assert (phone.home / "pending-enrollment.json").exists() and not (phone.home / "config.json").exists()
+    assert phone.cli("enrollment", "pending").split()[-1] == dev and dev in retry, (dev, retry)
+
+    box.refusal("enrollment", "requests", "--json", contains="only an admin")
+    box.refusal("enrollment", "approve", dev, "--user", user, "--role", "reader", contains="only an admin")
+    box.refusal("enrollment", "decline", dev, contains="only an admin")
+    t.ok("only storage online queues a pending request, keeps the same device on retry, and refuses approval")
+
+    # Restart admin while storage stays up; storage delivers the queued request and approves full IDs.
+    a.start().wait_role("admin").hears("box")
+    until("admin receives queued request from storage",
+          lambda: requests(a) == [{"user": user, "device": dev, "name": "phone"}], 45)
+    a.cli("enrollment", "approve", dev, "--user", user, "--role", "reader")
+    assert requests(a) == []
+    assert json.loads(a.cli("enrollment", "list", "--json")) == []
+
+    no_auto = t.node("no-auto")
+    no_auto.cli("identity", "recover", input=backup.read_text())
+    no_auto.refusal("enroll", a.cli("address"), "--name", "no-auto", "--relay", "none", "--no-discovery",
+                    contains="not enabled")
+    user_rows = {row["id"]: row for row in json.loads(a.cli("users", "list", "--json"))}
+    assert user_rows[user] == {"id": user, "name": None, "role": None, "devices": 1, "issuers": 0}
+    enrolled = json.loads(a.cli("enrollment", "devices", "--json"))
+    assert len(enrolled) == 1 and re.fullmatch("[0-9a-f]{64}", enrolled[0]["admin"]), enrolled
+    assert enrolled[0]["admin"].startswith(a.status()["id"]), enrolled
+    assert enrolled[0] == {
+        "user": user, "device": dev, "name": "phone", "role": "reader", "admin": enrolled[0]["admin"],
+    }
+    until("storage sees approved phone membership",
+          lambda: (p := box.peer("phone")) and dev.startswith(p["id"]) and p["role"] == "reader")
+    t.ok("restarted admin receives the request, approves without automatic permission, and syncs membership to storage")
+
+    # Stop admin again; phone finishes with the original addresses and reads pool files via storage.
+    a.stop()
+    phone.cli(*request_args)
+    assert (phone.home / "config.json").exists() and not (phone.home / "pending-enrollment.json").exists()
+    phone.start().wait_role("reader").hears("box")
+    until("phone sees the file from storage", lambda: phone.status()["files"] == 1)
+    assert not phone.status().get("waiting")
+    assert json.loads(phone.cli("history", secret_name, "--json"))["versions"]
+    phone.cli("keep", ".")
+    until("phone downloads the file from storage", lambda: json.loads(phone.cli("keep", "--json"))[0]["complete"])
+    assert json.loads(phone.cli("verify", "--json"))["verified"] == 1
+    found = leaks(box.home, needles)
+    assert not found, f"plain data on storage: {found}"
+    t.ok("phone finishes approval via storage with admin offline and reads files with no plaintext on storage")
+
+    # A direct withdrawal must also stop a copy that storage delivers late.
+    tablet = t.node("tablet")
+    other = json.loads(tablet.cli("identity", "create", "Pat", "--json"))["id"]
+    out = tablet.cli("enroll", "--request", admin_address, "--via-storage", storage_address,
+                     "--name", "tablet", "--relay", "none", "--no-discovery")
+    tab = tablet.cli("enrollment", "pending").split()[-1]
+    assert tab in out, (tab, out)
+    queue = box.home / "forwarded.bin"
+    stored = queue.read_bytes()
+    assert len(stored) > 1
+    a.start().wait_role("admin").hears("box")
+    until("admin receives the tablet request", lambda: [r["device"] for r in requests(a)] == [tab], 45)
+    until("storage drops the delivered request", lambda: len(queue.read_bytes()) == 1)
+    tablet.cli("enroll", "--withdraw", a.cli("address"), "--relay", "none", "--no-discovery")
+    assert not (tablet.home / "pending-enrollment.json").exists()
+    assert requests(a) == []
+    late = box.home / "forwarded.tmp"
+    late.write_bytes(stored)
+    os.replace(late, queue)
+    until("storage delivers the late copy", lambda: len(queue.read_bytes()) == 1)
+    assert requests(a) == []
+    a.refusal("enrollment", "approve", tab, "--user", other, "--role", "reader", contains="no pending")
+    t.ok("a direct withdrawal is not undone by a late copy from storage")
+
+
 def invites(t):
     """A used-up invite is refused, readers cannot write, editors cannot invite, addresses are not invites."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
@@ -3195,7 +3313,7 @@ def chunked(t):
     t.ok("restored older version saved byte for byte by `kfs leave`")
 
 
-SCENARIOS = [enrollment, enrollment_approval, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

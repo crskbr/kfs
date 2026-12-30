@@ -136,7 +136,7 @@ pub async fn enroll_domain(base: &Path, domain: &str, pool: &str, admin: &str, t
 pub async fn approval_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
     identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>, withdraw: bool) -> Result<Option<String>> {
     let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
-    match node::approval_with(&dir, identity, cfg, relay, Discovery::default(), withdraw, Some(store)).await? {
+    match node::approval_with(&dir, identity, cfg, relay, Discovery::default(), withdraw, Some(store), None).await? {
         node::ApprovalResult::Pending(id) => Ok(Some(id.to_string())),
         node::ApprovalResult::Enrolled(_) | node::ApprovalResult::Withdrawn => Ok(None),
     }

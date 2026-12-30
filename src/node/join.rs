@@ -2,6 +2,8 @@
 //! Letting devices in. This is the only protocol open to devices that are not members.
 //! A device sends its signed request to join, any member checks the invite and answers
 //! with the member list. The recovery code lets a device in without an invite.
+mod forward;
+
 use std::sync::{OnceLock, Weak};
 
 use iroh::{
@@ -36,6 +38,9 @@ enum Request {
     /// Ask the issuing admin for the current permission, then sign its exact hash.
     Enroll { user: EndpointId, device: Device, grant: Option<[u8; 32]>, proof: Vec<u8> },
     Approval { user: EndpointId, device: Device, withdraw: bool, proof: Vec<u8> },
+    StorageEpoch,
+    Deposit(forward::Parcel),
+    Forward(forward::Parcel),
 }
 
 /// Not an answer: another member has to give one.
@@ -106,6 +111,8 @@ impl ProtocolHandler for Joins {
 
 const MAX_PENDING: usize = 64;
 const REQUEST_LIFETIME: u64 = 24 * 60 * 60 * 1000;
+/// A decline outlives a storage copy dated up to this far ahead of the admin.
+const DECLINE_MARGIN: u64 = 10 * 60 * 1000;
 
 #[derive(Default)]
 pub(super) struct ApprovalRate(std::collections::VecDeque<Instant>);
@@ -132,7 +139,9 @@ pub(super) struct Pending {
 impl Pending {
     fn current(&self, view: &View, now: u64) -> bool {
         view.epoch().is_some_and(|(_, key)| key == self.epoch)
-            && now.checked_sub(self.created).is_some_and(|age| age < REQUEST_LIFETIME)
+            && now.checked_sub(self.created).is_some_and(|age| {
+                age < REQUEST_LIFETIME || (self.declined && age < REQUEST_LIFETIME + DECLINE_MARGIN)
+            })
             && view.role(&self.device.id).is_none() && !view.removed.contains(&self.device.id)
     }
 }
@@ -153,7 +162,11 @@ impl Core {
     }
 
     fn save_inbox(&self, requests: &[Pending]) -> Result<()> {
-        write_durable(&self.set.home.join("approvals.bin"), &postcard::to_stdvec(requests)?)
+        let mut excess = requests.iter().filter(|p| p.declined).count().saturating_sub(MAX_PENDING);
+        let kept: Vec<_> = requests.iter().filter(|p| {
+            if p.declined && excess > 0 { excess -= 1; false } else { true }
+        }).collect();
+        write_durable(&self.set.home.join("approvals.bin"), &postcard::to_stdvec(&kept)?)
     }
 
     pub(super) fn access_requests(&self) -> Result<Vec<Pending>> {
@@ -180,9 +193,6 @@ impl Core {
             Ok(())
         } else {
             requests[i].declined = true;
-            if requests.iter().filter(|p| p.declined).count() > MAX_PENDING {
-                requests.remove(requests.iter().position(|p| p.declined).unwrap());
-            }
             self.save_inbox(&requests)
         }
     }
@@ -208,12 +218,17 @@ impl Core {
             let p = &requests[i];
             ensure!(p.user == user && p.device == device, "request does not match");
             if withdraw {
-                requests.remove(i);
+                // A delayed storage copy must not recreate a withdrawn request.
+                requests[i].declined = true;
                 self.save_inbox(&requests)?;
             } else {
                 ensure!(!p.declined, "request declined");
             }
-        } else if !withdraw {
+        } else if withdraw {
+            rate.admit(Instant::now())?;
+            requests.push(Pending { user, device, proof, epoch, created: now_ms(), declined: true });
+            self.save_inbox(&requests)?;
+        } else {
             ensure!(requests.iter().filter(|p| !p.declined).count() < MAX_PENDING, "access request queue full");
             ensure!(requests.iter().filter(|p| p.user == user && !p.declined).count() < 4, "too many pending devices");
             rate.admit(Instant::now())?;
@@ -238,13 +253,22 @@ impl Core {
         if let Request::Approval { user, device, withdraw, proof } = request {
             return self.ask_approval(from, user, device, withdraw, proof);
         }
+        if let Request::Forward(parcel) = request {
+            return self.receive_parcel(from, parcel);
+        }
         // It may have been let in before and not have heard.
         if self.gate.allows(&from) {
             return Ok(self.members.read().unwrap().log.encode());
         }
         ensure!(!self.members.read().unwrap().view.removed.contains(&from), REMOVED);
         match request {
-            Request::Approval { .. } => unreachable!(),
+            Request::Approval { .. } | Request::Forward(_) => unreachable!(),
+            Request::StorageEpoch => {
+                let m = self.members.read().unwrap();
+                ensure!(m.view.role(&self.ep.id()) == Some(Role::Storage), "not a storage device");
+                return Ok(m.view.epoch().context("no current key")?.1.to_vec())
+            }
+            Request::Deposit(parcel) => return self.deposit(from, parcel),
             Request::Enroll { user, device, grant, proof } => {
                 let admin = self.ep.id();
                 ensure!(from == device.id, "wrong device");
@@ -467,12 +491,12 @@ pub enum ApprovalResult {
 
 #[cfg(feature = "cli")]
 pub async fn request_approval(home: &std::path::Path, identity: &crate::identity::Identity, cfg: Config,
-    relay: RelayMode, discovery: Discovery, withdraw: bool) -> Result<ApprovalResult> {
-    approval_with(home, identity, cfg, relay, discovery, withdraw, None).await
+    relay: RelayMode, discovery: Discovery, withdraw: bool, storage: Option<EndpointAddr>) -> Result<ApprovalResult> {
+    approval_with(home, identity, cfg, relay, discovery, withdraw, None, storage).await
 }
 
 pub(crate) async fn approval_with(home: &std::path::Path, identity: &crate::identity::Identity, mut cfg: Config,
-    relay: RelayMode, discovery: Discovery, withdraw: bool, store: Option<Arc<dyn crate::KeyStore>>) -> Result<ApprovalResult> {
+    relay: RelayMode, discovery: Discovery, withdraw: bool, store: Option<Arc<dyn crate::KeyStore>>, storage: Option<EndpointAddr>) -> Result<ApprovalResult> {
     use crate::members::approval_message;
     use zeroize::Zeroizing;
     crate::config::create_home(&std::path::absolute(home)?)?;
@@ -523,9 +547,15 @@ pub(crate) async fn approval_with(home: &std::path::Path, identity: &crate::iden
     let device = cfg.as_device();
     let message = approval_message(cfg.pool, peer.id, &device, withdraw)?;
     let proof = identity.signing_key().sign(&message).to_bytes().to_vec();
-    let request = Request::Approval { user, device: device.clone(), withdraw, proof };
     let ep = endpoint(&cfg.key(), &MemoryLookup::new(), relay, discovery)?.bind().await.map_err(|e| anyhow::anyhow!("binding: {e}"))?;
-    let reply = ask(&ep, &cfg.pool, peer.clone(), &request).await;
+    let reply = if let Some(storage) = storage {
+        ensure!(!withdraw && storage.id != peer.id, "use the issuing admin for withdrawal");
+        cfg.peers = vec![peer.clone(), storage.clone()];
+        forward::submit(&ep, &cfg, storage, peer.id, user, proof).await
+    } else {
+        let request = Request::Approval { user, device: device.clone(), withdraw, proof };
+        ask(&ep, &cfg.pool, peer.clone(), &request).await
+    };
     ep.close().await;
     let bytes = reply?.map_err(anyhow::Error::msg)?;
     let result = if withdraw {
@@ -684,6 +714,10 @@ mod enrollment_tests {
         assert!(p.current(&view, 10));
         assert!(!p.current(&view, 9));
         assert!(!p.current(&view, 10 + REQUEST_LIFETIME));
+        let declined = Pending { declined: true, proof: vec![], device: p.device.clone(), ..p };
+        assert!(declined.current(&view, 10 + REQUEST_LIFETIME + DECLINE_MARGIN - 1));
+        assert!(!declined.current(&view, 10 + REQUEST_LIFETIME + DECLINE_MARGIN));
+        let p = declined;
         log.rotate(&root, &root_ring(&view, &root), 11).unwrap();
         assert!(!p.current(&log.view(), 11));
     }
