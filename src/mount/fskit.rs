@@ -53,6 +53,10 @@ const IN_FLIGHT: usize = 64;
 const PATIENCE: Duration = Duration::from_secs(120);
 /// How long the extension may be without a connection while the volume is still mounted.
 const GRACE: Duration = Duration::from_secs(5);
+/// Where macOS keeps what was moved to the Trash from a disk. A pool refuses to have one, so
+/// Finder deletes at once, as on a network drive: the Trash would need the contents here, and
+/// other devices lose the file either way.
+const TRASH: &str = ".Trashes";
 /// How long changes are gathered before the extension is told.
 const SETTLE: Duration = Duration::from_millis(100);
 
@@ -562,6 +566,12 @@ impl Conn {
     async fn handle(self: &Arc<Self>, request: Request) -> Result<Vec<u8>, Errno> {
         let files = &self.files;
         let fs = &files.fs;
+        if let Request::Create { dir: ROOT, name, .. } | Request::Symlink { dir: ROOT, name, .. }
+            | Request::Rename { to: ROOT, new: name, .. } = &request
+            && name == TRASH
+        {
+            return Err(Errno::NOTSUP);
+        }
         Ok(match request {
             // Only as the first request, which is answered elsewhere.
             Request::Hello { .. } => return Err(Errno::INVAL),
@@ -1209,7 +1219,24 @@ pub(super) async fn attach_root(
     finish_mount(mounted, true).await
 }
 
+/// Remove the trash an older kfs let macOS make, once the user has emptied it. Until then it
+/// stays in use, so that what is in it can be put back.
+fn clear_trash(work: &Path) {
+    let trash = work.join(TRASH);
+    for user in std::fs::read_dir(&trash).into_iter().flatten().flatten() {
+        let only_system = std::fs::read_dir(user.path())
+            .is_ok_and(|mut names| names.all(|n| n.is_ok_and(|n| n.file_name() == ".DS_Store")));
+        if only_system {
+            std::fs::remove_file(user.path().join(".DS_Store")).ok();
+            std::fs::remove_dir(user.path()).ok();
+        }
+    }
+    // Fails if anything is left in it.
+    std::fs::remove_dir(trash).ok();
+}
+
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
+    clear_trash(&fs.core.set.work);
     let socket = socket_path(&socket_name(&fs.core.set.home.canonicalize()?))?;
     let live: Arc<Live> = Default::default();
     let name = dir.file_name().map_or_else(|| "kfs".into(), |n| n.to_string_lossy().into_owned());
@@ -1472,6 +1499,21 @@ mod tests {
         Arc::new(Server { files, name: "test".into(), live: Default::default(), conns: Default::default() })
     }
 
+    #[test]
+    fn an_old_trash_goes_only_when_it_is_empty() {
+        let work = std::env::temp_dir().join(format!("kfs-trash-{}", rand::random::<u64>()));
+        let mine = work.join(".Trashes/501");
+        std::fs::create_dir_all(mine.join("folder")).unwrap();
+        std::fs::write(mine.join(".DS_Store"), "").unwrap();
+        clear_trash(&work);
+        assert!(mine.join("folder").exists() && mine.join(".DS_Store").exists());
+        std::fs::remove_dir(mine.join("folder")).unwrap();
+        clear_trash(&work);
+        assert!(work.exists() && !work.join(".Trashes").exists());
+        clear_trash(&work);
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn serves_the_pool() {
         let home = std::env::temp_dir().join(format!("kfs-fskit-{}", rand::random::<u64>()));
@@ -1494,6 +1536,13 @@ mod tests {
         assert_eq!((hello.u32(), hello.str().as_deref()), (Some(VERSION), Some("test")));
         let root = attr_from(&mut hello);
         assert_eq!((root.id, root.parent, root.dir), (1, 1, true));
+
+        // No trash, by any way to make one.
+        let unsupported = Some(Errno::NOTSUP.raw_os_error() as u32);
+        let trash = [&n(1)[..], &string(".Trashes"), &[1], &0o755u32.to_be_bytes()].concat();
+        assert_eq!(c.call(CREATE, &trash).await.err(), unsupported);
+        let trash = [&n(1)[..], &string("a"), &n(1), &string(".Trashes")].concat();
+        assert_eq!(c.call(RENAME, &trash).await.err(), unsupported);
 
         let create = [&n(1)[..], &string("a"), &[0], &0o644u32.to_be_bytes()].concat();
         let mut made = c.call(CREATE, &create).await.ok().unwrap();

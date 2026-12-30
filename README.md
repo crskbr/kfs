@@ -527,6 +527,10 @@ device refuses to delete more until you answer. The Mac app asks. On the command
 
 Files deleted before the pause are gone on every device until you bring them back.
 
+On a Mac, a pool has no Trash. Finder asks and then deletes at once, as on a network drive.
+Use `kfs restore` to bring a file back (see History and restore). If the Trash still holds files
+from an older kfs, it stays in use until you have emptied it and kfs has started again.
+
 kfs also stops a program that changes many files, such as ransomware, at the same limit.
 Each file counts once. New files, renames and files that were already counted go on. Saving any other
 file fails until you answer. The Mac app asks. On the command line:

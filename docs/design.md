@@ -87,6 +87,10 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   start, a damaged file pauses deletions, and future times count as recent. An answer allowing
   more deletions expires on restart. Moving a file to a trash counts, since others
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
+- The Mac volume refuses to have a `.Trashes` folder, so Finder deletes at once, as on a network
+  drive. A trash is only on one device, so moving a file there deletes it for the others anyway,
+  and first had to download it. The history is what brings files back. A trash with files in it from an older kfs
+  stays until it is empty. An older kfs on the same pool makes a trash as before.
 - Overwritten files are counted too, apart from deletions and with the same limit, against programs
   that scramble files. The change itself is refused, before the file is touched. Each file counts
   once, when it is first written to or when another is renamed over it, and one that is
