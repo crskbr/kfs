@@ -104,16 +104,24 @@ struct MainView: View {
             return !files.isEmpty
         }
         .toolbar {
-            Button("Join Pool…") { adding = .join }
-            Button("Create Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+            Menu {
+                Button("Join Pool…") { adding = .join }
+                Button("Create Pool…") { adding = .create }
+            } label: {
+                Label("Add Pool", systemImage: "plus")
+            }
+            .menuIndicator(.hidden)
+            .help("Join or create a pool")
             Menu {
                 Button("Personal Identity…") { showingIdentity = true }
                 Button("Use Recovery Code…") { recovering = true }
                 Divider()
                 SettingsLink { Text("Advanced Settings…") }
             } label: {
-                Label("Manage KFS", systemImage: "ellipsis.circle")
+                Label("Manage KFS", systemImage: "ellipsis")
             }
+            .menuIndicator(.hidden)
+            .help("Identity, recovery and settings")
         }
         .sheet(isPresented: $showingIdentity) { IdentitySheet() }
         .sheet(item: $adding, onDismiss: { shownCode = created; created = nil }) { AddSheet(mode: $0) { created = $0 } }
@@ -130,6 +138,11 @@ struct MainView: View {
             Text("Your files, together in Finder").font(.title2.bold())
             Text("Create a pool or join one to open its files from Finder. KFS keeps encrypted copies on your devices and syncs directly between them.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
+            HStack(spacing: 10) {
+                Button("Join Pool…") { adding = .join }
+                Button("Create Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+            }
+            .controlSize(.large).padding(.vertical, 6)
             HStack(spacing: 16) {
                 Button("Set Up Personal Identity…") { showingIdentity = true }.buttonStyle(.link)
                 Button("Use a Recovery Code…") { recovering = true }.buttonStyle(.link)
