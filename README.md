@@ -27,7 +27,8 @@ newest numbered alpha for Apple silicon Macs, or build `dist/KFS.dmg` yourself:
 Maintainers can follow the [alpha release instructions](docs/releases.md).
 
 Drag KFS to Applications and open it. Once the file system extension is on,
-choose **Open KFS in Finder** from the menu bar to see your mounted pools together.
+the app adds **KFS** to Finder’s **Favorites** when the shared volume first mounts.
+Open it to see all your mounted pools, or choose **Open KFS in Finder** from the menu bar.
 You can close the app window and keep working in Finder.
 
 - **Join Pool** accepts a domain, an invitation or an admin's public address.
@@ -83,8 +84,9 @@ nothing automatically.
     kfs start
 
 This runs every pool you have created or joined, and mounts each at `~/Library/KFS/<pool>` on
-a Mac and `~/kfs/<pool>` on Linux. Finder shows a pool as a volume with its name. To keep one
-at hand, open it from the KFS app and drag its icon to the sidebar. For a shorter path in
+a Mac and `~/kfs/<pool>` on Linux. On a Mac, pools and the shared **KFS** volume stay off
+the desktop. Open pools from **KFS** in Finder’s Favorites, from the KFS app or use
+**Go > Go to Folder** in Finder and enter the mount path. For a shorter path in
 Terminal, run `ln -s ~/Library/KFS ~/kfs`; the examples here use `~/kfs`. A pool you eject
 comes back in a few seconds. To keep it away, unmount it:
 
@@ -481,11 +483,15 @@ enable, disable or inspect the volume.
     kfs root off
 
 You can also change **Shared KFS volume** in the Mac app’s **Advanced Settings**, or
-pass `kfs start --root` for a single session. On macOS, Finder shows it as a local
-volume named **KFS** (mounted at `~/Library/KFS-Root/KFS` by default); on Linux,
-it mounts at `~/kfs-root`. You can pass `--path PATH` to `kfs root on` or a path
+pass `kfs start --root` for a single session. On macOS, choose **Open KFS in Finder**
+from the menu bar or go to `~/Library/KFS-Root/KFS` by default. On Linux, it mounts
+at `~/kfs-root`. You can pass `--path PATH` to `kfs root on` or a path
 to `kfs start --root PATH` to choose another location outside `~/.kfs` and the
 per-pool mount folder.
+
+To remove the **KFS** Favorite, Control-click it in Finder and choose **Remove from
+Sidebar**. The app leaves it removed. If it’s missing or you want it back, choose
+**Advanced Settings > Add KFS to Finder Favorites** while the shared volume is mounted.
 
 The volume lists your mounted pools under both their local names and any saved
 trusted domain pointing to them. Saved domains that are not yet joined appear as

@@ -2,8 +2,7 @@
 //! macOS: a server on a private socket for the file system extension in KFS.app. The
 //! system mounts the socket's path, which starts the extension; it passes every file
 //! operation on to here. The path holds neither a key nor the pool's folder. Mounting a
-//! path makes the volume a local one. Finder leaves out of its sidebar what is mounted
-//! from a URL of our own.
+//! path makes the volume a local one.
 //!
 //! A frame is its length and then that many bytes. Integers are big endian. A request is
 //! a tag, an operation and its arguments; a reply is the tag, an errno and the results;
@@ -1207,22 +1206,7 @@ pub(super) async fn attach_root(
     let server = serve_root(server, &socket, stop)?;
     let attached = std::env::var("KFS_TEST_NO_ATTACH").as_deref() != Ok("1");
     let mounted = Mounted { dir: dir.to_owned(), socket, server, live, attached };
-    if attached {
-        let mut mount = Command::new("/sbin/mount");
-        mount.args(["-F", "-t", "kfs", "-o", "nosuid,nodev,noexec,rdonly", "--"]).arg(&mounted.socket).arg(dir);
-        let out = tokio::time::timeout(Duration::from_secs(60), mount.kill_on_drop(true).output())
-            .await
-            .context("mounting took too long")??;
-        if !out.status.success() {
-            let said = [out.stdout, out.stderr].concat();
-            let said = String::from_utf8_lossy(&said);
-            if said.contains("is disabled") {
-                bail!("turn on the KFS file system extension in System Settings > General > Login Items & Extensions > By Category > File System Extensions");
-            }
-            bail!("mount failed: {}", said.trim());
-        }
-    }
-    Ok(mounted)
+    finish_mount(mounted, true).await
 }
 
 pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
@@ -1240,9 +1224,20 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     // For tests only: serve the protocol without mounting, which needs the extension.
     let attached = std::env::var("KFS_TEST_NO_ATTACH").as_deref() != Ok("1");
     let mounted = Mounted { dir: dir.to_owned(), socket, server, live, attached };
-    if attached {
-        let mut mount = Command::new("/sbin/mount");
-        mount.args(["-F", "-t", "kfs", "-o", "nosuid,nodev,noexec", "--"]).arg(&mounted.socket).arg(dir);
+    finish_mount(mounted, false).await
+}
+
+// Keep both kinds of volume off the desktop without changing Finder settings.
+fn mount_command(socket: &Path, dir: &Path, read_only: bool) -> Command {
+    let mut mount = Command::new("/sbin/mount");
+    let options = if read_only { "nosuid,nodev,noexec,nobrowse,rdonly" } else { "nosuid,nodev,noexec,nobrowse" };
+    mount.args(["-F", "-t", "kfs", "-o", options, "--"]).arg(socket).arg(dir);
+    mount
+}
+
+async fn finish_mount(mounted: Mounted, read_only: bool) -> Result<Mounted> {
+    if mounted.attached {
+        let mut mount = mount_command(&mounted.socket, &mounted.dir, read_only);
         let out = tokio::time::timeout(Duration::from_secs(60), mount.kill_on_drop(true).output())
             .await
             .context("mounting took too long")??;
@@ -1385,6 +1380,18 @@ mod tests {
         let name = socket_name(Path::new("/Users/me/Library/KFS/family"));
         let hash = blake3::hash(b"kfs volume/Users/me/Library/KFS/family").to_hex();
         assert_eq!(name, format!("{}.sock", &hash[..16]));
+    }
+
+    #[test]
+    fn pool_and_shared_volume_stay_off_the_desktop() {
+        for read_only in [false, true] {
+            let mount = mount_command(Path::new("socket"), Path::new("dir"), read_only);
+            let args: Vec<_> = mount.as_std().get_args().collect();
+            let options: Vec<_> = args.windows(2).filter(|pair| pair[0] == "-o")
+                .flat_map(|pair| pair[1].to_str().unwrap().split(',')).collect();
+            assert!(options.contains(&"nobrowse"));
+            assert_eq!(options.contains(&"rdonly"), read_only);
+        }
     }
 
     #[test]
