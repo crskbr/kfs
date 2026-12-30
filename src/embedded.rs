@@ -97,6 +97,80 @@ pub fn join(base: &Path, ticket: &str, device: String, store: Arc<dyn KeyStore>)
     Ok(nfc(&name))
 }
 
+pub fn pending_devices(base: &Path, store: Arc<dyn KeyStore>) -> Result<std::collections::HashMap<String, String>> {
+    let mut pending = std::collections::HashMap::new();
+    let root = base.join("pools");
+    if !root.try_exists()? { return Ok(pending) }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() { continue }
+        let dir = entry.path();
+        let stage = dir.join("enrolling");
+        if stage.is_symlink() || !stage.join("config.json").try_exists()? ||
+            dir.join("config.json").try_exists()? || leave::is_leaving(&dir) { continue }
+        let _lock = lock(&dir)?;
+        if dir.join("config.json").try_exists()? || leave::is_leaving(&dir) { continue }
+        let id = config::staged_device(&stage, store.clone(), None)?;
+        pending.insert(nfc(&entry.file_name().to_string_lossy()), id.to_string());
+    }
+    Ok(pending)
+}
+
+pub fn cancel_enrollment(base: &Path, name: &str, device: &str, store: Arc<dyn KeyStore>) -> Result<()> {
+    let dir = home(base, name)?;
+    let _lock = lock(&dir)?;
+    let stage = dir.join("enrolling");
+    ensure!(!stage.is_symlink() && !dir.join("config.json").try_exists()? && !leave::is_leaving(&dir), Problem::Exists);
+    config::staged_device(&stage, store, Some(device.parse()?))?;
+    Ok(())
+}
+
+pub async fn enroll_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+    identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
+    let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
+    let name = cfg.name.clone();
+    node::enroll_with(&dir, identity, cfg, relay, Discovery::default(), Some(store)).await?;
+    Ok(name)
+}
+
+pub async fn approval_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+    identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>, withdraw: bool,
+    storage: Option<&str>) -> Result<Option<String>> {
+    ensure!(!(withdraw && storage.is_some()), Problem::BadInvite);
+    let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
+    let storage = storage.map(|address| storage_peer(address, cfg.pool, cfg.peers[0].id)).transpose()?;
+    match node::approval_with(&dir, identity, cfg, relay, Discovery::default(), withdraw, Some(store), storage).await? {
+        node::ApprovalResult::Pending(id) => Ok(Some(id.to_string())),
+        node::ApprovalResult::Enrolled(_) | node::ApprovalResult::Withdrawn => Ok(None),
+    }
+}
+
+fn storage_peer(address: &str, pool: iroh::EndpointId, admin: iroh::EndpointId) -> Result<iroh::EndpointAddr> {
+    let address = address.trim();
+    ensure!(!address.is_empty() && address.len() <= 16384 && !address.chars().any(char::is_whitespace), Problem::BadInvite);
+    let via = config::Ticket::decode(address).map_err(|_| Problem::BadInvite)?;
+    ensure!(via.invite.is_none() && via.pool == pool, Problem::BadInvite);
+    let endpoint = via.peers.into_iter().next().ok_or(Problem::BadInvite)?;
+    ensure!(endpoint.id != admin, Problem::BadInvite);
+    Ok(endpoint)
+}
+
+fn domain_device(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+    relay: &RelayMode) -> Result<(PathBuf, Config)> {
+    crate::discovery::owner(domain)?;
+    let name = domain.trim_end_matches('.').to_ascii_lowercase();
+    let pool = pool.parse()?;
+    let admin = admin.parse()?;
+    ensure!(pool != admin, Problem::BadInvite);
+    let dir = vacant(base, &name, &device, Some(pool))?;
+    // The app resolves through DNS-SD so system and VPN DNS policy apply.
+    let (_, hints) = crate::discovery::records(txt.into_iter().map(|s| vec![s].into()), Some(pool))?;
+    let peer = crate::discovery::select_admin(&hints, admin, relay)?;
+    let mut cfg = Config::new(pool, name.clone(), device_name(Some(device))?);
+    cfg.peers = vec![peer];
+    Ok((dir, cfg))
+}
+
 pub async fn recover(base: &Path, address: &str, code: &str, device: String, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
     ensure!(address.len() <= 64 * 1024, Problem::BadInvite);
     let ticket = config::Ticket::decode(address).map_err(|_| Problem::BadInvite)?;
@@ -304,4 +378,48 @@ fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_
     };
     let _ = fs::remove_dir(dir);
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::EndpointAddr;
+
+    #[test]
+    fn storage_peer_checks_public_address_pool_and_distinct_device() {
+        let pool = SecretKey::generate().public();
+        let other_pool = SecretKey::generate().public();
+        let admin = SecretKey::generate().public();
+        let storage = SecretKey::generate().public();
+        let good = config::Ticket {
+            pool, name: "family".into(), peers: vec![EndpointAddr::new(storage)], invite: None,
+        }.encode();
+        assert_eq!(storage_peer(&good, pool, admin).unwrap().id, storage);
+        assert_eq!(storage_peer(&format!("  {good}\n"), pool, admin).unwrap().id, storage);
+
+        let same_as_admin = config::Ticket {
+            pool, name: "family".into(), peers: vec![EndpointAddr::new(admin)], invite: None,
+        }.encode();
+        assert!(storage_peer(&same_as_admin, pool, admin).is_err());
+
+        let wrong_pool = config::Ticket {
+            pool: other_pool, name: "family".into(), peers: vec![EndpointAddr::new(storage)], invite: None,
+        }.encode();
+        assert!(storage_peer(&wrong_pool, pool, admin).is_err());
+
+        let empty_peers = config::Ticket {
+            pool, name: "family".into(), peers: vec![], invite: None,
+        }.encode();
+        assert!(storage_peer(&empty_peers, pool, admin).is_err());
+
+        let invite = config::Ticket {
+            pool, name: "family".into(), peers: vec![EndpointAddr::new(storage)],
+            invite: Some(config::Invite { seed: [1; 32], role: Role::Storage, expires: 0 }),
+        }.encode();
+        assert!(storage_peer(&invite, pool, admin).is_err());
+
+        assert!(storage_peer("", pool, admin).is_err());
+        assert!(storage_peer("kfs2 bad", pool, admin).is_err());
+        assert!(storage_peer(&format!("kfs2{}", "a".repeat(16381)), pool, admin).is_err());
+    }
 }

@@ -102,8 +102,9 @@ By default, kfs uses addresses from invites, links, other members and previous c
 Relays stay enabled. The Mac app and Docker use the same defaults. If all known addresses
 stop working, devices may be unable to reconnect until a member becomes reachable again.
 
-For `kfs start`, `kfs get` and `kfs recover`, you can enable either or both kinds of discovery
-for that run. Both are off by default. Older commands with `--no-discovery` still work.
+For `kfs start`, `kfs get`, `kfs recover`, `kfs enroll` and `kfs path`, you can enable
+either or both kinds of discovery for that run. Both are off by default. Older commands
+with `--no-discovery` still work.
 
 - `--local-discovery` advertises this device and finds others on the local network using mDNS.
 - `--dht` publishes and looks up addresses on the public BitTorrent Mainline DHT. Other DHT
@@ -146,6 +147,321 @@ key is removed. Tickets start with `kfs2`.
 
 On the new device, `kfs join <ticket> --name laptop`. It waits until a member that can
 answer is online, and keeps retrying if the member has not heard of the invite yet.
+
+## Enroll another device with a personal identity
+
+This feature needs a recent kfs on both the issuing admin and the new device.
+Regular invitations still work. See [design.md](docs/design.md) for the protocol
+and security details.
+
+On a Mac, open **Personal Identity** in the toolbar to create an identity or restore
+a backup. Copy the public ID and verify it with the pool admin. On the admin Mac,
+open the pool’s ⋯ menu, choose **Device Enrollment**, enter the ID and choose a
+role. Select **Allow Enrollment** and confirm, then **Copy Address**. On the new
+Mac, paste that address into **Personal Identity** and select **Enroll This Mac**.
+The admin Mac must be online. Use **Disable** to stop future enrollments through
+that Mac. Review existing members in **Devices**.
+
+**Save Backup** writes a new file. The Mac app refuses known KFS folders, including
+paths through symbolic links. Choose private offline storage. **Forget** removes
+only the local identity, so make a backup first.
+
+Create an identity once. `kfs identity` shows its name and full public ID. Add
+`--json` for a script. Choose a new backup file on private removable storage.
+
+    kfs identity create Chris
+    kfs identity
+    kfs identity backup /path/to/private/backup
+
+**Anyone with the backup can act as you.** The app and CLI share the secret in a private
+file named `identity.bin` in the kfs home. Both that file and the backup are
+unencrypted. Keep them outside all pools. The pool recovery code remains separate.
+
+### Use the same identity with iCloud Keychain
+
+Enable Passwords & Keychain in iCloud on both devices using the same Apple Account.
+On a Mac with the shared Keychain entitlement, open **Personal Identity → iCloud
+Keychain** and choose **Save This Identity to iCloud Keychain**. On a second Mac
+without a local identity, open the same panel, compare the full public ID and choose
+**Use on This Mac**. This creates a local copy for the app and CLI. Enroll the new
+Mac separately in each pool. No pool, device or recovery keys are copied.
+
+On iPhone or iPad, tap the person icon in **Pools** to check and share the public
+ID or create an identity in Keychain. Choose **Join by Domain** below the approved
+ID to enroll without an invitation. Invitations still work without iCloud.
+If an ID hasn't arrived, wait and choose **Refresh**. Saving on one device cannot
+confirm delivery to another. If two devices created identities offline, compare
+the IDs with the one your admin approved. KFS never switches your local identity
+automatically.
+
+**Remove** deletes the selected copy from iCloud Keychain across synced devices.
+It leaves local Mac copies and permissions in place. **Forget** on the Mac removes
+only that Mac’s local copy. Keep an offline backup before removing either copy.
+Mac builds without the shared signing profile offer backup transfer only.
+
+On a running admin device, verify the full ID with the person before granting
+permission. Use `--pool NAME` if you have several pools.
+
+    kfs enrollment allow USER_ID --role editor
+    kfs enrollment list
+    kfs address
+
+Choose reader, editor or admin. Keep using invitations for storage. The permission
+allows any number of new devices through this admin while it is online. Obtain its
+address directly from the admin. On the new device, restore the identity if needed,
+then enroll using the address.
+
+    kfs identity recover < /path/to/private/backup
+    kfs enroll ADDRESS --name laptop
+
+Start kfs if it isn't running. If the reply was lost, run the same enrollment command
+again to reuse the device keys. To abandon a pending attempt, run
+`kfs enrollment pending` on the new device, check with the admin whether that device
+was already admitted and remove it if so. Then `kfs enrollment cancel DEVICE_ID`
+discards the pending keys. Use the same `--pool` selection as for enrollment, or
+`--pool NAME` for an additional pool.
+
+### Request approval for one device
+
+Use **Request Approval** on Mac with a saved, verified domain or an address
+from the admin. On the CLI, use a domain you already trust or substitute the
+admin's public address. Create or restore your personal identity first.
+
+    kfs enroll --request kmbr.io --name laptop
+
+For a direct request the admin must be online. Pending means the device
+has no access yet. Compare the full personal ID and device ID with the admin
+over an independent channel. A device name is supplied by the requester.
+
+On that admin Mac, open **Device Enrollment → Requests** and refresh. Verify
+both IDs, choose reader, editor or admin, and approve or decline. On the CLI,
+list pending requests, then choose one action.
+
+    kfs enrollment requests --json
+    kfs enrollment approve DEVICE_ID --user USER_ID --role reader
+    kfs enrollment decline DEVICE_ID
+
+Approval makes that device a member immediately. It creates no standing
+permission. To require approval for each new device, leave automatic
+enrollment disabled for the identity on every admin. Existing permissions
+continue to work independently. Use invitations for storage devices.
+
+Choose **Check Approval** or repeat the same request command to finish.
+If you closed the window, request again with the original identity and admin.
+To withdraw before approval, choose **Withdraw Request** or run
+`kfs enroll --withdraw kmbr.io`. Once approved, ask an admin to remove the
+device instead. After a decline, use `kfs enrollment pending` and
+`kfs enrollment cancel DEVICE_ID` to discard the local keys. Local cancellation
+alone does not withdraw a request.
+
+The admin keeps a local request queue. Pending requests expire after
+24 hours or a pool key change. Retrying after expiry can submit a new
+request. Merely looking up a domain or opening a folder never queues one.
+On iPhone and iPad you can also request approval through a verified domain.
+Review incoming requests on the Mac or CLI that received them.
+
+### Queue a request while the admin is offline
+
+Use a trusted storage device as a temporary mailbox when the admin is offline.
+Obtain its public address from `kfs address` on that device. Verify it
+independently before sending your public IDs and device name. A storage address
+is separate from the admin address or trusted domain.
+
+    kfs enroll --request kmbr.io --via-storage STORAGE_ADDRESS --name laptop
+
+You can substitute the admin’s public address for the domain. On Mac, enable
+**Queue via storage device (admin offline)** in **Personal Identity** or
+**Join by Domain**. On iPhone and iPad, enable **Queue via storage device** in
+**Join by Domain**. A pending reply means the storage peer accepted the request.
+Leave storage running. When the selected admin and storage peer reconnect, the
+request appears in the admin’s **Requests** list. Verify both IDs and approve as
+usual. After the membership change syncs to storage, repeat the request or tap
+**Check via Storage** to finish, even if the admin is offline again.
+
+Only the selected admin can approve. Storage cannot grant access or read
+pool files. It can delay or discard the request. To check for a decline or
+withdraw a request, contact the original admin directly when online, omitting
+`--via-storage` (or using **Withdraw Request** in the apps). Pending requests
+expire after 24 hours or a pool key change. Keep the requester’s clock accurate.
+Use updated versions on all three devices.
+
+### Manage users in a pool
+
+On a running admin, open **Device Enrollment → Users** on Mac or use the CLI.
+
+    kfs users name USER_ID --name "Alex"
+    kfs users list --json
+    kfs users role USER_ID --role reader
+    kfs users disable USER_ID
+    kfs users unname USER_ID
+
+Verify the full ID independently. Two people can share a name. Saving a name
+grants no access. Names sync across admins, survive key changes and stay listed
+after access ends until you clear them. Anyone with the pool key can read names
+in the signed history, including past names. Storage devices see the public ID
+and encrypted label. Clearing a name leaves membership and permissions alone.
+
+`kfs users list` shows named users and IDs with active devices or current signed
+permissions. **Role here** applies to future enrollments through this admin.
+**Issuers** counts admins with a current signed permission. An issuer may be
+offline or missing its local approval record. **Devices** counts linked devices
+across admins. Check `kfs enrollment devices` for their actual roles.
+
+`users role` sets or replaces one permission. `users disable` stops just that
+ID on this admin. Other admins' permissions and existing devices stay unchanged.
+To replace access on linked devices, review the list and choose **Reset Devices
+and Re-enroll** from the role menu on Mac, or run the following command.
+
+    kfs users role USER_ID --role reader --reset-devices
+
+**This removes all linked devices and expires every outstanding invite and
+permission in the pool.** If you cannot remove every device, nothing changes.
+A successful reset grants the chosen role on this admin. The person must enroll
+again with fresh device keys. The same limits as revocation below apply.
+For a stolen identity, revoke it without issuing a new grant.
+
+### Check enrolled devices
+
+To stop future enrollments on the issuing admin, run
+`kfs enrollment disable USER_ID`. This leaves existing members in place. On any
+running admin device, `kfs enrollment devices` (or `--json`) lists active devices
+enrolled with a personal identity, showing each personal ID, device ID, name, role
+and issuing admin. Entries remain after disabling enrollment and disappear once a
+device is removed. Devices joined by invite or enrolled with an older kfs are
+omitted. Older supported kfs versions ignore the record. On Mac, open
+**Device Enrollment → Enrolled Devices** to see devices grouped by personal ID.
+Anyone with the signed member log, including storage peers, can see these links.
+
+### Revoke a personal identity in one pool
+
+Review `kfs enrollment devices`, then run `kfs enrollment revoke USER_ID` on
+an admin device outside that group. On Mac, use the revoke action for the group
+in **Enrolled Devices**. This removes all known devices linked to the ID across
+issuing admins. If you cannot remove every device, the command changes nothing.
+Use an admin that brought the affected admins into the pool.
+
+**The pool key changes. All outstanding invites and enrollment permissions
+expire for everyone.** Issue fresh ones where needed. A new permission can
+allow the same identity back in. If you suspect theft, use a new identity.
+
+Check `kfs members` for older or invited devices and remove those separately.
+Check again when offline admins reconnect. Updated peers withhold new keys from
+late enrollments made under older keys when the revoking admin has authority
+over the device. An authorized updated admin must be online to finish removal.
+Older peers may still share keys until they see that removal. Devices can
+keep files they already had. Forgetting a local identity with
+`kfs identity forget USER_ID` leaves devices, permissions and backups intact.
+
+## Find a pool by domain
+
+On the admin Mac, open **Device Enrollment → Domain Setup**. Enter your domain
+and generate a TXT record. Publish it with your DNS provider, then use **Copy
+Verification Details** to send the domain and both public IDs directly to the
+person you approved. Never take the IDs from an unverified DNS lookup.
+
+On the new Mac, open **Personal Identity → Join by Domain**. Paste the details,
+check the IDs with the admin and choose **Trust and Save**. Choose **Enroll** for an existing permission or **Request Approval** for one device. **Forget** removes the saved domain from this Mac and leaves
+existing memberships alone.
+
+To share a saved domain with your other devices, choose **iCloud Keychain** in
+**Join by Domain**, then **Save to iCloud** beside that domain. On another Mac,
+use **Trust on This Mac** to make the binding available offline to the app and CLI.
+A synced domain belongs to the selected personal ID. Saving it does not enroll a
+device or change a different local binding.
+
+On iPhone or iPad, choose **Join a pool → Join by Domain with iCloud Keychain**,
+then **Join by Domain** under your identity. Select a synced domain or paste the
+admin’s verification details under **Add a domain** and choose **Review**.
+Compare both IDs and set your device name. Choose **Enroll This Device** for
+automatic enrollment or **Request Approval** for one device. For approval,
+compare your full personal and pending device IDs with the admin. Return to
+the same domain and choose **Check Approval** to finish, or **Withdraw Request**
+before approval. Keep the original identity and domain until you finish.
+The device keys stay in this device’s Keychain while you wait.
+The issuing admin must be online. If a reply is lost, retry with the same identity
+and domain. **Pending Devices** shows the device ID to check with the admin
+before discarding pending keys. Discarding keys cannot withdraw a request or remove an admitted device.
+
+If two entries for the same domain disagree, verify both IDs with the admin.
+Remove only the obsolete entry and refresh. **Remove from iCloud** affects all
+synced devices. Local Mac bindings, personal identities and memberships remain.
+Remove synced domains before deleting your last copy of the personal identity.
+
+On a running device with an HTTPS relay, `kfs dns kmbr.io` prints a TXT record to
+publish at `_kfs.kmbr.io.` with your DNS provider. It exposes the pool ID, this
+device's ID and its relay. Anyone can read those. Nothing is published automatically.
+
+    kfs resolve kmbr.io
+    kfs resolve kmbr.io --expect POOL_ID
+
+A lookup uses the system DNS resolver and shows unverified contact details. For
+enrollment, publish the issuing admin's record and obtain **both** IDs from that
+admin over a trusted channel. The relay must be in the configured relay list.
+
+    kfs domain trust kmbr.io POOL_ID ADMIN_DEVICE_ID
+    kfs domain list
+    kfs enroll kmbr.io --name laptop
+
+The saved IDs apply to `resolve` and domain enrollment. If either ID changes, check
+with the admin, then use `kfs domain forget kmbr.io OLD_POOL_ID OLD_ADMIN_DEVICE_ID`
+before saving the new details. A different relay is fine if it is configured locally.
+For a one-time enrollment without saving the IDs, use
+`kfs enroll kmbr.io --expect POOL_ID --admin ADMIN_DEVICE_ID` on an unsaved domain.
+
+This uses the domain as the local pool name. The pool ID and admin device ID differ
+from the personal ID. Once enrolled, the device uses its saved membership.
+
+### Enter a saved domain from Bash or Zsh
+
+With kfs running and the domain saved using `kfs domain trust` or the Mac app,
+load the shortcut in the current shell.
+
+    source <(kfs shell)
+    cd /kfs/kmbr.io
+    cd "/kfs/kmbr.io/Shared notes"
+
+The shortcut goes to the actual mounted folder, so `pwd` shows its local path.
+It finds an existing pool by ID even under a different name, without DNS. Use
+`kfs path kmbr.io` to print that path from a script. Both commands fail if the
+mount is unavailable. They leave your mount settings alone.
+
+To enroll a new device as you enter the pool, start kfs with mounting enabled,
+restore your personal identity and check with the admin that enrollment is allowed.
+Then opt in for that command.
+
+    KFS_CD_ENROLL=1 cd /kfs/kmbr.io
+
+This allows a DNS lookup and enrollment only for a saved domain with no matching
+local pool. It can rejoin a pool you previously left. If mounting takes too long,
+check `kfs status` and retry ordinary `cd`. The equivalent CLI is `kfs path --enroll kmbr.io`.
+
+The shortcut only changes `cd` in this shell. It leaves existing `cd` customizations
+and a real `/kfs` alone. Finder, other commands and tab completion see the usual
+mount locations and cannot trigger enrollment. Run `unset -f cd` to remove the
+function if you installed it.
+
+### Browse pools and domains in one shared KFS volume
+
+Instead of opening each pool separately, you can mount a single read-only **KFS**
+root volume in Finder (macOS FSKit) or at `~/kfs-root` (Linux FUSE).
+
+    kfs root on
+    kfs root status
+    kfs root off
+
+Or switch **Shared KFS Volume** on in the Mac app’s menu bar or main window, or
+pass `kfs start --root` for a single session. On macOS, Finder shows it as a local
+volume named **KFS** (mounted at `~/Library/KFS-Root/KFS` by default); on Linux,
+it mounts at `~/kfs-root`. You can pass `--path PATH` to `kfs root on` or a path
+to `kfs start --root PATH` to choose another location outside `~/.kfs` and the
+per-pool mount folder.
+
+The volume lists your mounted pools under both their local names and any saved
+trusted domain pointing to them. Saved domains that are not yet joined appear as
+read-only folders containing `Join this pool.txt` with explicit join instructions.
+Opening the volume, searching with Spotlight or using tab completion reads only
+local state and never sends DNS queries, access requests or approval prompts.
+Storage devices do not mount pools, and `--no-mount` never mounts the shared root.
 
 ## Editing, deleting and conflicts
 
@@ -462,6 +778,14 @@ again. `docker compose exec kfs kfs join <ticket>` still works too.
 go offline, each file copied, and the totals at least every 10 minutes. To see failed
 connections too, add `KFS_LOG=error,kfs=debug` to `.env` and run `docker compose up -d`
 again. `docker compose exec kfs kfs status` prints the current state.
+
+To use a Docker storage device as a temporary mailbox for `--via-storage` offline-admin
+approval requests, print its public address with:
+
+    docker compose exec kfs kfs address
+    docker compose exec kfs kfs --pool family address   # when holding multiple pools
+
+Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 

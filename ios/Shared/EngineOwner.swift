@@ -31,11 +31,12 @@ extension DispatchQueue {
     }
 }
 
-/// All engine lifetime and pool handle changes are confined to queue. Only
-/// transfers run separately, so stop can interrupt a download or publication.
+/// Engine lifetime and pool handle changes are confined to queue. Transfers
+/// and network enrollment run separately so stop can release open pools.
 final class EngineOwner: @unchecked Sendable {
     let imports = ImportQueue()
     private let queue = DispatchQueue(label: "io.kmbr.kfs.engine", qos: .userInitiated)
+    private let enrollment = DispatchQueue(label: "io.kmbr.kfs.enrollment", qos: .userInitiated)
     private let enabled = Mutex(false)
     private let patient = Mutex(false)
     private var engine: Engine?
@@ -175,6 +176,62 @@ final class EngineOwner: @unchecked Sendable {
 
     func join(_ invite: String, device: String) async throws {
         _ = try await run { engine, _ in try engine.join(invite: invite, device: device) }
+    }
+
+    func pendingDevices() async throws -> [String: String] {
+        try await run { engine, _ in try engine.pendingDevices() }
+    }
+
+    func cancelEnrollment(name: String, device: String) async throws {
+        try await run { engine, _ in try engine.cancelEnrollment(name: name, device: device) }
+    }
+
+    func performEnrollment<T: Sendable>(_ work: @escaping @Sendable (Engine) throws -> T) async throws -> T {
+        let engine = try await run { engine, _ in engine }
+        return try await enrollment.perform { [self] in
+            guard enabled.withLock({ $0 }) else { throw CancellationError() }
+            return try work(engine)
+        }
+    }
+
+    private func domainEnrollment<T: Sendable>(_ entry: TrustedDomain, user: String,
+                                               _ work: @escaping @Sendable (Engine, Data, [String]) throws -> T) async throws -> T {
+        try await performEnrollment { [self] engine in
+            let domains = DomainStore(user: user)
+            try domains.require(entry)
+            let store = IdentityKeychain.personal(accessGroup: IdentityKeychain.sharedGroup, scope: .iCloud)
+            guard var record = try store.load(id: user) else { throw DomainStore.Failure.changed }
+            defer { record.resetBytes(in: 0..<record.count) }
+            let txt = try DomainDNS.lookup(entry)
+            guard enabled.withLock({ $0 }) else { throw CancellationError() }
+            try domains.require(entry)
+            return try work(engine, record, txt)
+        }
+    }
+
+    func enroll(_ entry: TrustedDomain, user: String, device: String) async throws {
+        _ = try await domainEnrollment(entry, user: user) { engine, record, txt in
+            try engine.enrollDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
+                                    device: device, user: user, record: record, txt: txt)
+        }
+    }
+
+    static func validatedStorage(_ raw: String?, withdraw: Bool = false) throws -> String? {
+        guard let raw else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !withdraw, !value.isEmpty, value.hasPrefix("kfs2"), value.utf8.count <= 16384, !value.contains(where: \.isWhitespace) else {
+            throw EngineError.BadInvite
+        }
+        return value
+    }
+
+    func approval(_ entry: TrustedDomain, user: String, device: String, withdraw: Bool = false, viaStorage: String? = nil) async throws -> String? {
+        let storage = try Self.validatedStorage(viaStorage, withdraw: withdraw)
+        return try await domainEnrollment(entry, user: user) { engine, record, txt in
+            try engine.approvalDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
+                                      device: device, user: user, record: record, txt: txt,
+                                      withdraw: withdraw, storage: storage)
+        }
     }
 
     func leave(_ name: String, force: Bool) async throws -> Bool {

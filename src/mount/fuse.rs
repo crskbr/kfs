@@ -32,6 +32,7 @@ use tokio::{process::Command, runtime::Handle, sync::oneshot};
 use super::{
     Kfs, Res, error,
     open::{Changes, Files, Opened, id},
+    root::{RootAttr, RootFs, RootKind},
 };
 
 /// How long the kernel may reuse names and attributes before asking again.
@@ -487,7 +488,7 @@ impl Filesystem for Fuse {
 }
 
 /// The last is where it is mounted.
-pub struct Mounted(BackgroundSession, Arc<State>, PathBuf);
+pub struct Mounted(BackgroundSession, Box<dyn std::any::Any + Send + Sync>, PathBuf);
 
 impl Mounted {
     /// Unmounts unless a program is using the pool. Returns whether it is unmounted.
@@ -537,7 +538,210 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     let session = tokio::task::spawn_blocking(move || fuser::spawn_mount(fuse, dir, &config))
         .await?
         .context("mounting with FUSE, which needs /dev/fuse and the fuse3 package")?;
-    Ok(Mounted(session, state, place))
+    Ok(Mounted(session, Box::new(state), place))
+}
+
+fn root_attr(a: &RootAttr) -> FileAttr {
+    let time = UNIX_EPOCH + Duration::from_secs(a.secs.max(0) as u64);
+    FileAttr {
+        ino: INodeNo(a.id),
+        size: a.size,
+        blocks: a.size.div_ceil(512),
+        atime: time,
+        mtime: time,
+        ctime: time,
+        crtime: time,
+        kind: match a.kind {
+            RootKind::Dir => FileType::Directory,
+            RootKind::Link => FileType::Symlink,
+            RootKind::File => FileType::RegularFile,
+        },
+        perm: a.mode as u16,
+        nlink: a.nlink,
+        uid: a.uid,
+        gid: a.gid,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
+struct RootFuse {
+    root: Arc<RootFs>,
+    dirs: Mutex<HashMap<u64, Arc<Vec<(String, RootAttr)>>>>,
+    next_dir: AtomicU64,
+}
+
+impl Filesystem for RootFuse {
+    fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        config
+            .add_capabilities(InitFlags::FUSE_DO_READDIRPLUS)
+            .map_err(|_| io::Error::other("this kernel's FUSE is too old"))
+    }
+
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let Some(name) = name.to_str() else { return reply.error(Errno::ENOENT) };
+        match self.root.lookup(parent.0, name) {
+            Ok(a) => reply.entry(&TTL, &root_attr(&a), Generation(0)),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.root.getattr(ino.0) {
+            Ok(a) => reply.attr(&TTL, &root_attr(&a)),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn setattr(&self, _: &Request, _: INodeNo, _: SetAttr, _: Option<FileHandle>, _: bool, reply: ReplyAttr) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn mkdir(&self, _: &Request, _: INodeNo, _: &OsStr, _: Mode, _: Mode, _: Owner, _: &[SecurityContext<'_>], reply: ReplyEntry) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn symlink(&self, _: &Request, _: INodeNo, _: &OsStr, _: &Path, _: Owner, _: &[SecurityContext<'_>], reply: ReplyEntry) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn unlink(&self, _: &Request, _: INodeNo, _: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn rmdir(&self, _: &Request, _: INodeNo, _: &OsStr, reply: ReplyEmpty) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn rename(&self, _: &Request, _: INodeNo, _: &OsStr, _: INodeNo, _: &OsStr, _: RenameFlags, _: Option<Owner>, reply: ReplyEmpty) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn create(&self, _: &Request, _: INodeNo, _: &OsStr, _: Mode, _: Mode, _: OpenFlags, _: bool, _: Owner, _: &[SecurityContext<'_>], reply: ReplyCreate) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn write(&self, _: &Request, _: INodeNo, _: FileHandle, _: u64, _: &[u8], _: WriteFlags, _: OpenFlags, _: Option<LockOwner>, reply: ReplyWrite) {
+        reply.error(Errno::EROFS);
+    }
+
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.root.readlink(ino.0) {
+            Ok((_, target)) => reply.data(&target),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
+        match self.root.open(ino.0) {
+            Ok(()) => reply.opened(FILE, FopenFlags::empty()),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn read(&self, _: &Request, ino: INodeNo, _: FileHandle, offset: u64, size: u32, _: OpenFlags, _: Option<LockOwner>, reply: ReplyData) {
+        match self.root.read(ino.0, offset, size) {
+            Ok((_, data)) => reply.data(&data),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn release(&self, _: &Request, _: INodeNo, _: FileHandle, _: OpenFlags, _: Option<LockOwner>, _: bool, reply: ReplyEmpty) {
+        reply.ok();
+    }
+
+    fn opendir(&self, _: &Request, _: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        reply.opened(FileHandle(self.next_dir.fetch_add(1, Ordering::Relaxed)), FopenFlags::empty());
+    }
+
+    fn readdirplus(&self, _: &Request, ino: INodeNo, fh: FileHandle, offset: u64, mut reply: ReplyDirectoryPlus) {
+        let list = if offset > 0 {
+            self.dirs.lock().unwrap().get(&fh.0).cloned()
+        } else {
+            None
+        };
+        let list = match list {
+            Some(list) => list,
+            None => {
+                let dir_attr = match self.root.getattr(ino.0) {
+                    Ok(a) => a,
+                    Err(e) => return reply.error(errno(e)),
+                };
+                let parent_attr = self.root.getattr(dir_attr.parent).unwrap_or_else(|_| dir_attr.clone());
+                let entries = match self.root.list(ino.0) {
+                    Ok(e) => e,
+                    Err(e) => return reply.error(errno(e)),
+                };
+                let mut rows = Vec::with_capacity(entries.len() + 2);
+                rows.push((".".to_string(), dir_attr));
+                rows.push(("..".to_string(), parent_attr));
+                for (_, name, a) in entries {
+                    rows.push((name, a));
+                }
+                let list = Arc::new(rows);
+                self.dirs.lock().unwrap().insert(fh.0, list.clone());
+                list
+            }
+        };
+        for (i, (name, a)) in list.iter().enumerate().skip(offset as usize) {
+            let next = i as u64 + 1;
+            let full = if i < 2 {
+                reply.add_without_attr(INodeNo(a.id), next, FileType::Directory, name)
+            } else {
+                reply.add(next, name, &TTL, &root_attr(a), Generation(0))
+            };
+            if full {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
+        self.dirs.lock().unwrap().remove(&fh.0);
+        reply.ok();
+    }
+
+    fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+        match rustix::fs::statvfs(self.root.base()) {
+            Ok(v) => reply.statfs(
+                v.f_blocks,
+                v.f_bfree,
+                v.f_bavail,
+                v.f_files,
+                v.f_ffree,
+                v.f_bsize as u32,
+                255,
+                v.f_frsize as u32,
+            ),
+            Err(e) => reply.error(Errno::from_i32(e.raw_os_error())),
+        }
+    }
+}
+
+pub(super) async fn attach_root(
+    root: Arc<RootFs>,
+    dir: &Path,
+    _stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<Mounted> {
+    let fuse = RootFuse { root: root.clone(), dirs: Default::default(), next_dir: AtomicU64::new(FILE.0 + 1) };
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName(FS_TYPE.into()),
+        MountOption::Subtype(FS_TYPE.into()),
+        MountOption::DefaultPermissions,
+        MountOption::NoSuid,
+        MountOption::NoDev,
+        MountOption::NoExec,
+        MountOption::RO,
+    ];
+    let place = dir.to_owned();
+    let dir = dir.to_owned();
+    let session = tokio::task::spawn_blocking(move || fuser::spawn_mount(fuse, dir, &config))
+        .await?
+        .context("mounting shared root with FUSE, which needs /dev/fuse and the fuse3 package")?;
+    Ok(Mounted(session, Box::new(root), place))
 }
 
 pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {

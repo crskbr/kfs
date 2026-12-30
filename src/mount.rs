@@ -6,6 +6,7 @@
 //! What is shown is the pool's tree with the work folder on top: a file being written
 //! or edited is a plain file there, anything else is read and decrypted on demand.
 mod open;
+pub mod root;
 mod write;
 #[cfg(target_os = "linux")]
 #[path = "mount/fuse.rs"]
@@ -415,6 +416,10 @@ impl NfsReadFileSystem for Kfs {
     }
 }
 
+pub async fn is_mounted(dir: &Path) -> Result<bool> {
+    platform::is_mounted(dir).await
+}
+
 pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
     // A crashed daemon leaves a dead mount behind; even stat() can fail on it.
     if platform::is_mounted(dir).await? {
@@ -426,6 +431,25 @@ pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
     }
     let meta = fs::metadata(dir)?;
     platform::attach(Kfs::new(core, meta.uid(), meta.gid()), dir).await
+}
+
+pub async fn mount_root(
+    base: &Path,
+    dir: &Path,
+    registry: Arc<root::RootRegistry>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(Mounted, Arc<root::RootFs>)> {
+    if platform::is_mounted(dir).await? {
+        platform::unmount(dir).await?;
+    }
+    fs::create_dir_all(dir)?;
+    if fs::read_dir(dir)?.next().is_some() {
+        bail!("mount point {} is not empty", dir.display());
+    }
+    let meta = fs::metadata(dir)?;
+    let root = root::RootFs::new(base.to_owned(), meta.uid(), meta.gid(), registry);
+    let mounted = platform::attach_root(root.clone(), dir, stop).await?;
+    Ok((mounted, root))
 }
 
 /// Clears away a mount that a crashed kfs left behind.

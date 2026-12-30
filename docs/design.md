@@ -201,6 +201,84 @@ one before it by the same author.
 - **Connections.** The transport proves which device is at the other end. Each side checks it
   against the member list, which is what makes removal real. Only asking to join and
   downloading a file with a link are open to others.
+- **User directory.** A keyed admin signs a label for a personal ID in this
+  pool. Seal it with the current pool key and bind the ciphertext to the pool
+  and ID. An empty payload clears the label. Keep that operation as the head
+  so delayed edits cannot resurrect the previous value. Each edit cites the
+  previous label operation for that ID. Replay follows the longest complete
+  chain from a first edit, breaking ties by the smallest operation hash.
+  Concurrent edits remain in the log. No label participates in authorization.
+  The admin view combines current names, signed permissions and linked devices.
+  Only the issuer can check its local permission guard.
+- **Changing roles.** Replace a single issuer's permission under the membership
+  writer lock. The old proof cannot authorize a new device under the replacement
+  grant. Admitted devices retain their roles. An explicit device reset instead
+  revokes the group and writes a fresh grant under the new key in the same
+  local transaction. This requires new device keys and expires unrelated grants
+  and invites just like any rotation. Different issuers grant independently.
+- **One-device approval.** A separate signed request binds the personal ID
+  to the pool, admin, complete device and action. The transport proves device
+  possession. The client saves the keys and pins the admin before transmission.
+  The recipient admin stores its own queue. Pending requests receive an empty reply.
+  The queue lock serializes decisions and withdrawals. Under the membership
+  writer lock, recheck the current key and signature, write the ordinary Add,
+  a signed approval linking its predecessor to the personal proof and epoch,
+  and the key grant. Publish them together. Replay attributes only the winning
+  matching admission. The device retrieves the log on retry and verifies its
+  attribution and current key. No standing enrollment grant is created.
+  A withdrawal cannot discard keys once approval has won the race.
+  Limit new requests to 16 per minute per running admin, four pending per
+  identity and 64 pending per pool on that admin. Keep at most 64 recent
+  declines. The admin's clock expires local requests after 24 hours. Rotation
+  invalidates requests on previous keys. Neither clock nor queue is consulted
+  when replaying membership.
+- **Storage forwarding.** An explicit option in the CLI, Mac app and iOS app
+  selects a storage endpoint separately from the pinned admin. The requester
+  signs the usual personal proof and signs the envelope with the device key, binding both endpoints,
+  the pool, epoch, time and personal proof. The storage peer checks device
+  transport identity, signatures, membership, epoch and age before writing
+  its own bounded queue. It retries delivery to online admins until acknowledged.
+  The admin authenticates the storage peer and rechecks the envelope before
+  adding it to the ordinary queue. Direct withdrawal leaves a bounded decline
+  record to suppress delayed copies. A decline outlives a request by ten minutes,
+  so a copy dated slightly ahead of the admin's clock cannot reopen it.
+  Expiry applies only to local queues.
+  The requester can collect the normal signed log from storage after admission
+  and must verify attribution and open the current key before publishing.
+- **Personal enrollment.** An admin with the current key can authorize a personal
+  public key on that admin device. A signed operation records the role and current
+  key ID. Only the last permission in that author's valid chain counts. Disabling
+  it ends future enrollment through that admin. The issuer also keeps the active
+  operation hashes locally. If the log drops the end of a chain, an old permission
+  cannot become usable again without its matching local entry. Losing this file
+  stops enrollment. Disable and re-enable the permission to recreate it.
+- **Proof.** A new device connects as itself and presents a signed request bound to
+  the pool, issuer, device signing and sealing keys and device name. The issuer
+  returns the current permission hash. The client saves its device keys for a
+  retry before signing again with that hash included. Under the membership writer
+  lock the issuer checks the permission again, adds the device with the approved
+  role and seals the pool key to it. The client verifies the signed log and opens
+  the current key before making the pool visible. A lost reply can be retried with
+  the same device. The resulting membership lasts independently of the permission.
+- **Personal devices.** Immediately after the ordinary Add, the issuing admin
+  records the signed personal proof and permission hash. Replay links the
+  device only if that Add won admission, the full device and role match, and
+  the grant was present on the issuer's chain. This evidence supplies the
+  roster and identifies revocation targets. It cannot admit a device or
+  authorize a key grant. Disabling enrollment preserves these links. Removing the device takes it off the active roster.
+  Older readers that preserve unknown operations pass the evidence through.
+- **Personal revocation.** Under the membership writer lock, check every linked
+  device against the existing removal rules. Refuse self-removal or a partial
+  group. Write ordinary removals and rotate once, even for a permission with no
+  devices. Publish the batch together locally. Rotation expires every outstanding
+  invite and permission. A signed revocation immediately after the rotation
+  names the personal ID. Its cutoff is the preceding epoch number.
+  If another issuer admitted a device under an earlier key while disconnected,
+  updated peers withhold further keys when the revoker was a keyed admin with
+  removal authority over that device. An eligible online admin writes ordinary
+  removals and rotates again. A fresh permission under the new key remains usable.
+  The cutoff cannot cover a device with missing attribution or an admin outside
+  the revoker's authority. Check the member list after partitions heal.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
@@ -416,7 +494,125 @@ for it over the control socket, so nothing is written for it. An older kfs write
 Older versions can omit the transfer counters, and the peer protocol and disk formats are
 independent of this data.
 
+## Personal identity sync
+
+The main Mac and iOS apps share the team-prefixed Keychain group
+`io.kmbr.kfs.identity`. The CLI, volume and Files extensions do not get that
+entitlement. The synchronizable generic password service uses one account per
+public ID. Only the personal credential is synchronized. The app adds a new
+item only when the service appears empty and never updates an existing item.
+Concurrent creations can arrive as distinct accounts. A missing account can
+mean a delayed sync. The user chooses which ID to restore.
+
+The Mac app reads the private local record without following symlinks. The
+bundled helper checks the binary record from a pipe and returns only public
+fields. Installation verifies the selected ID again before publishing a new
+file exclusively. The CLI and app continue using that local copy offline.
+Deleting the synchronized item leaves independent local copies in place.
+iOS uses the same Rust record decoder through the engine bindings.
+
+## Domain discovery
+
+Only explicit commands look up `_kfs.<domain>.`. Each TXT record identifies a pool,
+a peer and a public HTTPS relay origin. Accept up to four records, each at most 255
+bytes, all for the same pool. Reject conflicting records. Domain enrollment requires
+an independently verified pool ID and admin endpoint ID, and selects only a configured
+relay. An explicit trust command saves both IDs under the canonical domain in
+`domains.json` in the kfs home. It takes the directory lock and writes the file
+atomically. A lookup checks any saved IDs, even when explicit IDs are supplied.
+Forgetting requires the matching pair. The Mac app checks that the saved pair still
+matches the displayed selection when enrollment starts. A DNS answer alone never
+authorizes enrollment or updates the saved IDs. These local bindings are independent
+of pool membership and survive leaving a pool.
+
+The Apple apps can explicitly save a domain in a separate synchronizable Keychain
+service scoped to a personal ID. Each account identifies the full canonical domain,
+pool and issuing admin tuple. Concurrent saves with different IDs coexist. The
+apps refuse to use a synced binding until conflicts are resolved. Mac imports use
+the same local trust command. Removing a synced binding leaves local pins intact.
+
+On iOS the app checks the selected tuple again and loads the selected identity
+before asking the system DNS-SD resolver for TXT records. The app rechecks
+the binding after lookup. Rust checks the personal ID again before contacting
+the admin and uses the same TXT parser and relay rules as the CLI. Enrollment
+runs outside the queue used to stop open pools when the app backgrounds.
+During admission, `enrolling/` contains
+only public metadata, the owner and issuer IDs, and a device-only Keychain
+reference. The final pool config reuses that reference. A retry after a lost
+reply uses the original device keys. Discarding them requires the pending device
+ID and refuses a published or retiring pool.
+
+The optional Bash and Zsh function maps an explicit `cd /kfs/DOMAIN` to
+`kfs path DOMAIN`. Lookup matches local pool metadata by saved pool ID and rejects
+duplicate matches or a conflicting local name. The running daemon checks membership,
+read access and pool ID over its local control socket. The CLI verifies the reported
+path against the platform mount table. A stale status file cannot supply the path.
+
+Only `path --enroll` (or `KFS_CD_ENROLL=1` for the shortcut) may enroll a missing
+pool. It requires a live all-pool supervisor advertising mount support under the
+start lock. After enrollment the CLI waits up to 12 seconds for a mount. A timeout
+leaves the membership intact. No filesystem lookup performs enrollment.
+
+The opt-in shared root volume (`kfs root on`, `kfs start --root`, or the Mac app’s
+**Shared KFS Volume** toggle) mounts a read-only filesystem (`~/Library/KFS-Root/KFS`
+with Finder volume name **KFS** via FSKit on macOS, `~/kfs-root` via FUSE on Linux).
+It reads only the supervisor’s live mounted-pool registry, local pool metadata and
+`domains.json`. Mounted pools appear as symlinks under both their local name and
+matching saved domains, keeping file I/O direct to each pool’s mount and usable
+offline. Saved domains whose pool is not joined or not mounted appear as read-only
+folders containing a plain notice file directing the user to an explicit join or
+mount command. Unknown names return `ENOENT` immediately and mutations return
+`EROFS`. Inode IDs are monotonic and never reused when an entry changes kind, so
+FSKit push notifications (`GONE` and `CHANGED`) refresh Finder live without type
+collisions. The FSKit root server uses the existing wire version 2 protocol, so
+`KFSVolume.appex` requires no changes. Storage devices never register mounted pools,
+and `--no-mount` disables the shared root.
+
 ## Compatibility
+
+- The shared root volume stores its opt-in setting in `root.json` and runtime
+  summary in `root-mount.json` in the kfs home. Older builds ignore both files,
+  and the existing FSKit wire version 2 extension serves the root volume without
+  protocol changes. No peer message or pool format changes here.
+
+- Older supervisors leave the start lock empty and cannot opt into automatic
+  enrollment. Older local daemons reject the new mount path request. Restart kfs
+  after updating to use the shortcut. No peer message or pool format changes here.
+
+- Personal enrollment uses an additional join request and a trailing member operation.
+  Peers that preserve unknown operations ignore the permission. They understand the
+  resulting ordinary admin add and key grant. Older servers cannot answer enrollment
+  requests, and builds predating unknown operations reject the updated log. Upgrade
+  those devices before enabling enrollment. Existing pools create no permissions
+  automatically.
+
+- Storage forwarding appends three join requests. Older storage peers cannot
+  take deposits and older admins cannot receive them. Direct approval still
+  works between supporting peers. The storage queue is local and does not
+  change the membership log or file format.
+
+- Explicit approval adds a trailing join request and a trailing member
+  operation. Older servers cannot answer the request. Peers supporting unknown
+  operations forward the attribution and enforce ordinary adds, grants and
+  removals. They cannot include these devices in identity-wide revocation.
+  Upgrade admins before relying on the roster. Older desktop clients cannot
+  resume the new three-field pending record. Automatic enrollment retains
+  its two-field record. On iOS, the staged owner metadata includes the
+  approval mode alongside the personal and admin IDs. An older engine cannot
+  resume it as automatic enrollment. The device-only Keychain reference
+  survives approval and interrupted publication. Withdrawal deletes the
+  staged keys only after the admin acknowledges it. No peer format changes
+  are needed for iOS.
+
+- The encrypted name is a trailing operation. Peers supporting unknown kinds
+  retain it without displaying it. Older daemons reject the new user commands.
+  Role replacement and device reset use existing permission, removal and
+  rotation operations. Builds predating unknown kinds reject the updated log.
+
+- Peers that preserve unknown operations forward the personal revocation marker.
+  They enforce ordinary removals and rotations but can grant a new key to a late
+  enrollment until an updated admin completes its removal. Older daemons reject
+  the local revoke command. No new network request is required.
 
 - Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
   other instead of misreading each other.
@@ -514,7 +710,7 @@ Installing without asking was rejected: it would unmount pools while files in th
 
 | Missing | Notes |
 | --- | --- |
-| Keys in the Keychain or a keyring | They are in `config.json`, readable only by the user |
+| Desktop pool keys in the Keychain or a keyring | Desktop pool keys remain in `config.json`, readable only by the user |
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
 | An ignore file | Only names that systems make for themselves stay on the device |

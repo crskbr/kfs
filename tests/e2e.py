@@ -344,9 +344,18 @@ def mixed_versions(t):
         t.ok(f"{name} shares edits both ways and the old device upgrades in place")
 
 
+def trust_mount(a):
+    pool = json.loads((a.home / "config.json").read_text())["pool"]
+    peer = json.loads(a.cli("identity", "create", "local", "--json"))["id"]
+    a.cli("domain", "trust", "docs.example.org", pool, peer)
+
+
 def sharing(t):
     """Writes on one mount reach every other mount, with everything a folder can hold."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
+    trust_mount(a)
+    path = a.cli("path", "Docs.Example.org.", "--relay", "none", "--no-discovery")
+    assert os.path.samefile(path, a.mnt), path
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     c = t.admit(a, t.node("carol", mount=True)).wait_mounted()
     m = a.mnt
@@ -1079,6 +1088,633 @@ def links(t):
 
 # ---- invites ----
 
+def shell_cd(a):
+    # A mock mount path keeps this check independent of FUSE and FSKit.
+    if os.path.lexists("/kfs"):
+        return
+    script = a.cli("shell")
+    assert "__KFS_COMMAND__" not in script
+    helper = a.dir / "cd.sh"
+    exe = "'" + str(pathlib.Path(a.binary).resolve()) + "'"
+    assert exe in script
+    helper.write_text(script.replace(exe, "mock_kfs"))
+    (a.dir / "pool with spaces/sub folder").mkdir(parents=True)
+    for shell in ("bash", "zsh"):
+        if not shutil.which(shell):
+            continue
+        check = r"""
+            set -eu
+            mock_kfs() {
+                [[ $1 == --home && $2 == "$TEST_HOME" ]] || return 41
+                shift 2
+                case "$*" in
+                    'path -- docs.example.org'|'path --enroll -- join.example.org')
+                        printf '%s\n' "$HOME/pool with spaces" ;;
+                    *) return 42 ;;
+                esac
+            }
+            source ./cd.sh
+            cd "/kfs/docs.example.org/sub folder"
+            [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
+            if cd /kfs/join.example.org; then exit 2; fi
+            if cd /kfs/docs.example.org/..; then exit 3; fi
+            [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
+            KFS_CD_ENROLL=1 cd /kfs/join.example.org/
+            [[ $PWD == "$HOME/pool with spaces" ]]
+            cd ..
+            cd -
+            [[ $PWD == "$HOME/pool with spaces" ]]
+            cd
+            [[ $PWD == "$HOME" ]]
+            if source ./cd.sh; then exit 4; fi
+        """
+        args = ["-f"] if shell == "zsh" else ["--norc"]
+        r = subprocess.run([shell, *args, "-c", check], cwd=a.dir, env={**a.env(), "TEST_HOME": str(a.home)},
+                           capture_output=True, text=True, timeout=10)
+        assert r.returncode == 0, (shell, r.returncode, r.stderr)
+
+
+def enrollment(t):
+    """A returning user gets a fresh device and keys under the issuing admin's policy."""
+    a, b, c = t.node("alice"), t.node("second"), t.node("third")
+    shell_cd(a)
+    assert json.loads(a.cli("identity", "status", "--json")) is None
+    user = json.loads(a.cli("identity", "create", "--json", "--", "Chris"))["id"]
+    assert json.loads(a.cli("identity", "status", "--json")) == {"name": "Chris", "id": user}
+    # Native Keychain import uses a binary pipe and returns only public fields.
+    other = t.node("keychain")
+    def record(data, *args):
+        return subprocess.run([BIN, "--home", str(other.home), "identity", "keychain-record", "--json", *args],
+                              env=other.env(), input=data, capture_output=True, timeout=10)
+    raw = (a.home / "identity.bin").read_bytes()
+    inspected = record(raw)
+    assert json.loads(inspected.stdout) == {"name": "Chris", "id": user} and not inspected.stderr
+    mismatch = json.loads(t.node("different").cli("identity", "create", "Chris", "--json"))["id"]
+    for data, expected in [(raw, mismatch), (raw[:-1], user), (raw + bytes(200), user)]:
+        refused = record(data, "--install", expected)
+        assert refused.returncode and not refused.stdout and raw[4:36] not in refused.stderr
+    assert not (other.home / "identity.bin").exists()
+    assert json.loads(record(raw, "--install", user).stdout)["id"] == user
+    assert record(raw, "--install", user).returncode
+    assert (other.home / "identity.bin").read_bytes() == raw
+    backup = a.dir / "personal-backup"
+    a.cli("identity", "backup", str(backup))
+    for n in (b, c):
+        n.cli("identity", "recover", input=backup.read_text())
+    # No network lookups. A conflict with either saved ID fails before DNS.
+    pool_id = json.loads(t.node("domainpool").cli("identity", "create", "pool", "--json"))["id"]
+    peer_id = json.loads(t.node("domainpeer").cli("identity", "create", "peer", "--json"))["id"]
+    b.cli("domain", "trust", "Docs.Example.org.", pool_id, peer_id)
+    assert json.loads(b.cli("domain", "list", "--json")) == {"docs.example.org": {"pool": pool_id, "admin": peer_id}}
+    path = ["path", "docs.example.org", "--relay", "none", "--no-discovery"]
+    b.refusal(*path, contains="not joined")
+    b.refusal(*path, "--enroll", contains="mounting enabled")
+    # An empty supervisor can advertise mount support without attaching a volume.
+    supervisor = t.node("supervisor")
+    supervisor.cli("domain", "trust", "docs.example.org", pool_id, peer_id)
+    lock = supervisor.home / "start.lock"
+    start = ["start", "--relay", "none", "--no-discovery"]
+    supervisor.proc = subprocess.Popen([BIN, "--home", str(supervisor.home), *start],
+                                      env=supervisor.env(), stdout=subprocess.DEVNULL)
+    until("supervisor can mount", lambda: lock.exists() and lock.read_bytes() == b"mount")
+    supervisor.refusal(*start, "--no-mount", contains="already running")
+    assert lock.read_bytes() == b"mount"
+    supervisor.stop()
+    supervisor.refusal(*path, "--enroll", contains="mounting enabled")
+    b.refusal("enroll", "docs.example.org", "--expect", pool_id, "--admin", user,
+              "--relay", "none", "--no-discovery", contains="conflict")
+    b.refusal("resolve", "docs.example.org", "--expect", user, contains="conflict")
+    b.cli("domain", "forget", "docs.example.org", pool_id, peer_id)
+    b.refusal(*path, "--enroll", contains="domain trust")
+    b.refusal("enroll", "docs.example.org", "--require-saved", "--expect", pool_id, "--admin", peer_id,
+              "--relay", "none", "--no-discovery", contains="no longer saved")
+    b.refusal("enroll", "docs.example.org", "--relay", "none", "--no-discovery", contains="verify both")
+    t.ok("domain enrollment requires the saved pool and admin, and forgetting removes trust")
+    (a.work / "first").write_text("the original")
+    a.create().start().wait_role("admin")
+    def enrolled(n):
+        rows = json.loads(n.cli("enrollment", "devices", "--json"))
+        for row in rows:
+            for field in ("admin", "device", "user"):
+                assert re.fullmatch("[0-9a-f]{64}", row[field]), row
+        return rows
+
+    def users(n):
+        rows = json.loads(n.cli("users", "list", "--json"))
+        for row in rows:
+            assert set(row) == {"id", "name", "role", "devices", "issuers"}, row
+            assert re.fullmatch("[0-9a-f]{64}", row["id"]), row
+            assert row["name"] is None or isinstance(row["name"], str), row
+            assert row["role"] is None or row["role"] in ("reader", "editor", "admin"), row
+            assert type(row["devices"]) is int and type(row["issuers"]) is int, row
+        by_id = {row["id"]: row for row in rows}
+        assert len(by_id) == len(rows), rows
+        return by_id
+
+    assert enrolled(a) == []
+    assert users(a) == {}
+    assert a.cli("enrollment", "devices") == ""
+    invited = t.admit(a, t.node("invited"), "reader")
+    assert enrolled(a) == []
+    invited.refusal("enrollment", "devices", "--json", contains="only an admin")
+    for cmd in (["list", "--json"], ["name", user, "--name=Nope"], ["unname", user],
+                ["role", user, "--role", "reader"], ["disable", user]):
+        invited.refusal("users", *cmd, contains="only an admin")
+    pool = json.loads((a.home / "config.json").read_text())["pool"]
+    a.cli("domain", "trust", "docs.example.org", pool, peer_id)
+    a.refusal(*path, "--enroll", contains="not mounted")
+    address = a.cli("address")
+    args = ["enroll", address, "--name", "second", "--relay", "none", "--no-discovery"]
+    b.refusal(*args, contains="not enabled")
+    long_label = "é" * 32
+    a.refusal("users", "name", user, f"--name={long_label}x", contains="64")
+    a.cli("users", "name", user, f"--name={long_label}")
+    assert users(a) == {user: {"id": user, "name": long_label, "role": None, "devices": 0, "issuers": 0}}
+    assert long_label.encode() not in (a.home / "members.bin").read_bytes()
+    b.refusal(*args, contains="not enabled")
+    a.cli("users", "name", user, "--name=Chris (ops)")
+    assert users(a) == {user: {"id": user, "name": "Chris (ops)", "role": None, "devices": 0, "issuers": 0}}
+    assert b"Chris (ops)" not in (a.home / "members.bin").read_bytes()
+    b.refusal(*args, contains="not enabled")
+    a.cli("users", "unname", user)
+    assert users(a) == {}
+    a.refusal("users", "unname", user, contains="no name")
+    a.refusal("users", "role", user, "--role", "storage", contains="storage")
+    a.refusal("enrollment", "allow", user, "--role", "storage", contains="storage")
+    a.cli("enrollment", "allow", user, "--role", "editor")
+    assert json.loads(a.cli("enrollment", "list", "--json")) == [{"id": user, "role": "editor"}]
+    assert enrolled(a) == []
+    stranger = t.node("stranger")
+    other_user = json.loads(stranger.cli("identity", "create", "Chris", "--json"))["id"]
+    stranger.refusal(*args, "--identity-id", user, contains="identity changed")
+    stranger.refusal(*args, contains="not enabled")
+    assert not (stranger.home / "config.json").exists()
+    assert enrolled(a) == []
+    t.ok("same name with a different key is refused")
+    guard = a.home / "enrollments.bin"
+    guard.rename(a.dir / "saved-guard")
+    assert not json.loads(a.cli("enrollment", "list", "--json"))
+    assert users(a) == {user: {"id": user, "name": None, "role": None, "devices": 0, "issuers": 1}}
+    b.refusal(*args, contains="disabled")
+    (a.dir / "saved-guard").rename(guard)
+    assert users(a) == {user: {"id": user, "name": None, "role": "editor", "devices": 0, "issuers": 1}}
+    b.cli("enroll", "--identity-id", user, "--name", "second", "--relay", "none", "--no-discovery",
+          "--", "-", input=address + "\n")
+    assert not (b.home / "pending-enrollment.json").exists()
+    # Model losing the reply after the admin accepted it. The pending device
+    # keys must be reused, even if enrollment is now disabled.
+    cfg = b.home / "config.json"
+    original = json.loads(cfg.read_text())
+    pending = b.home / "pending-enrollment.json"
+    cfg.rename(pending)
+    pending.write_text(json.dumps([user, original]))
+    device = b.cli("enrollment", "pending").split()[-1]
+    admin = enrolled(a)[0]["admin"]
+    assert admin.startswith(a.status()["id"])
+    second_row = {"user": user, "device": device, "name": "second", "role": "editor", "admin": admin}
+    assert enrolled(a) == [second_row]
+    text = a.cli("enrollment", "devices")
+    assert all(part in text for part in (user, device, "editor", "second", admin)), text
+    b.refusal("enrollment", "cancel", user, contains="does not match")
+    b.refusal("create", POOL, contains="pending")
+    assert pending.exists()
+    a.cli("enrollment", "disable", user)
+    assert enrolled(a) == [second_row]
+    b.cli(*args)
+    assert json.loads(cfg.read_text())["node_key"] == original["node_key"]
+    assert not pending.exists()
+    assert enrolled(a) == [second_row]
+    t.ok("retry after a lost reply recovers the same device")
+    b.start().wait_role("editor").hears("alice")
+    b.refusal("enrollment", "allow", user, "--role", "admin", contains="only an admin")
+    b.refusal("enrollment", "devices", contains="only an admin")
+    b.refusal("enrollment", "devices", "--json", contains="only an admin")
+    for cmd in (["list", "--json"], ["name", user, "--name=Nope"], ["unname", user],
+                ["role", user, "--role", "reader"], ["disable", user]):
+        b.refusal("users", *cmd, contains="only an admin")
+    until("second has the index", lambda: b.status()["files"] == 1)
+    assert not json.loads(a.cli("enrollment", "list", "--json"))
+    c.refusal(*args, contains="not enabled")
+    (b.work / "second").write_text("an edit")
+    until("first sees the edit", lambda: a.status()["files"] == 2)
+    t.ok("disabling enrollment leaves the existing device working")
+    a.cli("enrollment", "allow", user, "--role", "reader")
+    d = t.node("fourth")
+    d.cli("identity", "recover", input=backup.read_text())
+    d.cli("enroll", address, "--name", "fourth", "--relay", "none", "--no-discovery")
+    fourth = next(m["device"] for m in enrolled(a) if m["name"] == "fourth")
+    assert fourth.startswith(next(m["id"] for m in json.loads(a.cli("members", "--json")) if m["name"] == "fourth"))
+    a.cli("enrollment", "allow", other_user, "--role", "admin")
+    stranger.cli("enroll", address, "--name", "stranger", "--relay", "none", "--no-discovery")
+    stranger.start().wait_role("admin").hears("alice")
+    other_device = next(m["device"] for m in enrolled(a) if m["name"] == "stranger")
+    assert other_device.startswith(stranger.status()["id"])
+    fourth_row = {"user": user, "device": fourth, "name": "fourth", "role": "reader", "admin": admin}
+    stranger_row = {"user": other_user, "device": other_device, "name": "stranger", "role": "admin", "admin": admin}
+    expected = sorted([second_row, fourth_row, stranger_row], key=lambda r: (r["user"], r["device"]))
+    assert enrolled(a) == expected
+    until("second admin sees enrolled devices", lambda: enrolled(stranger) == expected)
+    a.cli("users", "name", user, "--name=Shared Label")
+    a.cli("users", "name", other_user, "--name=Shared Label")
+    assert b"Shared Label" not in (a.home / "members.bin").read_bytes()
+    assert users(a) == {
+        user: {"id": user, "name": "Shared Label", "role": "reader", "devices": 2, "issuers": 1},
+        other_user: {"id": other_user, "name": "Shared Label", "role": "admin", "devices": 1, "issuers": 1},
+    }
+    until("second admin sees user names", lambda: users(stranger) == {
+        user: {"id": user, "name": "Shared Label", "role": None, "devices": 2, "issuers": 1},
+        other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 1},
+    })
+    assert b"Shared Label" not in (stranger.home / "members.bin").read_bytes()
+    stranger.cli("users", "role", user, "--role", "editor")
+    until("alice sees both issuers", lambda: users(a)[user] == {
+        "id": user, "name": "Shared Label", "role": "reader", "devices": 2, "issuers": 2,
+    })
+    assert users(stranger)[user] == {
+        "id": user, "name": "Shared Label", "role": "editor", "devices": 2, "issuers": 2,
+    }
+    a.cli("users", "role", user, "--role", "admin")
+    assert users(a)[user] == {"id": user, "name": "Shared Label", "role": "admin", "devices": 2, "issuers": 2}
+    assert enrolled(a) == expected and users(stranger)[user]["role"] == "editor"
+    a.cli("enrollment", "disable", other_user)
+    assert enrolled(a) == expected
+    assert users(a)[other_user] == {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0}
+    a.cli("remove", "second")
+    assert not json.loads(a.cli("enrollment", "list", "--json"))
+    c.refusal(*args, contains="not enabled")
+    remaining = [r for r in expected if r["device"] != device]
+    assert enrolled(a) == remaining
+    until("second admin drops removed device", lambda: enrolled(stranger) == remaining)
+    after_rotation = {
+        user: {"id": user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
+        other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
+    }
+    assert users(a) == after_rotation
+    until("second admin keeps names after rotation", lambda: users(stranger) == after_rotation)
+    t.ok("rotating the pool key ends enrollment permissions and enrolled devices track active members")
+    invited.refusal("enrollment", "revoke", user, contains="only an admin")
+    stranger.refusal("enrollment", "revoke", other_user, contains="itself")
+    a.cli("enrollment", "allow", user, "--role", "reader")
+    fifth = t.node("fifth")
+    fifth.cli("identity", "recover", input=backup.read_text())
+    fifth.cli("enroll", address, "--name", "fifth", "--relay", "none", "--no-discovery")
+    assert "Removed 2" in a.cli("enrollment", "revoke", user)
+    assert enrolled(a) == [stranger_row]
+    until("both admins see the revocation", lambda: enrolled(stranger) == [stranger_row])
+    assert "invited" in [m["name"] for m in json.loads(a.cli("members", "--json"))]
+    a.refusal("enrollment", "revoke", user, contains="no active permission")
+    c.refusal(*args, contains="not enabled")
+    t.ok("revocation removes all linked devices and preserves unrelated members")
+    abandoned = c.home / "pending-enrollment.json"
+    abandoned.write_text(json.dumps([user, original]))
+    c.cli("enrollment", "cancel", device)
+    assert not abandoned.exists() and json.loads(c.cli("identity", "--json"))["id"] == user
+    t.ok("discarding a pending enrollment needs its device ID and preserves the personal identity")
+
+    stranger.cli("users", "role", user, "--role", "reader")
+    a.cli("users", "role", user, "--role", "reader")
+    a.cli("users", "role", user, "--role", "editor")
+    until("both admins see two issuers",
+          lambda: users(a)[user]["issuers"] == 2 and users(stranger)[user]["issuers"] == 2)
+    stranger.cli("users", "disable", user)
+    assert users(stranger)[user] == {"id": user, "name": "Shared Label", "role": None, "devices": 0, "issuers": 1}
+    until("alice sees selective disable", lambda: users(a)[user] == {
+        "id": user, "name": "Shared Label", "role": "editor", "devices": 0, "issuers": 1,
+    })
+    c.refusal("enroll", stranger.cli("address"), "--name", "third", "--relay", "none", "--no-discovery",
+              contains="not enabled")
+    c.cli("enroll", address, "--name", "third", "--relay", "none", "--no-discovery")
+    assert next(r for r in enrolled(a) if r["name"] == "third")["role"] == "editor"
+    a.cli("users", "role", user, "--role", "reader")
+    assert next(r for r in enrolled(a) if r["name"] == "third")["role"] == "editor"
+    stranger.cli("users", "name", other_user, "--name=Sam (admin)")
+    until("alice sees renamed user after rotation", lambda: users(a)[other_user] == {
+        "id": other_user, "name": "Sam (admin)", "role": None, "devices": 1, "issuers": 0,
+    })
+    assert b"Sam (admin)" not in (a.home / "members.bin").read_bytes()
+    a.cli("users", "unname", user)
+    assert users(a)[user] == {"id": user, "name": None, "role": "reader", "devices": 1, "issuers": 1}
+    until("second admin sees cleared user name", lambda: users(stranger)[user] == {
+        "id": user, "name": None, "role": None, "devices": 1, "issuers": 1,
+    })
+    t.ok("users list, labels, roles and selective disable sync across admins and survive rotation")
+
+    # Changing the existing devices' access requires a fresh enrollment.
+    a.refusal("users", "role", user, "--role", "storage", "--reset-devices", contains="storage")
+    assert users(a)[user]["devices"] == 1
+    a.cli("users", "role", user, "--role", "reader", "--reset-devices")
+    assert users(a)[user] == {"id": user, "name": None, "role": "reader", "devices": 0, "issuers": 1}
+    replacement = t.node("replacement")
+    replacement.cli("identity", "recover", input=backup.read_text())
+    replacement.cli("enroll", address, "--name", "replacement", "--relay", "none", "--no-discovery")
+    replacement.start().wait_role("reader").hears("alice")
+    assert [(r["name"], r["role"]) for r in enrolled(a) if r["user"] == user] == [("replacement", "reader")]
+    t.ok("reset removes the editor before allowing a fresh reader device")
+
+    # Two admins operate apart. Only the issuer sees the new device before revocation.
+    owner = t.node("owner").create().start().wait_role("admin")
+    issuer = t.admit(owner, t.node("issuer"), "admin")
+    late = t.node("late")
+    person = json.loads(late.cli("identity", "create", "Late", "--json"))["id"]
+    for admin_node in (owner, issuer):
+        admin_node.cli("enrollment", "allow", person, "--role", "reader")
+    owner.stop()
+    late.cli("enroll", issuer.cli("address"), "--name", "late", "--relay", "none", "--no-discovery")
+    assert len(enrolled(issuer)) == 1
+    issuer.stop()
+    owner.start().wait_role("admin")
+    assert "Removed 0" in owner.cli("enrollment", "revoke", person)
+
+    # Both endpoints changed on restart. Seed just the owner's new address
+    # from an unused invite so they can meet without discovery or a relay.
+    bridge = t.node("bridge").join(owner.invite("reader"))
+    config = issuer.home / "config.json"
+    data = json.loads(config.read_text())
+    data["peers"] = json.loads((bridge.home / "config.json").read_text())["peers"]
+    config.write_text(json.dumps(data))
+    issuer.start().wait_role("admin").hears("owner")
+    until("late enrollment removed on both admins",
+          lambda: all(not enrolled(n) and not n.peer("late") for n in (owner, issuer)), 45)
+    t.ok("revocation catches a device enrolled by a disconnected admin")
+
+
+def enrollment_approval(t):
+    """A device requests approval from an admin without automatic enrollment permission."""
+    a = t.node("alice")
+    (a.work / "first.txt").write_text("from alice")
+    a.create().start().wait_role("admin")
+    until("alice indexed first.txt", lambda: a.status()["files"] == 1)
+    address = a.cli("address")
+
+    def enrolled(n):
+        rows = json.loads(n.cli("enrollment", "devices", "--json"))
+        for row in rows:
+            for field in ("admin", "device", "user"):
+                assert re.fullmatch("[0-9a-f]{64}", row[field]), row
+        return rows
+
+    def requests(n):
+        rows = json.loads(n.cli("enrollment", "requests", "--json"))
+        for row in rows:
+            assert set(row) == {"user", "device", "name"}, row
+            assert re.fullmatch("[0-9a-f]{64}", row["user"]), row
+            assert re.fullmatch("[0-9a-f]{64}", row["device"]), row
+            assert isinstance(row["name"], str), row
+        return rows
+
+    def request_access(node, name):
+        out = node.cli("enroll", "--request", address, "--name", name, "--relay", "none", "--no-discovery")
+        m = re.search(r"Pending approval for device ([0-9a-f]{64})\b", out)
+        assert m, out
+        return m.group(1)
+
+    seed = t.node("person")
+    user = json.loads(seed.cli("identity", "create", "Sam", "--json"))["id"]
+    backup = seed.dir / "personal-backup"
+    seed.cli("identity", "backup", str(backup))
+    backup_text = backup.read_text()
+
+    def requester(name):
+        n = t.node(name)
+        n.cli("identity", "recover", input=backup_text)
+        return n
+
+    assert requests(a) == []
+    assert enrolled(a) == []
+    assert json.loads(a.cli("enrollment", "list", "--json")) == []
+
+    # Duplicate retry keeps one request and the same pending device; non-admins are refused; withdraw cancels both sides.
+    w = requester("withdrawn")
+    w_dev = request_access(w, "withdrawn")
+    # Restart before other peers join so they all get the new address.
+    a.stop()
+    a.start().wait_role("admin")
+    address = a.cli("address")
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+    invited = t.admit(a, t.node("invited"), "editor")
+    assert (w.home / "pending-enrollment.json").exists() and not (w.home / "config.json").exists()
+    assert w.cli("enrollment", "pending").split()[-1] == w_dev
+    w.refusal("enroll", address, "--relay", "none", "--no-discovery", contains="approval pending")
+    w.refusal("enroll", "--withdraw", invited.cli("address"), "--relay", "none", "--no-discovery",
+              contains="original identity, pool and admin")
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+    assert request_access(w, "withdrawn") == w_dev
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+
+    invited.refusal("enrollment", "requests", "--json", contains="only an admin")
+    invited.refusal("enrollment", "approve", w_dev, "--user", user, "--role", "reader", contains="only an admin")
+    invited.refusal("enrollment", "decline", w_dev, contains="only an admin")
+    requester("nonadmin-try").refusal(
+        "enroll", "--request", invited.cli("address"), "--name", "wrong", "--relay", "none", "--no-discovery",
+        contains="only an admin",
+    )
+    assert requests(a) == [{"user": user, "device": w_dev, "name": "withdrawn"}]
+
+    w.cli("enroll", "--withdraw", address, "--name", "withdrawn", "--relay", "none", "--no-discovery")
+    assert requests(a) == []
+    assert not (w.home / "pending-enrollment.json").exists() and not (w.home / "config.json").exists()
+    assert enrolled(a) == []
+    t.ok("duplicate retry, non-admin denial and withdraw behave as expected")
+
+    # Declined requests fail on retry and keep local pending keys until cancelled explicitly.
+    d = requester("declined")
+    d_dev = request_access(d, "declined")
+    assert requests(a) == [{"user": user, "device": d_dev, "name": "declined"}]
+    a.cli("enrollment", "decline", d_dev)
+    assert requests(a) == [] and enrolled(a) == []
+    d.refusal("enroll", "--request", address, "--name", "declined", "--relay", "none", "--no-discovery",
+              contains="declined")
+    assert (d.home / "pending-enrollment.json").exists()
+    assert d.cli("enrollment", "pending").split()[-1] == d_dev
+    d.cli("enrollment", "cancel", d_dev)
+    assert not (d.home / "pending-enrollment.json").exists() and not (d.home / "config.json").exists()
+    t.ok("a declined request is refused on retry and cleared with enrollment cancel")
+
+    # Approval admits one device without creating automatic permission; withdraw fails once approved.
+    r = requester("reader")
+    r_dev = request_access(r, "reader")
+    assert requests(a) == [{"user": user, "device": r_dev, "name": "reader"}]
+    a.refusal("enrollment", "approve", r_dev, "--user", w_dev, "--role", "admin", contains="personal ID changed")
+    a.refusal("enrollment", "approve", r_dev, "--user", user, "--role", "storage", contains="storage")
+    assert requests(a) == [{"user": user, "device": r_dev, "name": "reader"}]
+    a.cli("enrollment", "approve", r_dev, "--user", user, "--role", "reader")
+    assert requests(a) == []
+    assert json.loads(a.cli("enrollment", "list", "--json")) == []
+    requester("no-auto").refusal("enroll", address, "--name", "no-auto", "--relay", "none", "--no-discovery",
+                                 contains="not enabled")
+    r.refusal("enroll", "--withdraw", address, "--name", "reader", "--relay", "none", "--no-discovery",
+              contains="already")
+    assert (r.home / "pending-enrollment.json").exists()
+    r.cli("enroll", "--request", address, "--name", "reader", "--relay", "none", "--no-discovery")
+    assert (r.home / "config.json").exists() and not (r.home / "pending-enrollment.json").exists()
+
+    admin_id = enrolled(a)[0]["admin"]
+    assert admin_id.startswith(a.status()["id"])
+    reader_row = {"user": user, "device": r_dev, "name": "reader", "role": "reader", "admin": admin_id}
+    assert enrolled(a) == [reader_row]
+    user_rows = {row["id"]: row for row in json.loads(a.cli("users", "list", "--json"))}
+    assert user_rows[user] == {"id": user, "name": None, "role": None, "devices": 1, "issuers": 0}
+
+    r.start().wait_role("reader").hears("alice")
+    until("reader has the index", lambda: r.status()["files"] == 1)
+    assert json.loads(r.cli("history", "first.txt", "--json"))["versions"]
+    r.refusal("share", "first.txt", contains="only admins and editors")
+    r.refusal("tag", "nope", contains="only read the pool")
+    r.refusal("invite", contains="only an admin")
+    r.refusal("enrollment", "requests", "--json", contains="only an admin")
+
+    e = requester("editor")
+    e_dev = request_access(e, "editor")
+    a.cli("enrollment", "approve", e_dev, "--user", user, "--role", "editor")
+    assert requests(a) == [] and json.loads(a.cli("enrollment", "list", "--json")) == []
+    e.cli("enroll", "--request", address, "--name", "editor", "--relay", "none", "--no-discovery")
+    assert (e.home / "config.json").exists() and not (e.home / "pending-enrollment.json").exists()
+
+    editor_row = {"user": user, "device": e_dev, "name": "editor", "role": "editor", "admin": admin_id}
+    assert enrolled(a) == sorted([reader_row, editor_row], key=lambda row: (row["user"], row["device"]))
+
+    e.start().wait_role("editor").hears("alice")
+    until("editor has the index", lambda: e.status()["files"] == 1)
+    (e.work / "from-editor.txt").write_text("approved editor")
+    until("everyone sees editor's file",
+          lambda: a.status()["files"] == 2 and r.status()["files"] == 2 and invited.status()["files"] == 2)
+    e.refusal("invite", contains="only an admin")
+    e.refusal("enrollment", "requests", "--json", contains="only an admin")
+    t.ok("approved reader and editor devices are attributed, grant no automatic permission, and enforce roles")
+
+    # Revoking the identity removes its approved devices and cuts them off without affecting other members.
+    assert "Removed 2" in a.cli("enrollment", "revoke", user)
+    assert enrolled(a) == []
+    assert "invited" in [m["name"] for m in json.loads(a.cli("members", "--json"))]
+    # Removed peers can still see each other on their old key. Check the
+    # active pool's membership and which devices learn about the next file.
+    until("the remaining editor drops both revoked devices",
+          lambda: not invited.peer("reader") and not invited.peer("editor") and invited.peer("alice"))
+    (a.work / "after-revoke.txt").write_text("after")
+    until("invited sees the file added after revocation", lambda: invited.status()["files"] == 3)
+    assert r.status()["files"] == 2 and e.status()["files"] == 2
+    a.refusal("enrollment", "revoke", user, contains="no active permission")
+    t.ok("revocation removes approved devices, cuts them off, and preserves unrelated members")
+
+
+def enrollment_via_storage(t):
+    """A device queues and finishes an approval request through storage while the admin is offline."""
+    secret_name = "storage-secret-zq7.txt"
+    secret_body = b"STORAGE-SECRET-CONTENT-zq7 " * 8
+    needles = [secret_name.encode(), secret_body, b"STORAGE-SECRET-CONTENT-zq7"]
+
+    a = t.node("alice")
+    (a.work / secret_name).write_bytes(secret_body)
+    assert leaks(a.work, [secret_body])
+    a.create().start().wait_role("admin")
+    until("alice indexed the file", lambda: a.status()["files"] == 1 and a.status()["unindexed"] == 0)
+
+    box = t.admit(a, t.node("box", flags=[]), "storage").wait_role("storage")
+    until("storage holds the file",
+          lambda: box.status()["cached"] >= sealed(len(secret_body)) and box.status()["files"] == 1, 60)
+    a.hears("box")
+    box.hears("alice")
+    admin_address = a.cli("address")
+    storage_address = box.cli("address")
+    found = leaks(box.home, needles)
+    assert not found, f"plain data on storage: {found}"
+
+    def requests(n):
+        rows = json.loads(n.cli("enrollment", "requests", "--json"))
+        for row in rows:
+            assert set(row) == {"user", "device", "name"}, row
+            assert re.fullmatch("[0-9a-f]{64}", row["user"]), row
+            assert re.fullmatch("[0-9a-f]{64}", row["device"]), row
+            assert isinstance(row["name"], str), row
+        return rows
+
+    phone = t.node("phone")
+    user = json.loads(phone.cli("identity", "create", "Sam", "--json"))["id"]
+    backup = phone.dir / "personal-backup"
+    phone.cli("identity", "backup", str(backup))
+
+    # Stop admin; only storage stays online to queue the request and deduplicate retries.
+    a.stop()
+    request_args = ("enroll", "--request", admin_address, "--via-storage", storage_address,
+                    "--name", "phone", "--relay", "none", "--no-discovery")
+    out = phone.cli(*request_args)
+    assert (phone.home / "pending-enrollment.json").exists() and not (phone.home / "config.json").exists()
+    dev = phone.cli("enrollment", "pending").split()[-1]
+    assert re.fullmatch("[0-9a-f]{64}", dev) and dev in out, (dev, out)
+
+    retry = phone.cli(*request_args)
+    assert (phone.home / "pending-enrollment.json").exists() and not (phone.home / "config.json").exists()
+    assert phone.cli("enrollment", "pending").split()[-1] == dev and dev in retry, (dev, retry)
+
+    box.refusal("enrollment", "requests", "--json", contains="only an admin")
+    box.refusal("enrollment", "approve", dev, "--user", user, "--role", "reader", contains="only an admin")
+    box.refusal("enrollment", "decline", dev, contains="only an admin")
+    t.ok("only storage online queues a pending request, keeps the same device on retry, and refuses approval")
+
+    # Restart admin while storage stays up; storage delivers the queued request and approves full IDs.
+    a.start().wait_role("admin").hears("box")
+    until("admin receives queued request from storage",
+          lambda: requests(a) == [{"user": user, "device": dev, "name": "phone"}], 45)
+    a.cli("enrollment", "approve", dev, "--user", user, "--role", "reader")
+    assert requests(a) == []
+    assert json.loads(a.cli("enrollment", "list", "--json")) == []
+
+    no_auto = t.node("no-auto")
+    no_auto.cli("identity", "recover", input=backup.read_text())
+    no_auto.refusal("enroll", a.cli("address"), "--name", "no-auto", "--relay", "none", "--no-discovery",
+                    contains="not enabled")
+    user_rows = {row["id"]: row for row in json.loads(a.cli("users", "list", "--json"))}
+    assert user_rows[user] == {"id": user, "name": None, "role": None, "devices": 1, "issuers": 0}
+    enrolled = json.loads(a.cli("enrollment", "devices", "--json"))
+    assert len(enrolled) == 1 and re.fullmatch("[0-9a-f]{64}", enrolled[0]["admin"]), enrolled
+    assert enrolled[0]["admin"].startswith(a.status()["id"]), enrolled
+    assert enrolled[0] == {
+        "user": user, "device": dev, "name": "phone", "role": "reader", "admin": enrolled[0]["admin"],
+    }
+    until("storage sees approved phone membership",
+          lambda: (p := box.peer("phone")) and dev.startswith(p["id"]) and p["role"] == "reader")
+    t.ok("restarted admin receives the request, approves without automatic permission, and syncs membership to storage")
+
+    # Stop admin again; phone finishes with the original addresses and reads pool files via storage.
+    a.stop()
+    phone.cli(*request_args)
+    assert (phone.home / "config.json").exists() and not (phone.home / "pending-enrollment.json").exists()
+    phone.start().wait_role("reader").hears("box")
+    until("phone sees the file from storage", lambda: phone.status()["files"] == 1)
+    assert not phone.status().get("waiting")
+    assert json.loads(phone.cli("history", secret_name, "--json"))["versions"]
+    phone.cli("keep", ".")
+    until("phone downloads the file from storage", lambda: json.loads(phone.cli("keep", "--json"))[0]["complete"])
+    assert json.loads(phone.cli("verify", "--json"))["verified"] == 1
+    found = leaks(box.home, needles)
+    assert not found, f"plain data on storage: {found}"
+    t.ok("phone finishes approval via storage with admin offline and reads files with no plaintext on storage")
+
+    # A direct withdrawal must also stop a copy that storage delivers late.
+    tablet = t.node("tablet")
+    other = json.loads(tablet.cli("identity", "create", "Pat", "--json"))["id"]
+    out = tablet.cli("enroll", "--request", admin_address, "--via-storage", storage_address,
+                     "--name", "tablet", "--relay", "none", "--no-discovery")
+    tab = tablet.cli("enrollment", "pending").split()[-1]
+    assert tab in out, (tab, out)
+    queue = box.home / "forwarded.bin"
+    stored = queue.read_bytes()
+    assert len(stored) > 1
+    a.start().wait_role("admin").hears("box")
+    until("admin receives the tablet request", lambda: [r["device"] for r in requests(a)] == [tab], 45)
+    until("storage drops the delivered request", lambda: len(queue.read_bytes()) == 1)
+    tablet.cli("enroll", "--withdraw", a.cli("address"), "--relay", "none", "--no-discovery")
+    assert not (tablet.home / "pending-enrollment.json").exists()
+    assert requests(a) == []
+    late = box.home / "forwarded.tmp"
+    late.write_bytes(stored)
+    os.replace(late, queue)
+    until("storage delivers the late copy", lambda: len(queue.read_bytes()) == 1)
+    assert requests(a) == []
+    a.refusal("enrollment", "approve", tab, "--user", other, "--role", "reader", contains="no pending")
+    t.ok("a direct withdrawal is not undone by a late copy from storage")
+
+
 def invites(t):
     """A used-up invite is refused, readers cannot write, editors cannot invite, addresses are not invites."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
@@ -1200,8 +1836,11 @@ def storage_full(t):
     box.cli("set", "--cache", "5M")
     until("the limit applies", lambda: box.status()["cache_limit"] == 5 * MB)
     (a.work / "video").write_bytes(two)
-    until("it makes room for the new version", lambda: box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 0
-          and a.status()["shared"] == 1 and box.status()["files"] == 2, 60)
+    # Both versions have the same size. Wait for the editor to publish the
+    # edit too, since the storage peer can update before the editor's status.
+    until("it makes room for the new version", lambda: (store := box.status()) and store["files"] == 2
+          and store["cached"] == sealed(len(two)) and (editor := a.status()) and editor["unindexed"] == 0
+          and editor["only_here"] == 0 and editor["shared"] == 1, 60)
     assert a.status()["cached"] == sealed(len(one)), a.status()  # its own current file is not counted
     t.ok("a full storage member swaps an old version for the current one, and the old one stays with its editor")
     # Both are current now, so neither may go.
@@ -2172,9 +2811,13 @@ def replicating_many(t):
     sizes.append(len(big))
     total = sum(sealed(s) for s in sizes)
     a.create().start()
-    until("alice indexed", lambda: a.status()["files"] == 313 and a.status()["unindexed"] == 0, 90)
-    expected = a.status()["only_here_bytes"]
-    assert expected >= total, (expected, total)
+    # An index entry can precede the completed-blob inventory used for replication.
+    # Use one status sample and require all the encrypted bytes before inviting peers.
+    def complete_inventory():
+        s = a.status()
+        if s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total:
+            return s["only_here_bytes"]
+    expected = until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
     c = t.node("carol", flags=["--replicas", "1000"])
     small = t.node("small", flags=["--replicas", "1000", "--cache", "5M"])
     start = time.time()
@@ -2493,6 +3136,9 @@ def mac_volume(t):
         a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
         a.create().start()
         socks = until("alice serves her volume", lambda: sorted(sockdir.glob("*.sock")), 60)
+        trust_mount(a)
+        until("mount reported", lambda: a.status()["mount"])
+        a.refusal("path", "docs.example.org", "--relay", "none", "--no-discovery", contains="no longer active")
         assert len(socks) == 1, socks
         sock = socks[0]
         assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600, oct(os.stat(sock).st_mode)
@@ -2667,7 +3313,130 @@ def chunked(t):
     t.ok("restored older version saved byte for byte by `kfs leave`")
 
 
-SCENARIOS = [chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+def shared_root(t):
+    """The shared read-only KFS root lists mounted pools and trusted domains without network joins."""
+    a = t.node("alice", flags=[])
+    (a.work / "note.txt").write_text("hello root")
+    a.create()
+    # Read pool and admin IDs via `kfs dns --json` after a brief start, or via a single pool start.
+    sockdir = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp")) if sys.platform == "darwin" else None
+    if sockdir is not None:
+        a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
+    log = a.dir / "root.log"
+
+    def start_supervisor():
+        a.proc = subprocess.Popen(
+            [BIN, "--home", str(a.home), "start", "--relay", "none", "--no-discovery"],
+            stdout=open(log, "a"), stderr=subprocess.STDOUT, env=a.env(),
+        )
+        until("supervisor holds its lock", lambda: (a.home / "start.lock").exists())
+
+    def root_status():
+        return json.loads(a.cli("root", "status", "--json"))
+
+    other_pool = "11" * 32
+    other_admin = "22" * 32
+    try:
+        before = root_status()
+        assert before["enabled"] is False and before["mounted"] is False, before
+
+        start_supervisor()
+        until("pool is mounted", lambda: (s := a.status()) and s.get("mount") is not None, 30)
+        pool_id = json.loads((a.home / "config.json").read_text())["pool"]
+        admin_id = "33" * 32
+        a.cli("domain", "trust", "kmbr.io", pool_id, admin_id)
+        a.cli("domain", "trust", "later.example.org", other_pool, other_admin)
+        a.cli("root", "on")
+
+        until("shared root is mounted", lambda: root_status()["mounted"], 20)
+        st = root_status()
+        by_name = {e["name"]: e for e in st["entries"]}
+        assert by_name[POOL]["kind"] == "pool" and by_name[POOL]["target"], by_name
+        assert by_name["kmbr.io"]["kind"] == "domain" and by_name["kmbr.io"]["target"] == by_name[POOL]["target"], by_name
+        assert by_name["later.example.org"]["kind"] == "not_joined" and by_name["later.example.org"]["target"] is None, by_name
+        t.ok("kfs root on mounts the shared root with local pools, domain aliases and unjoined domains")
+
+        if sys.platform == "darwin":
+            # Connect directly to the FSKit root socket (works even without the signed extension).
+            def find_root_volume():
+                for sock in sorted(sockdir.glob("*.sock")):
+                    try:
+                        v = Volume(str(sock))
+                        version, name, root_attr = v.hello()
+                        if version == 2 and name == "KFS" and root_attr.id == 1 and root_attr.dir:
+                            return v, sock
+                        v.close()
+                    except Exception:
+                        pass
+                return None
+
+            v, root_sock = until("root volume answers HELLO as KFS", find_root_volume, 20)
+            try:
+                assert stat.S_IMODE(os.stat(root_sock).st_mode) == 0o600
+                names = v.list(1)
+                assert {POOL, "kmbr.io", "later.example.org"}.issubset(names), names
+                err, _ = v.lookup(1, "stranger.example")
+                assert err == errno.ENOENT, err
+                err, _ = v.call(5, struct.pack(">Q", 1) + wire_str("blocked") + b"\x00" + struct.pack(">I", 0o644))
+                assert err == errno.EROFS, err
+
+                err, kmbr = v.lookup(1, "kmbr.io")
+                assert err == 0 and not kmbr.dir, (err, kmbr)
+                err, body = v.call(17, struct.pack(">Q", kmbr.id))
+                assert err == 0, err
+                r = Reader(body)
+                r.attr()
+                assert r.str() == by_name[POOL]["target"]
+
+                err, later = v.lookup(1, "later.example.org")
+                assert err == 0 and later.dir, (err, later)
+                err, notice = v.lookup(later.id, "Join this pool.txt")
+                assert err == 0 and not notice.dir, (err, notice)
+                err, data = v.read(notice.id)
+                assert err == 0 and b"kfs enroll later.example.org" in data and b"No network request" in data, (err, data)
+
+                v.pushes.clear()
+                a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
+                v.wait_push(2, later.id)
+                v.wait_push(1, 1)
+                assert "later.example.org" not in v.list(1)
+                t.ok("macOS FSKit root serves KFS volume, read-only notices, symlinks and live push updates")
+            finally:
+                v.close()
+        else:
+            root_path = pathlib.Path(st["path"])
+            assert os.path.ismount(root_path), root_path
+            assert (root_path / "kmbr.io/note.txt").read_text() == "hello root"
+            assert (root_path / POOL / "note.txt").read_text() == "hello root"
+            info_file = json.loads(a.cli("info", str(root_path / "kmbr.io/note.txt"), "--json"))
+            assert info_file["pool"] == POOL, info_file
+            info_dir = json.loads(a.cli("info", str(root_path / "kmbr.io"), "--json"))
+            assert info_dir["pool"] == POOL, info_dir
+            notice_text = (root_path / "later.example.org/Join this pool.txt").read_text()
+            assert "kfs enroll later.example.org" in notice_text and "No network request" in notice_text
+            assert not (root_path / "stranger.example").exists()
+            try:
+                (root_path / "blocked").write_text("no")
+                raise AssertionError("shared root accepted a write")
+            except OSError as e:
+                assert e.errno == errno.EROFS, e
+            a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
+            until("forgotten domain disappears from FUSE root",
+                  lambda: not (root_path / "later.example.org").exists(), 15)
+            t.ok("Linux FUSE root serves pool symlinks, kfs info, read-only notices and live updates")
+
+        a.cli("root", "off")
+        until("shared root unmounts on kfs root off", lambda: not root_status()["mounted"] and not root_status()["enabled"], 20)
+        if sys.platform != "darwin":
+            assert not os.path.ismount(st["path"]) and not pathlib.Path(st["path"]).exists()
+        t.ok("kfs root off cleanly unmounts and disables the shared root")
+    finally:
+        a.stop()
+        if sockdir is not None:
+            shutil.rmtree(sockdir, ignore_errors=True)
+
+
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

@@ -6,6 +6,7 @@
     <key>keychain-access-groups</key>
     <array>
         <string>XLMQR95K98.io.kmbr.kfs.ios</string>
+        <string>XLMQR95K98.io.kmbr.kfs.identity</string>
     </array>
     <key>com.apple.security.application-groups</key>
     <array>

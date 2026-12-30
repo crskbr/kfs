@@ -58,6 +58,12 @@ use crate::{
     wire::{self, Announcement, GossipMsg, Holds, MAX_BUCKET, MAX_ROOT, Peer, Root, Signed},
 };
 pub use join::recover;
+pub(crate) use join::{enroll_with, approval_with};
+pub use join::ApprovalResult;
+#[cfg(feature = "cli")]
+pub use join::{enroll, request_approval};
+#[cfg(feature = "cli")]
+pub use join::{PendingSummary, all_pending_enrollments, cancel_pending_enrollment, pending_enrollment};
 #[cfg(feature = "cli")]
 pub use share::get;
 pub use storage::export;
@@ -450,6 +456,7 @@ pub struct Core {
     // state. Any other order can end in a deadlock.
     members: RwLock<Membership>,
     member_writer: Mutex<()>,
+    approvals: Mutex<join::ApprovalRate>,
     cache_gate: tokio::sync::Mutex<()>,
     marks: RwLock<offline::Marks>,
     tree: Tracked<Tree>,
@@ -926,6 +933,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         swarm: swarm.clone(),
         gossip: sender,
         member_writer: Default::default(),
+        approvals: Default::default(),
         members: RwLock::new(Membership {
             role: view.role(&ep.id()),
             ring: view.unlock(&ep.id(), &seal),
@@ -1048,6 +1056,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     spawn_loop(&core, |c| async move { c.tree_loop().await });
     spawn_loop(&core, |c| async move { c.rejoin_loop().await });
     spawn_loop(&core, |c| async move { c.storage_loop().await });
+    spawn_loop(&core, |c| async move { c.forward_loop().await });
     spawn_loop(&core, |c| async move { c.evict_loop().await });
     spawn_loop(&core, |c| async move { c.keys_loop().await });
     spawn_loop(&core, |c| async move { c.check_loop().await });
@@ -1199,11 +1208,14 @@ impl Core {
             if self.leaving.load(Ordering::Relaxed) || !self.role().is_some_and(Role::trusted) {
                 continue;
             }
-            let (rotate, lacking) = {
+            let (revoke, rotate, lacking) = {
                 let m = self.members.read().unwrap();
-                (m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
+                (!m.view.revocation_targets(self.ep.id()).is_empty(),
+                    m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
             };
-            let result = if rotate {
+            let result = if revoke {
+                self.change_members(|log, ring| log.finish_revocations(&self.key, ring, now_ms()))
+            } else if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
             } else if !lacking.is_empty() && self.pool_key().is_some() && !self.needs_rotation() {
                 self.change_members(|log, ring| {

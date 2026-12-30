@@ -143,6 +143,31 @@ struct Pool: Decodable, Identifiable {
     var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
 }
 
+/// One entry exposed in the shared read-only KFS root volume (`kfs root status --json`).
+struct RootEntry: Decodable, Identifiable, Equatable {
+    let name: String
+    let kind: String
+    let target: String?
+    let pool: String?
+    var id: String { name }
+}
+
+/// Live status of the shared KFS root volume (`kfs root status --json`).
+struct RootStatus: Decodable, Equatable {
+    let enabled: Bool
+    let mounted: Bool
+    let path: String
+    let error: String?
+    let entries: [RootEntry]
+
+    var folder: URL? { mounted ? URL(fileURLWithPath: path, isDirectory: true) : nil }
+    var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
+
+    static func toggleArguments(enabled: Bool) -> [String] {
+        ["root", enabled ? "on" : "off"]
+    }
+}
+
 /// What `kfs create --json` prints. The code is shown once and never kept.
 struct NewPool: Decodable, Identifiable {
     let name: String
@@ -172,7 +197,7 @@ struct CommandError: LocalizedError {
 }
 
 /// Roles a device can be given, in the order the app offers them.
-enum DeviceRole: String, CaseIterable, Identifiable {
+enum DeviceRole: String, CaseIterable, Identifiable, Decodable {
     case editor, reader, storage, admin
     var id: String { rawValue }
 
@@ -312,12 +337,13 @@ final class Engine: ObservableObject {
     static let shared = Engine()
 
     @Published private(set) var pools: [Pool] = []
+    @Published private(set) var root: RootStatus?
     @Published private(set) var transfers: [String: TransferStatus] = [:]
     @Published private(set) var loaded = false
     @Published private(set) var problem: String?
 
-    /// True while a pool waits for the user to turn on the KFS file system extension.
-    var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) }
+    /// True while a pool or the shared root waits for the user to turn on the KFS file system extension.
+    var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) || root?.waitsForExtension == true }
 
     private static let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kfs")
     static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KFS.log")
@@ -406,8 +432,10 @@ final class Engine: ObservableObject {
         refreshSequence += 1
         let sequence = refreshSequence
         let text = try? await run("pools", "--json")
+        let rootText = try? await run("root", "status", "--json")
         guard sequence > appliedRefresh else { return }
         appliedRefresh = sequence
+        root = rootText.flatMap { try? decode(RootStatus.self, $0) }
         guard let text, let list = try? decode([Pool].self, text) else {
             transfers = [:]
             transferSamples = [:]
@@ -653,4 +681,600 @@ func diagnostics(_ pools: [Pool]) -> String {
         }
     }
     return lines.joined(separator: "\n") + "\n"
+}
+
+/// Public fields only. A personal ID, a device ID and a pool ID have the same
+/// printed form, but are never interchangeable when enrolling a device.
+struct PersonalIdentity: Decodable, Identifiable {
+    let id: String
+    let name: String
+
+    static func checkBackup(_ url: URL, outside folders: [URL]) throws {
+        let parent = url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let components = parent.pathComponents.map { $0.lowercased() }
+        for folder in folders {
+            let root = folder.resolvingSymlinksInPath().standardizedFileURL
+            if components.starts(with: root.pathComponents.map { $0.lowercased() }) {
+                throw CommandError(message: "Choose a private backup location outside KFS.")
+            }
+        }
+    }
+
+    static func validID(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+}
+
+struct EnrollmentPermission: Decodable, Identifiable {
+    let id: String
+    let role: DeviceRole
+
+    static let roles: [DeviceRole] = [.reader, .editor, .admin]
+
+    static func arguments(pool: String, id: String, role: DeviceRole?) throws -> [String] {
+        guard PersonalIdentity.validID(id) else { throw CommandError(message: "Check the full personal ID.") }
+        let prefix = ["--pool=\(pool)", "enrollment"]
+        guard let role else { return prefix + ["disable", id] }
+        guard roles.contains(role) else { throw CommandError(message: "Use an invite for a storage device.") }
+        return prefix + ["allow", id, "--role", role.rawValue]
+    }
+}
+
+/// One active personally enrolled device from `kfs --pool NAME enrollment devices --json`.
+struct EnrolledDevice: Decodable, Identifiable, Equatable {
+    let user: String
+    let device: String
+    let name: String
+    let role: String
+    let admin: String
+    var id: String { device }
+
+    struct Group: Identifiable, Equatable {
+        let user: String
+        let devices: [EnrolledDevice]
+        var id: String { user }
+    }
+
+    static func arguments(pool: String) -> [String] {
+        ["--pool=\(pool)", "enrollment", "devices", "--json"]
+    }
+
+    static func revokeArguments(pool: String, user: String) throws -> [String] {
+        guard PersonalIdentity.validID(user) else { throw CommandError(message: "Check the full personal ID.") }
+        return ["--pool=\(pool)", "enrollment", "revoke", user]
+    }
+
+    static func grouped(_ devices: [EnrolledDevice]) -> [Group] {
+        var byUser: [String: [EnrolledDevice]] = [:]
+        for item in devices {
+            byUser[item.user, default: []].append(item)
+        }
+        return byUser.keys.sorted().map { user in
+            let sorted = (byUser[user] ?? []).sorted {
+                let order = $0.name.localizedCaseInsensitiveCompare($1.name)
+                if order != .orderedSame { return order == .orderedAscending }
+                return $0.device < $1.device
+            }
+            return Group(user: user, devices: sorted)
+        }
+    }
+}
+
+/// One persistent user entry from `kfs --pool=NAME users list --json`.
+struct PoolUser: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String?
+    /// Active enrollment role issued by this admin, if any.
+    let role: DeviceRole?
+    /// Active personally enrolled devices for this identity.
+    let devices: Int
+    /// Current signed enrollment permissions across admins for this identity.
+    let issuers: Int
+
+    struct RoleConfirmation: Identifiable, Equatable {
+        let user: PoolUser
+        let role: DeviceRole
+        var resetDevices = false
+        var id: String { "\(user.id)-\(role.rawValue)" }
+
+        var title: String {
+            if resetDevices { return "Remove linked devices and allow \(role.title) enrollment?" }
+            if role == .admin {
+                return user.role == nil
+                    ? "Grant Admin enrollment on this Mac?"
+                    : "Replace enrollment role with Admin?"
+            }
+            return user.role == nil
+                ? "Allow future \(role.title) enrollment?"
+                : "Replace future enrollment role with \(role.title)?"
+        }
+
+        var confirmTitle: String {
+            if resetDevices { return "Reset Devices" }
+            if role == .admin {
+                return user.role == nil ? "Grant Admin Role" : "Replace with Admin"
+            }
+            return user.role == nil ? "Allow \(role.title)" : "Replace with \(role.title)"
+        }
+
+        var message: String {
+            var paragraphs: [String] = []
+            if resetDevices {
+                paragraphs.append("All linked devices for this ID will be removed. The new pool key expires everyone’s invites and permissions. This person must enroll again through this Mac as \(role.title). Check older and invited devices separately.")
+            } else if let current = user.role {
+                paragraphs.append("Replaces this Mac’s future enrollment role from \(current.title) to \(role.title) for new devices enrolling through this Mac only.")
+            } else {
+                paragraphs.append("Allows anyone holding this personal identity to enroll future devices through this Mac as \(role.title) until you disable enrollment or the pool key changes.")
+            }
+            if role == .admin {
+                paragraphs.append("An admin can invite and remove devices, rotate the pool key and manage enrollment.")
+            }
+            if !resetDevices {
+                paragraphs.append("Current devices keep their existing roles. Permissions issued by other admins are unaffected.")
+            }
+            if let label = user.displayName {
+                paragraphs.append("\(label)\n\(user.id)")
+            } else {
+                paragraphs.append(user.id)
+            }
+            return paragraphs.joined(separator: "\n\n")
+        }
+    }
+
+    static let maxNameBytes = 64
+
+    var displayName: String? {
+        guard let name, !name.isEmpty else { return nil }
+        return name
+    }
+
+    static func validName(_ name: String) -> Bool {
+        !name.isEmpty
+            && name.utf8.count <= maxNameBytes
+            && name.precomposedStringWithCanonicalMapping.utf8.count <= maxNameBytes
+            && name.trimmingCharacters(in: .whitespacesAndNewlines) == name
+            && !name.unicodeScalars.contains {
+                $0.properties.generalCategory == .control || (0x2028...0x202e).contains($0.value)
+                    || (0x2066...0x2069).contains($0.value)
+            }
+    }
+
+    static func listArguments(pool: String) -> [String] {
+        ["--pool=\(pool)", "users", "list", "--json"]
+    }
+
+    static func nameArguments(pool: String, id: String, name: String) throws -> [String] {
+        guard PersonalIdentity.validID(id) else { throw CommandError(message: "Check the full personal ID.") }
+        guard validName(name) else {
+            throw CommandError(message: "Choose a name of 1–64 UTF-8 bytes without control characters or surrounding spaces.")
+        }
+        return ["--pool=\(pool)", "users", "name", id, "--name=\(name)"]
+    }
+
+    static func unnameArguments(pool: String, id: String) throws -> [String] {
+        guard PersonalIdentity.validID(id) else { throw CommandError(message: "Check the full personal ID.") }
+        return ["--pool=\(pool)", "users", "unname", id]
+    }
+
+    static func roleArguments(pool: String, id: String, role: DeviceRole, resetDevices: Bool = false) throws -> [String] {
+        guard PersonalIdentity.validID(id) else { throw CommandError(message: "Check the full personal ID.") }
+        guard EnrollmentPermission.roles.contains(role) else {
+            throw CommandError(message: "Use an invite for a storage device.")
+        }
+        return ["--pool=\(pool)", "users", "role", id, "--role", role.rawValue] + (resetDevices ? ["--reset-devices"] : [])
+    }
+
+    static func disableArguments(pool: String, id: String) throws -> [String] {
+        guard PersonalIdentity.validID(id) else { throw CommandError(message: "Check the full personal ID.") }
+        return ["--pool=\(pool)", "users", "disable", id]
+    }
+
+    static func sorted(_ users: [PoolUser]) -> [PoolUser] {
+        users.sorted { lhs, rhs in
+            switch (lhs.displayName, rhs.displayName) {
+            case let (a?, b?):
+                let order = a.localizedCaseInsensitiveCompare(b)
+                if order != .orderedSame { return order == .orderedAscending }
+                return lhs.id < rhs.id
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.id < rhs.id
+            }
+        }
+    }
+
+    static func namesByID(_ users: [PoolUser]) -> [String: String] {
+        var result: [String: String] = [:]
+        for user in users {
+            if let label = user.displayName {
+                result[user.id] = label
+            }
+        }
+        return result
+    }
+}
+
+/// One pending explicit-approval request from `kfs --pool=NAME enrollment requests --json`.
+struct EnrollmentRequest: Decodable, Identifiable, Equatable {
+    let user: String
+    let device: String
+    let name: String
+    var id: String { device }
+
+    struct ApprovalConfirmation: Identifiable, Equatable {
+        let request: EnrollmentRequest
+        let role: DeviceRole
+        let userName: String?
+        var id: String { "\(request.device)-\(role.rawValue)" }
+
+        var title: String {
+            role == .admin ? "Approve this device as Admin?" : "Approve this device as \(role.title)?"
+        }
+
+        var confirmTitle: String {
+            "Approve as \(role.title)"
+        }
+
+        var message: String {
+            var paragraphs = [
+                "Confirm both full IDs independently with the requester before approving. This approves only this one device as \(role.title) and does not allow other future devices."
+            ]
+            if role == .admin {
+                paragraphs.append("An admin can invite and remove devices, rotate the pool key and manage enrollment.")
+            }
+            let person = userName.map { "\($0)\n\(request.user)" } ?? request.user
+            paragraphs.append("Personal ID\n\(person)")
+            paragraphs.append("Device ID\n\(request.device)")
+            paragraphs.append("Claimed device name\n\(request.name)")
+            return paragraphs.joined(separator: "\n\n")
+        }
+    }
+
+    static func listArguments(pool: String) -> [String] {
+        ["--pool=\(pool)", "enrollment", "requests", "--json"]
+    }
+
+    static func approveArguments(pool: String, device: String, user: String, role: DeviceRole) throws -> [String] {
+        guard PersonalIdentity.validID(device) else {
+            throw CommandError(message: "Check the full device ID.")
+        }
+        guard EnrollmentPermission.roles.contains(role) else {
+            throw CommandError(message: "Use an invite for a storage device.")
+        }
+        guard PersonalIdentity.validID(user) else { throw CommandError(message: "Check the full personal ID.") }
+        return ["--pool=\(pool)", "enrollment", "approve", device, "--user", user, "--role", role.rawValue]
+    }
+
+    static func declineArguments(pool: String, device: String) throws -> [String] {
+        guard PersonalIdentity.validID(device) else {
+            throw CommandError(message: "Check the full device ID.")
+        }
+        return ["--pool=\(pool)", "enrollment", "decline", device]
+    }
+
+    static func sorted(_ requests: [EnrollmentRequest]) -> [EnrollmentRequest] {
+        requests.sorted { lhs, rhs in
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            if order != .orderedSame { return order == .orderedAscending }
+            if lhs.user != rhs.user { return lhs.user < rhs.user }
+            return lhs.device < rhs.device
+        }
+    }
+}
+
+enum EnrollMode: Equatable {
+    case enroll
+    case request
+    case withdraw
+
+    var flags: [String] {
+        switch self {
+        case .enroll: return []
+        case .request: return ["--request"]
+        case .withdraw: return ["--withdraw"]
+        }
+    }
+
+    static func validatedStorage(_ storage: String?) throws -> String? {
+        guard let storage else { return nil }
+        let raw = storage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, raw.hasPrefix("kfs2"), raw.utf8.count <= 16384, !raw.contains(where: \.isWhitespace) else {
+            throw CommandError(message: "Ask for the storage device’s public address from kfs address.")
+        }
+        return raw
+    }
+
+    func directArguments(address: String, identity: PersonalIdentity, viaStorage: String? = nil) throws -> [String] {
+        guard PersonalIdentity.validID(identity.id) else {
+            throw CommandError(message: "Check the full personal ID.")
+        }
+        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384, !address.contains(where: \.isWhitespace) else {
+            throw CommandError(message: "Ask the admin for the address from Copy Address.")
+        }
+        var args = ["enroll"] + flags
+        if let storage = try Self.validatedStorage(viaStorage) {
+            guard self == .request else {
+                throw CommandError(message: "Storage forwarding is only available for Request Approval.")
+            }
+            guard storage != address else {
+                throw CommandError(message: "Use a separate storage device address, not the admin address.")
+            }
+            args += ["--via-storage", storage]
+        }
+        args += ["--identity-id", identity.id, "--", "-"]
+        return args
+    }
+}
+
+enum EnrollmentResult: Equatable {
+    case enrolled(message: String)
+    case pending(device: String?, message: String)
+    case other(message: String)
+
+    static let pendingPrefix = "Pending approval for device "
+
+    static func parse(_ output: String) -> EnrollmentResult {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(pendingPrefix) {
+            let rest = trimmed.dropFirst(pendingPrefix.count)
+            let candidate = String(rest.prefix(64))
+            let after = rest.dropFirst(64).first
+            let boundary = after.map { !$0.isASCII || (!$0.isLetter && !$0.isNumber) } ?? true
+            let device = PersonalIdentity.validID(candidate) && boundary ? candidate : nil
+            return .pending(device: device, message: trimmed)
+        }
+        if trimmed.lowercased().hasPrefix("pending approval") {
+            return .pending(device: nil, message: trimmed)
+        }
+        if trimmed.hasPrefix("Enrolled ") {
+            return .enrolled(message: trimmed)
+        }
+        return .other(message: trimmed)
+    }
+
+    var pendingDevice: String? {
+        if case let .pending(device, _) = self { return device }
+        return nil
+    }
+
+    var isPending: Bool {
+        if case .pending = self { return true }
+        return false
+    }
+
+    var message: String {
+        switch self {
+        case let .enrolled(text), let .pending(_, text), let .other(text):
+            return text
+        }
+    }
+}
+
+struct PendingEnrollment: Decodable, Identifiable, Equatable {
+    let pool: String
+    let device: String
+    let user: String
+    let admin: String?
+    var id: String { device }
+
+    static func cancelArguments(device: String) throws -> [String] {
+        guard PersonalIdentity.validID(device) else {
+            throw CommandError(message: "Check the full pending device ID.")
+        }
+        return ["enrollment", "cancel", device]
+    }
+}
+
+extension Engine {
+    func personalIdentity() async throws -> PersonalIdentity? {
+        let text = try await run("identity", "status", "--json")
+        return try decode(PersonalIdentity?.self, text)
+    }
+
+    func createIdentity(_ name: String) async throws -> PersonalIdentity {
+        let text = try await run("identity", "create", "--json", "--", name)
+        return try decode(PersonalIdentity.self, text)
+    }
+
+    func backupIdentity(to url: URL) async throws {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let folders = pools.compactMap(\.folder) + [root?.folder].compactMap { $0 } + [
+            home.appendingPathComponent("Library/KFS"),
+            home.appendingPathComponent("Library/KFS-Root"),
+            home.appendingPathComponent(".kfs"),
+            home.appendingPathComponent("kfs"),
+        ]
+        try await Task.detached { try PersonalIdentity.checkBackup(url, outside: folders) }.value
+        _ = try await run("identity", "backup", "--", url.path)
+    }
+
+    func setSharedRoot(_ enabled: Bool) async throws {
+        _ = try await run(RootStatus.toggleArguments(enabled: enabled))
+        await refresh()
+    }
+
+    func recoverIdentity(from url: URL) async throws -> PersonalIdentity {
+        let code = try await Task.detached {
+            guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                throw CommandError(message: "Select a regular backup file.")
+            }
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            guard let data = try file.read(upToCount: 257), data.count <= 256,
+                  let line = String(data: data, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  line.hasPrefix("kfs-user-1-"), !line.contains(where: { $0.isWhitespace }) else {
+                throw CommandError(message: "Choose a KFS personal identity backup.")
+            }
+            return line
+        }.value
+        let text = try await run(["identity", "recover", "--json"], input: code)
+        return try decode(PersonalIdentity.self, text)
+    }
+
+    func forgetIdentity(_ id: String) async throws {
+        _ = try await run("identity", "forget", "--", id)
+    }
+
+    func pendingEnrollments() async throws -> [PendingEnrollment] {
+        let text = try await run("enrollment", "pending", "--json")
+        return try decode([PendingEnrollment].self, text)
+    }
+
+    func cancelPendingEnrollment(device: String) async throws -> String {
+        try await run(PendingEnrollment.cancelArguments(device: device))
+    }
+
+    func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
+        let arguments = try mode.directArguments(address: address, identity: identity, viaStorage: viaStorage)
+        let text = try await run(arguments, input: address)
+        let result = EnrollmentResult.parse(text)
+        if mode != .withdraw && !result.isPending {
+            await refresh()
+        }
+        return result
+    }
+
+    func permissions(_ pool: Pool) async throws -> [EnrollmentPermission] {
+        let text = try await run("--pool=\(pool.name)", "enrollment", "list", "--json")
+        return try decode([EnrollmentPermission].self, text)
+    }
+
+    func setPermission(_ pool: Pool, id: String, role: DeviceRole?) async throws {
+        _ = try await run(EnrollmentPermission.arguments(pool: pool.name, id: id, role: role))
+    }
+
+    func enrollmentRequests(_ pool: Pool) async throws -> [EnrollmentRequest] {
+        let text = try await run(EnrollmentRequest.listArguments(pool: pool.name))
+        return try decode([EnrollmentRequest].self, text)
+    }
+
+    func approveEnrollmentRequest(_ pool: Pool, device: String, user: String, role: DeviceRole) async throws -> String {
+        let text = try await run(EnrollmentRequest.approveArguments(pool: pool.name, device: device, user: user, role: role))
+        await refresh()
+        return text
+    }
+
+    func declineEnrollmentRequest(_ pool: Pool, device: String) async throws -> String {
+        try await run(EnrollmentRequest.declineArguments(pool: pool.name, device: device))
+    }
+
+    func users(_ pool: Pool) async throws -> [PoolUser] {
+        let text = try await run(PoolUser.listArguments(pool: pool.name))
+        return try decode([PoolUser].self, text)
+    }
+
+    func nameUser(_ pool: Pool, id: String, name: String) async throws -> String {
+        try await run(PoolUser.nameArguments(pool: pool.name, id: id, name: name))
+    }
+
+    func unnameUser(_ pool: Pool, id: String) async throws -> String {
+        try await run(PoolUser.unnameArguments(pool: pool.name, id: id))
+    }
+
+    func setUserRole(_ pool: Pool, id: String, role: DeviceRole, resetDevices: Bool) async throws -> String {
+        try await run(PoolUser.roleArguments(pool: pool.name, id: id, role: role, resetDevices: resetDevices))
+    }
+
+    func disableUser(_ pool: Pool, id: String) async throws -> String {
+        try await run(PoolUser.disableArguments(pool: pool.name, id: id))
+    }
+
+    func enrolledDevices(_ pool: Pool) async throws -> [EnrolledDevice] {
+        let text = try await run(EnrolledDevice.arguments(pool: pool.name))
+        return try decode([EnrolledDevice].self, text)
+    }
+
+    func revokeEnrollment(_ pool: Pool, user: String) async throws -> String {
+        let text = try await run(EnrolledDevice.revokeArguments(pool: pool.name, user: user))
+        await refresh()
+        return text
+    }
+}
+
+struct PoolDomain: Identifiable, Equatable {
+    struct IDs: Decodable, Equatable {
+        let pool: String
+        let admin: String
+    }
+
+    let id: String
+    let ids: IDs
+    var verification: String { "\(id) \(ids.pool) \(ids.admin)" }
+
+    init(name: String, ids: IDs) throws {
+        var canonical = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if canonical.hasSuffix(".") { canonical.removeLast() }
+        guard !canonical.isEmpty, canonical.utf8.count <= 64, canonical.contains("."),
+              canonical.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }),
+              PersonalIdentity.validID(ids.pool), PersonalIdentity.validID(ids.admin), ids.pool != ids.admin else {
+            throw CommandError(message: "Check the domain, pool ID and admin device ID.")
+        }
+        id = canonical
+        self.ids = ids
+    }
+
+    init(verification: String) throws {
+        let fields = verification.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard fields.count == 3 else {
+            throw CommandError(message: "Ask the admin to copy the verification details from Domain Setup.")
+        }
+        try self.init(name: fields[0], ids: IDs(pool: fields[1], admin: fields[2]))
+    }
+
+    func arguments(forgetting: Bool) -> [String] {
+        ["domain", forgetting ? "forget" : "trust", "--", id, ids.pool, ids.admin]
+    }
+
+    func enrollment(identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) throws -> [String] {
+        var args = ["enroll"] + mode.flags
+        if let storage = try EnrollMode.validatedStorage(viaStorage) {
+            guard mode == .request else {
+                throw CommandError(message: "Storage forwarding is only available for Request Approval.")
+            }
+            args += ["--via-storage", storage]
+        }
+        args += ["--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
+        return args
+    }
+}
+
+struct PoolDNSRecord: Decodable {
+    let name: String
+    let value: String
+    let pool: String
+    let peer: String
+    var line: String { "\(name) 300 IN TXT \"\(value)\"" }
+    var verification: String { "\(name.dropFirst(5).dropLast()) \(pool) \(peer)" }
+}
+
+extension Engine {
+    func dnsRecord(_ pool: Pool, domain: String) async throws -> PoolDNSRecord {
+        let text = try await run("--pool=\(pool.name)", "dns", "--json", "--", domain)
+        return try decode(PoolDNSRecord.self, text)
+    }
+
+    func domains() async throws -> [PoolDomain] {
+        let text = try await run("domain", "list", "--json")
+        let entries = try JSONDecoder().decode([String: PoolDomain.IDs].self, from: Data(text.utf8))
+        return try entries.map { try PoolDomain(name: $0.key, ids: $0.value) }.sorted { $0.id < $1.id }
+    }
+
+    func saveDomain(_ domain: PoolDomain, forgetting: Bool) async throws {
+        _ = try await run(domain.arguments(forgetting: forgetting))
+    }
+
+    func enroll(domain: PoolDomain, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
+        guard PersonalIdentity.validID(identity.id) else {
+            throw CommandError(message: "Check the full personal ID.")
+        }
+        let text = try await run(try domain.enrollment(identity: identity, mode: mode, viaStorage: viaStorage))
+        let result = EnrollmentResult.parse(text)
+        if mode != .withdraw && !result.isPending {
+            await refresh()
+        }
+        return result
+    }
 }

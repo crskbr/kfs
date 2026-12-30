@@ -16,6 +16,17 @@ protected `release` environment, which must allow deployments only from the `mai
 branch. Its `VOLUME_PROFILE_B64` secret is the base64 of a Developer ID provisioning profile
 for `io.kmbr.kfs.fs` with the FSKit Module capability. It lets the file system extension
 mount pools. The release fails without it, so the app is never published unable to mount.
+
+For personal identity sync, set `IDENTITY_PROFILE_B64` to the base64 of the main
+Mac app’s Developer ID profile for `io.kmbr.kfs`. It must authorize the Keychain
+group `TEAM_ID.io.kmbr.kfs.identity` on the same team as iOS. For a local signed
+build, pass its file path as `IDENTITY_PROFILE` to `macos/build.sh`. Without that
+profile the app omits the iCloud controls. The FSKit profile is separate.
+
+Before shipping sync, save a test identity on a signed Mac, compare its ID on
+another device and restore it on a fresh Mac. Verify that the local ID still
+works offline and that deleting the synced test item leaves local copies intact.
+
 Keep the existing `latest` prerelease and its `KFS.json` asset. Older Mac apps
 read that asset and compare its commit timestamp with their bundled build number. The
 release version comes from Cargo for both the app bundle and engine. Device build

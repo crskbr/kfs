@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
+use kfs::discovery;
+mod discovery_cli;
+mod domains;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,6 +22,82 @@ use kfs::{
 use serde_json::Value;
 use tokio::sync::watch;
 
+#[derive(Subcommand)]
+enum RootAction {
+    /// Show shared root status, mount path and exposed entries
+    Status { #[arg(long)] json: bool },
+    /// Mount a shared read-only KFS root volume listing pools and trusted domains
+    On {
+        /// Optional custom mount point outside ~/.kfs and per-pool mount folders
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+    /// Disable and unmount the shared root volume
+    Off,
+}
+
+#[derive(Subcommand)]
+enum UserAction {
+    /// Show labels, enrollment roles here, signed issuer counts and active device counts
+    List { #[arg(long)] json: bool },
+    /// Save a shared label for an ID without giving access
+    Name { id: iroh::EndpointId, #[arg(long)] name: String },
+    /// Clear the label without changing access
+    Unname { id: iroh::EndpointId },
+    /// Set the role for future enrollments on this admin
+    Role {
+        id: iroh::EndpointId,
+        #[arg(long)] role: Role,
+        /// Remove linked devices and require re-enrollment. Expires all permissions and invites.
+        #[arg(long)] reset_devices: bool,
+    },
+    /// Stop future enrollments on this admin for one ID
+    Disable { id: iroh::EndpointId },
+}
+
+#[derive(Subcommand)]
+enum EnrollmentAction {
+    /// List pending requests on this admin. Verify both full IDs independently.
+    Requests { #[arg(long)] json: bool },
+    /// Admit only this device after checking both full IDs
+    Approve { device: iroh::EndpointId, #[arg(long)] user: iroh::EndpointId, #[arg(long)] role: Role },
+    /// Decline one pending request
+    Decline { device: iroh::EndpointId, #[arg(long)] user: Option<iroh::EndpointId> },
+    /// Show active devices linked to personal identities across all issuing admins
+    Devices { #[arg(long)] json: bool },
+    /// Show the local device ID saved for an interrupted or pending enrollment
+    Pending { #[arg(long)] json: bool },
+    /// Discard pending local keys. Remove the device separately if it was admitted.
+    Cancel { device: iroh::EndpointId },
+    /// Permit new devices until disabled or the pool key changes
+    Allow { id: iroh::EndpointId, #[arg(long)] role: Role },
+    /// Stop new enrollments here. Existing devices remain members.
+    Disable { id: iroh::EndpointId },
+    /// Remove this identity's enrolled devices. Rotating the key ends all permissions and invites.
+    Revoke { id: iroh::EndpointId },
+    /// Show active permissions issued by this admin device
+    List { #[arg(long)] json: bool },
+}
+
+#[derive(Subcommand)]
+enum IdentityAction {
+    /// Validate a binary Keychain record from stdin. Install only by exact public ID.
+    #[command(hide = true)]
+    KeychainRecord { #[arg(long)] install: Option<iroh::EndpointId> },
+    /// Show the local identity if present, or null with --json
+    Status,
+    /// Show the name and public ID
+    Show,
+    /// Create a new personal identity
+    Create { name: String },
+    /// Write a private recovery code to a new file. Keep it offline.
+    Backup { file: PathBuf },
+    /// Read a personal recovery code from standard input
+    Recover,
+    /// Forget the specified local identity. This does not revoke any device.
+    Forget { id: String },
+}
+
 /// A peer-to-peer pool of files, encrypted and mounted as one folder.
 #[derive(Parser)]
 #[command(version, after_help = "Mozilla Public License 2.0. Source code: https://github.com/crskbr/kfs")]
@@ -34,6 +114,76 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage locally trusted domain names and their public IDs
+    Domain { #[command(subcommand)] action: domains::Action },
+    /// Manage named users and their enrollment permissions in a pool
+    Users { #[command(subcommand)] action: UserAction },
+    /// Manage automatic enrollment on this admin device
+    Enrollment {
+        #[command(subcommand)]
+        action: EnrollmentAction,
+    },
+    /// Join with your personal identity and a public address from the authorizing admin
+    Enroll {
+        /// Request approval for this device, or finish an approved request
+        #[arg(long, conflicts_with = "withdraw")]
+        request: bool,
+        /// Queue or collect one-device approval through a trusted storage address
+        #[arg(long, requires = "request")]
+        via_storage: Option<String>,
+        /// Withdraw a pending approval request from the original admin
+        #[arg(long)]
+        withdraw: bool,
+        /// Fail if another command forgot the saved binding since it was displayed
+        #[arg(long, requires = "expect", hide = true)]
+        require_saved: bool,
+        /// Require this local personal ID before contacting the admin
+        #[arg(long)]
+        identity_id: Option<iroh::EndpointId>,
+        /// Public address (- reads it from stdin), or a DNS domain when both IDs are supplied
+        address: String,
+        /// Independently verified pool ID for a DNS lookup
+        #[arg(long, requires = "admin")]
+        expect: Option<iroh::EndpointId>,
+        /// Independently verified admin device ID for a DNS lookup
+        #[arg(long, requires = "expect")]
+        admin: Option<iroh::EndpointId>,
+        #[arg(long = "name")]
+        device: Option<String>,
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[command(flatten)]
+        discovery: node::Discovery,
+    },
+    /// Print the live mount for a saved domain
+    Path {
+        domain: String,
+        /// Enroll with your personal identity if this pool is not already joined
+        #[arg(long)]
+        enroll: bool,
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[command(flatten)]
+        discovery: node::Discovery,
+    },
+    /// Print a Bash/Zsh function for cd /kfs/DOMAIN
+    Shell,
+    /// Manage the shared KFS root volume listing mounted pools and trusted domains
+    Root {
+        #[command(subcommand)]
+        action: Option<RootAction>,
+        /// Print status as JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
+    /// Manage the personal identity shared by this home's pools
+    Identity {
+        #[command(subcommand)]
+        action: Option<IdentityAction>,
+        /// Print only public fields as JSON
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Create a new pool and print its recovery code
     ///
     /// Write the code down and keep it offline. It is the only way back in if you lose
@@ -187,6 +337,23 @@ enum Cmd {
     },
     /// Print where to find this pool, for `kfs recover --from` (lets nobody in by itself)
     Address,
+    /// Print a public TXT record for this device and its HTTPS relay
+    ///
+    /// Publishing it reveals the pool ID, this device's ID and its relay.
+    Dns {
+        domain: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Look up an unverified pool address without connecting or joining
+    Resolve {
+        domain: String,
+        /// Fail if DNS gives a different pool ID from the one an admin supplied
+        #[arg(long, value_name = "POOL_ID")]
+        expect: Option<iroh::EndpointId>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List the devices in a pool
     Members {
         #[arg(long)]
@@ -290,6 +457,9 @@ struct StartArgs {
     /// Take part without mounting anything
     #[arg(long, conflicts_with = "mount")]
     no_mount: bool,
+    /// Mount the shared read-only KFS root volume for this session [default: ~/Library/KFS-Root/KFS on macOS, ~/kfs-root on Linux]
+    #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with = "no_mount")]
+    root: Option<Option<PathBuf>>,
     /// Disk space per pool for other members' files, e.g. 500M or 20G [default: 5G, or `kfs set`]
     ///
     /// A value given here takes precedence over `kfs set` until this kfs stops.
@@ -375,15 +545,109 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{s:?} is not a size like 500M or 20G"))
 }
 
+async fn enroll_device(
+    home: &Path, identity: &kfs::identity::Identity, t: Ticket, device: Option<String>,
+    relay: RelayMode, discovery: node::Discovery,
+) -> Result<Role> {
+    ensure!(t.invite.is_none(), "use a public address from kfs address");
+    let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
+    cfg.peers = t.peers;
+    node::enroll(home, identity, cfg, relay, discovery).await
+}
+
+async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, discovery: node::Discovery) -> Result<()> {
+    use tokio::time::{Duration, sleep, timeout};
+
+    let name = domains::canonical(domain)?;
+    let pin = domains::binding(base, &name, None, None)?.context("verify both IDs and use kfs domain trust first")?;
+    let mut found = None;
+    for home in layout::private_homes(base)? {
+        let (pool, local) = kfs::cli::pool_metadata(&home)?;
+        if pool == pin.pool {
+            ensure!(found.is_none(), "multiple local copies of this pool");
+            found = Some(home);
+        } else {
+            ensure!(!local.eq_ignore_ascii_case(&name), "another pool uses this domain as its local name");
+        }
+    }
+    let home = if let Some(home) = found {
+        home
+    } else {
+        ensure!(enroll, "pool is not joined, use kfs enroll {name}");
+        ensure!(supervisor::mounting(base), "start kfs with mounting enabled before enrolling");
+        let identity = kfs::identity::Identity::load(base)?;
+        let t = discovery_cli::address(&name, pin.pool, pin.admin, &relay).await?;
+        let home = layout::new_home(base, &name, None)?;
+        enroll_device(&home, &identity, t, None, relay, discovery).await?;
+        home
+    };
+
+    // The supervisor picks up newly enrolled pools on its next scan. Never use
+    // the status file here, as it can outlive both the daemon and the mount.
+    timeout(Duration::from_secs(12), async {
+        loop {
+            match request(&home, &Request::MountedPath { pool: pin.pool }).await {
+                Ok(Value::String(path)) => {
+                    let dir = Path::new(&path);
+                    ensure!(dir.is_absolute() && !path.contains(char::is_control), "invalid mount path");
+                    ensure!(kfs::cli::is_mounted(dir).await?, "pool mount is no longer active");
+                    println!("{path}");
+                    return Ok(());
+                }
+                Ok(Value::Null) => ensure!(supervisor::mounting(base), "pool is not mounted"),
+                Ok(_) => bail!("invalid mount response"),
+                Err(e) if e.downcast_ref::<std::io::Error>().is_some() && supervisor::mounting(base) => {}
+                Err(e) => return Err(e),
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }).await.context("pool is joined but the mount is not ready, check kfs status")?
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
         .unwrap_or_else(|_| "error,kfs=info".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
-
     let cli = Cli::parse();
+    let logs = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
+    if matches!(cli.cmd, Cmd::Path { .. } | Cmd::Shell) {
+        logs.with_writer(std::io::stderr).init();
+    } else {
+        logs.init();
+    }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
+    if let Cmd::Shell = cli.cmd {
+        // Keep using this executable even when kfs is an alias or PATH changes.
+        ensure!(cli.pool.is_none(), "shell selects pools by domain, omit --pool");
+        let quote = |path: PathBuf| -> Result<String> {
+            let path = path.to_str().context("shell integration requires UTF-8 paths")?;
+            Ok(format!("'{}'", path.replace('\'', "'\\''")))
+        };
+        let quoted = format!("{} --home {}", quote(std::env::current_exe()?)?, quote(std::path::absolute(base)?)?);
+        print!("{}", include_str!("kfs-cd.sh.in").replace("__KFS_COMMAND__", &quoted));
+        return Ok(());
+    }
+    if let Cmd::Path { domain, enroll, relay, discovery } = cli.cmd {
+        ensure!(cli.pool.is_none(), "path selects the pool by domain, omit --pool");
+        return domain_path(&base, &domain, enroll, relay, discovery).await;
+    }
+    if let Cmd::Root { action, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "the shared root applies to the whole home, omit --pool");
+        return run_root(&base, &user, action.unwrap_or(RootAction::Status { json }), json).await;
+    }
+    if let Cmd::Domain { action } = cli.cmd {
+        ensure!(cli.pool.is_none(), "domain bindings apply to the whole home, omit --pool");
+        return domains::run(&base, action);
+    }
+    if let Cmd::Resolve { domain, expect, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "resolve takes a domain, omit --pool");
+        return discovery_cli::resolve(&base, &domain, expect, json).await;
+    }
+    if let Cmd::Identity { action, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "a personal identity applies to the whole home, omit --pool");
+        return identity(&base, action.unwrap_or(IdentityAction::Show), json);
+    }
     // Without a selection, start and status cover every pool.
     let all = cli.pool.is_none();
     let home = if let Some(name) = &cli.pool {
@@ -399,6 +663,143 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
+        Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::Users { action } => {
+            let home = if all { only_pool(&base)? } else { home };
+            let command = match action {
+                UserAction::List { json } => {
+                    let rows = request(&home, &Request::Users).await?;
+                    if json { println!("{rows}"); } else {
+                        for row in rows.as_array().context("invalid users list")? {
+                            println!("{}  {}  role here {}  issuers {}  devices {}", row["id"].as_str().unwrap_or_default(),
+                                row["name"].as_str().unwrap_or("(unnamed)"), row["role"].as_str().unwrap_or("disabled"),
+                                row["issuers"], row["devices"]);
+                        }
+                    }
+                    return Ok(());
+                }
+                UserAction::Name { id, name } => Request::NameUser { user: id, name: Some(name) },
+                UserAction::Unname { id } => Request::NameUser { user: id, name: None },
+                UserAction::Role { id, role, reset_devices } => Request::UserRole { user: id, role, reset_devices },
+                UserAction::Disable { id } => Request::SetEnrollment { user: id, role: None },
+            };
+            say(request(&home, &command).await?);
+        }
+        Cmd::Enrollment { action } => {
+            let local = matches!(action, EnrollmentAction::Pending { .. } | EnrollmentAction::Cancel { .. });
+            let home = if all && !local { only_pool(&base)? } else { home };
+            match action {
+                EnrollmentAction::Requests { json } => {
+                    let rows = request(&home, &Request::AccessRequests).await?;
+                    if json { println!("{rows}"); } else {
+                        for row in rows.as_array().context("invalid access requests")? {
+                            println!("{}  {}  {}", row["device"].as_str().unwrap_or_default(),
+                                row["user"].as_str().unwrap_or_default(), row["name"]);
+                        }
+                    }
+                }
+                EnrollmentAction::Approve { device, user, role } =>
+                    say(request(&home, &Request::DecideAccess { device, user: Some(user), role: Some(role) }).await?),
+                EnrollmentAction::Decline { device, user } =>
+                    say(request(&home, &Request::DecideAccess { device, user, role: None }).await?),
+                EnrollmentAction::Pending { json } => {
+                    let rows = if all {
+                        node::all_pending_enrollments(&base)?
+                    } else {
+                        vec![node::pending_enrollment(&home, None)?]
+                    };
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&rows)?);
+                    } else {
+                        ensure!(!rows.is_empty(), "no readable pending enrollment here");
+                        for row in rows {
+                            println!("Pending enrollment in {:?} for device {}", row.pool, row.device);
+                        }
+                    }
+                }
+                EnrollmentAction::Cancel { device } => {
+                    node::cancel_pending_enrollment(&base, (!all).then_some(home.as_path()), device)?;
+                    println!("Discarded local keys. If {device} was admitted, remove it on an admin device.");
+                }
+                EnrollmentAction::Devices { json } => {
+                    let rows = request(&home, &Request::EnrolledDevices).await?;
+                    if json {
+                        println!("{rows}");
+                    } else {
+                        for row in rows.as_array().context("invalid device list")? {
+                            println!("{}  {}  {}  {}  via {}", row["user"].as_str().unwrap_or_default(),
+                                row["device"].as_str().unwrap_or_default(), row["role"].as_str().unwrap_or_default(),
+                                row["name"].as_str().unwrap_or_default(), row["admin"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+                EnrollmentAction::List { json } => {
+                    let rows = request(&home, &Request::Enrollments).await?;
+                    if json {
+                        println!("{rows}");
+                    } else {
+                        for row in rows.as_array().context("invalid enrollment list")? {
+                            println!("{}  {}", row["id"].as_str().unwrap_or_default(), row["role"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+                EnrollmentAction::Allow { id, role } => say(request(&home, &Request::SetEnrollment { user: id, role: Some(role) }).await?),
+                EnrollmentAction::Revoke { id } => say(request(&home, &Request::RevokeEnrollment { user: id }).await?),
+                EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
+            }
+        }
+        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw, via_storage } => {
+            let identity = kfs::identity::Identity::load(&base)?;
+            ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
+            let stdin = address == "-" && expect.is_none();
+            let address = if stdin {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin().take(16386).read_to_string(&mut text)?;
+                ensure!(text.len() < 16386, "address too long");
+                text.trim().to_owned()
+            } else { address };
+            ensure!(address.len() <= 16384, "address too long");
+            let t = if expect.is_some() || (!stdin && address.contains('.')) {
+                let saved = domains::binding(&base, &address, expect, admin)?;
+                ensure!(!require_saved || saved.is_some(), "domain is no longer saved, refresh the list");
+                let (pool, admin) = expect.zip(admin).or_else(|| saved.map(|s| (s.pool, s.admin)))
+                    .context("verify both IDs with the admin, then use kfs domain trust or --expect and --admin")?;
+                discovery_cli::address(&address, pool, admin, &relay).await?
+            } else {
+                Ticket::decode(&address)?
+            };
+            layout::validate(&t.name)?;
+            let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
+            let name = t.name.clone();
+            let role = if request || withdraw {
+                ensure!(t.invite.is_none(), "use a public address from kfs address");
+                let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
+                cfg.peers = t.peers;
+                let storage = if let Some(address) = via_storage {
+                    ensure!(address.len() <= 16384, "storage address too long");
+                    let via = Ticket::decode(&address)?;
+                    ensure!(via.invite.is_none() && via.pool == cfg.pool, "use a storage address for this pool");
+                    let endpoint = via.peers.into_iter().next().context("empty storage address")?;
+                    ensure!(cfg.peers.first().is_some_and(|p| p.id != endpoint.id), "use a separate storage device");
+                    Some(endpoint)
+                } else { None };
+                match node::request_approval(&home, &identity, cfg, relay, discovery, withdraw, storage).await? {
+                    node::ApprovalResult::Pending(id) => {
+                        println!("Pending approval for device {id} in {name:?}. Verify personal ID {} and this device ID with the admin. Repeat the request to finish.", identity.id());
+                        return Ok(());
+                    }
+                    node::ApprovalResult::Withdrawn => {
+                        println!("Withdrew the access request for {name:?}.");
+                        return Ok(());
+                    }
+                    node::ApprovalResult::Enrolled(role) => role,
+                }
+            } else {
+                enroll_device(&home, &identity, t, device, relay, discovery).await?
+            };
+            println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
+        }
         Cmd::Create { name, device, json } => {
             let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device, None)?;
             if json {
@@ -539,6 +940,9 @@ async fn main() -> Result<()> {
             ensure!(reply["ok"] == true, "local verification failed");
         }
         Cmd::Address => say(request(&first, &Request::Address).await?),
+        Cmd::Dns { domain, json } => {
+            discovery_cli::dns(if all { only_pool(&base)? } else { home }, &domain, json).await?;
+        }
         Cmd::Members { json } => {
             let mut reply = request(&first, &Request::Members).await?;
             let s = read_status(&first)?;
@@ -664,6 +1068,9 @@ async fn main() -> Result<()> {
             if all && args.mount.is_some() {
                 bail!("--mount applies to one pool; add --pool <name>");
             }
+            if !all && args.root.is_some() {
+                bail!("--root covers all pools; omit --pool");
+            }
             let stop = stop_signal(args.exit_with_stdin)?;
             println!("Press Ctrl-C to stop.");
             tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
@@ -676,7 +1083,7 @@ async fn main() -> Result<()> {
                 settings: settings::Saved { cache: args.cache, replicas: args.replicas, ..Default::default() },
             };
             if all {
-                supervisor::run(base, options, args.join.as_deref(), stop, print_event).await?;
+                supervisor::run(base, options, args.join.as_deref(), args.root, stop, print_event).await?;
             } else {
                 if let Some(tickets) = &args.join {
                     join_all(&home, cli.pool.as_deref(), tickets, print_event);
@@ -688,6 +1095,97 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> Result<()> {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (base, user, action, json);
+        bail!("the shared root volume is unavailable on this platform");
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use kfs::cli::root;
+        match action {
+            RootAction::On { path } => {
+                let path = match path {
+                    Some(p) => Some(root::validate_path(base, user, &p)?),
+                    None => root::load_config(base)?.path,
+                };
+                if let Some(p) = &path {
+                    root::validate_path(base, user, p)?;
+                }
+                let shown = path.clone().unwrap_or_else(|| layout::shared_root(user));
+                root::save_config(base, &root::RootConfig { enabled: true, path })?;
+                if supervisor::running(base) {
+                    println!("Shared KFS root enabled at {}. The running kfs will mount it in a few seconds.", shown.display());
+                } else {
+                    println!("Shared KFS root enabled at {}. Run `kfs start` to mount it.", shown.display());
+                }
+            }
+            RootAction::Off => {
+                let mut cfg = root::load_config(base)?;
+                cfg.enabled = false;
+                root::save_config(base, &cfg)?;
+                if supervisor::running(base) {
+                    println!("Shared KFS root disabled. The running kfs will unmount it once no program is using it.");
+                } else {
+                    println!("Shared KFS root disabled.");
+                }
+            }
+            RootAction::Status { json: sub_json } => {
+                let json = json || sub_json;
+                let cfg = root::load_config(base)?;
+                let running = supervisor::running(base);
+                let rt = running.then(|| root::load_runtime(base)).flatten();
+                let path = rt
+                    .as_ref()
+                    .map(|r| r.path.clone())
+                    .or(cfg.path)
+                    .unwrap_or_else(|| layout::shared_root(user));
+                let no_attach = std::env::var("KFS_TEST_NO_ATTACH").as_deref() == Ok("1");
+                let mounted = match &rt {
+                    Some(r) if r.mounted => {
+                        if no_attach {
+                            true
+                        } else {
+                            kfs::cli::is_mounted(&r.path).await.unwrap_or(false)
+                        }
+                    }
+                    _ => false,
+                };
+                let error = rt.as_ref().and_then(|r| r.error.clone());
+                let entries = rt.map(|r| r.entries).unwrap_or_else(|| root::offline_entries(base));
+                let status = root::RootStatus { enabled: cfg.enabled, mounted, path, error, entries };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    let state = if status.mounted {
+                        format!("mounted at {}", status.path.display())
+                    } else if status.enabled {
+                        format!("enabled, not mounted ({})", status.path.display())
+                    } else {
+                        format!("disabled ({})", status.path.display())
+                    };
+                    println!("Shared KFS root: {state}");
+                    if let Some(err) = &status.error {
+                        println!("Error: {err}");
+                    }
+                    if status.entries.is_empty() {
+                        println!("No mounted pools or saved domains yet.");
+                    } else {
+                        for e in &status.entries {
+                            match &e.target {
+                                Some(target) => println!("  {}  ({}) -> {}", e.name, e.kind, target.display()),
+                                None => println!("  {}  ({})", e.name, e.kind),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn print_event(event: Event<'_>) {
     match event {
         Event::FilesReady(_) => {}
@@ -695,13 +1193,87 @@ fn print_event(event: Event<'_>) {
         Event::InviteError(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
         Event::PoolError { home, error } => eprintln!("Pool in {} failed: {error}", home.display()),
         Event::OldMountHasFiles(dir) => eprintln!("{} holds files that are not in the pool. Move them into it", dir.display()),
-        Event::Mounted { pool, dir } => println!("Pool {pool:?} is mounted at {}", dir.display()),
+        Event::Mounted { pool, dir, .. } => println!("Pool {pool:?} is mounted at {}", dir.display()),
+        Event::Unmounted { pool } => println!("Pool {pool:?} was unmounted"),
+        Event::RootMounted { dir } => println!("Shared KFS root is mounted at {}", dir.display()),
+        Event::RootError { error } => eprintln!("Shared KFS root failed: {error}"),
         Event::UnmountError(e) => eprintln!("{e:#}"),
     }
 }
 
 fn say(reply: Value) {
     println!("{}", reply.as_str().map_or_else(|| reply.to_string(), str::to_string));
+}
+
+fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
+    use kfs::identity::Identity;
+    let identity = match action {
+        IdentityAction::Status => match Identity::load_optional(base)? {
+            Some(identity) => identity,
+            None => {
+                println!("{}", if json { "null" } else { "No personal identity on this device." });
+                return Ok(());
+            }
+        },
+        IdentityAction::KeychainRecord { install } => {
+            use std::io::Read;
+            let mut record = zeroize::Zeroizing::new([0u8; 133]);
+            let mut input = std::io::stdin().lock().take(record.len() as u64);
+            let mut n = 0;
+            while n < record.len() {
+                let count = input.read(&mut record[n..])?;
+                if count == 0 { break }
+                n += count;
+            }
+            let identity = Identity::decode(&record[..n])?;
+            if let Some(id) = install {
+                ensure!(identity.id() == id, "Keychain identity does not match the selected ID");
+                identity.save(base)?;
+            }
+            identity
+        }
+        IdentityAction::Show => Identity::load(base)?,
+        IdentityAction::Create { name } => {
+            let identity = Identity::generate(&name)?;
+            identity.save(base)?;
+            if !json {
+                println!("Save a private copy with `kfs identity backup FILE` and keep it offline.");
+            }
+            identity
+        }
+        IdentityAction::Backup { file } => {
+            let identity = Identity::load(base)?;
+            identity.backup(&file)?;
+            if !json {
+                println!("Anyone with this file can use your identity. Keep it offline.");
+            }
+            identity
+        }
+        IdentityAction::Recover => {
+            let identity = Identity::recover(std::io::stdin().lock())?;
+            identity.save(base)?;
+            identity
+        }
+        IdentityAction::Forget { id } => {
+            Identity::forget(base, &id)?;
+            if json {
+                println!("{}", serde_json::json!({ "forgotten": id }));
+            } else {
+                println!("Forgot the local identity. Pool memberships and other copies are unchanged.");
+            }
+            return Ok(());
+        }
+    };
+    if json {
+        println!("{}", public_identity(&identity));
+    } else {
+        println!("{}  {}", identity.name(), identity.id());
+    }
+    Ok(())
+}
+
+fn public_identity(identity: &kfs::identity::Identity) -> Value {
+    serde_json::json!({ "name": identity.name(), "id": identity.id().to_string() })
 }
 
 fn read_code() -> Result<String> {
@@ -822,11 +1394,12 @@ fn print_info(reply: &Value) {
 /// The running pool that shows a full path, and the path inside that pool.
 fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
     let given = Path::new(path);
-    // Follow links in the folder's name, but not a dead mount.
+    // Follow links in the folder's name (or a symlink inside the shared root), but not a dead mount.
     let real = given.parent().and_then(|p| p.canonicalize().ok()).zip(given.file_name()).map(|(p, n)| p.join(n));
+    let target = given.canonicalize().ok();
     for home in layout::private_homes(base)? {
         let Some(mount) = read_status(&home).ok().and_then(|s| s.mount) else { continue };
-        for p in [Some(given), real.as_deref()].into_iter().flatten() {
+        for p in [Some(given), real.as_deref(), target.as_deref()].into_iter().flatten() {
             let inside = p.strip_prefix(&mount).map(Path::to_path_buf).or_else(|_| {
                 let plain = |p: &Path| PathBuf::from(layout::nfc(&p.to_string_lossy()));
                 plain(p).strip_prefix(plain(&mount)).map(Path::to_path_buf)
@@ -839,7 +1412,7 @@ fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
     bail!("{path:?} is not in a pool that is mounted now")
 }
 
-/// The pool `kfs leave` acts on when no --pool is given: only if there is exactly one.
+/// Without --pool, require an unambiguous selection for `kfs leave` and `kfs dns`.
 fn only_pool(base: &Path) -> Result<PathBuf> {
     let mut homes = layout::private_homes(base)?;
     match homes.len() {
@@ -1004,14 +1577,28 @@ fn stop_signal(stdin: bool) -> Result<watch::Receiver<bool>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn personal_identity_json_only_contains_public_fields() {
+        use super::{Cli, Cmd, Parser, public_identity};
+        for command in ["identity", "identity show", "identity create Chris", "identity backup copy", "identity recover"] {
+            let args = format!("kfs {command} --json");
+            let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Identity { json: true, .. }));
+        }
+        let identity = kfs::identity::Identity::generate("Chris").unwrap();
+        assert_eq!(public_identity(&identity), serde_json::json!({
+            "name": "Chris", "id": identity.id().to_string()
+        }));
+    }
+
+    #[test]
     fn discovery_is_opt_in_for_every_network_command() {
         use super::{Cli, Cmd, Parser};
-        for command in ["start", "get link", "recover --from address"] {
+        for command in ["start", "get link", "recover --from address", "enroll address", "path example.org --enroll"] {
             let parse = |flags: &str| {
                 let args = format!("kfs {command} {flags}");
                 Cli::try_parse_from(args.split_whitespace()).map(|cli| match cli.cmd {
                     Cmd::Start(args) => args.discovery,
-                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } => discovery,
+                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } | Cmd::Path { discovery, .. } => discovery,
                     _ => unreachable!(),
                 })
             };

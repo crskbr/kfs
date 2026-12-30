@@ -13,6 +13,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Who | Can | Cannot |
 | --- | --- | --- |
 | Someone on the network | See traffic between addresses, and ask to join | Connect for anything else, or read anything |
+| Someone with a personal credential or its backup | Ask an admin to approve one device, or enroll automatically through each admin that enabled that identity | Join a pool solely by claiming the same name |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
 | Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
 | Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, including the size of each chunk of a large file, when they change, device names, roles, kfs versions and builds, the transient flag and advertised holdings. For a large file whose link it serves, see which chunks make it up | Read file names, folders or contents, or hold a key |
@@ -27,6 +28,8 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | --- | --- |
 | Someone reads the disk of a storage device | Partly. It never has a key, so names and contents stay hidden. Sizes do not. See [What a storage device learns](#what-a-storage-device-learns) |
 | A device advertises itself through mDNS or contacts the public BitTorrent DHT | Yes, by default. `--local-discovery` advertises addresses on the local network. `--dht` publishes the endpoint ID and relay address, and DHT nodes contacted can see the source IP. Peers and relays still see connections with discovery off |
+| Someone steals a personal identity | The CLI protects the local credential and backup with file permissions. They contain the private key. Opting into iCloud Keychain also makes the personal key available to the signed KFS apps on synced devices. Removing it there leaves independent local copies intact. Revoke the identity in each pool and replace it. Check separately for devices joined by invite or without recorded attribution. Offline issuers can still admit devices until they sync. Recheck after sync, especially with older peers or admins outside the revoker’s removal authority. Forgetting one copy cannot revoke another |
+| Someone changes a DNS record | Domain enrollment requires independently obtained pool and admin IDs and a configured relay. A false answer can still disrupt discovery. DNS queries reveal the domain, and a published record reveals public IDs and relay location. The shell shortcut uses local mounts only unless you enable enrollment for a saved domain. Local bindings can be replaced by anyone with write access to the kfs home. Opting into domain sync also shares the domain, pool ID and admin ID via iCloud Keychain for the selected personal ID. Check both IDs before trusting a synced entry |
 | Someone copies a pool's data from a member's disk | No. The keys are beside it in `config.json`, readable only by the user. Disk encryption helps |
 | A removed device reads files added later | Yes, once the other members have heard of the removal. The pool key changes |
 | A removed device keeps files it already had | No. Nothing can take them back |
@@ -43,9 +46,28 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | An editor puts a symbolic link in the pool that leads to a file elsewhere on another member's computer | Yes. kfs neither makes nor follows a link that leads out of the pool. An older kfs shows it as a file |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
 
+## Access requests
+
+A request discloses the personal ID, device keys (public only) and device
+name to the contacted admin. When you explicitly choose storage forwarding, that peer also sees the public
+IDs, device name and signed request. It can drop or delay delivery. The admin
+verifies both signatures and the current storage membership before queuing
+the request. Neither a pending request nor a decline grants access. Expired entries are ignored and
+discarded on the next queue write. The queue is bounded but can fill.
+Verify both IDs independently before approving. Approval makes the device
+a member immediately, even if the requester never collects the reply.
+Declining a request leaves separate automatic permissions intact.
+
 ## What a storage device learns
 
-A storage device sees encrypted blobs, never a key. Its view still says things about the files:
+A storage device sees encrypted blobs, never a pool key. The member log also reveals
+public IDs used for enrollment or directory entries, the issuing admins, the granted roles and which
+devices enrolled under each personal ID. The roster command is admin-only, but
+anyone with the signed log can read these links even after a device leaves. Reusing an
+identity can link activity across pools. User labels are encrypted under a pool
+key. Storage peers see their length and when they change. Anyone with the
+corresponding key can read historical labels even after clearing them. Names
+may collide and never prove identity. Its view still says things about the files:
 
 - **Sizes.** It sees the size of every blob. For a large file, that is the size of each chunk
   and of the list. These sizes are not secret.

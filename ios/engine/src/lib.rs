@@ -26,6 +26,19 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
+/// Keep personal credentials separate from the per-pool device key store.
+/// The returned private bytes go straight to the personal Keychain item.
+#[uniffi::export]
+pub fn new_personal_identity(name: String) -> Result<Vec<u8>> {
+    guarded(|| Ok(kfs::identity::Identity::generate(&name)?.encode().to_vec()))
+}
+
+#[uniffi::export]
+pub fn personal_identity_id(record: Vec<u8>) -> Result<String> {
+    let record = Zeroizing::new(record);
+    guarded(|| Ok(kfs::identity::Identity::decode(&record)?.id().to_string()))
+}
+
 /// Atomic replacement. Deleting an absent id succeeds. Called on arbitrary
 /// threads, including during startup and shutdown. Do not call back into kfs.
 #[uniffi::export(callback_interface)]
@@ -126,6 +139,46 @@ impl Engine {
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             Ok(embedded::join(&self.base, &Zeroizing::new(invite), device, self.keys.clone())?)
+        })
+    }
+
+    pub fn pending_devices(&self) -> Result<HashMap<String, String>> {
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(embedded::pending_devices(&self.base, self.keys.clone())?)
+        })
+    }
+
+    pub fn cancel_enrollment(&self, name: String, device: String) -> Result<()> {
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(embedded::cancel_enrollment(&self.base, &name, &device, self.keys.clone())?)
+        })
+    }
+
+    pub fn enroll_domain(&self, domain: String, pool: String, admin: String, device: String,
+                         user: String, record: Vec<u8>, txt: Vec<String>) -> Result<String> {
+        let record = Zeroizing::new(record);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let identity = kfs::identity::Identity::decode(&record)?;
+            if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
+            Ok(self.runtime.block_on(embedded::enroll_domain(&self.base, &domain, &pool, &admin,
+                txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone()))?)
+        })
+    }
+
+    pub fn approval_domain(&self, domain: String, pool: String, admin: String, device: String,
+                         user: String, record: Vec<u8>, txt: Vec<String>, withdraw: bool,
+                         storage: Option<String>) -> Result<Option<String>> {
+        let record = Zeroizing::new(record);
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let identity = kfs::identity::Identity::decode(&record)?;
+            if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
+            Ok(self.runtime.block_on(embedded::approval_domain(&self.base, &domain, &pool, &admin,
+                txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone(), withdraw,
+                storage.as_deref()))?)
         })
     }
 

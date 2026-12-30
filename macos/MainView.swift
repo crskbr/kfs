@@ -18,6 +18,7 @@ struct MainView: View {
     @LocalState private var adding: AddMode?
     /// Owned here, not by PoolRow, because the row disappears once the pool is left.
     @LocalState private var leaving: Pool?
+    @LocalState private var showingIdentity = false
     @LocalState private var recovering = false
     /// Filled by the Create sheet; its code is shown once that sheet has closed.
     @LocalState private var created: NewPool?
@@ -79,10 +80,18 @@ struct MainView: View {
             if !engine.loaded {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if engine.pools.isEmpty {
+                if let root = engine.root, root.enabled || !root.entries.isEmpty {
+                    SharedRootRow(root: root).padding(.horizontal, 16).padding(.vertical, 10)
+                    Divider()
+                }
                 welcome
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
+                        if let root = engine.root {
+                            SharedRootRow(root: root).padding(.vertical, 12)
+                            Divider()
+                        }
                         ForEach(engine.pools) { pool in
                             PoolRow(pool: pool, onLeave: { leaving = $0 }).padding(.vertical, 12)
                             Divider()
@@ -103,6 +112,10 @@ struct MainView: View {
             return !files.isEmpty
         }
         .toolbar {
+            Button { showingIdentity = true } label: {
+                Label("Personal Identity", systemImage: "person.crop.circle")
+            }
+            .help("Manage your identity or join a pool with it.")
             Menu {
                 Button("New Pool…") { adding = .create }
                 Button("Join with Invite…") { adding = .join }
@@ -111,6 +124,7 @@ struct MainView: View {
                 Label("Add Pool", systemImage: "plus")
             }
         }
+        .sheet(isPresented: $showingIdentity) { IdentitySheet() }
         .sheet(item: $adding, onDismiss: { shownCode = created; created = nil }) { AddSheet(mode: $0) { created = $0 } }
         .sheet(item: $shownCode) { RecoveryCodeSheet(pool: $0) }
         .sheet(isPresented: $recovering) { RecoverSheet() }
@@ -147,11 +161,70 @@ struct MainView: View {
     }
 }
 
+private struct SharedRootRow: View {
+    @EnvironmentObject private var engine: Engine
+    let root: RootStatus
+    @LocalState private var switching = false
+    @LocalState private var note: String?
+
+    private var summary: String {
+        if let err = root.error, !root.waitsForExtension {
+            return err
+        }
+        if root.mounted {
+            let count = root.entries.count
+            return count == 0
+                ? "Mounted in Finder · no pools or saved domains yet"
+                : "Mounted in Finder · \(count == 1 ? "1 entry" : "\(count) entries")"
+        }
+        if root.enabled {
+            return root.waitsForExtension ? "Waiting for KFS file system extension" : "Mounting in Finder…"
+        }
+        return "Show mounted pools and saved trusted domains in one read-only Finder volume"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "externaldrive.connected.to.line.below").font(.title2).foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Shared KFS Volume").font(.headline)
+                    Text(summary)
+                        .font(.callout)
+                        .foregroundStyle(root.error == nil || root.waitsForExtension ? Color.secondary : Color.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if let folder = root.folder {
+                    Button("Open in Finder") { NSWorkspace.shared.open(folder) }
+                        .buttonStyle(.borderedProminent)
+                }
+                Toggle("Shared KFS Volume", isOn: Binding(get: { root.enabled }, set: { on in
+                    switching = true
+                    note = nil
+                    Task {
+                        defer { switching = false }
+                        do { try await engine.setSharedRoot(on) } catch { note = error.localizedDescription }
+                    }
+                }))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(switching)
+                .help("Mounts a read-only KFS volume in Finder listing your mounted pools and saved trusted domains.")
+            }
+            if let note {
+                Text(note).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+        }
+    }
+}
+
 struct PoolRow: View {
     @EnvironmentObject private var engine: Engine
     let pool: Pool
     let onLeave: (Pool) -> Void
     @LocalState private var note: String?
+    @LocalState private var showEnrollment = false
     @LocalState private var showDevices = false
     @LocalState private var showSettings = false
     @LocalState private var showInvite = false
@@ -190,6 +263,9 @@ struct PoolRow: View {
                         Button("Unmount") { mount(false) }.disabled(switching)
                     }
                     Button("Devices…") { showDevices = true }.disabled(pool.status == nil)
+                    if role == "admin" {
+                        Button("Device Enrollment…") { showEnrollment = true }
+                    }
                     Button("Settings…") { showSettings = true }
                     if role != nil && role != "storage" {
                         Button("File Info…", action: chooseFile).disabled(pool.folder == nil)
@@ -293,6 +369,7 @@ struct PoolRow: View {
         .sheet(isPresented: $showSettings) { SettingsSheet(pool: pool) }
         .sheet(isPresented: $showInvite) { InviteSheet(pool: pool) }
         .sheet(isPresented: $showHistory) { HistorySheet(pool: pool, canRestore: role == "admin" || role == "editor") }
+        .sheet(isPresented: $showEnrollment) { EnrollmentSheet(pool: pool) }
         .sheet(isPresented: $showDevices) { DevicesSheet(pool: pool) }
     }
 
@@ -1119,6 +1196,1629 @@ struct HistorySheet: View {
                 self.error = error.localizedDescription
             }
             busy = false
+        }
+    }
+}
+
+private struct IDLine: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct PendingEnrollmentState: Equatable {
+    let targetLabel: String?
+    let device: String?
+    let message: String
+    let viaStorage: Bool
+}
+
+private struct PendingEnrollmentCard: View {
+    let pending: PendingEnrollmentState
+    let onRetry: () -> Void
+    let onWithdraw: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(pending.targetLabel.map { "Pending approval for \($0)" } ?? "Pending approval", systemImage: "hourglass")
+                .font(.headline)
+            if pending.viaStorage {
+                Label("Queued via storage device", systemImage: "externaldrive.connected.to.line.below")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(pending.message)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let device = pending.device {
+                IDLine(title: "Pending Device ID", value: device)
+            }
+            Text(pending.viaStorage
+                 ? "Not joined yet. Confirm your full Personal ID and Pending Device ID with the admin, then check approval after they approve. Withdraw Request contacts the admin directly."
+                 : "Not joined yet. Confirm your full Personal ID and Pending Device ID with the admin, then check approval after they approve.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                if let device = pending.device {
+                    Button("Copy Device ID") { copyToClipboard(device) }
+                }
+                Button(pending.viaStorage ? "Check via Storage" : "Check Approval", action: onRetry)
+                Spacer()
+                Button("Withdraw Request", role: .destructive, action: onWithdraw)
+            }
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct IdentitySheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    @LocalState private var identity: PersonalIdentity?
+    @LocalState private var loaded = false
+    @LocalState private var busy = false
+    @LocalState private var name = ""
+    @LocalState private var address = ""
+    @LocalState private var useStorage = false
+    @LocalState private var storageAddress = ""
+    @LocalState private var note: String?
+    @LocalState private var pending: PendingEnrollmentState?
+    @LocalState private var pendingAddress: String?
+    @LocalState private var pendingStorage: String?
+    @LocalState private var savedPending: [PendingEnrollment] = []
+    @LocalState private var discardingPending: PendingEnrollment?
+    @LocalState private var showDomains = false
+    @LocalState private var forgetting = false
+    @LocalState private var cloud = false
+
+    private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Personal Identity", systemImage: "person.crop.circle").font(.title2.bold())
+            if let identity {
+                Text(identity.name).font(.headline)
+                Text(identity.id).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Copy Public ID") { copyToClipboard(identity.id) }
+                    Button("Save Backup…") { backup() }
+                    Spacer()
+                    Button("Forget…", role: .destructive) { forgetting = true }
+                }
+                Divider()
+                HStack {
+                    Text("Join a pool").font(.headline)
+                    Spacer()
+                    Button("Join by Domain…") { showDomains = true }
+                        .sheet(isPresented: $showDomains, onDismiss: { reloadPending() }) {
+                            TrustedDomainsSheet(identity: identity) { dismiss() }
+                        }
+                }
+                Text("Share your public ID with the admin and ask for the address from their admin device. Use Enroll if they already allowed you, or Request Approval to ask for one-device approval.")
+                    .fixedSize(horizontal: false, vertical: true)
+                TextField("Pool address", text: $address)
+                Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
+                if useStorage {
+                    TextField("Trusted storage address", text: $storageAddress)
+                    Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Button("Enroll This Mac") {
+                        enrollDirect(mode: .enroll, value: trimmedAddress, viaStorage: nil, identity: identity)
+                    }
+                    .disabled(trimmedAddress.isEmpty || useStorage)
+                    Button(useStorage ? "Request via Storage" : "Request Approval") {
+                        enrollDirect(mode: .request, value: trimmedAddress, viaStorage: useStorage ? trimmedStorage : nil, identity: identity)
+                    }
+                    .disabled(trimmedAddress.isEmpty || (useStorage && trimmedStorage.isEmpty))
+                    Button("Withdraw Request") {
+                        enrollDirect(mode: .withdraw, value: trimmedAddress, viaStorage: nil, identity: identity)
+                    }
+                    .disabled(trimmedAddress.isEmpty)
+                }
+                if let pending, let pendingAddress {
+                    PendingEnrollmentCard(
+                        pending: pending,
+                        onRetry: { enrollDirect(mode: .request, value: pendingAddress, viaStorage: pendingStorage, identity: identity) },
+                        onWithdraw: { enrollDirect(mode: .withdraw, value: pendingAddress, viaStorage: nil, identity: identity) }
+                    )
+                }
+                if !savedPending.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Pending on this Mac").font(.subheadline.weight(.semibold))
+                        ForEach(savedPending) { item in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(item.pool).fontWeight(.medium).textSelection(.enabled)
+                                    Spacer()
+                                    Button("Copy Device ID") { copyToClipboard(item.device) }
+                                    Button("Discard Keys…", role: .destructive) { discardingPending = item }
+                                }
+                                .controlSize(.small)
+                                Text(item.device).font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary).textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(8)
+                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                }
+            } else if loaded {
+                Text("Use one personal ID across pools. If you already have an identity, restore it before creating another.")
+                TextField("Your name", text: $name)
+                HStack {
+                    Button("Create Identity") {
+                        perform { identity = try await engine.createIdentity(name) }
+                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button("Restore from Backup…") { restore() }
+                }
+            } else if !busy {
+                Button("Try Again") { load() }
+            }
+            if loaded && !IdentityKeychain.sharedGroup.isEmpty {
+                Button("iCloud Keychain…") { cloud = true }
+                    .sheet(isPresented: $cloud) { CloudIdentitySheet(identity: $identity) }
+            }
+            Text("KFS stores the local identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 480)
+        .disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { load() }
+        .alert("Forget this identity on this Mac?", isPresented: $forgetting) {
+            Button("Cancel", role: .cancel) {}
+            Button("Forget", role: .destructive) {
+                guard let id = identity?.id else { return }
+                perform {
+                    try await engine.forgetIdentity(id)
+                    identity = nil
+                    address = ""
+                    useStorage = false
+                    storageAddress = ""
+                    name = ""
+                    pending = nil
+                    pendingAddress = nil
+                    pendingStorage = nil
+                }
+            }
+        } message: {
+            Text("Without a backup you may lose this identity permanently. Existing devices, permissions and other copies stay active.")
+        }
+        .alert("Discard local pending keys?",
+               isPresented: Binding(get: { discardingPending != nil }, set: { if !$0 { discardingPending = nil } }),
+               presenting: discardingPending) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Discard Local Keys", role: .destructive) {
+                perform {
+                    note = try await engine.cancelPendingEnrollment(device: item.device)
+                    if pending?.device == item.device {
+                        pending = nil
+                        pendingAddress = nil
+                        pendingStorage = nil
+                    }
+                    savedPending = (try? await engine.pendingEnrollments()) ?? []
+                }
+            }
+        } message: { item in
+            Text("Pool: \(item.pool)\nPending Device ID:\n\(item.device)\n\nThis only discards local keys on this Mac. It does not withdraw an approval request from the admin, revoke membership, or remove your personal identity.")
+        }
+    }
+
+    private func enrollDirect(mode: EnrollMode, value: String, viaStorage: String?, identity: PersonalIdentity) {
+        perform {
+            let result = try await engine.enroll(address: value, identity: identity, mode: mode, viaStorage: viaStorage)
+            if mode == .withdraw {
+                if pendingAddress == value {
+                    pending = nil
+                    pendingAddress = nil
+                    pendingStorage = nil
+                }
+                note = result.message.isEmpty ? "Request withdrawn." : result.message
+                return
+            }
+            switch result {
+            case let .pending(device, message):
+                pendingAddress = value
+                pendingStorage = viaStorage
+                pending = PendingEnrollmentState(targetLabel: nil, device: device, message: message, viaStorage: viaStorage != nil)
+                note = nil
+            case let .enrolled(message):
+                if pendingAddress == value {
+                    pending = nil
+                    pendingAddress = nil
+                    pendingStorage = nil
+                }
+                if mode == .enroll {
+                    dismiss()
+                } else {
+                    note = message
+                }
+            case let .other(message):
+                if pendingAddress == value {
+                    pending = nil
+                    pendingAddress = nil
+                    pendingStorage = nil
+                }
+                note = message
+            }
+            savedPending = (try? await engine.pendingEnrollments()) ?? []
+        }
+    }
+
+    private func reloadPending() {
+        Task { savedPending = (try? await engine.pendingEnrollments()) ?? [] }
+    }
+
+    private func load() {
+        perform {
+            identity = try await engine.personalIdentity()
+            savedPending = (try? await engine.pendingEnrollments()) ?? []
+            loaded = true
+        }
+    }
+
+    private func backup() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "KFS personal identity.kfsbackup"
+        panel.message = "Choose a new file on private, offline storage. Existing files cannot be replaced."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        perform {
+            try await engine.backupIdentity(to: url)
+            note = "Backup saved. Keep it private."
+        }
+    }
+
+    private func restore() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose the personal identity backup from your other device."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        perform { identity = try await engine.recoverIdentity(from: url) }
+    }
+
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        Task {
+            defer { busy = false }
+            do { try await work() } catch { note = error.localizedDescription }
+        }
+    }
+}
+
+private struct EnrollmentSheet: View {
+    private enum Tab: String, CaseIterable, Identifiable {
+        case permissions = "Permissions"
+        case requests = "Requests"
+        case users = "Users"
+        case devices = "Enrolled Devices"
+        var id: String { rawValue }
+    }
+
+    private struct NameTarget: Identifiable {
+        let id: String
+        let currentName: String?
+    }
+
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var tab = Tab.permissions
+    @LocalState private var rows: [EnrollmentPermission]?
+    @LocalState private var requests: [EnrollmentRequest]?
+    @LocalState private var requestsError: String?
+    @LocalState private var requestsNote: String?
+    @LocalState private var requestsBusy = false
+    @LocalState private var requestRoles: [String: DeviceRole] = [:]
+    @LocalState private var pendingApproval: EnrollmentRequest.ApprovalConfirmation?
+    @LocalState private var users: [PoolUser]?
+    @LocalState private var usersError: String?
+    @LocalState private var usersNote: String?
+    @LocalState private var usersBusy = false
+    @LocalState private var userID = ""
+    @LocalState private var userName = ""
+    @LocalState private var naming: NameTarget?
+    @LocalState private var pendingRole: PoolUser.RoleConfirmation?
+    @LocalState private var roster: [EnrolledDevice]?
+    @LocalState private var rosterError: String?
+    @LocalState private var rosterNote: String?
+    @LocalState private var rosterBusy = false
+    @LocalState private var revoking: EnrolledDevice.Group?
+    @LocalState private var entered = ""
+    @LocalState private var role = DeviceRole.reader
+    @LocalState private var busy = false
+    @LocalState private var note: String?
+    @LocalState private var domainSetup = false
+    @LocalState private var showDevices = false
+    @LocalState private var confirming = false
+
+    private var id: String { entered.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanUserID: String { userID.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanUserName: String { userName.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var userNames: [String: String] { PoolUser.namesByID(users ?? []) }
+    private var livePool: Pool { engine.pools.first(where: { $0.id == pool.id }) ?? pool }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Device Enrollment").font(.title2.bold())
+            Picker("Enrollment section", selection: $tab) {
+                ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            switch tab {
+            case .permissions: permissionsView
+            case .requests: requestsView
+            case .users: usersView
+            case .devices: rosterView
+            }
+            HStack {
+                if tab == .permissions {
+                    Button("Copy Address") { copyAddress() }
+                    Button("Domain Setup…") { domainSetup = true }
+                    Button("Refresh") { refresh() }
+                    if busy { ProgressView().controlSize(.small) }
+                } else if tab == .requests {
+                    Button("Copy Address") { copyAddress() }
+                    Button("Domain Setup…") { domainSetup = true }
+                    Button("Refresh") { refreshRequests() }
+                        .disabled(requestsBusy)
+                    if requestsBusy { ProgressView().controlSize(.small) }
+                } else if tab == .users {
+                    Button("Copy Address") { copyAddress() }
+                    Button("Domain Setup…") { domainSetup = true }
+                    Button("Refresh") { refreshUsers() }
+                        .disabled(usersBusy)
+                    if usersBusy { ProgressView().controlSize(.small) }
+                } else {
+                    Button("Devices…") { showDevices = true }
+                        .disabled(livePool.status == nil)
+                    Button("Refresh") { refreshRoster() }
+                        .disabled(rosterBusy)
+                    if rosterBusy { ProgressView().controlSize(.small) }
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 560)
+        .disabled(busy).interactiveDismissDisabled(busy || usersBusy || requestsBusy)
+        .onAppear {
+            refresh()
+            refreshUsers(silent: true)
+        }
+        .onChange(of: tab) { _, selected in
+            if selected == .requests {
+                refreshRequests()
+                if users == nil { refreshUsers(silent: true) }
+            } else if selected == .users {
+                refreshUsers()
+            } else if selected == .devices {
+                refreshRoster()
+                if users == nil { refreshUsers(silent: true) }
+            }
+        }
+        .sheet(isPresented: $domainSetup) { DomainSetupSheet(pool: pool) }
+        .sheet(isPresented: $showDevices, onDismiss: {
+            refreshRoster()
+            refreshUsers(silent: true)
+        }) { DevicesSheet(pool: livePool) }
+        .sheet(item: $naming) { target in
+            NameUserSheet(id: target.id, currentName: target.currentName) { newName in
+                try await applyUserName(id: target.id, name: newName)
+            }
+        }
+        .alert("Allow unlimited \(role.title) devices?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Allow", role: role == .admin ? .destructive : nil) { refresh(change: id, to: role) }
+        } message: {
+            let label = userNames[id].map { "\($0)\n" } ?? ""
+            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(label)\(id)")
+        }
+    }
+
+    private var permissionsView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Allow a person to add devices to \(pool.name) while this Mac is online. Check their full personal ID with them first.")
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Personal ID", text: $entered)
+                .font(.system(.callout, design: .monospaced))
+            HStack {
+                Picker("Role", selection: $role) {
+                    ForEach(EnrollmentPermission.roles) { Text($0.title).tag($0) }
+                }.fixedSize()
+                Spacer()
+                Button("Allow Enrollment…") { confirming = true }
+                    .disabled(!PersonalIdentity.validID(id) || rows == nil || rows?.contains { $0.id == id } == true)
+            }
+            Text(role.detail).foregroundStyle(.secondary)
+            Divider()
+            Text("Allowed through this Mac").font(.headline)
+            if let rows {
+                if rows.isEmpty { Text("No active permissions").foregroundStyle(.secondary) }
+                else {
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            ForEach(rows) { row in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        if let label = userNames[row.id] {
+                                            Text("\(Text(label).bold())\(Text(" · \(row.role.title)").foregroundStyle(.secondary))")
+                                                .fixedSize(horizontal: false, vertical: true)
+                                        } else {
+                                            Text(row.role.title).bold()
+                                        }
+                                        Text(row.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    Spacer()
+                                    Button("Disable") { refresh(change: row.id, to: nil) }
+                                }
+                            }
+                        }
+                    }.frame(height: 156)
+                }
+            }
+            Text("Disabling stops new enrollments here. Remove existing devices separately in Devices. Changing the pool key ends all current permissions.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+
+    private var requestsView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Pending device requests for \(pool.name) waiting on this Mac. Confirm both the full personal ID and full device ID independently with the requester before approving one device.")
+                .fixedSize(horizontal: false, vertical: true)
+            if let requests {
+                let sorted = EnrollmentRequest.sorted(requests)
+                if sorted.isEmpty {
+                    Text("No pending enrollment requests.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(sorted) { item in
+                                requestRow(item)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 280)
+                }
+            } else if let requestsError {
+                Text(requestsError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            }
+            Text("Approving adds only that one device. Declining removes the request from this Mac. Existing permissions and devices are unchanged.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if requests != nil, let requestsError {
+                Text(requestsError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let requestsNote {
+                Text(requestsNote)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert(pendingApproval?.title ?? "",
+               isPresented: Binding(get: { pendingApproval != nil }, set: { if !$0 { pendingApproval = nil } }),
+               presenting: pendingApproval) { confirmation in
+            Button("Cancel", role: .cancel) {}
+            Button(confirmation.confirmTitle, role: confirmation.role == .admin ? .destructive : nil) {
+                approveRequest(confirmation)
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
+    }
+
+    private func requestRole(for device: String) -> Binding<DeviceRole> {
+        Binding(
+            get: { requestRoles[device] ?? .reader },
+            set: { requestRoles[device] = $0 }
+        )
+    }
+
+    private func requestRow(_ item: EnrollmentRequest) -> some View {
+        let label = userNames[item.user]
+        let chosen = requestRoles[item.device] ?? .reader
+        let validIDs = PersonalIdentity.validID(item.user) && PersonalIdentity.validID(item.device)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.name).fontWeight(.semibold)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Text(label ?? "Unnamed personal ID")
+                    .font(.caption)
+                    .foregroundStyle(label == nil ? .secondary : .primary)
+            }
+            IDLine(title: "Personal ID", value: item.user)
+            IDLine(title: "Device ID", value: item.device)
+            HStack(spacing: 8) {
+                Picker("Role", selection: requestRole(for: item.device)) {
+                    ForEach(EnrollmentPermission.roles) { Text($0.title).tag($0) }
+                }
+                .fixedSize()
+                Spacer()
+                Button("Decline", role: .destructive) { declineRequest(item) }
+                    .disabled(!PersonalIdentity.validID(item.device))
+                Button("Approve…") {
+                    pendingApproval = EnrollmentRequest.ApprovalConfirmation(request: item, role: chosen, userName: label)
+                }
+                .disabled(!validIDs)
+            }
+            .controlSize(.small)
+            .disabled(busy || requestsBusy)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private var usersView: some View {
+        let nameValid = PoolUser.validName(cleanUserName)
+        let canAddName = PersonalIdentity.validID(cleanUserID) && nameValid && !busy && !usersBusy
+        let existingNamed = userNames[cleanUserID] != nil
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Name persistent users in \(pool.name) by full personal ID. Labels are stored encrypted in the signed pool log, readable by all pool key holders, and do not change access.")
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("Personal ID", text: $userID)
+                .font(.system(.callout, design: .monospaced))
+            HStack {
+                TextField("Label (1–64 UTF-8 bytes)", text: $userName)
+                    .onSubmit {
+                        if canAddName { saveUserName(id: cleanUserID, name: cleanUserName) }
+                    }
+                Button(existingNamed ? "Rename" : "Save Name") {
+                    saveUserName(id: cleanUserID, name: cleanUserName)
+                }
+                .disabled(!canAddName)
+            }
+            if !cleanUserName.isEmpty && !nameValid {
+                Text(userNameValidationMessage(cleanUserName))
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            Text("Users").font(.headline)
+            if let users {
+                let sorted = PoolUser.sorted(users)
+                if sorted.isEmpty {
+                    Text("No named users, active permissions, or enrolled devices yet.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            ForEach(sorted) { user in
+                                userRow(user)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 220)
+                }
+            } else if let usersError {
+                Text(usersError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            }
+            Text("Role changes and Disable affect future enrollments through this Mac. Existing devices keep their roles unless you reset them. Reset removes linked devices and expires all invites and permissions.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if users != nil, let usersError {
+                Text(usersError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let usersNote {
+                Text(usersNote)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert(pendingRole?.title ?? "",
+               isPresented: Binding(get: { pendingRole != nil }, set: { if !$0 { pendingRole = nil } }),
+               presenting: pendingRole) { change in
+            Button("Cancel", role: .cancel) {}
+            Button(change.confirmTitle, role: .destructive) { applyUserRole(change) }
+        } message: { change in
+            Text(change.message)
+        }
+    }
+
+    private func userRow(_ user: PoolUser) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if let label = user.displayName {
+                    Text(label).fontWeight(.semibold)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Unnamed user").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(user.role.map { "This Mac: \($0.title)" } ?? "This Mac: Off")
+                    .font(.caption)
+                    .foregroundStyle(user.role == nil ? .secondary : .primary)
+            }
+            Text(user.id)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(userSummary(user))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button(user.displayName == nil ? "Name…" : "Rename…") {
+                    naming = NameTarget(id: user.id, currentName: user.displayName)
+                }
+                if user.displayName != nil {
+                    Button("Clear Name") { unnameUser(user) }
+                }
+                Spacer()
+                Menu(user.role == nil ? "Allow Role…" : "Change Role…") {
+                    ForEach(EnrollmentPermission.roles) { choice in
+                        Button(choice == user.role ? "\(choice.title) (Current)" : "\(choice.title)…") {
+                            pendingRole = PoolUser.RoleConfirmation(user: user, role: choice)
+                        }
+                        .disabled(choice == user.role)
+                    }
+                    if user.devices > 0 {
+                        Divider()
+                        Menu("Reset Devices and Re-enroll") {
+                            ForEach(EnrollmentPermission.roles) { choice in
+                                Button("\(choice.title)…", role: .destructive) {
+                                    pendingRole = PoolUser.RoleConfirmation(user: user, role: choice, resetDevices: true)
+                                }
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
+                if user.role != nil {
+                    Button("Disable") { disableUser(user) }
+                }
+            }
+            .controlSize(.small)
+            .disabled(busy || usersBusy)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func userSummary(_ user: PoolUser) -> String {
+        let devices = user.devices == 1 ? "1 enrolled device" : "\(user.devices) enrolled devices"
+        let permissions = user.issuers == 1 ? "1 signed permission" : "\(user.issuers) signed permissions"
+        return "\(devices) · \(permissions)"
+    }
+
+    private func userNameValidationMessage(_ name: String) -> String {
+        let bytes = max(name.utf8.count, name.precomposedStringWithCanonicalMapping.utf8.count)
+        if bytes > PoolUser.maxNameBytes {
+            return "Label is \(bytes) of \(PoolUser.maxNameBytes) UTF-8 bytes maximum."
+        }
+        return "Choose a label of 1–64 UTF-8 bytes without control characters."
+    }
+
+    private var rosterView: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Active devices in \(pool.name) enrolled with a personal identity, grouped by public personal ID. Includes devices from disabled permissions and other admins.")
+                .fixedSize(horizontal: false, vertical: true)
+            if let roster {
+                let groups = EnrolledDevice.grouped(roster)
+                if groups.isEmpty {
+                    Text("No active personally enrolled devices.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(groups) { group in
+                                rosterGroup(group)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 280)
+                }
+            } else if let rosterError {
+                Text(rosterError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, minHeight: 160)
+            }
+            Text("Older devices and devices added with an invite have no personal attribution and do not appear here. Remove individual, older, or invited devices in Devices.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if roster != nil, let rosterError {
+                Text(rosterError)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let rosterNote {
+                Text(rosterNote)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .alert("Revoke personally enrolled devices?",
+               isPresented: Binding(get: { revoking != nil }, set: { if !$0 { revoking = nil } }),
+               presenting: revoking) { group in
+            Button("Cancel", role: .cancel) {}
+            Button("Revoke", role: .destructive) { revoke(group) }
+        } message: { group in
+            let shown = group.devices.count == 1 ? "1 device shown" : "\(group.devices.count) devices shown"
+            let label = userNames[group.user].map { "\($0)\n" } ?? ""
+            Text("Removes all currently known personally enrolled devices for this personal ID in \(pool.name) (\(shown)). This rotates the pool key, ending all users’ enrollment permissions and all outstanding invites.\n\nIt does not cover older devices or devices added with an invite. Offline peers may still admit devices until they sync, so check this roster again after sync.\n\n\(label)\(group.user)")
+        }
+    }
+
+    private func rosterGroup(_ group: EnrolledDevice.Group) -> some View {
+        let label = userNames[group.user]
+        return VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let label {
+                            Text(label).fontWeight(.semibold)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack(spacing: 4) {
+                            Text("Personal ID")
+                            Text("·")
+                            Text(group.devices.count == 1 ? "1 device" : "\(group.devices.count) devices")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(label == nil ? "Name…" : "Rename…") {
+                        naming = NameTarget(id: group.user, currentName: label)
+                    }
+                    .controlSize(.small)
+                    .disabled(busy || usersBusy || rosterBusy)
+                    .accessibilityLabel(label.map { "Rename \($0)…" } ?? "Name user \(group.user)…")
+                    Button("Revoke…", role: .destructive) { revoking = group }
+                        .controlSize(.small)
+                        .disabled(busy || rosterBusy)
+                        .accessibilityLabel("Revoke enrolled devices for \(label ?? group.user)…")
+                }
+                Text(group.user)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(group.devices) { item in
+                Divider()
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(item.name).fontWeight(.medium)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Text(roleTitle(item.role)).foregroundStyle(.secondary)
+                    }
+                    IDLine(title: "Device ID", value: item.device)
+                    IDLine(title: "Issued by admin device", value: item.admin)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func copyAddress() {
+        guard !busy else { return }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                copyToClipboard(try await engine.address(pool))
+                let copied = "Address copied. Send it to the person you approved."
+                if tab == .users { usersNote = copied }
+                else if tab == .requests { requestsNote = copied }
+                else { note = copied }
+            } catch {
+                if tab == .users { usersError = error.localizedDescription }
+                else if tab == .requests { requestsError = error.localizedDescription }
+                else { note = error.localizedDescription }
+            }
+        }
+    }
+
+    private func refreshRequests(silent: Bool = false) {
+        guard !requestsBusy else { return }
+        requestsBusy = true
+        if !silent {
+            requestsError = nil
+            requestsNote = nil
+        }
+        Task {
+            defer { requestsBusy = false }
+            do {
+                requests = try await engine.enrollmentRequests(pool)
+                requestsError = nil
+            } catch {
+                if !silent {
+                    requests = nil
+                    requestsError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func approveRequest(_ confirmation: EnrollmentRequest.ApprovalConfirmation) {
+        updateRequest(device: confirmation.request.device, fallback: "Approved device.") {
+            try await engine.approveEnrollmentRequest(pool, device: confirmation.request.device, user: confirmation.request.user, role: confirmation.role)
+        }
+    }
+
+    private func declineRequest(_ request: EnrollmentRequest) {
+        updateRequest(device: request.device, fallback: "Declined request.") {
+            try await engine.declineEnrollmentRequest(pool, device: request.device)
+        }
+    }
+
+    private func updateRequest(device: String, fallback: String, command: @escaping @MainActor () async throws -> String) {
+        guard !busy, !requestsBusy else { return }
+        busy = true
+        requestsBusy = true
+        requestsError = nil
+        requestsNote = nil
+        Task {
+            defer {
+                busy = false
+                requestsBusy = false
+            }
+            do {
+                let reply = try await command()
+                requestsNote = reply.isEmpty ? fallback : reply
+                requestRoles.removeValue(forKey: device)
+                requests = try await engine.enrollmentRequests(pool)
+                if let updated = try? await engine.users(pool) {
+                    users = updated
+                    usersError = nil
+                }
+                if roster != nil, let updatedRoster = try? await engine.enrolledDevices(pool) {
+                    roster = updatedRoster
+                    rosterError = nil
+                }
+            } catch {
+                requestsError = error.localizedDescription
+            }
+        }
+    }
+
+    private func refresh(change: String? = nil, to newRole: DeviceRole? = nil) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        Task {
+            defer { busy = false }
+            do {
+                if let change {
+                    try await engine.setPermission(pool, id: change, role: newRole)
+                    if newRole != nil { entered = "" }
+                }
+                rows = try await engine.permissions(pool)
+                if change != nil {
+                    if let updated = try? await engine.users(pool) {
+                        users = updated
+                        usersError = nil
+                    }
+                }
+            } catch {
+                rows = nil
+                note = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshUsers(silent: Bool = false) {
+        guard !usersBusy else { return }
+        usersBusy = true
+        if !silent {
+            usersError = nil
+            usersNote = nil
+        }
+        Task {
+            defer { usersBusy = false }
+            do {
+                users = try await engine.users(pool)
+                usersError = nil
+            } catch {
+                if !silent {
+                    users = nil
+                    usersError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func saveUserName(id: String, name: String) {
+        updateUser {
+            let reply = try await engine.nameUser(pool, id: id, name: name)
+            userID = ""
+            userName = ""
+            return reply
+        }
+    }
+
+    private func applyUserName(id: String, name: String) async throws {
+        let reply = try await engine.nameUser(pool, id: id, name: name)
+        let message = reply.isEmpty ? "Saved label." : reply
+        if tab == .devices {
+            rosterNote = message
+        } else {
+            usersNote = message
+        }
+        do {
+            users = try await engine.users(pool)
+            usersError = nil
+        } catch {
+            if tab == .users {
+                usersError = error.localizedDescription
+            }
+        }
+    }
+
+    private func unnameUser(_ user: PoolUser) {
+        updateUser { try await engine.unnameUser(pool, id: user.id) }
+    }
+
+    private func applyUserRole(_ change: PoolUser.RoleConfirmation) {
+        updateUser {
+            try await engine.setUserRole(pool, id: change.user.id, role: change.role, resetDevices: change.resetDevices)
+        }
+    }
+
+    private func disableUser(_ user: PoolUser) {
+        updateUser { try await engine.disableUser(pool, id: user.id) }
+    }
+
+    private func updateUser(_ command: @escaping @MainActor () async throws -> String) {
+        guard !busy, !usersBusy else { return }
+        busy = true
+        usersError = nil
+        usersNote = nil
+        Task {
+            defer { busy = false }
+            do {
+                usersNote = try await command()
+                users = try await engine.users(pool)
+                rows = try await engine.permissions(pool)
+            } catch {
+                usersError = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshRoster() {
+        guard !rosterBusy else { return }
+        rosterBusy = true
+        rosterError = nil
+        rosterNote = nil
+        Task {
+            defer { rosterBusy = false }
+            do {
+                roster = try await engine.enrolledDevices(pool)
+            } catch {
+                roster = nil
+                rosterError = error.localizedDescription
+            }
+        }
+    }
+
+    private func revoke(_ group: EnrolledDevice.Group) {
+        guard !busy, !rosterBusy else { return }
+        busy = true
+        rosterBusy = true
+        rosterError = nil
+        rosterNote = nil
+        note = nil
+        Task {
+            defer {
+                busy = false
+                rosterBusy = false
+            }
+            do {
+                let reply = try await engine.revokeEnrollment(pool, user: group.user)
+                rosterNote = reply.isEmpty ? "Revoked personally enrolled devices." : reply
+            } catch {
+                rosterError = error.localizedDescription
+                return
+            }
+            do {
+                rows = try await engine.permissions(pool)
+            } catch {
+                rows = nil
+                note = error.localizedDescription
+            }
+            do {
+                roster = try await engine.enrolledDevices(pool)
+            } catch {
+                roster = nil
+                rosterError = error.localizedDescription
+            }
+            if let updated = try? await engine.users(pool) {
+                users = updated
+                usersError = nil
+            }
+            if rosterError == nil, let note {
+                rosterError = note
+            }
+        }
+    }
+}
+
+private struct NameUserSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let id: String
+    let currentName: String?
+    let onSave: (String) async throws -> Void
+    @LocalState private var text: String
+    @LocalState private var error: String?
+    @LocalState private var busy = false
+
+    init(id: String, currentName: String?, onSave: @escaping (String) async throws -> Void) {
+        self.id = id
+        self.currentName = currentName
+        self.onSave = onSave
+        _text = LocalState(initialValue: currentName ?? "")
+    }
+
+    private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var bytes: Int { max(trimmed.utf8.count, trimmed.precomposedStringWithCanonicalMapping.utf8.count) }
+    private var valid: Bool { PoolUser.validName(trimmed) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(currentName == nil ? "Name User" : "Rename User").font(.title3.bold())
+            Text("Labels are stored encrypted in the signed pool log and are readable by all pool key holders. Naming or renaming a user does not change access.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Personal ID").font(.caption).foregroundStyle(.secondary)
+                Text(id)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            TextField("Label (1–64 UTF-8 bytes)", text: $text)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(save)
+            Text("\(bytes) / \(PoolUser.maxNameBytes) UTF-8 bytes")
+                .font(.caption)
+                .foregroundStyle(bytes > PoolUser.maxNameBytes ? .red : .secondary)
+            if !trimmed.isEmpty && !valid && bytes <= PoolUser.maxNameBytes {
+                Text("Remove control characters from the label.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save", action: save)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!valid || busy)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .disabled(busy)
+        .interactiveDismissDisabled(busy)
+    }
+
+    private func save() {
+        guard valid, !busy else { return }
+        busy = true
+        error = nil
+        let label = trimmed
+        Task {
+            do {
+                try await onSave(label)
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                busy = false
+            }
+        }
+    }
+}
+
+private struct DomainSetupSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let pool: Pool
+    @LocalState private var domain = ""
+    @LocalState private var record: PoolDNSRecord?
+    @LocalState private var busy = false
+    @LocalState private var note: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Domain Setup").font(.title2.bold())
+            Text("Create a public DNS record for \(pool.name). It reveals the pool ID, this Mac’s device ID and its relay. KFS won’t publish it for you.")
+            HStack {
+                TextField("example.org", text: $domain)
+                    .onChange(of: domain) { _, _ in record = nil; note = nil }
+                Button("Generate") {
+                    busy = true
+                    note = nil
+                    Task {
+                        defer { busy = false }
+                        do {
+                            let name = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard name.utf8.count <= 64 else {
+                                throw CommandError(message: "Use a domain of 64 bytes or fewer for enrollment.")
+                            }
+                            record = try await engine.dnsRecord(pool, domain: name)
+                        }
+                        catch { record = nil; note = error.localizedDescription }
+                    }
+                }.disabled(domain.isEmpty)
+            }
+            if let record {
+                Text("1. Add this TXT record at your DNS provider.").font(.headline)
+                Text(record.line).font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Button("Copy DNS Record") { copyToClipboard(record.line); note = "DNS record copied." }
+                Text("2. Send the verification details directly.").font(.headline)
+                Text("Use a trusted channel to send the domain and both public IDs to the person you approved. Keep this Mac online during enrollment.")
+                Button("Copy Verification Details") { copyToClipboard(record.verification); note = "Verification details copied." }
+            }
+            HStack {
+                if let note { Text(note).foregroundStyle(.secondary) }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }.padding(22).frame(width: 490).disabled(busy).interactiveDismissDisabled(busy)
+    }
+}
+
+private struct TrustedDomainsSheet: View {
+    private struct PendingDomainRequest {
+        let domain: PoolDomain
+        let viaStorage: String?
+        let state: PendingEnrollmentState
+    }
+
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let identity: PersonalIdentity
+    let joined: () -> Void
+    @LocalState private var domains: [PoolDomain] = []
+    @LocalState private var details = ""
+    @LocalState private var useStorage = false
+    @LocalState private var storageAddress = ""
+    @LocalState private var proposed: PoolDomain?
+    @LocalState private var pendingDomain: PendingDomainRequest?
+    @LocalState private var savedPending: [PendingEnrollment] = []
+    @LocalState private var discardingPending: PendingEnrollment?
+    @LocalState private var cloudDomains = false
+    @LocalState private var note: String?
+    @LocalState private var busy = false
+
+    private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Join by Domain").font(.title2.bold())
+            Text("Use verification details sent directly by the admin. Never use IDs from a DNS lookup alone.")
+            HStack {
+                TextField("Domain, pool ID and admin device ID", text: $details)
+                Button("Verify…") {
+                    do { proposed = try PoolDomain(verification: details) }
+                    catch { note = error.localizedDescription }
+                }.disabled(details.isEmpty)
+            }
+            Divider()
+            Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
+            if useStorage {
+                TextField("Trusted storage address", text: $storageAddress)
+                Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Text("Saved on this Mac").font(.headline)
+                Spacer()
+                if !IdentityKeychain.sharedGroup.isEmpty {
+                    Button("iCloud Keychain…") { cloudDomains = true }
+                        .sheet(isPresented: $cloudDomains) {
+                            SyncedDomainsSheet(identity: identity, local: $domains)
+                        }
+                }
+            }
+            if domains.isEmpty {
+                Text("No saved domains").foregroundStyle(.secondary)
+            } else {
+                ScrollView {
+                    VStack(spacing: 10) {
+                        ForEach(domains) { item in
+                            let savedItem = savedPending.first(where: { $0.pool == item.id })
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(item.id).fontWeight(.medium).textSelection(.enabled)
+                                    Spacer()
+                                    Button("Enroll") { enrollDomain(item, mode: .enroll) }
+                                        .disabled(useStorage)
+                                    Button(useStorage ? "Request via Storage" : "Request Approval") {
+                                        enrollDomain(item, mode: .request, viaStorage: useStorage ? trimmedStorage : nil)
+                                    }
+                                    .disabled(useStorage && trimmedStorage.isEmpty)
+                                }
+                                if let savedItem {
+                                    IDLine(title: "Pending Device ID", value: savedItem.device)
+                                }
+                                HStack {
+                                    if pendingDomain?.domain.id == item.id || savedItem != nil {
+                                        Label("Pending approval", systemImage: "hourglass")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if let savedItem {
+                                        Button("Copy ID") { copyToClipboard(savedItem.device) }
+                                        Button("Discard Keys…", role: .destructive) { discardingPending = savedItem }
+                                    }
+                                    Button("Withdraw Request") { enrollDomain(item, mode: .withdraw) }
+                                    Button("Forget") { update(item, forgetting: true) }
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding(8)
+                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }.frame(maxHeight: 200)
+            }
+            if let pendingDomain {
+                PendingEnrollmentCard(
+                    pending: pendingDomain.state,
+                    onRetry: { enrollDomain(pendingDomain.domain, mode: .request, viaStorage: pendingDomain.viaStorage) },
+                    onWithdraw: { enrollDomain(pendingDomain.domain, mode: .withdraw) }
+                )
+            }
+            Text("Enroll or Request Approval contacts the saved admin as \(identity.name). Request Approval asks for one-device approval. Repeat it to finish, or use Withdraw Request to cancel. Forget removes only the saved domain.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            HStack {
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear {
+            perform {
+                domains = try await engine.domains()
+                savedPending = (try? await engine.pendingEnrollments()) ?? []
+            }
+        }
+        .alert(item: $proposed) { item in
+            Alert(title: Text("Trust \(item.id)?"),
+                  message: Text("Check both IDs with the admin before saving.\n\nPool\n\(item.ids.pool)\n\nAdmin device\n\(item.ids.admin)"),
+                  primaryButton: .default(Text("Trust and Save")) { update(item, forgetting: false) },
+                  secondaryButton: .cancel())
+        }
+        .alert("Discard local pending keys?",
+               isPresented: Binding(get: { discardingPending != nil }, set: { if !$0 { discardingPending = nil } }),
+               presenting: discardingPending) { item in
+            Button("Cancel", role: .cancel) {}
+            Button("Discard Local Keys", role: .destructive) {
+                perform {
+                    note = try await engine.cancelPendingEnrollment(device: item.device)
+                    if pendingDomain?.domain.id == item.pool { pendingDomain = nil }
+                    savedPending = (try? await engine.pendingEnrollments()) ?? []
+                }
+            }
+        } message: { item in
+            Text("Domain: \(item.pool)\nPending Device ID:\n\(item.device)\n\nThis only discards local keys on this Mac. It does not withdraw an approval request from the admin, revoke membership, or remove your personal identity.")
+        }
+    }
+
+    private func enrollDomain(_ item: PoolDomain, mode: EnrollMode, viaStorage: String? = nil) {
+        perform {
+            let result = try await engine.enroll(domain: item, identity: identity, mode: mode, viaStorage: viaStorage)
+            if mode == .withdraw {
+                if pendingDomain?.domain.id == item.id {
+                    pendingDomain = nil
+                }
+                note = result.message.isEmpty ? "Request withdrawn." : result.message
+                return
+            }
+            switch result {
+            case let .pending(device, message):
+                pendingDomain = PendingDomainRequest(
+                    domain: item,
+                    viaStorage: viaStorage,
+                    state: PendingEnrollmentState(targetLabel: item.id, device: device, message: message, viaStorage: viaStorage != nil)
+                )
+                note = nil
+            case let .enrolled(message):
+                if pendingDomain?.domain.id == item.id {
+                    pendingDomain = nil
+                }
+                if mode == .enroll {
+                    dismiss()
+                    joined()
+                } else {
+                    note = message
+                }
+            case let .other(message):
+                if pendingDomain?.domain.id == item.id {
+                    pendingDomain = nil
+                }
+                note = message
+            }
+            savedPending = (try? await engine.pendingEnrollments()) ?? []
+        }
+    }
+
+    private func update(_ item: PoolDomain, forgetting: Bool) {
+        perform {
+            try await engine.saveDomain(item, forgetting: forgetting)
+            if !forgetting { details = "" }
+            if forgetting && pendingDomain?.domain.id == item.id { pendingDomain = nil }
+            domains = try await engine.domains()
+        }
+    }
+
+    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        Task {
+            defer { busy = false }
+            do { try await work() } catch { note = error.localizedDescription }
+        }
+    }
+}
+
+private struct CloudIdentitySheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var identity: PersonalIdentity?
+    @LocalState private var ids: [String]?
+    @LocalState private var removing: String?
+    @LocalState private var busy = false
+    @LocalState private var note: String?
+    private let sync = IdentitySync.app
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("iCloud Keychain", systemImage: "icloud").font(.title2.bold())
+            Text("Enable Passwords & Keychain in iCloud on both devices. Anyone with this identity can enroll where permitted. Pool and device keys stay on this device.")
+            if let ids {
+                if ids.isEmpty {
+                    Text("No identity is visible yet. If you saved one elsewhere, allow time for sync and refresh.")
+                    if let id = identity?.id {
+                        Text(id).font(.body.monospaced()).textSelection(.enabled)
+                        Button("Save This Identity to iCloud Keychain") {
+                            perform { sync in try sync.publish(id: id); return nil }
+                        }
+                    }
+                } else {
+                    Text("Visible on this Mac. Check the full ID on the other device to confirm sync.")
+                    ScrollView {
+                        ForEach(ids, id: \.self) { id in
+                            VStack(alignment: .leading) {
+                                Text(id).font(.body.monospaced()).textSelection(.enabled)
+                                HStack {
+                                    if identity == nil {
+                                        Button("Use on This Mac") {
+                                            perform { sync in try sync.restore(id: id) }
+                                        }
+                                    } else {
+                                        Text(identity?.id == id ? "Matches this Mac" : "Different from this Mac")
+                                    }
+                                    Spacer()
+                                    Button("Remove…", role: .destructive) { removing = id }
+                                }
+                            }.padding(.bottom, 10)
+                        }
+                    }.frame(height: 150)
+                }
+            }
+            if let note { Text(note) }
+            HStack {
+                Button("Refresh") { refresh() }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 460)
+        .disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { refresh() }
+        .alert("Remove from iCloud Keychain on all synced devices?",
+               isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { id in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                perform { sync in try sync.store.delete(id: id); return nil }
+            }
+        } message: { id in
+            Text("Keep a backup first. Local copies, devices and enrollment permissions remain active.\n\n\(id)")
+        }
+    }
+
+    private func refresh() { perform { _ in nil } }
+
+    private func perform(_ work: @escaping @Sendable (IdentitySync) throws -> PersonalIdentity?) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        ids = nil
+        let client = sync
+        Task {
+            defer { busy = false }
+            do {
+                if let restored = try await Task.detached(operation: { try work(client) }).value {
+                    identity = restored
+                    dismiss()
+                    return
+                }
+                ids = try await Task.detached { try client.store.accounts() }.value
+            } catch { note = error.localizedDescription }
+        }
+    }
+}
+
+private struct SyncedDomainsSheet: View {
+    @EnvironmentObject private var engine: Engine
+    @Environment(\.dismiss) private var dismiss
+    let identity: PersonalIdentity
+    @Binding var local: [PoolDomain]
+    @LocalState private var remote: [TrustedDomain] = []
+    @LocalState private var note: String?
+    @LocalState private var busy = false
+    @LocalState private var selected: TrustedDomain?
+    @LocalState private var operation = Operation.upload
+    enum Operation: String { case upload = "Save to iCloud", download = "Trust on This Mac", remove = "Remove from iCloud" }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Trusted Domains").font(.title2.bold())
+            Text("Sync verified IDs for \(identity.name). A saved domain does not grant membership.")
+            Text(identity.id).font(.caption.monospaced()).textSelection(.enabled)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(local) { domain in
+                        if !remote.contains(where: { $0.verification == domain.verification }) {
+                            HStack {
+                                Text(domain.id)
+                                Spacer()
+                                Button("Save to iCloud…") {
+                                    do {
+                                        operation = .upload
+                                        selected = try TrustedDomain(domain.verification)
+                                    } catch { note = error.localizedDescription }
+                                }
+                            }
+                        }
+                    }
+                    ForEach(remote) { item in
+                        VStack(alignment: .leading) {
+                            Text(item.name).font(.headline)
+                            Text("Pool \(item.pool)\nAdmin \(item.admin)").font(.caption.monospaced()).textSelection(.enabled)
+                            HStack {
+                                if remote.contains(where: { $0.name == item.name && $0 != item }) ||
+                                    local.contains(where: { $0.id == item.name && $0.verification != item.verification }) {
+                                    Text("Conflicting IDs. Check with the admin.")
+                                } else if local.contains(where: { $0.verification == item.verification }) {
+                                    Text("Saved here and in Keychain")
+                                } else {
+                                    Button("Trust on This Mac…") { operation = .download; selected = item }
+                                }
+                                Spacer()
+                                Button("Remove…", role: .destructive) { operation = .remove; selected = item }
+                            }
+                        }
+                    }
+                }
+            }.frame(height: 240)
+            if let note { Text(note) }
+            HStack {
+                Button("Refresh") { refresh() }
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .font(.callout).padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
+        .onAppear { refresh() }
+        .alert(operation.rawValue, isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
+               presenting: selected) { entry in
+            Button("Cancel", role: .cancel) {}
+            Button(operation.rawValue, role: operation == .remove ? .destructive : nil) { refresh(entry, operation) }
+        } message: { entry in
+            Text("\(entry.name)\nPool\n\(entry.pool)\nAdmin\n\(entry.admin)\n\n\(operation == .remove ? "Removes only the synced binding across devices. Local Mac bindings remain." : "Check both IDs with the admin.")")
+        }
+    }
+
+    private func refresh(_ entry: TrustedDomain? = nil, _ action: Operation? = nil) {
+        guard !busy else { return }
+        busy = true
+        note = nil
+        let store = DomainStore(user: identity.id)
+        Task {
+            defer { busy = false }
+            do {
+                local = try await engine.domains()
+                if let entry, action == .upload {
+                    guard local.contains(where: { $0.verification == entry.verification }) else { throw DomainStore.Failure.changed }
+                    try await Task.detached { try store.save(entry) }.value
+                } else if let entry, action == .download {
+                    try await Task.detached { try store.require(entry) }.value
+                    try await engine.saveDomain(PoolDomain(verification: entry.verification), forgetting: false)
+                    local = try await engine.domains()
+                } else if let entry, action == .remove {
+                    try await Task.detached { try store.remove(entry) }.value
+                }
+                remote = try await Task.detached { try store.list() }.value
+                if remote.isEmpty { note = "No synced domains visible yet. Allow time for sync and refresh." }
+            } catch { note = error.localizedDescription }
         }
     }
 }

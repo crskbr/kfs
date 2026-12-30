@@ -28,6 +28,10 @@ const SETTLED: u64 = 12;
 /// mount folder. `config.json` comes first on purpose.
 pub const OWN_FILES: &[&str] = &[
     "config.json",
+    "pending-enrollment.json",
+    "enrollments.bin",
+    "approvals.bin",
+    "forwarded.bin",
     "settings.json",
     "keep.json",
     "deletes.bin",
