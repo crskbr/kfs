@@ -1071,10 +1071,7 @@ async fn main() -> Result<()> {
             };
             let changing = cache.is_some() || replicas.is_some() || offload.is_some() || mount.is_some();
             if changing {
-                settings::save(&first, changes)?;
-            }
-            if cache == Some(CacheArg::Default) {
-                settings::forget(&first, "cache")?;
+                settings::update(&first, changes, cache == Some(CacheArg::Default))?;
             }
             let saved = settings::load(&first)?;
             let storage = log.view().members.values().any(|m| m.role == Role::Storage);

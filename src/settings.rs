@@ -96,29 +96,23 @@ fn read_map(home: &Path) -> Result<Map<String, Value>> {
 
 /// Update only the given fields. Anything else already in the file is kept.
 pub fn save(home: &Path, changes: Saved) -> Result<()> {
-    let mut map = read_map(home)?;
-    if let Some(c) = changes.cache {
-        map.insert("cache".into(), c.into());
-    }
-    if let Some(r) = changes.replicas {
-        map.insert("replicas".into(), r.into());
-    }
-    if let Some(o) = changes.offload {
-        map.insert("offload".into(), o.into());
-    }
-    if let Some(r) = changes.recent {
-        map.insert("recent".into(), r.into());
-    }
-    if let Some(m) = changes.mount {
-        map.insert("mount".into(), m.into());
-    }
-    write_private(&path(home), &serde_json::to_vec_pretty(&map)?)
+    update(home, changes, false)
 }
 
-/// Remove a saved setting, so that its default applies again.
-pub fn forget(home: &Path, key: &str) -> Result<()> {
+/// Apply a whole `kfs set` command in one rename, including a cache reset.
+pub fn update(home: &Path, changes: Saved, reset_cache: bool) -> Result<()> {
+    // Lock the directory because write_private replaces the settings file.
+    let dir = std::fs::File::open(home)?;
+    dir.lock()?;
     let mut map = read_map(home)?;
-    map.remove(key);
+    // Saved omits unset fields, so this also preserves settings from newer versions.
+    let Value::Object(fields) = serde_json::to_value(changes)? else {
+        bail!("expected a settings object");
+    };
+    map.extend(fields);
+    if reset_cache {
+        map.remove("cache");
+    }
     write_private(&path(home), &serde_json::to_vec_pretty(&map)?)
 }
 
@@ -131,6 +125,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn concurrent_updates_keep_both_changes() {
+        let home = scratch("settings-concurrent");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for changes in [
+                Saved { cache: Some(10), ..Default::default() },
+                Saved { mount: Some(false), ..Default::default() },
+            ] {
+                let (home, start) = (&home, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    save(home, changes).unwrap();
+                });
+            }
+        });
+        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), mount: Some(false), ..Default::default() });
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]
@@ -178,11 +192,11 @@ mod tests {
     }
 
     #[test]
-    fn forget_removes_one_saved_value() {
+    fn cache_reset_preserves_unknown_fields_and_applies_other_changes() {
         let home = scratch("settings-forget");
         std::fs::write(home.join("settings.json"), br#"{"cache": 10, "replicas": 1, "future": true}"#).unwrap();
-        forget(&home, "cache").unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { replicas: Some(1), ..Default::default() });
+        update(&home, Saved { replicas: Some(2), ..Default::default() }, true).unwrap();
+        assert_eq!(load(&home).unwrap(), Saved { replicas: Some(2), ..Default::default() });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], true);
         std::fs::remove_dir_all(&home).ok();
@@ -194,7 +208,7 @@ mod tests {
         std::fs::write(home.join("settings.json"), b"{ not json").unwrap();
         assert!(load(&home).is_err());
         assert!(save(&home, Saved { cache: Some(1), ..Default::default() }).is_err());
-        assert!(forget(&home, "cache").is_err());
+        assert!(update(&home, Saved::default(), true).is_err());
         assert_eq!(std::fs::read(home.join("settings.json")).unwrap(), b"{ not json");
         std::fs::remove_dir_all(&home).ok();
     }
