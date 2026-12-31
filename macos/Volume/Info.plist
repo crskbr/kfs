@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>PuddleVolume</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.kmbr.puddle.fs</string>
+	<string>com.puddlefs.fs</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

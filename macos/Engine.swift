@@ -371,7 +371,7 @@ func copyToClipboard(_ text: String) {
 /// authorization so tests can exercise conflicts without touching /etc.
 enum RootShortcutManifest {
     static let linkName = "puddle"
-    static let managedName = "com.puddle.root"
+    static let managedName = "com.puddlefs.root"
 
     static func data(target: URL) throws -> Data {
         let path = target.standardizedFileURL.path

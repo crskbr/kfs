@@ -17,7 +17,7 @@ struct IdentityKeychainTests {
             precondition(q[kSecAttrAccessGroup] as? String == "test.identities")
             precondition(q[kSecAttrSynchronizable] as? Bool == cloud)
             precondition(q[kSecUseDataProtectionKeychain] as? Bool == true)
-            let service = cloud ? "io.kmbr.puddle.identity.sync" : "io.kmbr.puddle.identity.local"
+            let service = cloud ? "com.puddlefs.identity.sync" : "com.puddlefs.identity.local"
             precondition(q[kSecAttrService] as? String == service)
             if locked { throw Failure.unavailable(errSecInteractionNotAllowed) }
         }

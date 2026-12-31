@@ -63,7 +63,7 @@ struct IdentityKeychain: Sendable {
         var q: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrAccessGroup: group,
-            kSecAttrService: scope == .iCloud ? "io.kmbr.puddle.identity.sync" : "io.kmbr.puddle.identity.local",
+            kSecAttrService: scope == .iCloud ? "com.puddlefs.identity.sync" : "com.puddlefs.identity.local",
             kSecAttrSynchronizable: scope == .iCloud
         ]
         #if os(macOS)

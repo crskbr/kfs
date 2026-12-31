@@ -4,7 +4,7 @@ import FSKit
 import Foundation
 import os
 
-private let log = Logger(subsystem: "io.kmbr.puddle.fs", category: "volume")
+private let log = Logger(subsystem: "com.puddlefs.fs", category: "volume")
 
 @main struct Module: UnaryFileSystemExtension {
     var fileSystem: FileSystem { FileSystem() }

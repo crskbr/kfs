@@ -30,7 +30,7 @@ final class StorageTests: XCTestCase {
     func testSharedPersonalIdentity() throws {
         // Use the real simulator Keychain under an isolated test service.
         struct Isolated: IdentityKeychain.Items {
-            let service = "io.kmbr.puddle.test." + UUID().uuidString
+            let service = "com.puddlefs.test." + UUID().uuidString
             let system = IdentityKeychain.SystemItems()
             func query(_ input: [CFString: Any]) -> [CFString: Any] {
                 var result = input
@@ -42,7 +42,7 @@ final class StorageTests: XCTestCase {
             func delete(_ q: [CFString: Any]) throws { try system.delete(query(q)) }
         }
         let group = IdentityKeychain.sharedGroup
-        XCTAssertEqual(group, "XLMQR95K98.io.kmbr.puddle.identity")
+        XCTAssertEqual(group, "XLMQR95K98.com.puddlefs.identity")
         let items = Isolated()
         let store = IdentityKeychain(accessGroup: group, scope: .iCloud, items: items) {
             try personalIdentityId(record: $0)
@@ -82,7 +82,7 @@ final class StorageTests: XCTestCase {
         // Simulate a concurrent offline save arriving after the local one.
         let q: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword, kSecAttrAccessGroup: store.group,
-            kSecAttrService: "io.kmbr.puddle.domains.v1." + store.user, kSecAttrSynchronizable: true,
+            kSecAttrService: "com.puddlefs.domains.v1." + store.user, kSecAttrSynchronizable: true,
             kSecAttrAccount: other.id, kSecAttrAccessible: kSecAttrAccessibleWhenUnlocked,
             kSecValueData: Data(other.verification.utf8)
         ]
@@ -96,7 +96,7 @@ final class StorageTests: XCTestCase {
     }
 
     func testKeys() throws {
-        let service = "io.kmbr.puddle.test." + UUID().uuidString
+        let service = "com.puddlefs.test." + UUID().uuidString
         let store = KeychainStore(service: service)
         let id = "test"
         defer { try? store.delete(id: id) }

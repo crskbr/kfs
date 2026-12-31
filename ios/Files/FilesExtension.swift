@@ -256,9 +256,9 @@ private final class Updates: NSObject, NSFileProviderEnumerator {
 
 /// One pool, shared by all extension objects in this process.
 final class Pools: Sendable {
-    static let work = DispatchQueue(label: "io.kmbr.puddle.files", qos: .userInitiated, attributes: .concurrent)
+    static let work = DispatchQueue(label: "com.puddlefs.files", qos: .userInitiated, attributes: .concurrent)
     /// One at a time, so that two new items cannot both take a free name.
-    static let edits = DispatchQueue(label: "io.kmbr.puddle.files.edits", qos: .userInitiated)
+    static let edits = DispatchQueue(label: "com.puddlefs.files.edits", qos: .userInitiated)
     private static let all = Mutex<[String: Pools]>([:])
 
     private struct State {

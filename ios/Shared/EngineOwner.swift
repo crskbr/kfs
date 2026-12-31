@@ -35,8 +35,8 @@ extension DispatchQueue {
 /// and network enrollment run separately so stop can release open pools.
 final class EngineOwner: @unchecked Sendable {
     let imports = ImportQueue()
-    private let queue = DispatchQueue(label: "io.kmbr.puddle.engine", qos: .userInitiated)
-    private let enrollment = DispatchQueue(label: "io.kmbr.puddle.enrollment", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.puddlefs.engine", qos: .userInitiated)
+    private let enrollment = DispatchQueue(label: "com.puddlefs.enrollment", qos: .userInitiated)
     private let enabled = Mutex(false)
     private let patient = Mutex(false)
     private var engine: Engine?
@@ -277,7 +277,7 @@ final class EngineOwner: @unchecked Sendable {
         return try await Self.files.perform { try work(pool, storage) }
     }
 
-    static let files = DispatchQueue(label: "io.kmbr.puddle.files", qos: .userInitiated)
+    static let files = DispatchQueue(label: "com.puddlefs.files", qos: .userInitiated)
 }
 
 final class TransferControl: Sendable {
@@ -287,7 +287,7 @@ final class TransferControl: Sendable {
         var cancelled = false
     }
     private let state = Mutex(State())
-    private let monitor = DispatchQueue(label: "io.kmbr.puddle.progress")
+    private let monitor = DispatchQueue(label: "com.puddlefs.progress")
     let total: Int
 
     init(total: Int = 1) { self.total = total }

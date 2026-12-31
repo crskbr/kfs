@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>PuddleFinder</string>
-    <key>CFBundleIdentifier</key><string>io.kmbr.puddle.finder</string>
+    <key>CFBundleIdentifier</key><string>com.puddlefs.finder</string>
     <key>CFBundleName</key><string>PuddleFinder</string>
     <key>CFBundleDisplayName</key><string>Puddle</string>
     <key>CFBundlePackageType</key><string>XPC!</string>

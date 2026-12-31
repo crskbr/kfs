@@ -14,12 +14,12 @@
 Push CI builds the Docker image and a locally signed Mac artifact. Publishing uses the
 protected `release` environment, which must allow deployments only from the `main`
 branch. Its `VOLUME_PROFILE_B64` secret is the base64 of a Developer ID provisioning profile
-for `io.kmbr.puddle.fs` with the FSKit Module capability. It lets the file system extension
+for `com.puddlefs.fs` with the FSKit Module capability. It lets the file system extension
 mount pools. The release fails without it, so the app is never published unable to mount.
 
 For personal identity sync, set `IDENTITY_PROFILE_B64` to the base64 of the main
-Mac app's Developer ID profile for `io.kmbr.puddle`. It must authorize the Keychain
-group `TEAM_ID.io.kmbr.puddle.identity` on the same team as iOS. For a local signed
+Mac app's Developer ID profile for `com.puddlefs`. It must authorize the Keychain
+group `TEAM_ID.com.puddlefs.identity` on the same team as iOS. For a local signed
 build, pass its file path as `IDENTITY_PROFILE` to `macos/build.sh`. Without that
 profile the app omits the iCloud controls. The FSKit profile is separate.
 

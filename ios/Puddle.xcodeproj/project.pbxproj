@@ -449,7 +449,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios.uitests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = Puddle;
@@ -547,7 +547,7 @@
 					"@executable_path/Frameworks",
 				);
 				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -562,7 +562,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios.tests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Puddle.app/Puddle";
@@ -641,7 +641,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios.uitests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = Puddle;
@@ -657,7 +657,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios.tests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Puddle.app/Puddle";
@@ -685,7 +685,7 @@
 					"@executable_path/Frameworks",
 				);
 				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -709,7 +709,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_FILES_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.files;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios.files;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -734,7 +734,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_FILES_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.files;
+				PRODUCT_BUNDLE_IDENTIFIER = com.puddlefs.ios.files;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";

@@ -3,12 +3,12 @@
 <dict>
     <key>keychain-access-groups</key>
     <array>
-        <string>$(AppIdentifierPrefix)io.kmbr.puddle.ios</string>
-        <string>$(AppIdentifierPrefix)io.kmbr.puddle.identity</string>
+        <string>$(AppIdentifierPrefix)com.puddlefs.ios</string>
+        <string>$(AppIdentifierPrefix)com.puddlefs.identity</string>
     </array>
     <key>com.apple.security.application-groups</key>
     <array>
-        <string>group.io.kmbr.puddle</string>
+        <string>group.com.puddlefs</string>
     </array>
 </dict>
 </plist>

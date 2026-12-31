@@ -118,7 +118,7 @@ private final class CameraScanner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     let session = AVCaptureSession()
     var onCode: ((String) -> Void)?
     var onFailure: (() -> Void)?
-    private let queue = DispatchQueue(label: "io.kmbr.puddle.invite-camera")
+    private let queue = DispatchQueue(label: "com.puddlefs.invite-camera")
     private var stopped = false
     private var observers: [NSObjectProtocol] = []
 

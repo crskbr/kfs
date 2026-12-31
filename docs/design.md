@@ -549,7 +549,7 @@ independent of this data.
 ## Personal identity sync
 
 The main Mac and iOS apps share the team-prefixed Keychain group
-`io.kmbr.puddle.identity`. The CLI, volume and Files extensions do not get that
+`com.puddlefs.identity`. The CLI, volume and Files extensions do not get that
 entitlement. The synchronizable generic password service uses one account per
 public ID. Only the personal credential is synchronized. The app adds a new
 item only when the service appears empty and never updates an existing item.
@@ -625,7 +625,7 @@ collisions. The FSKit root server uses the existing wire version 2 protocol, so
 `PuddleVolume.appex` requires no changes. Storage devices never register mounted pools,
 and `--no-mount` disables the shared root.
 
-The optional Mac `/puddle` shortcut uses a dedicated `/etc/synthetic.d/com.puddle.root`
+The optional Mac `/puddle` shortcut uses a dedicated `/etc/synthetic.d/com.puddlefs.root`
 manifest. macOS makes the link at boot. It has one target for the whole
 machine, so the app offers it only for the current user’s default shared
 volume and asks for administrator authorization. Removal checks the exact

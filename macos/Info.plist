@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>PuddleApp</string>
-    <key>CFBundleIdentifier</key><string>io.kmbr.puddle</string>
+    <key>CFBundleIdentifier</key><string>com.puddlefs</string>
     <key>CFBundleName</key><string>Puddle</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>Puddle</string>
@@ -18,7 +18,7 @@
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
-            <key>CFBundleURLName</key><string>io.kmbr.puddle.info</string>
+            <key>CFBundleURLName</key><string>com.puddlefs.info</string>
             <key>CFBundleURLSchemes</key><array><string>puddle</string></array>
         </dict>
     </array>

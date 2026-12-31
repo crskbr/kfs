@@ -72,7 +72,7 @@ sed "s/@VERSION@/$VERSION/; s/@BUILD@/$BUILD/" macos/Info.plist > "$APP/Contents
 if [ "$SIGN_ID" != - ] && [ -n "$TEAM_ID" ] && [ -n "${VOLUME_PROFILE:-}" ] && [ -f "$VOLUME_PROFILE" ]; then
     FULL=true
     cp "$VOLUME_PROFILE" "$VOLUME/Contents/embedded.provisionprofile"
-    plutil -replace 'com\.apple\.application-identifier' -string "$TEAM_ID.io.kmbr.puddle.fs" "$WORK/Volume.entitlements"
+    plutil -replace 'com\.apple\.application-identifier' -string "$TEAM_ID.com.puddlefs.fs" "$WORK/Volume.entitlements"
     plutil -replace 'com\.apple\.developer\.team-identifier' -string "$TEAM_ID" "$WORK/Volume.entitlements"
 else
     FULL=false
@@ -108,7 +108,7 @@ sign "$FINDER" --entitlements macos/Finder/PuddleFinder.entitlements
 cp macos/App.entitlements "$WORK/App.entitlements"
 if [ -n "${IDENTITY_PROFILE:-}" ]; then
     [ "$SIGN_ID" != - ] && [ -n "$TEAM_ID" ] || { echo "IDENTITY_PROFILE needs a signing identity and team"; exit 1; }
-    group="$TEAM_ID.io.kmbr.puddle.identity"
+    group="$TEAM_ID.com.puddlefs.identity"
     # A profile for the volume or another team would leave a signed app unable to launch.
     security cms -D -i "$IDENTITY_PROFILE" -o "$WORK/identity.plist"
     python3 - "$WORK/identity.plist" "$TEAM_ID" "$group" <<'PYTHON'
@@ -122,13 +122,13 @@ def allows(pattern, value):
     return pattern == value or (pattern.endswith(".*") and value.startswith(pattern[:-1]))
 if (profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
         or team not in profile["TeamIdentifier"]
-        or not allows(entitlements.get("com.apple.application-identifier", ""), team + ".io.kmbr.puddle")
+        or not allows(entitlements.get("com.apple.application-identifier", ""), team + ".com.puddlefs")
         or not any(allows(pattern, group) for pattern in entitlements.get("keychain-access-groups", []))):
     sys.exit("IDENTITY_PROFILE must authorize the main Puddle app and its shared Keychain group")
 PYTHON
     cp "$IDENTITY_PROFILE" "$APP/Contents/embedded.provisionprofile"
     plutil -insert PuddleIdentityGroup -string "$group" "$APP/Contents/Info.plist"
-    plutil -insert 'com\.apple\.application-identifier' -string "$TEAM_ID.io.kmbr.puddle" "$WORK/App.entitlements"
+    plutil -insert 'com\.apple\.application-identifier' -string "$TEAM_ID.com.puddlefs" "$WORK/App.entitlements"
     plutil -insert 'com\.apple\.developer\.team-identifier' -string "$TEAM_ID" "$WORK/App.entitlements"
     plutil -insert keychain-access-groups -array "$WORK/App.entitlements"
     plutil -insert keychain-access-groups.0 -string "$group" "$WORK/App.entitlements"

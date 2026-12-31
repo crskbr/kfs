@@ -9,7 +9,7 @@ before they leave the device that made them.
 
     git clone https://github.com/puddlefs/puddle.git puddle-src && cd puddle-src
     cargo build --release
-    alias Puddle=$PWD/target/release/puddle
+    alias puddle=$PWD/target/release/puddle
 
 Do not clone into `~/puddle`: that is where Puddle mounts your pools on Linux.
 
@@ -91,8 +91,8 @@ the desktop. Open pools from **Puddle** in Finder’s Favorites, from the Puddle
 Terminal, run `ln -s ~/Library/Puddle ~/puddle`; the examples here use `~/puddle`. A pool you eject
 comes back in a few seconds. To keep it away, unmount it:
 
-    Puddle --pool family set --mount off    # keeps syncing, but no longer shows as a folder
-    Puddle --pool family set --mount on     # mount it again, the default
+    puddle --pool family set --mount off    # keeps syncing, but no longer shows as a folder
+    puddle --pool family set --mount on     # mount it again, the default
 
 The Mac app has this as **Unmount** in the pool's ⋯ menu. It lasts through restarts and is only for
 this device. A pool in use is unmounted once no program has a file or folder in it open.
@@ -695,7 +695,7 @@ Once you have checked the backup, remove the lost devices as described above.
 ## Check the copies on this device
 
     puddle verify
-    Puddle --pool family verify --json
+    puddle --pool family verify --json
     puddle verify --repair
 
 While Puddle is running, any member, including a storage device, can check every encrypted
@@ -730,9 +730,9 @@ until that process stops. Lowering the cache never removes a copy used in the la
 
 To keep little on this device, let files leave it once a storage device has them:
 
-    Puddle --pool family set --offload on         # files leave once a storage device has them
-    Puddle --pool family set --offload recent     # keep recently used files, see below
-    Puddle --pool family set --offload off        # keep them, the default
+    puddle --pool family set --offload on         # files leave once a storage device has them
+    puddle --pool family set --offload recent     # keep recently used files, see below
+    puddle --pool family set --offload off        # keep them, the default
 
 The Mac app has this in a pool's settings under "Files on this Mac", and the iPhone app,
 without `recent`, in the pool's details. It is off by default and belongs to one pool on one
@@ -766,7 +766,7 @@ A storage device cannot use this setting. A phone ignores `recent`.
 
 ## Leave a pool
 
-    Puddle --pool family leave
+    puddle --pool family leave
 
 Leaving stops the pool here and deletes its data from this device. Puddle first checks your
 files. It refuses, and says how many are affected, while any of these is true:

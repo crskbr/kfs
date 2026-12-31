@@ -2,7 +2,7 @@
 <plist version="1.0">
 <dict>
     <key>PuddleIdentityGroup</key>
-    <string>$(DEVELOPMENT_TEAM).io.kmbr.puddle.identity</string>
+    <string>$(DEVELOPMENT_TEAM).com.puddlefs.identity</string>
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>UIBackgroundModes</key>
@@ -12,8 +12,8 @@
     </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
-        <string>io.kmbr.puddle.ios.refresh</string>
-        <string>io.kmbr.puddle.ios.sync</string>
+        <string>com.puddlefs.ios.refresh</string>
+        <string>com.puddlefs.ios.sync</string>
     </array>
     <key>UIApplicationSceneManifest</key>
     <dict>
