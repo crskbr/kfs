@@ -81,6 +81,12 @@ impl NewDevice {
 
     pub fn counters(&self) -> &CounterState { &self.counters }
 
+    /// Whether `bytes` is a well-framed Begin for an unseen attempt on this request.
+    pub fn is_fresh_begin(&self, bytes: &[u8]) -> bool {
+        Exchange::decode(bytes, Kind::Begin, self.counters.flow, self.counters.request)
+            .is_ok_and(|(exchange, body)| body.len() == 33 && !self.counters.seen.contains(&exchange.attempt))
+    }
+
     pub fn status(&self, now_ms: u64) -> Status {
         let now_ms = self.observe_time(now_ms);
         match self.state {

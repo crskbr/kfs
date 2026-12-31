@@ -63,7 +63,7 @@ pub use join::ApprovalResult;
 #[cfg(feature = "cli")]
 pub use join::{enroll, request_approval};
 #[cfg(all(feature = "service", feature = "pairing"))]
-pub use join::enroll_paired;
+pub use join::{EnrollPairedError, enroll_paired};
 #[cfg(feature = "cli")]
 pub use join::{PendingSummary, all_pending_enrollments, cancel_pending_enrollment, pending_enrollment};
 #[cfg(feature = "cli")]

@@ -766,6 +766,33 @@ fn verified_enrollment(cfg: &Config, bytes: &[u8], issuer: Option<(EndpointId, E
 }
 
 #[cfg(all(feature = "service", feature = "pairing"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollPairedError {
+    PermissionChanged,
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+impl std::fmt::Display for EnrollPairedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermissionChanged => f.write_str("enrollment permission changed; ask an admin to allow it again, then use `kfs up --code`"),
+        }
+    }
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+impl std::error::Error for EnrollPairedError {}
+
+/// Wire refusal text from a remote admin indicating the offered grant is no longer valid.
+#[cfg(all(feature = "service", feature = "pairing"))]
+fn permission_changed_reply(message: &str) -> bool {
+    message.contains("enrollment permission changed")
+        || message.contains("enrollment disabled")
+        || message.contains("enrollment is not enabled")
+        || message.contains("permission changed")
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
 pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
     proofs: &[crate::pair::Enrollment], relay: RelayMode, discovery: Discovery) -> Result<Role> {
     use crate::pair::Enrollment;
@@ -773,7 +800,8 @@ pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
     ensure!(!proofs.is_empty() && proofs.len() <= 4, "invalid paired enrollment");
     crate::config::create_home(&std::path::absolute(home)?)?;
     let _lock = crate::leave::try_lock(home)?.context("this pool home is already in use")?;
-    ensure!(!home.join("config.json").try_exists()?, "this pool is already joined");
+    ensure!(!home.join("config.json").try_exists()? && !crate::leave::is_leaving(home),
+        "this pool is already joined");
     let pending = home.join("pair-pending.json");
     let cfg: Config = if pending.try_exists()? {
         let raw = Zeroizing::new(std::fs::read(&pending)?);
@@ -809,8 +837,7 @@ pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
                 Err(e) => last = e,
             },
             Ok(Err(message)) => {
-                if message.contains("enrollment permission changed") || message.contains("enrollment disabled")
-                    || message.contains("enrollment is not enabled") || message.contains("permission changed") {
+                if permission_changed_reply(&message) {
                     changed += 1;
                 }
                 last = anyhow::anyhow!("issuing admin refused the enrollment");
@@ -822,7 +849,7 @@ pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
     if changed == proofs.len() {
         std::fs::remove_file(&pending)?;
         std::fs::File::open(home)?.sync_all()?;
-        anyhow::bail!("enrollment permission changed; ask an admin to allow it again, then use `kfs up --code`");
+        return Err(anyhow::Error::new(EnrollPairedError::PermissionChanged));
     }
     Err(last)
 }

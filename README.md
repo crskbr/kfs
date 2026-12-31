@@ -855,13 +855,13 @@ touching any pool.
 
 Only in builds with both `service` and `pairing` (`cargo build --features service,pairing`).
 After linking a device with no pools, `kfs up` shows a six-character code. Use
-`kfs up --code` to show a new code later. On a device that already has your
-personal identity, run `kfs approve` and enter the code at the prompt. It shows
-the new device and the pools before asking you to confirm. Use repeated
-`--pool NAME` options to choose pools. For storage, use `kfs up --code --storage`
-and `kfs approve --storage` on an admin device. If an issuing admin is offline,
-run `kfs up --retry` later. Run `kfs start` to mount joined personal pools or
-connect a storage device.
+`kfs up --code` to show a code or resume an unfinished request. On a device that
+already has your personal identity, run `kfs approve` and enter the code at the
+prompt. It shows the new device and the pools before asking you to confirm. Use
+repeated `--pool NAME` options to choose pools. For storage, use
+`kfs up --code --storage` and `kfs approve --storage` on an admin device. If an
+issuing admin is offline, run `kfs up --retry` later. Run `kfs start` to mount
+joined personal pools or connect a storage device.
 
 ## How it works
 

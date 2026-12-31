@@ -1,31 +1,163 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Interactive adapter between the code exchange, local pools and service mailbox.
 //! Only compiled when both optional pieces are selected.
-use std::{collections::BTreeSet, fs, io::{self, IsTerminal, Write}, os::unix::fs::DirBuilderExt,
-    path::Path, time::{Duration, Instant}};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fmt,
+    fs,
+    future::Future,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    pin::Pin,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use iroh::RelayMode;
+use iroh::{EndpointId, RelayMode};
 use kfs::{
-    cli::{config::{Config, write_durable}, members::Role,
-        node::{self, control::{Request, request}}},
+    cli::{
+        config::{Config, write_durable},
+        layout,
+        members::Role,
+        node::{
+            self, EnrollPairedError,
+            control::{Request, request},
+        },
+    },
     identity::Identity,
-    pair::{self, Approver, Code, CounterState, Flow, Hello, LocalDevice, NewDevice, Offer, Outgoing, Pool, Status},
-    service::{self, mailbox::Mailbox},
+    pair::{
+        self, Approver, Code, CounterState, Enrollment, Flow, Hello, LocalDevice, NewDevice, Offer,
+        Outgoing, PersonalOffer, Pool, Status, StoragePool,
+    },
+    service::{
+        self,
+        mailbox::{Mailbox, MailboxError, MailboxResult, OpenRequest},
+    },
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-const REQUEST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
-const ATTEMPT_WAIT: Duration = Duration::from_secs(35);
-const OFFER_WAIT: Duration = Duration::from_secs(90);
+use crate::domains;
+
+const LOCK_FILE: &str = "pairing.lock";
 const COUNT_FILE: &str = "pair-counters.json";
 const KEY_FILE: &str = "pair-keys.json";
-const TIMEOUT: &str = "pairing timed out; try a fresh code";
+const PENDING_FILE: &str = "pair-pending.json";
+
+#[derive(Clone, Copy)]
+struct Timing {
+    request_wait: Duration,
+    poll_wait: Duration,
+    attempt_wait: Duration,
+    offer_wait: Duration,
+    idle_sleep: Duration,
+    retry_base: Duration,
+    retry_max: Duration,
+    retry_attempts: usize,
+}
+
+impl Timing {
+    const fn production() -> Self {
+        Self {
+            request_wait: Duration::from_secs(24 * 60 * 60),
+            poll_wait: Duration::from_secs(28),
+            attempt_wait: Duration::from_secs(35),
+            offer_wait: Duration::from_secs(90),
+            idle_sleep: Duration::from_millis(100),
+            retry_base: Duration::from_millis(500),
+            retry_max: Duration::from_secs(4),
+            retry_attempts: 5,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum PairingError {
+    Timeout,
+    Cancelled,
+    Expired,
+    AttemptLimit,
+    RequestMissing,
+    Mailbox(MailboxError),
+    Protocol(pair::Error),
+    Other(anyhow::Error),
+}
+
+impl PairingError {
+    fn from_mailbox(err: MailboxError) -> Self {
+        match err {
+            MailboxError::Missing => Self::RequestMissing,
+            other => Self::Mailbox(other),
+        }
+    }
+}
+
+impl fmt::Display for PairingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("pairing timed out; try a fresh code"),
+            Self::Cancelled => f.write_str("pairing cancelled"),
+            Self::Expired => f.write_str("pairing request expired; start a new one"),
+            Self::AttemptLimit => f.write_str("pairing attempt limit reached; start a new request"),
+            Self::RequestMissing => f.write_str("pairing request is no longer open on the service; run `kfs up --code` again"),
+            Self::Mailbox(e) => fmt::Display::fmt(e, f),
+            Self::Protocol(e) => fmt::Display::fmt(e, f),
+            Self::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PairingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Mailbox(e) => Some(e),
+            Self::Protocol(e) => Some(e),
+            Self::Other(e) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<pair::Error> for PairingError {
+    fn from(err: pair::Error) -> Self { Self::Protocol(err) }
+}
+
+impl From<anyhow::Error> for PairingError {
+    fn from(err: anyhow::Error) -> Self { Self::Other(err) }
+}
+
+type RawMessage = (u64, String, String, Vec<u8>);
+
+trait MailboxApi: Clone + Send + Sync + 'static {
+    fn machine_id(&self) -> &str;
+    fn open(&self, id: [u8; 16]) -> impl Future<Output = MailboxResult<()>> + Send;
+    fn list(&self) -> impl Future<Output = MailboxResult<Vec<OpenRequest>>> + Send;
+    fn post(&self, id: [u8; 16], bytes: &[u8]) -> impl Future<Output = MailboxResult<u64>> + Send;
+    fn messages(&self, id: [u8; 16], after: u64) -> impl Future<Output = MailboxResult<Vec<RawMessage>>> + Send;
+    fn close(&self, id: [u8; 16]) -> impl Future<Output = MailboxResult<()>> + Send;
+}
+
+impl MailboxApi for Mailbox {
+    fn machine_id(&self) -> &str { Mailbox::machine_id(self) }
+    fn open(&self, id: [u8; 16]) -> impl Future<Output = MailboxResult<()>> + Send { Mailbox::open(self, id) }
+    fn list(&self) -> impl Future<Output = MailboxResult<Vec<OpenRequest>>> + Send { Mailbox::list(self) }
+    fn post(&self, id: [u8; 16], bytes: &[u8]) -> impl Future<Output = MailboxResult<u64>> + Send { Mailbox::post(self, id, bytes) }
+    fn messages(&self, id: [u8; 16], after: u64) -> impl Future<Output = MailboxResult<Vec<RawMessage>>> + Send { Mailbox::messages(self, id, after) }
+    fn close(&self, id: [u8; 16]) -> impl Future<Output = MailboxResult<()>> + Send { Mailbox::close(self, id) }
+}
 
 #[derive(Serialize, Deserialize)]
-struct SavedCounters { state: CounterState, opened: u64, name: String }
+struct SavedCounters {
+    state: CounterState,
+    opened: u64,
+    name: String,
+    #[serde(default = "default_open")]
+    open: bool,
+}
+
+fn default_open() -> bool { true }
 
 fn now(start: Instant) -> u64 { start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64 }
 
@@ -34,51 +166,159 @@ fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn lock_pairing(base: &Path) -> Result<fs::File> {
+    private_dir(base)?;
+    let path = base.join(LOCK_FILE);
+    ensure!(!path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()), "invalid pairing lock");
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => bail!("pairing is already running in this home"),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 fn save_counters(base: &Path, record: &SavedCounters) -> io::Result<()> {
     let data = serde_json::to_vec(record).map_err(io::Error::other)?;
     write_durable(&base.join(COUNT_FILE), &data).map_err(io::Error::other)
 }
 
-fn clear_counters(base: &Path) -> Result<()> {
-    match fs::remove_file(base.join(COUNT_FILE)) {
-        Ok(()) => fs::File::open(base)?.sync_all()?,
+fn remove_if_present(dir: &Path, file: &str) -> Result<()> {
+    match fs::remove_file(dir.join(file)) {
+        Ok(()) => fs::File::open(dir)?.sync_all()?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     Ok(())
 }
 
-async fn publish(mail: &Mailbox, id: [u8; 16], mut out: Outgoing, start: Instant) -> Result<()> {
-    let due = out.not_before();
-    if due > now(start) { tokio::time::sleep(Duration::from_millis(due - now(start))).await; }
-    let bytes = out.take_bytes(now(start)).context("pairing message was sent too early")?;
-    mail.post(id, &bytes).await?;
+fn clear_counters(base: &Path) -> Result<()> {
+    remove_if_present(base, COUNT_FILE)
+}
+
+async fn sleep_or_stop(dur: Duration, stop: Option<&mut watch::Receiver<bool>>) -> std::result::Result<(), PairingError> {
+    if let Some(stop) = stop {
+        if *stop.borrow() { return Err(PairingError::Cancelled); }
+        if dur.is_zero() { return Ok(()); }
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => Ok(()),
+            _ = stop.wait_for(|s| *s) => Err(PairingError::Cancelled),
+        }
+    } else {
+        if !dur.is_zero() { tokio::time::sleep(dur).await; }
+        Ok(())
+    }
+}
+
+async fn with_retry<T, F, Fut>(
+    timing: Timing,
+    deadline: Option<Instant>,
+    mut stop: Option<&mut watch::Receiver<bool>>,
+    mut op: F,
+) -> std::result::Result<T, PairingError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = MailboxResult<T>>,
+{
+    let mut delay = timing.retry_base;
+    let attempts = timing.retry_attempts.max(1);
+    for attempt in 0..attempts {
+        if stop.as_ref().is_some_and(|s| *s.borrow()) {
+            return Err(PairingError::Cancelled);
+        }
+        let call = op();
+        let res = if let Some(ref mut stop) = stop {
+            tokio::select! {
+                r = call => r,
+                _ = stop.wait_for(|s| *s) => return Err(PairingError::Cancelled),
+            }
+        } else {
+            call.await
+        };
+        match res {
+            Ok(v) => return Ok(v),
+            Err(e) if e.is_transient() && attempt + 1 < attempts => {
+                let wait = if let Some(until) = deadline {
+                    let rem = until.saturating_duration_since(Instant::now());
+                    if rem.is_zero() { return Err(PairingError::Mailbox(e)); }
+                    delay.min(rem)
+                } else {
+                    delay
+                };
+                sleep_or_stop(wait, stop.as_deref_mut()).await?;
+                delay = delay.saturating_mul(2).min(timing.retry_max);
+            }
+            Err(e) => return Err(PairingError::from_mailbox(e)),
+        }
+    }
+    unreachable!()
+}
+
+async fn publish<M: MailboxApi>(
+    mail: &M,
+    id: [u8; 16],
+    mut out: Outgoing,
+    start: Instant,
+    timing: Timing,
+    mut stop: Option<&mut watch::Receiver<bool>>,
+) -> std::result::Result<(), PairingError> {
+    while now(start) < out.not_before() {
+        let wait = Duration::from_millis(out.not_before() - now(start));
+        sleep_or_stop(wait, stop.as_deref_mut()).await?;
+    }
+    let bytes = out.take_bytes(now(start))
+        .ok_or_else(|| PairingError::Other(anyhow::anyhow!("pairing message was sent too early")))?;
+    with_retry(timing, None, stop, || mail.post(id, &bytes)).await?;
     Ok(())
 }
 
-async fn next_message(mail: &Mailbox, id: [u8; 16], side: &str, seen: &mut BTreeSet<u64>,
-    timeout: Duration, stop: Option<&mut watch::Receiver<bool>>) -> Result<Vec<u8>> {
-    let until = Instant::now() + timeout;
-    let mut stop = stop;
-    loop {
-        ensure!(Instant::now() < until, "{TIMEOUT}");
-        if stop.as_ref().is_some_and(|s| *s.borrow()) { bail!("pairing cancelled"); }
-        let after = seen.iter().next_back().copied().unwrap_or(0);
-        let poll = mail.messages(id, after);
-        let mut rows = if let Some(ref mut stop) = stop {
-            tokio::select! {
-                rows = poll => rows?,
-                _ = stop.wait_for(|s| *s) => bail!("pairing cancelled"),
+#[derive(Default)]
+struct Inbox {
+    seen: BTreeSet<u64>,
+    queued: VecDeque<RawMessage>,
+}
+
+impl Inbox {
+    async fn next_message<M: MailboxApi>(
+        &mut self,
+        mail: &M,
+        id: [u8; 16],
+        side: &str,
+        timeout: Duration,
+        timing: Timing,
+        mut stop: Option<&mut watch::Receiver<bool>>,
+    ) -> std::result::Result<Vec<u8>, PairingError> {
+        let until = Instant::now() + timeout;
+        loop {
+            while let Some((_, from, machine, bytes)) = self.queued.pop_front() {
+                if from != side || machine == mail.machine_id() { continue; }
+                return Ok(bytes);
             }
-        } else { poll.await? };
-        rows.sort_by_key(|row| row.0);
-        let mut fresh = false;
-        for (seq, from, machine, bytes) in rows {
-            fresh |= seq > after;
-            if !seen.insert(seq) || from != side || machine == mail.machine_id() { continue; }
-            return Ok(bytes);
+            if stop.as_ref().is_some_and(|s| *s.borrow()) {
+                return Err(PairingError::Cancelled);
+            }
+            let rem = until.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(PairingError::Timeout);
+            }
+            let after = self.seen.iter().next_back().copied().unwrap_or(0);
+            let mut rows = with_retry(timing, Some(until), stop.as_deref_mut(), || mail.messages(id, after)).await?;
+            rows.sort_by_key(|row| row.0);
+            let mut fresh = false;
+            for row in rows {
+                fresh |= row.0 > after;
+                if self.seen.insert(row.0) {
+                    self.queued.push_back(row);
+                }
+            }
+            if !self.queued.is_empty() { continue; }
+            if !fresh {
+                let wait = timing.idle_sleep.min(until.saturating_duration_since(Instant::now()));
+                if wait.is_zero() { return Err(PairingError::Timeout); }
+                sleep_or_stop(wait, stop.as_deref_mut()).await?;
+            }
         }
-        if !fresh { tokio::time::sleep(Duration::from_millis(100)).await; }
     }
 }
 
@@ -86,15 +326,213 @@ fn hello(name: String) -> Hello {
     Hello { name, platform: std::env::consts::OS.to_string(), version: env!("CARGO_PKG_VERSION").to_string() }
 }
 
-pub async fn new_device(base: &Path, name: String, storage: bool, retry: bool,
-    mut stop: watch::Receiver<bool>) -> Result<()> {
-    private_dir(base)?;
-    let lock = fs::File::open(base)?;
-    lock.try_lock().context("pairing is already running in this home")?;
-    let _lock = lock;
+fn existing_pools(base: &Path) -> Result<Vec<(PathBuf, EndpointId, String)>> {
+    let mut out = Vec::new();
+    for home in layout::private_homes(base)? {
+        let (pool, name) = kfs::cli::pool_metadata(&home)?;
+        out.push((home, pool, name));
+    }
+    Ok(out)
+}
+
+fn load_pair_keys(home: &Path) -> Result<Option<Config>> {
+    let path = home.join(KEY_FILE);
+    if !path.try_exists()? { return Ok(None); }
+    let raw = Zeroizing::new(fs::read(&path)?);
+    Ok(Some(serde_json::from_slice(&raw).context("damaged pair-keys.json")?))
+}
+
+fn load_pair_pending(home: &Path) -> Result<Option<(Config, Vec<Enrollment>)>> {
+    let path = home.join(PENDING_FILE);
+    if !path.try_exists()? { return Ok(None); }
+    let raw = Zeroizing::new(fs::read(&path)?);
+    Ok(Some(serde_json::from_slice(&raw).context("damaged pair-pending.json")?))
+}
+
+fn pending_home_cfg(home: &Path) -> Result<Option<Config>> {
+    if let Some(cfg) = load_pair_keys(home)? { return Ok(Some(cfg)); }
+    if let Some((cfg, _)) = load_pair_pending(home)? { return Ok(Some(cfg)); }
+    Ok(None)
+}
+
+fn names_collide(a: &str, b: &str) -> bool {
+    let (na, nb) = (layout::nfc(a), layout::nfc(b));
+    na == nb || (cfg!(target_os = "macos") && na.eq_ignore_ascii_case(&nb))
+}
+
+fn base_is_occupied(base: &Path) -> Result<bool> {
+    Ok(base.join("config.json").try_exists()?
+        || base.join("leaving").try_exists()?
+        || base.join("pending-enrollment.json").try_exists()?
+        || base.join("enrolling").join("config.json").try_exists()?
+        || base.join(KEY_FILE).try_exists()?
+        || base.join(PENDING_FILE).try_exists()?)
+}
+
+/// Validate a pool offered during pairing and pick its home directory without
+/// creating any directory or touching existing files.
+fn plan_offer_home(
+    base: &Path,
+    existing: &[(PathBuf, EndpointId, String)],
+    used_base: &mut bool,
+    planned_homes: &mut BTreeSet<PathBuf>,
+    planned_names: &mut Vec<String>,
+    pool_id: EndpointId,
+    pool_name: &str,
+    admins: &[EndpointId],
+    personal_device: Option<&str>,
+) -> Result<(PathBuf, Option<Config>)> {
+    layout::validate(pool_name)?;
+    if admins.is_empty() {
+        domains::check_local_name(base, pool_name, pool_id, None)?;
+    } else {
+        for &admin_id in admins {
+            domains::check_local_name(base, pool_name, pool_id, Some(admin_id))?;
+        }
+    }
+    for (_, existing_id, existing_name) in existing {
+        if *existing_id == pool_id {
+            bail!("pool {pool_name:?} is already joined on this device");
+        }
+        if names_collide(existing_name, pool_name) {
+            bail!("a different pool already uses the name {pool_name:?}");
+        }
+    }
+    if planned_names.iter().any(|n| names_collide(n, pool_name)) {
+        bail!("duplicate pool name {pool_name:?} in pairing offer");
+    }
+
+    // For personal pairing, reuse an existing pending home for this exact pool and device.
+    let mut matched: Option<(PathBuf, Config)> = None;
+    if let Some(dev_name) = personal_device {
+        for candidate in [base.to_owned(), base.join("pools").join(pool_name)] {
+            if candidate.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { continue; }
+            if candidate.join("config.json").try_exists()? || candidate.join("leaving").try_exists()? { continue; }
+            if let Some(cfg) = pending_home_cfg(&candidate)? {
+                if cfg.pool == pool_id && cfg.name == pool_name && cfg.device == dev_name {
+                    matched = Some((candidate, cfg));
+                    break;
+                }
+                if names_collide(&cfg.name, pool_name) {
+                    bail!("another pairing is pending for {pool_name:?}");
+                }
+            }
+        }
+    } else if !base.join("config.json").try_exists()? {
+        if let Some(cfg) = pending_home_cfg(base)? && names_collide(&cfg.name, pool_name) {
+            bail!("another pairing is pending for {pool_name:?}");
+        }
+    }
+
+    let (home, resumed_cfg) = if let Some((home, cfg)) = matched {
+        (home, Some(cfg))
+    } else {
+        let mut home = layout::new_home(base, pool_name, None)?;
+        if home == base && (*used_base || base_is_occupied(base)?) {
+            home = base.join("pools").join(pool_name);
+        }
+        (home, None)
+    };
+
+    ensure!(!planned_homes.contains(&home), "pool path conflict for {pool_name:?}");
+    ensure!(!home.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
+        "pool path for {pool_name:?} is a symbolic link");
+
+    if home.try_exists()? {
+        if home != base {
+            ensure!(home.is_dir(), "path for pool {pool_name:?} already exists and is not a directory");
+        }
+        if home.join("config.json").try_exists()? {
+            if let Ok((id, _)) = kfs::cli::pool_metadata(&home) && id == pool_id {
+                bail!("pool {pool_name:?} is already joined on this device");
+            }
+            bail!("a different pool already uses the name {pool_name:?}");
+        }
+        if home.join("leaving").try_exists()? {
+            bail!("a pool named {pool_name:?} is being left");
+        }
+        if home.join("pending-enrollment.json").try_exists()?
+            || home.join("enrolling").join("config.json").try_exists()? {
+            bail!("another enrollment is pending for {pool_name:?}");
+        }
+        if resumed_cfg.is_none()
+            && (home.join(KEY_FILE).try_exists()? || home.join(PENDING_FILE).try_exists()?) {
+            bail!("another pairing is pending for {pool_name:?}");
+        }
+    }
+
+    if home == base { *used_base = true; }
+    planned_homes.insert(home.clone());
+    planned_names.push(pool_name.to_owned());
+    Ok((home, resumed_cfg))
+}
+
+enum ExchangeOutcome {
+    Storage { pools: Vec<StoragePool>, device_name: String },
+    PersonalRefused { refusals: Vec<(String, anyhow::Error)> },
+    Personal { accepted: Vec<(PathBuf, Config)>, refusals: Vec<(String, anyhow::Error)>, proofs: Vec<Enrollment> },
+}
+
+type EnrollFuture<'a> = Pin<Box<dyn Future<Output = Result<Role>> + Send + 'a>>;
+
+pub async fn new_device(
+    base: &Path,
+    name: String,
+    storage: bool,
+    retry: bool,
+    relay: RelayMode,
+    discovery: node::Discovery,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let _lock = lock_pairing(base)?;
+    if retry {
+        return retry_pending_with(base, |home, cfg, proofs| {
+            let relay = relay.clone();
+            Box::pin(async move { node::enroll_paired(home, cfg, &proofs, relay, discovery).await })
+        }).await;
+    }
     let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
     let mail = Mailbox::new(&link)?;
-    if retry { return retry_pending(base).await; }
+    new_device_with(
+        base,
+        &mail,
+        name,
+        storage,
+        Timing::production(),
+        stop,
+        |opened| if opened { println!("Pairing request opened."); },
+        |replaced, code| {
+            if replaced {
+                println!("Code replaced: {code}");
+            } else {
+                println!("Code on this device: {code}\nEnter it in `kfs approve` on a device you already use. Waiting…");
+            }
+        },
+        |home, cfg, proofs| {
+            let relay = relay.clone();
+            Box::pin(async move { node::enroll_paired(home, cfg, &proofs, relay, discovery).await })
+        },
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn new_device_with<M, FOpen, FCode, FEnroll>(
+    base: &Path,
+    mail: &M,
+    name: String,
+    storage: bool,
+    timing: Timing,
+    mut stop: watch::Receiver<bool>,
+    mut on_open: FOpen,
+    mut on_code: FCode,
+    mut enroll: FEnroll,
+) -> Result<()>
+where
+    M: MailboxApi,
+    FOpen: FnMut(bool),
+    FCode: FnMut(bool, &str),
+    for<'a> FEnroll: FnMut(&'a Path, Config, Vec<Enrollment>) -> EnrollFuture<'a>,
+{
     let start = Instant::now();
     let flow = if storage { Flow::Storage } else { Flow::Personal };
     let mut saved = match fs::read(base.join(COUNT_FILE)) {
@@ -103,52 +541,97 @@ pub async fn new_device(base: &Path, name: String, storage: bool, retry: bool,
         Err(e) => return Err(e.into()),
     };
     if let Some(record) = &saved {
-        let ended = record.state.failures() >= 20 || NewDevice::restore(record.state.clone(),
-            hello(record.name.clone()), now(start))?.status(now(start)) == Status::Ended;
-        let expired = node::now_ms().saturating_sub(record.opened) >= REQUEST_WAIT.as_millis() as u64;
+        let ended = NewDevice::restore(record.state.clone(), hello(record.name.clone()), now(start))?
+            .status(now(start)) == Status::Ended;
+        let expired = node::now_ms().saturating_sub(record.opened) >= timing.request_wait.as_millis() as u64;
         if ended || expired {
             let _ = mail.close(record.state.request()).await;
             clear_counters(base)?;
             saved = None;
         }
     }
-    let (mut device, mut record, opened) = if let Some(saved) = saved {
+
+    let (mut device, mut record, opened) = if let Some(mut saved) = saved {
         ensure!(saved.state.flow() == flow, "an unfinished pairing request uses the other device type");
-        ensure!(node::now_ms().saturating_sub(saved.opened) < REQUEST_WAIT.as_millis() as u64,
-            "pairing request expired; start a new one");
-        let rows = mail.list().await?;
-        ensure!(rows.iter().any(|r| Mailbox::parse_id(&r.request_id).ok() == Some(saved.state.request())),
-            "pairing request expired; start a new one");
+        let rows = match with_retry(timing, None, Some(&mut stop), || mail.list()).await {
+            Ok(rows) => rows,
+            Err(PairingError::Cancelled) => {
+                let _ = mail.close(saved.state.request()).await;
+                clear_counters(base)?;
+                return Err(PairingError::Cancelled.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let present = rows.iter().any(|r| Mailbox::parse_id(&r.request_id).ok() == Some(saved.state.request()));
+        let opened = if present {
+            if !saved.open {
+                saved.open = true;
+                save_counters(base, &saved)?;
+            }
+            false
+        } else if !saved.open && saved.state.failures() == 0 {
+            match with_retry(timing, None, Some(&mut stop), || mail.open(saved.state.request())).await {
+                Ok(()) => {}
+                Err(PairingError::Cancelled) => {
+                    let _ = mail.close(saved.state.request()).await;
+                    clear_counters(base)?;
+                    return Err(PairingError::Cancelled.into());
+                }
+                Err(e) => return Err(e.into()),
+            }
+            saved.open = true;
+            save_counters(base, &saved)?;
+            true
+        } else {
+            clear_counters(base)?;
+            return Err(PairingError::RequestMissing.into());
+        };
         let device = NewDevice::restore(saved.state.clone(), hello(saved.name.clone()), now(start))?;
-        (device, saved, false)
+        (device, saved, opened)
     } else {
         let device = NewDevice::new(flow, hello(name.clone()), now(start))?;
-        let saved = SavedCounters { state: device.counters().clone(), opened: node::now_ms(), name };
+        let mut saved = SavedCounters { state: device.counters().clone(), opened: node::now_ms(), name, open: false };
         save_counters(base, &saved)?;
-        mail.open(device.counters().request()).await?;
+        match with_retry(timing, None, Some(&mut stop), || mail.open(saved.state.request())).await {
+            Ok(()) => {}
+            Err(PairingError::Cancelled) => {
+                let _ = mail.close(saved.state.request()).await;
+                clear_counters(base)?;
+                return Err(PairingError::Cancelled.into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+        saved.open = true;
+        save_counters(base, &saved)?;
         (device, saved, true)
     };
+
     let id = device.counters().request();
-    if opened { println!("Pairing request opened."); }
-    println!("Code on this device: {}\nEnter it in `kfs approve` on a device you already use. Waiting…", device.code(now(start)).context("pairing request ended")?.as_str());
-    let mut seen = BTreeSet::new();
-    let mut incoming_begin = None;
-    let result = async {
+    on_open(opened);
+    let initial_code = device.code(now(start)).context("pairing request ended")?.as_str().to_owned();
+    on_code(false, &initial_code);
+
+    let mut inbox = Inbox::default();
+    let mut incoming_begin: Option<Vec<u8>> = None;
+    let exchange: std::result::Result<ExchangeOutcome, PairingError> = async {
         loop {
             match device.status(now(start)) {
-                Status::Ended => bail!("pairing attempt limit reached; start a new request"),
+                Status::Ended => return Err(PairingError::AttemptLimit),
                 Status::RefreshCode => {
                     device.rotate_code(now(start))?;
-                    println!("Code replaced: {}", device.code(now(start)).context("code missing")?.as_str());
+                    incoming_begin = None;
+                    let fresh = device.code(now(start)).context("code missing")?.as_str().to_owned();
+                    on_code(true, &fresh);
                 }
                 _ => {}
             }
-            ensure!(node::now_ms().saturating_sub(record.opened) < REQUEST_WAIT.as_millis() as u64,
-                "pairing request expired");
+            if node::now_ms().saturating_sub(record.opened) >= timing.request_wait.as_millis() as u64 {
+                return Err(PairingError::Expired);
+            }
             let bytes = if let Some(bytes) = incoming_begin.take() { bytes } else {
-                match next_message(&mail, id, "approver", &mut seen, Duration::from_secs(28), Some(&mut stop)).await {
+                match inbox.next_message(mail, id, "approver", timing.poll_wait, timing, Some(&mut stop)).await {
                     Ok(bytes) => bytes,
-                    Err(e) if e.to_string() == TIMEOUT => continue,
+                    Err(PairingError::Timeout) => continue,
                     Err(e) => return Err(e),
                 }
             };
@@ -159,11 +642,18 @@ pub async fn new_device(base: &Path, name: String, storage: bool, retry: bool,
             }) {
                 Ok(out) => out,
                 Err(pair::Error::Rejected) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(PairingError::Protocol(e)),
             };
-            publish(&mail, id, reply, start).await?;
+            publish(mail, id, reply, start, timing, Some(&mut stop)).await?;
+
+            let offer_until = Instant::now() + timing.offer_wait;
             let offer = loop {
-                match next_message(&mail, id, "approver", &mut seen, OFFER_WAIT, Some(&mut stop)).await {
+                let rem = offer_until.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    device.abandon_attempt();
+                    break None;
+                }
+                match inbox.next_message(mail, id, "approver", rem, timing, Some(&mut stop)).await {
                     Ok(bytes) if bytes.first() == Some(&3) => {
                         match device.receive_offer(&bytes, now(start), |state| {
                             record.state = state.clone();
@@ -171,104 +661,298 @@ pub async fn new_device(base: &Path, name: String, storage: bool, retry: bool,
                         }) {
                             Ok(offer) => break Some(offer),
                             Err(pair::Error::Rejected) => continue,
-                            Err(e) => return Err(e.into()),
+                            Err(e) => return Err(PairingError::Protocol(e)),
                         }
                     }
-                    Ok(bytes) if bytes.first() == Some(&1) => {
+                    Ok(bytes) if device.is_fresh_begin(&bytes) => {
                         device.abandon_attempt();
                         incoming_begin = Some(bytes);
                         break None;
                     }
                     Ok(_) => continue,
-                    Err(e) if e.to_string() == TIMEOUT => { device.abandon_attempt(); break None; }
+                    Err(PairingError::Timeout) => {
+                        device.abandon_attempt();
+                        break None;
+                    }
                     Err(e) => return Err(e),
                 }
             };
             let Some(offer) = offer else { continue };
             match offer {
                 Offer::Storage(pools) => {
-                    for pool in pools {
-                        let home = base.join("pools").join(&pool.name);
-                        private_dir(&home)?;
-                        let (name, _) = kfs::join_local(&home, Some(&pool.name), &pool.ticket, Some(record.name.clone()), None, None)?;
-                        println!("Joining {name:?} as storage.");
-                    }
-                    println!("Run `kfs start` to connect to these pools.");
+                    return Ok(ExchangeOutcome::Storage { pools, device_name: record.name.clone() });
                 }
                 Offer::Personal(offer) => {
-                    let mut configs = Vec::new();
-                    for pool in &offer.pools {
-                        let home = base.join("pools").join(&pool.name);
-                        private_dir(&home)?;
-                        let key_path = home.join(KEY_FILE);
-                        let mut cfg: Config = if key_path.exists() {
-                            serde_json::from_slice(&fs::read(&key_path)?)?
-                        } else { Config::new(pool.id, pool.name.clone(), record.name.clone()) };
-                        ensure!(cfg.pool == pool.id && cfg.name == pool.name && cfg.device == record.name,
-                            "another pairing is pending for this pool");
-                        cfg.peers = pool.admins.iter().map(|a| a.addr.clone()).collect();
-                        configs.push((home, cfg));
+                    let (accepted, refusals, all_configs) = plan_personal_offer(base, &offer, &record.name)?;
+                    if accepted.is_empty() {
+                        return Ok(ExchangeOutcome::PersonalRefused { refusals });
                     }
-                    let signing_keys: Vec<_> = configs.iter().map(|(_, cfg)| cfg.key()).collect();
-                    let keys: Vec<_> = configs.iter().zip(&signing_keys).map(|((_, cfg), key)| LocalDevice {
+                    let signing_keys: Vec<_> = all_configs.iter().map(Config::key).collect();
+                    let keys: Vec<_> = all_configs.iter().zip(&signing_keys).map(|(cfg, key)| LocalDevice {
                         pool: cfg.pool, device: cfg.as_device(), signing_key: key,
                     }).collect();
                     let devices = device.send_devices(&keys, |_| {
-                        for (home, cfg) in &configs {
-                            write_durable(&home.join(KEY_FILE), &serde_json::to_vec(cfg).map_err(io::Error::other)?)
-                                .map_err(io::Error::other)?;
+                        for (home, cfg) in &accepted {
+                            private_dir(home).map_err(io::Error::other)?;
+                            let raw = Zeroizing::new(serde_json::to_vec(cfg).map_err(io::Error::other)?);
+                            write_durable(&home.join(KEY_FILE), &raw).map_err(io::Error::other)?;
                         }
                         Ok(())
                     })?;
-                    publish(&mail, id, devices, start).await?;
+                    drop(keys);
+                    drop(signing_keys);
+                    drop(all_configs);
+                    publish(mail, id, devices, start, timing, Some(&mut stop)).await?;
+                    let proofs_until = Instant::now() + timing.attempt_wait;
                     let proofs = loop {
-                        let bytes = next_message(&mail, id, "approver", &mut seen, ATTEMPT_WAIT, Some(&mut stop)).await?;
+                        let rem = proofs_until.saturating_duration_since(Instant::now());
+                        if rem.is_zero() { return Err(PairingError::Timeout); }
+                        let bytes = inbox.next_message(mail, id, "approver", rem, timing, Some(&mut stop)).await?;
                         if bytes.first() != Some(&5) { continue; }
                         if let Ok(proofs) = device.receive_proofs(&bytes) { break proofs; }
                     };
-                    for (home, cfg) in configs {
-                        let pool_proofs: Vec<_> = proofs.iter().filter(|p| p.pool == cfg.pool).cloned().collect();
-                        match node::enroll_paired(&home, cfg, &pool_proofs, RelayMode::Disabled, node::Discovery::default()).await {
-                            Ok(role) => {
-                                fs::remove_file(home.join(KEY_FILE))?;
-                                fs::File::open(&home)?.sync_all()?;
-                                println!("Joined {:?} as {role}.", offer.pools.iter().find(|p| p.id == pool_proofs[0].pool).unwrap().name);
-                            }
-                            Err(e) if e.to_string().contains("enrollment permission changed") =>
-                                println!("{:?}: {e:#}", home.file_name().unwrap_or_default()),
-                            Err(e) => println!("Enrollment is pending for {:?}: {e:#}", home.file_name().unwrap_or_default()),
-                        }
-                    }
-                    println!("Run `kfs start` to mount joined pools. Retry any pending enrollment with `kfs up --retry`.");
+                    return Ok(ExchangeOutcome::Personal { accepted, refusals, proofs });
                 }
             }
-            return Ok(());
         }
     }.await;
-    let _ = mail.close(id).await;
-    clear_counters(base)?;
-    result
-}
 
-async fn retry_pending(base: &Path) -> Result<()> {
-    let mut any = false;
-    for entry in fs::read_dir(base.join("pools")).into_iter().flatten() {
-        let home = entry?.path();
-        if !home.join("pair-pending.json").is_file() { continue; }
-        any = true;
-        let raw = fs::read(home.join("pair-pending.json"))?;
-        let (cfg, proofs): (Config, Vec<pair::Enrollment>) = serde_json::from_slice(&raw)?;
-        match node::enroll_paired(&home, cfg, &proofs, RelayMode::Disabled, node::Discovery::default()).await {
-            Ok(role) => {
-                if home.join(KEY_FILE).exists() { fs::remove_file(home.join(KEY_FILE))?; }
-                fs::File::open(&home)?.sync_all()?;
-                println!("Joined {:?} as {role}.", home.file_name().unwrap_or_default());
+    let outcome = match exchange {
+        Ok(outcome) => {
+            let _ = mail.close(id).await;
+            clear_counters(base)?;
+            outcome
+        }
+        Err(err @ (PairingError::Cancelled | PairingError::Expired | PairingError::AttemptLimit | PairingError::Timeout)) => {
+            let _ = mail.close(id).await;
+            clear_counters(base)?;
+            return Err(err.into());
+        }
+        Err(err @ PairingError::RequestMissing) => {
+            clear_counters(base)?;
+            return Err(err.into());
+        }
+        Err(err) => {
+            // Preserve counters on transient or permanent service/protocol errors so
+            // rerunning resumes the same request and attempt limit.
+            return Err(err.into());
+        }
+    };
+
+    match outcome {
+        ExchangeOutcome::Storage { pools, device_name } => {
+            apply_storage_offer(base, pools, &device_name)
+        }
+        ExchangeOutcome::PersonalRefused { refusals } => {
+            for (pool_name, err) in &refusals {
+                eprintln!("{pool_name:?}: {err:#}");
             }
-            Err(e) => println!("Still waiting for an issuing admin for {:?}: {e:#}", home.file_name().unwrap_or_default()),
+            bail!("{} pool(s) could not be joined", refusals.len());
+        }
+        ExchangeOutcome::Personal { accepted, refusals, proofs } => {
+            apply_personal_offer(base, accepted, refusals, proofs, &mut enroll).await
         }
     }
-    ensure!(any, "no paired enrollment is pending");
+}
+
+fn plan_personal_offer(
+    base: &Path,
+    offer: &PersonalOffer,
+    device_name: &str,
+) -> Result<(Vec<(PathBuf, Config)>, Vec<(String, anyhow::Error)>, Vec<Config>)> {
+    let existing = existing_pools(base)?;
+    let mut used_base = false;
+    let mut planned_homes = BTreeSet::new();
+    let mut planned_names = Vec::new();
+    let mut accepted = Vec::new();
+    let mut refusals = Vec::new();
+    let mut all_configs = Vec::with_capacity(offer.pools.len());
+
+    for pool in &offer.pools {
+        let admin_ids: Vec<EndpointId> = pool.admins.iter().map(|a| a.addr.id).collect();
+        match plan_offer_home(
+            base, &existing, &mut used_base, &mut planned_homes, &mut planned_names,
+            pool.id, &pool.name, &admin_ids, Some(device_name),
+        ) {
+            Ok((home, resumed)) => {
+                let mut cfg = resumed.unwrap_or_else(|| Config::new(pool.id, pool.name.clone(), device_name.to_owned()));
+                cfg.peers = pool.admins.iter().map(|a| a.addr.clone()).collect();
+                all_configs.push(cfg.clone());
+                accepted.push((home, cfg));
+            }
+            Err(err) => {
+                refusals.push((pool.name.clone(), err));
+                // Ephemeral in-memory placeholder only used if other pools in this offer proceed;
+                // never persisted and never enrolled.
+                all_configs.push(Config::new(pool.id, pool.name.clone(), device_name.to_owned()));
+            }
+        }
+    }
+    Ok((accepted, refusals, all_configs))
+}
+
+fn apply_storage_offer(base: &Path, pools: Vec<StoragePool>, device_name: &str) -> Result<()> {
+    let existing = existing_pools(base)?;
+    let mut used_base = false;
+    let mut planned_homes = BTreeSet::new();
+    let mut planned_names = Vec::new();
+    let mut joined = 0usize;
+    let mut failed = 0usize;
+
+    for pool in pools {
+        let home = match plan_offer_home(
+            base, &existing, &mut used_base, &mut planned_homes, &mut planned_names,
+            pool.id, &pool.name, &[], None,
+        ) {
+            Ok((home, _)) => home,
+            Err(err) => {
+                eprintln!("{:?}: {err:#}", pool.name);
+                failed += 1;
+                continue;
+            }
+        };
+        match kfs::join_local(&home, Some(&pool.name), &pool.ticket, Some(device_name.to_owned()), None, None) {
+            Ok((name, _)) => {
+                println!("Joining {name:?} as storage.");
+                joined += 1;
+            }
+            Err(err) => {
+                eprintln!("{:?}: {err:#}", pool.name);
+                failed += 1;
+            }
+        }
+    }
+    if joined > 0 {
+        println!("Run `kfs start` to connect to these pools.");
+    }
+    if failed > 0 {
+        bail!("{failed} pool(s) could not be joined");
+    }
     Ok(())
+}
+
+async fn apply_personal_offer<FEnroll>(
+    base: &Path,
+    accepted: Vec<(PathBuf, Config)>,
+    refusals: Vec<(String, anyhow::Error)>,
+    proofs: Vec<Enrollment>,
+    enroll: &mut FEnroll,
+) -> Result<()>
+where
+    for<'a> FEnroll: FnMut(&'a Path, Config, Vec<Enrollment>) -> EnrollFuture<'a>,
+{
+    let mut joined = 0usize;
+    let mut pending = 0usize;
+    let mut failed = refusals.len();
+
+    for (pool_name, err) in &refusals {
+        eprintln!("{pool_name:?}: {err:#}");
+    }
+
+    for (home, cfg) in accepted {
+        let pool_name = cfg.name.clone();
+        let pool_proofs: Vec<_> = proofs.iter().filter(|p| p.pool == cfg.pool).cloned().collect();
+        match enroll(&home, cfg, pool_proofs).await {
+            Ok(role) => {
+                remove_if_present(&home, KEY_FILE)?;
+                println!("Joined {pool_name:?} as {role}.");
+                joined += 1;
+            }
+            Err(err) if err.downcast_ref::<EnrollPairedError>() == Some(&EnrollPairedError::PermissionChanged) => {
+                remove_if_present(&home, KEY_FILE)?;
+                if home != base { let _ = fs::remove_dir(&home); }
+                eprintln!("{pool_name:?}: {err:#}");
+                failed += 1;
+            }
+            Err(err) => {
+                if home.join(PENDING_FILE).is_file() {
+                    remove_if_present(&home, KEY_FILE)?;
+                    eprintln!("Enrollment is pending for {pool_name:?}: {err:#}");
+                    pending += 1;
+                } else {
+                    eprintln!("{pool_name:?}: {err:#}");
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    if joined > 0 {
+        println!("Run `kfs start` to mount joined pools.");
+    }
+    finish_pool_summary(pending, failed)
+}
+
+fn finish_pool_summary(pending: usize, failed: usize) -> Result<()> {
+    match (pending, failed) {
+        (0, 0) => Ok(()),
+        (p, 0) => bail!("{p} enrollment(s) are pending; retry with `kfs up --retry`"),
+        (0, f) => bail!("{f} pool(s) could not be joined"),
+        (p, f) => bail!("{f} pool(s) could not be joined and {p} enrollment(s) are pending; retry pending enrollments with `kfs up --retry`"),
+    }
+}
+
+fn pending_pair_homes(base: &Path) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![base.to_owned()];
+    match fs::read_dir(base.join("pools")) {
+        Ok(list) => {
+            for entry in list {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        if dir.is_symlink() { continue; }
+        if dir.join("config.json").try_exists()? || dir.join("leaving").try_exists()? { continue; }
+        if dir.join(PENDING_FILE).is_file() {
+            out.push(dir);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+async fn retry_pending_with<FEnroll>(base: &Path, mut enroll: FEnroll) -> Result<()>
+where
+    for<'a> FEnroll: FnMut(&'a Path, Config, Vec<Enrollment>) -> EnrollFuture<'a>,
+{
+    let homes = pending_pair_homes(base)?;
+    ensure!(!homes.is_empty(), "no paired enrollment is pending");
+    let mut joined = 0usize;
+    let mut pending = 0usize;
+    let mut failed = 0usize;
+    for home in homes {
+        let raw = Zeroizing::new(fs::read(home.join(PENDING_FILE))?);
+        let (cfg, proofs): (Config, Vec<Enrollment>) = serde_json::from_slice(&raw)?;
+        let pool_name = cfg.name.clone();
+        match enroll(&home, cfg, proofs).await {
+            Ok(role) => {
+                remove_if_present(&home, KEY_FILE)?;
+                println!("Joined {pool_name:?} as {role}.");
+                joined += 1;
+            }
+            Err(err) if err.downcast_ref::<EnrollPairedError>() == Some(&EnrollPairedError::PermissionChanged) => {
+                remove_if_present(&home, KEY_FILE)?;
+                if home != base { let _ = fs::remove_dir(&home); }
+                eprintln!("{pool_name:?}: {err:#}");
+                failed += 1;
+            }
+            Err(err) => {
+                eprintln!("Still waiting for an issuing admin for {pool_name:?}: {err:#}");
+                pending += 1;
+            }
+        }
+    }
+    if joined > 0 {
+        println!("Run `kfs start` to mount joined pools.");
+    }
+    finish_pool_summary(pending, failed)
 }
 
 fn prompt(line: &str) -> Result<String> {
@@ -281,71 +965,135 @@ fn prompt(line: &str) -> Result<String> {
 }
 
 fn prompt_code() -> Result<Zeroizing<String>> {
-    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
-    let stdin = io::stdin();
-    if !stdin.is_terminal() { return Ok(Zeroizing::new(prompt("Code shown on the new device: ")?)); }
-    let original = tcgetattr(&stdin)?;
-    let mut hidden = original.clone();
-    hidden.local_modes.remove(LocalModes::ECHO);
-    struct Restore<'a>(&'a io::Stdin, rustix::termios::Termios);
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            let _ = rustix::termios::tcsetattr(self.0, rustix::termios::OptionalActions::Now, &self.1);
-        }
-    }
-    tcsetattr(&stdin, OptionalActions::Now, &hidden)?;
-    let guard = Restore(&stdin, original);
-    let answer = prompt("Code shown on the new device: ")?;
-    drop(guard);
-    println!();
-    Ok(Zeroizing::new(answer))
+    Ok(Zeroizing::new(prompt("Code shown on the new device: ")?))
 }
 
-async fn match_request(mail: Mailbox, id: [u8; 16], flow: Flow, code: &Code)
-    -> Result<Option<(Approver, Hello)>> {
+struct MatchedRequest {
+    id: [u8; 16],
+    approver: Approver,
+    hello: Hello,
+    start: Instant,
+    inbox: Inbox,
+}
+
+async fn match_request_with<M: MailboxApi>(
+    mail: M,
+    id: [u8; 16],
+    flow: Flow,
+    code: &Code,
+    timing: Timing,
+) -> std::result::Result<Option<MatchedRequest>, PairingError> {
     let start = Instant::now();
     let (mut approver, begin) = Approver::begin(flow, id, code, now(start))?;
-    publish(&mail, id, begin, start).await?;
-    let mut seen = BTreeSet::new();
-    let until = Instant::now() + ATTEMPT_WAIT;
-    while Instant::now() < until {
-        let bytes = match next_message(&mail, id, "new", &mut seen, ATTEMPT_WAIT, None).await {
-            Ok(bytes) => bytes, Err(_) => break,
+    publish(&mail, id, begin, start, timing, None).await?;
+    let mut inbox = Inbox::default();
+    let until = Instant::now() + timing.attempt_wait;
+    loop {
+        let rem = until.saturating_duration_since(Instant::now());
+        if rem.is_zero() { return Ok(None); }
+        let bytes = match inbox.next_message(&mail, id, "new", rem, timing, None).await {
+            Ok(bytes) => bytes,
+            Err(PairingError::Timeout) => return Ok(None),
+            Err(e) => return Err(e),
         };
         if !approver.matches_reply(&bytes) { continue; }
         return match approver.receive_reply(&bytes, now(start)) {
-            Ok(hello) => Ok(Some((approver, hello))),
+            Ok(hello) => Ok(Some(MatchedRequest { id, approver, hello, start, inbox })),
             Err(_) => Ok(None),
         };
     }
-    Ok(None)
 }
 
-pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<String>, storage: bool) -> Result<()> {
-    let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
-    let mail = Mailbox::new(&link)?;
-    let code_text = match code_text { Some(code) => Zeroizing::new(code), None => prompt_code()? };
-    Code::parse(&code_text).map_err(|_| anyhow::anyhow!("invalid pairing code"))?;
-    let flow = if storage { Flow::Storage } else { Flow::Personal };
-    let rows = mail.list().await?;
+async fn match_open_requests<M: MailboxApi>(
+    mail: &M,
+    flow: Flow,
+    code_text: &str,
+    timing: Timing,
+) -> Result<MatchedRequest> {
+    Code::parse(code_text).map_err(|_| anyhow::anyhow!("invalid pairing code"))?;
+    let rows = with_retry(timing, None, None, || mail.list()).await?;
     ensure!(!rows.is_empty(), "there are no open pairing requests for this account");
     let mut tasks = tokio::task::JoinSet::new();
     for row in rows.into_iter().take(4) {
         if row.version != "2" || row.expires <= node::now_ms() { continue; }
         let id = Mailbox::parse_id(&row.request_id)?;
         let mail = mail.clone();
-        let code = Code::parse(&code_text)?;
-        tasks.spawn(async move { (id, match_request(mail, id, flow, &code).await) });
+        let code = Code::parse(code_text)?;
+        tasks.spawn(async move { match_request_with(mail, id, flow, &code, timing).await });
     }
     let mut matched = Vec::new();
+    let mut saw_clean_miss = false;
+    let mut last_err: Option<PairingError> = None;
     while let Some(row) = tasks.join_next().await {
-        let (id, result) = row?;
-        if let Ok(Some((approver, hello))) = result { matched.push((id, approver, hello)); }
+        match row? {
+            Ok(Some(m)) => matched.push(m),
+            Ok(None) => saw_clean_miss = true,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if matched.is_empty() && !saw_clean_miss {
+        if let Some(err) = last_err {
+            return Err(err.into());
+        }
     }
     ensure!(!matched.is_empty(), "wrong or expired code; check the new device's screen");
     ensure!(matched.len() == 1, "more than one request matched; stop and use a fresh code");
-    let (id, mut approver, hello) = matched.pop().unwrap();
-    println!("New device: {}\nPlatform: {}\nVersion: {}", hello.name, hello.platform, hello.version);
+    Ok(matched.pop().unwrap())
+}
+
+async fn send_storage_offer_with<M: MailboxApi>(
+    mail: &M,
+    mut matched: MatchedRequest,
+    tickets: &[&str],
+    timing: Timing,
+) -> Result<()> {
+    let out = matched.approver.offer_storage(tickets)?;
+    publish(mail, matched.id, out, matched.start, timing, None).await?;
+    Ok(())
+}
+
+async fn complete_personal_approval_with<M: MailboxApi>(
+    mail: &M,
+    mut matched: MatchedRequest,
+    identity: &Identity,
+    pools: Vec<Pool>,
+    timing: Timing,
+) -> Result<()> {
+    let out = matched.approver.offer_personal(identity, pools)?;
+    publish(mail, matched.id, out, matched.start, timing, None).await?;
+    let deadline = Instant::now() + timing.attempt_wait;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            bail!("the new device did not answer; another approver may have finished first");
+        }
+        let bytes = match matched.inbox.next_message(mail, matched.id, "new", rem, timing, None).await {
+            Ok(bytes) => bytes,
+            Err(PairingError::Timeout) => {
+                bail!("the new device did not answer; another approver may have finished first");
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if bytes.first() != Some(&4) { continue; }
+        let proofs = match matched.approver.receive_devices(&bytes, now(matched.start), identity) {
+            Ok(proofs) => proofs,
+            Err(pair::Error::Rejected) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        publish(mail, matched.id, proofs, matched.start, timing, None).await?;
+        break;
+    }
+    Ok(())
+}
+
+pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<String>, storage: bool) -> Result<()> {
+    let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
+    let mail = Mailbox::new(&link)?;
+    let code_text = match code_text { Some(code) => Zeroizing::new(code), None => prompt_code()? };
+    let flow = if storage { Flow::Storage } else { Flow::Personal };
+    let timing = Timing::production();
+    let matched = match_open_requests(&mail, flow, &code_text, timing).await?;
+    println!("New device: {}\nPlatform: {}\nVersion: {}", matched.hello.name, matched.hello.platform, matched.hello.version);
     println!("Only continue if the code came from a device in front of you.");
     let identity = if storage { None } else { Some(Identity::load(base)?) };
     let mut choices = Vec::new();
@@ -384,7 +1132,7 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
                 .context("invalid local storage invite")?.to_owned());
         }
         let refs: Vec<&str> = tickets.iter().map(String::as_str).collect();
-        publish(&mail, id, approver.offer_storage(&refs)?, Instant::now()).await?;
+        send_storage_offer_with(&mail, matched, &refs, timing).await?;
         println!("Storage invite sent for {} pool(s).", choices.len());
     } else {
         let identity = identity.unwrap();
@@ -397,20 +1145,12 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
             let admins = serde_json::from_value(view["admins"].clone())?;
             pools.push(Pool { id: serde_json::from_value(view["pool"].clone())?, name, admins });
         }
-        let start = Instant::now();
-        publish(&mail, id, approver.offer_personal(&identity, pools)?, start).await?;
-        let mut seen = BTreeSet::new();
-        loop {
-            let bytes = next_message(&mail, id, "new", &mut seen, ATTEMPT_WAIT, None).await
-                .map_err(|e| if e.to_string() == TIMEOUT {
-                    anyhow::anyhow!("the new device did not answer; another approver may have finished first")
-                } else { e })?;
-            if bytes.first() != Some(&4) { continue; }
-            let proofs = approver.receive_devices(&bytes, now(start), &identity)?;
-            publish(&mail, id, proofs, start).await?;
-            println!("Enrollment proofs sent. The new device is contacting an issuing admin.");
-            break;
-        }
+        complete_personal_approval_with(&mail, matched, &identity, pools, timing).await?;
+        println!("Enrollment proofs sent. The new device is contacting an issuing admin.");
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "pairing_cli_tests.rs"]
+mod tests;

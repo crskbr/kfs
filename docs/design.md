@@ -273,10 +273,14 @@ one before it by the same author.
   opens a bounded service mailbox and displays a short code locally. The code
   authenticates a sealed exchange with an existing device that holds the
   person's identity. The approver selects locally known permissions and signs
-  enrollment proofs; the new device saves its keys before sending device
-  records, then uses the ordinary enrollment request and final member check.
-  For storage, an admin sends a single-use invite through the sealed exchange.
-  The service can relay or block messages but cannot choose a pool or a role.
+  enrollment proofs; the new device checks local pool names and trusted domains
+  before creating directories or sending device records, saves its keys before
+  sending device records, then uses the ordinary enrollment request and final
+  member check. Attempt counters persist across transient or permanent service
+  failures and are cleared only on completion, cancellation, expiry, the attempt
+  limit, or a request disappearing from the mailbox. For storage, an admin sends
+  a single-use invite through the sealed exchange. The service can relay or block
+  messages but cannot choose a pool or a role.
 - **Personal devices.** Immediately after the ordinary Add, the issuing admin
   records the signed personal proof and permission hash. Replay links the
   device only if that Add won admission, the full device and role match, and

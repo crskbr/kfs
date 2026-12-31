@@ -60,7 +60,7 @@ pub mod cli {
             validate_path,
         };
     }
-    pub mod config { pub use crate::config::{Config, Ticket, write_durable}; }
+    pub mod config { pub use crate::config::{Config, Invite, Ticket, write_durable}; }
     pub mod crypto { pub use crate::crypto::recovery_decode; }
     pub mod index { pub use crate::index::Keep; }
     pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, shared_root, validate}; }
@@ -73,7 +73,7 @@ pub mod cli {
         };
         pub mod control { pub use crate::node::control::{Request, request}; }
         #[cfg(all(feature = "service", feature = "pairing"))]
-        pub use crate::node::enroll_paired;
+        pub use crate::node::{EnrollPairedError, enroll_paired};
     }
     pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update}; }
     #[cfg(feature = "service")]

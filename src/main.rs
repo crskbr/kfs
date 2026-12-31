@@ -242,6 +242,12 @@ enum Cmd {
         #[cfg(feature = "pairing")]
         #[arg(long, conflicts_with_all = ["status", "code", "storage", "service"])]
         retry: bool,
+        #[cfg(feature = "pairing")]
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[cfg(feature = "pairing")]
+        #[command(flatten)]
+        discovery: node::Discovery,
     },
     /// Approve a new device with the code shown on its screen
     ///
@@ -751,12 +757,16 @@ async fn main() -> Result<()> {
         #[cfg(feature = "pairing")] code,
         #[cfg(feature = "pairing")] storage,
         #[cfg(feature = "pairing")] retry,
+        #[cfg(feature = "pairing")] relay,
+        #[cfg(feature = "pairing")] discovery,
     } = cli.cmd {
         ensure!(pool_empty, "linking applies to the whole home, omit --pool");
         return run_up(&base, service, name, status, json,
             #[cfg(feature = "pairing")] code,
             #[cfg(feature = "pairing")] storage,
-            #[cfg(feature = "pairing")] retry).await;
+            #[cfg(feature = "pairing")] retry,
+            #[cfg(feature = "pairing")] relay,
+            #[cfg(feature = "pairing")] discovery).await;
     }
     #[cfg(all(feature = "service", feature = "pairing"))]
     if let Cmd::Approve { code, storage } = cli.cmd {
@@ -1365,7 +1375,9 @@ fn print_event(event: Event<'_>) {
 async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool,
     #[cfg(feature = "pairing")] code: bool,
     #[cfg(feature = "pairing")] storage: bool,
-    #[cfg(feature = "pairing")] retry: bool) -> Result<()> {
+    #[cfg(feature = "pairing")] retry: bool,
+    #[cfg(feature = "pairing")] relay: RelayMode,
+    #[cfg(feature = "pairing")] discovery: node::Discovery) -> Result<()> {
     use kfs::cli::service;
     if show_status {
         let st = service::status(base)?;
@@ -1397,7 +1409,7 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
     let device = device_name(name)?;
     #[cfg(feature = "pairing")]
     if code || retry {
-        return pairing_cli::new_device(base, device, storage, retry, stop_signal(false)?).await;
+        return pairing_cli::new_device(base, device, storage, retry, relay, discovery, stop_signal(false)?).await;
     }
     let url = service_url.context("give --service URL")?;
     let stop = stop_signal(false)?;
@@ -1420,7 +1432,7 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
             println!("Linked to {url} as {machine_id}.");
             #[cfg(feature = "pairing")]
             if layout::private_homes(base)?.is_empty() {
-                return pairing_cli::new_device(base, device, storage, false, stop_signal(false)?).await;
+                return pairing_cli::new_device(base, device, storage, false, relay, discovery, stop_signal(false)?).await;
             }
         }
         service::LinkOutcome::Cancelled => {
@@ -1844,6 +1856,27 @@ mod tests {
             assert!(parse("--no-discovery --dht").is_err());
             assert!(parse("--no-discovery --local-discovery").is_err());
         }
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[test]
+    fn up_inherits_enroll_relay_and_discovery_defaults() {
+        use super::{Cli, Cmd, Parser, RelayMode};
+        for command in ["up --code", "up --retry", "up --status"] {
+            let cli = Cli::try_parse_from(format!("kfs {command}").split_whitespace()).unwrap();
+            let Cmd::Up { relay, discovery, .. } = cli.cmd else { unreachable!() };
+            assert!(matches!(relay, RelayMode::Default), "{command}");
+            assert_eq!((discovery.local_discovery, discovery.dht), (false, false), "{command}");
+        }
+        let cli = Cli::try_parse_from(["kfs", "up", "--code", "--relay", "none", "--no-discovery"]).unwrap();
+        let Cmd::Up { relay, discovery, code, .. } = cli.cmd else { unreachable!() };
+        assert!(code && matches!(relay, RelayMode::Disabled));
+        assert_eq!((discovery.local_discovery, discovery.dht), (false, false));
+
+        let cli = Cli::try_parse_from(["kfs", "up", "--retry", "--relay", "none", "--local-discovery", "--dht"]).unwrap();
+        let Cmd::Up { relay, discovery, retry, .. } = cli.cmd else { unreachable!() };
+        assert!(retry && matches!(relay, RelayMode::Disabled));
+        assert_eq!((discovery.local_discovery, discovery.dht), (true, true));
     }
 
     #[test]

@@ -1,0 +1,961 @@
+// SPDX-License-Identifier: MPL-2.0
+use super::*;
+use std::{
+    collections::HashMap,
+    os::unix::fs::MetadataExt,
+    sync::{Arc, Mutex},
+};
+use data_encoding::HEXLOWER;
+use iroh::{EndpointAddr, SecretKey};
+use kfs::{
+    cli::{
+        config::Ticket,
+        members::Log,
+    },
+    pair::Admin,
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kfs-pair-test-{label}-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self) -> &Path { &self.0 }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fast_timing() -> Timing {
+    Timing {
+        request_wait: Duration::from_secs(60),
+        poll_wait: Duration::from_millis(250),
+        attempt_wait: Duration::from_secs(4),
+        offer_wait: Duration::from_secs(4),
+        idle_sleep: Duration::from_millis(5),
+        retry_base: Duration::from_millis(5),
+        retry_max: Duration::from_millis(20),
+        retry_attempts: 4,
+    }
+}
+
+struct FakeBox {
+    opener: String,
+    opened: u64,
+    expires: u64,
+    messages: Vec<RawMessage>,
+}
+
+#[derive(Default)]
+struct FakeHubState {
+    boxes: HashMap<[u8; 16], FakeBox>,
+    closed: Vec<[u8; 16]>,
+    opened_ids: Vec<[u8; 16]>,
+    all_posts: Vec<Vec<u8>>,
+    // Fault queues (popped from front per operation):
+    open_faults: VecDeque<MailboxError>,
+    list_faults: VecDeque<MailboxError>,
+    post_faults: VecDeque<MailboxError>,
+    msg_faults: VecDeque<MailboxError>,
+    // Permanent error returned for every call when set:
+    permanent_fault: Option<MailboxError>,
+    // Reverse message rows returned by messages() to simulate reordering:
+    reverse_rows: bool,
+    // Drop next posted message matching kind (1..=5):
+    drop_kinds: VecDeque<u8>,
+    // Duplicate next posted message matching kind under a new seq:
+    duplicate_kinds: VecDeque<u8>,
+}
+
+#[derive(Clone)]
+struct FakeMailbox {
+    machine: String,
+    state: Arc<Mutex<FakeHubState>>,
+}
+
+impl FakeMailbox {
+    fn pair() -> (Self, Self, Arc<Mutex<FakeHubState>>) {
+        let state = Arc::new(Mutex::new(FakeHubState::default()));
+        (
+            Self { machine: "new-machine".into(), state: state.clone() },
+            Self { machine: "approver-machine".into(), state: state.clone() },
+            state,
+        )
+    }
+
+    fn inject_raw(&self, id: [u8; 16], side: &str, machine: &str, bytes: Vec<u8>) {
+        let mut st = self.state.lock().unwrap();
+        let b = st.boxes.get_mut(&id).expect("box exists");
+        let seq = b.messages.len() as u64 + 1;
+        b.messages.push((seq, side.into(), machine.into(), bytes));
+    }
+}
+
+impl MailboxApi for FakeMailbox {
+    fn machine_id(&self) -> &str { &self.machine }
+
+    async fn open(&self, id: [u8; 16]) -> MailboxResult<()> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
+        if let Some(err) = st.open_faults.pop_front() { return Err(err); }
+        let now = node::now_ms();
+        st.opened_ids.push(id);
+        st.boxes.insert(id, FakeBox {
+            opener: self.machine.clone(),
+            opened: now,
+            expires: now + 86_400_000,
+            messages: Vec::new(),
+        });
+        Ok(())
+    }
+
+    async fn list(&self) -> MailboxResult<Vec<OpenRequest>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
+        if let Some(err) = st.list_faults.pop_front() { return Err(err); }
+        Ok(st.boxes.iter().map(|(id, b)| OpenRequest {
+            request_id: HEXLOWER.encode(id),
+            opened: b.opened,
+            expires: b.expires,
+            version: "2".into(),
+        }).collect())
+    }
+
+    async fn post(&self, id: [u8; 16], bytes: &[u8]) -> MailboxResult<u64> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
+        if let Some(err) = st.post_faults.pop_front() { return Err(err); }
+        st.all_posts.push(bytes.to_vec());
+        if let Some(&k) = bytes.first() && st.drop_kinds.front() == Some(&k) {
+            st.drop_kinds.pop_front();
+            let b = st.boxes.get(&id).ok_or(MailboxError::Missing)?;
+            return Ok(b.messages.len() as u64 + 1);
+        }
+        let dup = bytes.first().is_some_and(|k| st.duplicate_kinds.front() == Some(k));
+        if dup { st.duplicate_kinds.pop_front(); }
+        let b = st.boxes.get_mut(&id).ok_or(MailboxError::Missing)?;
+        let side = if self.machine == b.opener { "new" } else { "approver" };
+        let seq = b.messages.len() as u64 + 1;
+        b.messages.push((seq, side.into(), self.machine.clone(), bytes.to_vec()));
+        if dup {
+            let seq2 = b.messages.len() as u64 + 1;
+            b.messages.push((seq2, side.into(), self.machine.clone(), bytes.to_vec()));
+        }
+        Ok(seq)
+    }
+
+    async fn messages(&self, id: [u8; 16], after: u64) -> MailboxResult<Vec<RawMessage>> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
+        if let Some(err) = st.msg_faults.pop_front() { return Err(err); }
+        let reverse = st.reverse_rows;
+        let b = st.boxes.get(&id).ok_or(MailboxError::Missing)?;
+        let mut rows: Vec<RawMessage> = b.messages.iter().filter(|m| m.0 > after).cloned().collect();
+        if reverse { rows.reverse(); }
+        Ok(rows)
+    }
+
+    async fn close(&self, id: [u8; 16]) -> MailboxResult<()> {
+        let mut st = self.state.lock().unwrap();
+        st.closed.push(id);
+        st.boxes.remove(&id);
+        Ok(())
+    }
+}
+
+fn make_pool(name: &str) -> (SecretKey, Pool) {
+    let pool_key = SecretKey::generate();
+    let admin_key = SecretKey::generate();
+    let pool = Pool {
+        id: pool_key.public(),
+        name: name.into(),
+        admins: vec![Admin { addr: EndpointAddr::from(admin_key.public()), permission: [7u8; 32] }],
+    };
+    (pool_key, pool)
+}
+
+fn make_storage_ticket(name: &str) -> (SecretKey, String) {
+    let pool_key = SecretKey::generate();
+    let admin_key = SecretKey::generate();
+    let ticket = Ticket {
+        pool: pool_key.public(),
+        name: name.into(),
+        invite: Some(kfs::cli::config::Invite {
+            seed: rand::random(),
+            role: Role::Storage,
+            expires: node::now_ms() + 600_000,
+        }),
+        peers: vec![EndpointAddr::from(admin_key.public())],
+    };
+    (pool_key, ticket.encode())
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().mode() & 0o777
+}
+
+fn fake_join_success(home: &Path, cfg: &Config) -> Result<Role> {
+    let log = Log::new(cfg.pool);
+    cfg.init(home, &log)?;
+    Ok(Role::Editor)
+}
+
+fn assert_no_secrets_in_mailbox(state: &Arc<Mutex<FakeHubState>>, needles: &[&[u8]]) {
+    let st = state.lock().unwrap();
+    for msg in &st.all_posts {
+        for needle in needles {
+            assert!(!needle.is_empty());
+            assert!(!msg.windows(needle.len()).any(|w| w == *needle),
+                "secret leaked in mailbox message");
+        }
+    }
+}
+
+#[test]
+fn pairing_lock_is_0600_and_does_not_block_service_or_allow_duplicates() {
+    let dir = TempDir::new("lock");
+    let base = dir.path();
+    let svc_path = base.join("service.json");
+    write_durable(&svc_path, br#"{"url":"http://127.0.0.1:9","machine_id":"m1","token":"tok"}"#).unwrap();
+
+    let lock = lock_pairing(base).unwrap();
+    assert_eq!(mode_of(&base.join(LOCK_FILE)), 0o600);
+    // A second lock fails immediately without deadlocking.
+    assert!(lock_pairing(base).is_err());
+    // service::load, service::status, and service::unlink all take the home dir flock
+    // and must return immediately while pairing.lock is held.
+    assert!(service::load(base).unwrap().is_some());
+    assert!(service::status(base).unwrap().linked);
+    assert!(service::unlink(base).unwrap());
+    assert!(!service::status(base).unwrap().linked);
+    drop(lock);
+    // Releasing the lock lets a new pairing lock succeed.
+    let _lock2 = lock_pairing(base).unwrap();
+}
+
+#[tokio::test]
+async fn honest_personal_flow_single_and_multi_pool_with_0600_cleanup_and_no_leaks() {
+    let dir = TempDir::new("personal");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let identity = Identity::generate("Chris").unwrap();
+    let (pk1, pool1) = make_pool("alpha");
+    let (pk2, pool2) = make_pool("beta");
+    let pools = vec![pool1.clone(), pool2.clone()];
+    let timing = fast_timing();
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let keys_modes = Arc::new(Mutex::new(Vec::<(PathBuf, u32)>::new()));
+    let keys_modes_cb = keys_modes.clone();
+
+    let base_new = base.clone();
+    let new_task = tokio::spawn(async move {
+        new_device_with(
+            &base_new,
+            &new_mail,
+            "laptop".into(),
+            false,
+            timing,
+            stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            move |home, cfg, proofs| {
+                assert_eq!(proofs.len(), 1);
+                let kp = home.join(KEY_FILE);
+                assert!(kp.is_file(), "pair-keys.json must exist before enroll");
+                keys_modes_cb.lock().unwrap().push((kp.clone(), mode_of(&kp)));
+                let res = fake_join_success(home, &cfg);
+                Box::pin(async move { res })
+            },
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    assert_eq!(matched.hello.name, "laptop");
+    complete_personal_approval_with(&app_mail, matched, &identity, pools, timing).await.unwrap();
+    new_task.await.unwrap().unwrap();
+
+    // First pool goes into base (per layout::new_home), second into base/pools/beta.
+    assert!(base.join("config.json").is_file());
+    assert!(base.join("pools/beta/config.json").is_file());
+    assert!(!base.join(KEY_FILE).exists());
+    assert!(!base.join("pools/beta").join(KEY_FILE).exists());
+    assert!(!base.join(COUNT_FILE).exists());
+    assert_eq!(hub.lock().unwrap().closed.len(), 1);
+    let modes = keys_modes.lock().unwrap();
+    assert_eq!(modes.len(), 2);
+    for (_, mode) in modes.iter() { assert_eq!(*mode, 0o600); }
+    assert_no_secrets_in_mailbox(&hub, &[
+        code.as_bytes(),
+        pk1.public().as_bytes(),
+        pk2.public().as_bytes(),
+        identity.id().as_bytes(),
+    ]);
+}
+
+#[tokio::test]
+async fn honest_storage_flow_multi_pool_and_no_leaks() {
+    let dir = TempDir::new("storage");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let (pk1, t1) = make_storage_ticket("vault-a");
+    let (pk2, t2) = make_storage_ticket("vault-b");
+    let timing = fast_timing();
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let new_task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "box".into(), true, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!("storage does not call enroll") }),
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Storage, &code, timing).await.unwrap();
+    send_storage_offer_with(&app_mail, matched, &[t1.as_str(), t2.as_str()], timing).await.unwrap();
+    new_task.await.unwrap().unwrap();
+
+    assert!(base.join("config.json").is_file());
+    assert!(base.join("pools/vault-b/config.json").is_file());
+    assert!(!base.join(COUNT_FILE).exists());
+    assert_eq!(hub.lock().unwrap().closed.len(), 1);
+    assert_no_secrets_in_mailbox(&hub, &[
+        code.as_bytes(),
+        t1.as_bytes(),
+        t2.as_bytes(),
+        pk1.public().as_bytes(),
+        pk2.public().as_bytes(),
+    ]);
+}
+
+#[tokio::test]
+async fn dropped_duplicated_reordered_corrupted_wrong_side_and_single_timebase() {
+    let dir = TempDir::new("adversarial");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let identity = Identity::generate("Chris").unwrap();
+    let (_, pool) = make_pool("photos");
+    let timing = fast_timing();
+
+    {
+        let mut st = hub.lock().unwrap();
+        st.reverse_rows = true;
+        // Duplicate the live Begin (kind 1) under a second seq while new_device is in AwaitOffer!
+        // Without is_fresh_begin, this would abort the live attempt.
+        st.duplicate_kinds.push_back(1);
+    }
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let new_mail_task = new_mail.clone();
+    let new_task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail_task, "phone".into(), false, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |home, cfg, _| {
+                let res = fake_join_success(home, &cfg);
+                Box::pin(async move { res })
+            },
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let req_id = hub.lock().unwrap().opened_ids[0];
+
+    // Inject corrupted Begin, wrong-side message, and own-machine echo before real attempt.
+    app_mail.inject_raw(req_id, "approver", "approver-machine", vec![1, 0, 9, 9]);
+    app_mail.inject_raw(req_id, "new", "approver-machine", vec![1, 1, 2, 3]);
+    app_mail.inject_raw(req_id, "approver", "new-machine", vec![1, 1, 2, 3]);
+
+    // First attempt: drop the Offer (kind 3) so new_device abandons when the next Begin arrives.
+    hub.lock().unwrap().drop_kinds.push_back(3);
+    let first = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    let dropped_offer = first.approver;
+    let mut dropped_offer = dropped_offer;
+    let out = dropped_offer.offer_personal(&identity, vec![pool.clone()]).unwrap();
+    publish(&app_mail, first.id, out, first.start, timing, None).await.unwrap();
+
+    // Second attempt: honest match, then pause 500ms to test single Instant time base
+    // (old code created a fresh Instant::now() and would sleep an extra ~750ms+),
+    // AND inject corrupted kind-4 Devices + wrong-side messages before real Devices!
+    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Inject forged kind-4 (Devices) and wrong-side kind-4 before real Devices arrives.
+    new_mail.inject_raw(req_id, "new", "new-machine", vec![4; 80]);
+    new_mail.inject_raw(req_id, "approver", "new-machine", vec![4; 80]);
+    // Inject corrupted kind-3 (Offer) and kind-5 (Proofs) to new_device as well.
+    app_mail.inject_raw(req_id, "approver", "approver-machine", vec![3; 80]);
+    app_mail.inject_raw(req_id, "approver", "approver-machine", vec![5; 80]);
+
+    let t_offer = Instant::now();
+    complete_personal_approval_with(&app_mail, matched, &identity, vec![pool], timing).await.unwrap();
+    // Single Instant timebase means offer_personal's not_before was already elapsed during the 400ms pause,
+    // so the whole offer->devices->proofs finishes well within ~1.2s (not delayed by an extra 400ms+ per step).
+    assert!(t_offer.elapsed() < Duration::from_secs(3), "took too long: {:?}", t_offer.elapsed());
+    new_task.await.unwrap().unwrap();
+    assert!(base.join("config.json").is_file());
+}
+
+#[tokio::test]
+async fn transient_errors_recover_and_stop_interrupts_backoff() {
+    let dir = TempDir::new("transient");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let (_, ticket) = make_storage_ticket("docs");
+    let timing = fast_timing();
+
+    {
+        let mut st = hub.lock().unwrap();
+        st.open_faults.push_back(MailboxError::Transient("503".into()));
+        st.open_faults.push_back(MailboxError::Transient("429".into()));
+        st.list_faults.push_back(MailboxError::Transient("timeout".into()));
+        st.post_faults.push_back(MailboxError::Transient("502".into()));
+        st.msg_faults.push_back(MailboxError::Transient("connect".into()));
+        st.msg_faults.push_back(MailboxError::Transient("500".into()));
+    }
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let new_task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "box".into(), true, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Storage, &code, timing).await.unwrap();
+    send_storage_offer_with(&app_mail, matched, &[ticket.as_str()], timing).await.unwrap();
+    new_task.await.unwrap().unwrap();
+    assert!(base.join("config.json").is_file());
+
+    // Now verify stop interrupts long retry backoff immediately and clears counters.
+    let dir2 = TempDir::new("cancel-backoff");
+    let (new_mail2, _, hub2) = FakeMailbox::pair();
+    let slow_retry = Timing {
+        retry_base: Duration::from_secs(30),
+        retry_max: Duration::from_secs(60),
+        retry_attempts: 5,
+        ..fast_timing()
+    };
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (opened_tx, mut opened_rx) = watch::channel(false);
+    let base2 = dir2.path().to_owned();
+    let hub2_clone = hub2.clone();
+    let t = tokio::spawn(async move {
+        new_device_with(
+            &base2, &new_mail2, "box".into(), true, slow_retry, stop_rx,
+            |_| { let _ = opened_tx.send(true); },
+            |_, _| {},
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    opened_rx.changed().await.unwrap();
+    hub2_clone.lock().unwrap().permanent_fault = Some(MailboxError::Transient("503".into()));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let t0 = Instant::now();
+    stop_tx.send(true).unwrap();
+    let err = t.await.unwrap().unwrap_err();
+    assert!(matches!(err.downcast_ref::<PairingError>(), Some(PairingError::Cancelled)));
+    assert!(t0.elapsed() < Duration::from_secs(2), "backoff ignored stop: {:?}", t0.elapsed());
+    assert!(!dir2.path().join(COUNT_FILE).exists());
+    assert_eq!(hub2.lock().unwrap().closed.len(), 1);
+}
+
+#[tokio::test]
+async fn permanent_service_failure_preserves_counters_and_resumes() {
+    let dir = TempDir::new("perm-fail");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let timing = fast_timing();
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_run1 = base.clone();
+    let new_mail1 = new_mail.clone();
+    let run1 = tokio::spawn(async move {
+        new_device_with(
+            &base_run1, &new_mail1, "laptop".into(), true, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    assert!(match_open_requests(&app_mail, Flow::Storage, wrong, timing).await.is_err());
+
+    // Now make the service fail permanently with 500 (exhausts transient retries).
+    hub.lock().unwrap().permanent_fault = Some(MailboxError::Transient("500 internal".into()));
+    let err = run1.await.unwrap().unwrap_err();
+    assert!(matches!(err.downcast_ref::<PairingError>(), Some(PairingError::Mailbox(MailboxError::Transient(_)))));
+    // Request was NOT closed and pair-counters.json was preserved with 1 recorded failure!
+    assert!(hub.lock().unwrap().closed.is_empty());
+    let saved: SavedCounters = serde_json::from_slice(&fs::read(base.join(COUNT_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.state.failures(), 1);
+    let req_id = saved.state.request();
+
+    // Service fails with non-transient 401 -> still must NOT clear counters!
+    hub.lock().unwrap().permanent_fault = Some(MailboxError::Unauthorized);
+    let (_s_tx, s_rx) = watch::channel(false);
+    let err2 = new_device_with(
+        &base, &new_mail, "laptop".into(), true, timing, s_rx,
+        |_| {}, |_, _| {}, |_, _, _| Box::pin(async { unreachable!() }),
+    ).await.unwrap_err();
+    assert!(matches!(err2.downcast_ref::<PairingError>(), Some(PairingError::Mailbox(MailboxError::Unauthorized))));
+    assert!(base.join(COUNT_FILE).is_file());
+
+    // Service recovers -> rerun resumes the SAME request ID and completes!
+    hub.lock().unwrap().permanent_fault = None;
+    let (_, ticket) = make_storage_ticket("recovered");
+    let (code_tx2, mut code_rx2) = watch::channel(String::new());
+    let (_stop_tx2, stop_rx2) = watch::channel(false);
+    let base_run2 = base.clone();
+    let run2 = tokio::spawn(async move {
+        new_device_with(
+            &base_run2, &new_mail, "laptop".into(), true, timing, stop_rx2,
+            |opened| assert!(!opened, "must resume existing request"),
+            |_, code| { let _ = code_tx2.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    code_rx2.changed().await.unwrap();
+    let code2 = code_rx2.borrow().clone();
+    assert_eq!(hub.lock().unwrap().opened_ids, vec![req_id]);
+    let matched = match_open_requests(&app_mail, Flow::Storage, &code2, timing).await.unwrap();
+    assert_eq!(matched.id, req_id);
+    send_storage_offer_with(&app_mail, matched, &[ticket.as_str()], timing).await.unwrap();
+    run2.await.unwrap().unwrap();
+    assert!(!base.join(COUNT_FILE).exists());
+}
+
+#[tokio::test]
+async fn missing_request_handles_pre_open_crash_and_service_drop() {
+    let timing = fast_timing();
+
+    // Case A: Crash between saving pair-counters.json (open: false) and mail.open().
+    let dir_a = TempDir::new("pre-open");
+    let base_a = dir_a.path().to_owned();
+    let (new_mail_a, app_mail_a, hub_a) = FakeMailbox::pair();
+    let dev = NewDevice::new(Flow::Storage, hello("box".into()), 0).unwrap();
+    let pre_id = dev.counters().request();
+    save_counters(&base_a, &SavedCounters {
+        state: dev.counters().clone(),
+        opened: node::now_ms(),
+        name: "box".into(),
+        open: false,
+    }).unwrap();
+    let (_, ticket) = make_storage_ticket("vault");
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_a2 = base_a.clone();
+    let task_a = tokio::spawn(async move {
+        new_device_with(
+            &base_a2, &new_mail_a, "box".into(), true, timing, stop_rx,
+            |opened| assert!(opened, "pre-open crash must open the saved request"),
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    assert_eq!(hub_a.lock().unwrap().opened_ids, vec![pre_id]);
+    let matched = match_open_requests(&app_mail_a, Flow::Storage, &code, timing).await.unwrap();
+    assert_eq!(matched.id, pre_id);
+    send_storage_offer_with(&app_mail_a, matched, &[ticket.as_str()], timing).await.unwrap();
+    task_a.await.unwrap().unwrap();
+
+    // Case B: Already opened (open: true) and service dropped it -> clear counters & ask user to rerun.
+    let dir_b = TempDir::new("dropped-req");
+    let base_b = dir_b.path().to_owned();
+    let (new_mail_b, _, hub_b) = FakeMailbox::pair();
+    let dev_b = NewDevice::new(Flow::Storage, hello("box".into()), 0).unwrap();
+    save_counters(&base_b, &SavedCounters {
+        state: dev_b.counters().clone(),
+        opened: node::now_ms(),
+        name: "box".into(),
+        open: true,
+    }).unwrap();
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let err = new_device_with(
+        &base_b, &new_mail_b, "box".into(), true, timing, stop_rx,
+        |_| {}, |_, _| {}, |_, _, _| Box::pin(async { unreachable!() }),
+    ).await.unwrap_err();
+    assert!(matches!(err.downcast_ref::<PairingError>(), Some(PairingError::RequestMissing)));
+    assert!(!base_b.join(COUNT_FILE).exists(), "dropped request counters must be cleared");
+    assert!(hub_b.lock().unwrap().opened_ids.is_empty(), "must never silently open a fresh request");
+
+    // Case C: Request disappears mid-wait (404/410) -> clear counters, return RequestMissing, no reopen.
+    let dir_c = TempDir::new("gone-mid-wait");
+    let base_c = dir_c.path().to_owned();
+    let (new_mail_c, _, hub_c) = FakeMailbox::pair();
+    let (opened_tx, mut opened_rx) = watch::channel(false);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_c2 = base_c.clone();
+    let task_c = tokio::spawn(async move {
+        new_device_with(
+            &base_c2, &new_mail_c, "box".into(), true, timing, stop_rx,
+            |_| { let _ = opened_tx.send(true); },
+            |_, _| {},
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    opened_rx.changed().await.unwrap();
+    hub_c.lock().unwrap().boxes.clear();
+    let err_c = task_c.await.unwrap().unwrap_err();
+    assert!(matches!(err_c.downcast_ref::<PairingError>(), Some(PairingError::RequestMissing)));
+    assert!(!base_c.join(COUNT_FILE).exists());
+    assert_eq!(hub_c.lock().unwrap().opened_ids.len(), 1);
+}
+
+#[tokio::test]
+async fn attempt_limit_persists_across_restarts() {
+    let dir = TempDir::new("limit");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let timing = Timing {
+        offer_wait: Duration::from_millis(600),
+        attempt_wait: Duration::from_millis(1200),
+        ..fast_timing()
+    };
+
+    // Helper: send a single Begin with wrong code directly so 20 attempts finish quickly.
+    let send_wrong_begin = |mail: &FakeMailbox, id: [u8; 16]| {
+        let wrong = Code::parse("000000").unwrap();
+        let (_, mut out) = Approver::begin(Flow::Storage, id, &wrong, 0).unwrap();
+        let bytes = out.take_bytes(250).unwrap();
+        let mail = mail.clone();
+        async move { mail.post(id, &bytes).await.unwrap(); }
+    };
+
+    // Run 1: open request and record 12 failed attempts, then simulate service error.
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base1 = base.clone();
+    let new_mail1 = new_mail.clone();
+    let run1 = tokio::spawn(async move {
+        new_device_with(
+            &base1, &new_mail1, "box".into(), true, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    code_rx.changed().await.unwrap();
+    let req_id = hub.lock().unwrap().opened_ids[0];
+    let current_failures = |base: &Path| -> usize {
+        fs::read(base.join(COUNT_FILE)).ok()
+            .and_then(|raw| serde_json::from_slice::<SavedCounters>(&raw).ok())
+            .map_or(0, |s| s.state.failures())
+    };
+    while current_failures(&base) < 12 {
+        let before = current_failures(&base);
+        send_wrong_begin(&app_mail, req_id).await;
+        // A Begin arriving right after the 5th/10th failure triggers code rotation
+        // and is discarded so it does not spend an attempt of the new code.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline && current_failures(&base) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    hub.lock().unwrap().permanent_fault = Some(MailboxError::Other("service down".into()));
+    let _ = run1.await.unwrap().unwrap_err();
+    let saved: SavedCounters = serde_json::from_slice(&fs::read(base.join(COUNT_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.state.failures(), 12);
+
+    // Run 2: service returns, resume same request, send wrong attempts up to 20 -> AttemptLimit!
+    hub.lock().unwrap().permanent_fault = None;
+    let (code_tx2, mut code_rx2) = watch::channel(String::new());
+    let (_stop_tx2, stop_rx2) = watch::channel(false);
+    let base2 = base.clone();
+    let run2 = tokio::spawn(async move {
+        new_device_with(
+            &base2, &new_mail, "box".into(), true, timing, stop_rx2,
+            |opened| assert!(!opened),
+            |_, code| { let _ = code_tx2.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    code_rx2.changed().await.unwrap();
+    while current_failures(&base) < 20 && !run2.is_finished() {
+        let before = current_failures(&base);
+        send_wrong_begin(&app_mail, req_id).await;
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline && current_failures(&base) == before && !run2.is_finished() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    // Wait for the 20th attempt to time out (offer_wait = 600ms) -> AttemptLimit!
+    let err = run2.await.unwrap().unwrap_err();
+    assert!(matches!(err.downcast_ref::<PairingError>(), Some(PairingError::AttemptLimit)), "{err:#}");
+    assert!(!base.join(COUNT_FILE).exists(), "attempt limit must clear counters");
+    assert_eq!(hub.lock().unwrap().closed, vec![req_id]);
+}
+
+#[tokio::test]
+async fn offer_name_conflicts_refuse_without_creating_dirs_or_sending_devices() {
+    let dir = TempDir::new("conflicts");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let identity = Identity::generate("Chris").unwrap();
+    let timing = fast_timing();
+
+    // 1. Create an existing pool "existing" in base, and a trusted domain "work.example.org".
+    let existing_pool = SecretKey::generate();
+    let existing_cfg = Config::new(existing_pool.public(), "existing".into(), "laptop".into());
+    existing_cfg.init(&base, &Log::new(existing_pool.public())).unwrap();
+    let original_config = fs::read(base.join("config.json")).unwrap();
+
+    let trusted_pool = SecretKey::generate().public();
+    let trusted_admin = SecretKey::generate().public();
+    domains::run(&base, domains::Action::Trust {
+        domain: "work.example.org".into(),
+        pool_id: trusted_pool,
+        admin_id: trusted_admin,
+    }).unwrap();
+
+    // Offer 3 conflicting pools:
+    // (a) already joined pool ID (under a different name)
+    // (b) different pool ID with same name "existing"
+    // (c) "work.example.org" with wrong pool ID
+    let mut already_joined = make_pool("renamed").1;
+    already_joined.id = existing_pool.public();
+    let (_, same_name_diff_pool) = make_pool("existing");
+    let (_, domain_conflict) = make_pool("work.example.org");
+    let bad_pools = vec![already_joined, same_name_diff_pool, domain_conflict];
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let new_task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "laptop".into(), false, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!("refused pools must not enroll") }),
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    // Approver posts Offer; new device refuses ALL pools before sending Devices!
+    let mut approver = matched.approver;
+    let offer_msg = approver.offer_personal(&identity, bad_pools).unwrap();
+    publish(&app_mail, matched.id, offer_msg, matched.start, timing, None).await.unwrap();
+
+    let err = new_task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("3 pool(s) could not be joined"), "{err:#}");
+    // No Devices message (kind 4) was ever posted!
+    assert!(!hub.lock().unwrap().all_posts.iter().any(|m| m.first() == Some(&4)));
+    // No pool directories were created, and existing config.json is byte-for-byte untouched!
+    assert!(!base.join("pools").exists());
+    assert_eq!(fs::read(base.join("config.json")).unwrap(), original_config);
+}
+
+#[tokio::test]
+async fn several_pools_partial_failure_pending_permission_changed_and_retry() {
+    let dir = TempDir::new("multi-outcome");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, _hub) = FakeMailbox::pair();
+    let identity = Identity::generate("Chris").unwrap();
+    let (_, pool_ok) = make_pool("good");
+    let (_, pool_offline) = make_pool("offline");
+    let (_, pool_revoked) = make_pool("revoked");
+    let pools = vec![pool_ok.clone(), pool_offline.clone(), pool_revoked.clone()];
+    let timing = fast_timing();
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let new_task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "laptop".into(), false, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |home, cfg, proofs| {
+                let res = match cfg.name.as_str() {
+                    "good" => fake_join_success(home, &cfg),
+                    "offline" => {
+                        let raw = Zeroizing::new(serde_json::to_vec(&(&cfg, &proofs)).unwrap());
+                        write_durable(&home.join(PENDING_FILE), &raw).unwrap();
+                        Err(anyhow::anyhow!("no issuing admin is online"))
+                    }
+                    "revoked" => Err(anyhow::Error::new(EnrollPairedError::PermissionChanged)),
+                    other => panic!("unexpected pool {other}"),
+                };
+                Box::pin(async move { res })
+            },
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    complete_personal_approval_with(&app_mail, matched, &identity, pools, timing).await.unwrap();
+
+    let err = new_task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("kfs up --retry"), "{err:#}");
+    assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
+
+    // "good" joined in base and its pair-keys.json is gone.
+    assert!(base.join("config.json").is_file());
+    assert!(!base.join(KEY_FILE).exists());
+    // "revoked" has no config, no pair-keys, no pair-pending, and its empty dir was cleaned up.
+    assert!(!base.join("pools/revoked").exists());
+    // "offline" has 0600 pair-pending.json and no redundant pair-keys.json.
+    let pending_path = base.join("pools/offline").join(PENDING_FILE);
+    assert!(pending_path.is_file());
+    assert_eq!(mode_of(&pending_path), 0o600);
+    assert!(!base.join("pools/offline").join(KEY_FILE).exists());
+
+    // First retry while admin is still offline -> fails naming `kfs up --retry`, pending file survives.
+    let err_still = retry_pending_with(&base, |_, _, _| {
+        Box::pin(async { Err(anyhow::anyhow!("still offline")) })
+    }).await.unwrap_err();
+    assert!(err_still.to_string().contains("kfs up --retry"), "{err_still:#}");
+    assert!(pending_path.is_file());
+
+    // Second retry when admin comes online -> joins "offline" and cleans up pending file!
+    retry_pending_with(&base, |home, cfg, _| {
+        let res = fake_join_success(home, &cfg).and_then(|role| {
+            fs::remove_file(home.join(PENDING_FILE))?;
+            Ok(role)
+        });
+        Box::pin(async move { res })
+    }).await.unwrap();
+    assert!(base.join("pools/offline/config.json").is_file());
+    assert!(!pending_path.exists());
+}
+
+#[tokio::test]
+async fn crash_after_pair_keys_saved_recovers_with_same_device_key() {
+    let dir = TempDir::new("crash-keys");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let identity = Identity::generate("Chris").unwrap();
+    let (_, pool) = make_pool("family");
+    let timing = fast_timing();
+
+    // Run 1: drop Proofs (kind 5) so new_device saves pair-keys.json, sends Devices, then times out / crashes!
+    hub.lock().unwrap().drop_kinds.push_back(5);
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base1 = base.clone();
+    let new_mail1 = new_mail.clone();
+    let run1 = tokio::spawn(async move {
+        new_device_with(
+            &base1, &new_mail1, "laptop".into(), false,
+            Timing { attempt_wait: Duration::from_millis(600), ..timing },
+            stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    code_rx.changed().await.unwrap();
+    let code1 = code_rx.borrow().clone();
+    let matched1 = match_open_requests(&app_mail, Flow::Personal, &code1, timing).await.unwrap();
+    complete_personal_approval_with(&app_mail, matched1, &identity, vec![pool.clone()], timing).await.unwrap();
+    let err1 = run1.await.unwrap().unwrap_err();
+    assert!(matches!(err1.downcast_ref::<PairingError>(), Some(PairingError::Timeout)));
+
+    // pair-keys.json survived (0600) with the device's keypair!
+    let key_path = base.join(KEY_FILE);
+    assert!(key_path.is_file());
+    assert_eq!(mode_of(&key_path), 0o600);
+    let saved_dev_id = load_pair_keys(&base).unwrap().unwrap().key().public();
+
+    // Run 2: pair again -> must reuse the exact same device keypair and clean up pair-keys.json!
+    let (code_tx2, mut code_rx2) = watch::channel(String::new());
+    let (_stop_tx2, stop_rx2) = watch::channel(false);
+    let enrolled_id = Arc::new(Mutex::new(None));
+    let enrolled_id_cb = enrolled_id.clone();
+    let base2 = base.clone();
+    let run2 = tokio::spawn(async move {
+        new_device_with(
+            &base2, &new_mail, "laptop".into(), false, timing, stop_rx2,
+            |_| {},
+            |_, code| { let _ = code_tx2.send(code.to_owned()); },
+            move |home, cfg, _| {
+                *enrolled_id_cb.lock().unwrap() = Some(cfg.key().public());
+                let res = fake_join_success(home, &cfg);
+                Box::pin(async move { res })
+            },
+        ).await
+    });
+    code_rx2.changed().await.unwrap();
+    let code2 = code_rx2.borrow().clone();
+    let matched2 = match_open_requests(&app_mail, Flow::Personal, &code2, timing).await.unwrap();
+    complete_personal_approval_with(&app_mail, matched2, &identity, vec![pool], timing).await.unwrap();
+    run2.await.unwrap().unwrap();
+
+    assert_eq!(*enrolled_id.lock().unwrap(), Some(saved_dev_id));
+    assert!(base.join("config.json").is_file());
+    assert!(!key_path.exists());
+}
+
+#[tokio::test]
+async fn storage_offer_partial_conflict_joins_valid_pool_and_exits_nonzero() {
+    let dir = TempDir::new("storage-partial");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, _hub) = FakeMailbox::pair();
+    let timing = fast_timing();
+
+    // Trust a domain that conflicts with the first storage ticket, while the second is valid.
+    let trusted_pool = SecretKey::generate().public();
+    let trusted_admin = SecretKey::generate().public();
+    domains::run(&base, domains::Action::Trust {
+        domain: "blocked.example.org".into(),
+        pool_id: trusted_pool,
+        admin_id: trusted_admin,
+    }).unwrap();
+    let (_, bad_ticket) = make_storage_ticket("blocked.example.org");
+    let (_, good_ticket) = make_storage_ticket("good-vault");
+
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "box".into(), true, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Storage, &code, timing).await.unwrap();
+    send_storage_offer_with(&app_mail, matched, &[bad_ticket.as_str(), good_ticket.as_str()], timing).await.unwrap();
+
+    let err = task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
+    assert!(!base.join("pools/blocked.example.org").exists());
+    // The valid pool joined into base (since blocked was refused before touching base).
+    assert_eq!(kfs::pool_name(&base).unwrap(), "good-vault");
+}
