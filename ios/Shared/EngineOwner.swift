@@ -194,43 +194,53 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
-    private func domainEnrollment<T: Sendable>(_ entry: TrustedDomain, user: String,
-                                               _ work: @escaping @Sendable (Engine, Data, [String]) throws -> T) async throws -> T {
+    private func personalEnrollment<T: Sendable>(user: String,
+                                                 _ work: @escaping @Sendable (Engine, Data) throws -> T) async throws -> T {
         try await performEnrollment { [self] engine in
-            let domains = DomainStore(user: user)
-            try domains.require(entry)
             let store = IdentityKeychain.personal(accessGroup: IdentityKeychain.sharedGroup, scope: .iCloud)
-            guard var record = try store.load(id: user) else { throw DomainStore.Failure.changed }
+            guard var record = try store.load(id: user) else { throw EngineError.BadInvite }
             defer { record.resetBytes(in: 0..<record.count) }
-            let txt = try DomainDNS.lookup(entry)
             guard enabled.withLock({ $0 }) else { throw CancellationError() }
-            try domains.require(entry)
-            return try work(engine, record, txt)
+            return try work(engine, record)
         }
     }
 
-    func enroll(_ entry: TrustedDomain, user: String, device: String) async throws {
-        _ = try await domainEnrollment(entry, user: user) { engine, record, txt in
-            try engine.enrollDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
-                                    device: device, user: user, record: record, txt: txt)
+    static func validatedAddress(_ raw: String) throws -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty, value.hasPrefix("puddle2"), value.utf8.count <= 16384,
+              !value.contains(where: \.isWhitespace) else {
+            throw EngineError.BadInvite
         }
-    }
-
-    static func validatedStorage(_ raw: String?, withdraw: Bool = false) throws -> String? {
-        guard let raw else { return nil }
-        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !withdraw, !value.isEmpty, value.hasPrefix("puddle2"), value.utf8.count <= 16384, !value.contains(where: \.isWhitespace) else {
+        let body = value.dropFirst("puddle2".count)
+        guard !body.isEmpty, body.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "2" && $0 <= "7") }) else {
             throw EngineError.BadInvite
         }
         return value
     }
 
-    func approval(_ entry: TrustedDomain, user: String, device: String, withdraw: Bool = false, viaStorage: String? = nil) async throws -> String? {
+    static func validatedStorage(_ raw: String?, withdraw: Bool = false) throws -> String? {
+        guard let raw else { return nil }
+        guard !withdraw else { throw EngineError.BadInvite }
+        return try validatedAddress(raw)
+    }
+
+    func enroll(address: String, pool: String, admin: String, user: String, device: String) async throws -> String {
+        let clean = try Self.validatedAddress(address)
+        return try await personalEnrollment(user: user) { engine, record in
+            try engine.enrollAddress(address: clean, pool: pool, admin: admin,
+                                     device: device, user: user, record: record)
+        }
+    }
+
+    func approval(address: String, pool: String, admin: String, user: String, device: String,
+                  withdraw: Bool = false, viaStorage: String? = nil) async throws -> String? {
+        let clean = try Self.validatedAddress(address)
         let storage = try Self.validatedStorage(viaStorage, withdraw: withdraw)
-        return try await domainEnrollment(entry, user: user) { engine, record, txt in
-            try engine.approvalDomain(domain: entry.name, pool: entry.pool, admin: entry.admin,
-                                      device: device, user: user, record: record, txt: txt,
-                                      withdraw: withdraw, storage: storage)
+        if let storage, storage == clean { throw EngineError.BadInvite }
+        return try await personalEnrollment(user: user) { engine, record in
+            try engine.approvalAddress(address: clean, pool: pool, admin: admin,
+                                       device: device, user: user, record: record,
+                                       withdraw: withdraw, storage: storage)
         }
     }
 

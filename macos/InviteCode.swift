@@ -3,15 +3,9 @@ import AppKit
 import CoreImage
 import Vision
 
-/// An invite as a QR code. It is in capitals, which QR codes store more compactly than small
-/// letters, so whoever scans it has to turn it back.
+/// An invite or public address as a QR code. It is in capitals, which QR codes store more
+/// compactly than small letters, so whoever scans it has to turn it back.
 enum InviteCode {
-    enum InputKind { case ticket, domain }
-
-    static func inputKind(_ value: String) -> InputKind {
-        let text = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return text.hasPrefix("puddle2") && !text.contains(".") && !text.contains(where: { $0.isWhitespace }) ? .ticket : .domain
-    }
     /// Fits the invite sheet.
     private static let width: CGFloat = 380
     /// More would make the squares smaller than 3 points, too small for a phone to read
@@ -42,13 +36,22 @@ enum InviteCode {
         return NSImage(cgImage: result, size: NSSize(width: CGFloat(side) / scale, height: CGFloat(side) / scale))
     }
 
-    /// The invite in a scanned or pasted code, or nil if it is not one. 4296 is the most a QR code holds.
+    /// The invite or address in a scanned QR code, or nil if it is not one. 4296 is the most a QR code holds.
     static func invite(from scanned: String) -> String? {
-        let invite = scanned.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard invite.count <= 4296, invite.hasPrefix("puddle2") else { return nil }
-        let body = invite.dropFirst("puddle2".count)
+        ticket(from: scanned, maxLength: 4296)
+    }
+
+    /// A pasted or scanned public address or invite, normalized to lowercase, or nil if invalid.
+    static func address(from value: String) -> String? {
+        ticket(from: value, maxLength: 16384)
+    }
+
+    private static func ticket(from raw: String, maxLength: Int) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard text.utf8.count <= maxLength, text.hasPrefix("puddle2") else { return nil }
+        let body = text.dropFirst("puddle2".count)
         guard !body.isEmpty, body.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "2" && $0 <= "7") }) else { return nil }
-        return invite
+        return text
     }
 
     /// The contents of the QR codes in a picture.

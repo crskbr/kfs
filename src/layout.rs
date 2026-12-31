@@ -96,9 +96,9 @@ pub fn old_mount_root(user: &Path) -> PathBuf {
     user.join("puddle")
 }
 
-/// Default mount point of the shared root volume that lists local pools and
-/// saved trusted domains in one place. Kept outside `mount_root` so it never
-/// collides with a pool's own name.
+/// Default mount point of the shared root volume that lists mounted pools
+/// in one place. Kept outside `mount_root` so it never collides with a pool's
+/// own name.
 #[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn shared_root(user: &Path) -> PathBuf {
     if cfg!(target_os = "macos") { user.join("Library/Puddle-Root/Puddle") } else { user.join("puddle-root") }

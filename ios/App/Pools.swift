@@ -131,7 +131,7 @@ struct EnrollmentView: View {
                 Form {
                     if mode == .join {
                         Section {
-                            NavigationLink("Join by Domain with iCloud Keychain") { SyncedIdentities() }
+                            NavigationLink("Join with Personal Identity") { SyncedIdentities() }
                         }
                         Section("Invite") {
                             if DataScannerViewController.isSupported {
@@ -250,7 +250,7 @@ private struct Recovery: View {
     }
 }
 
-private struct Scanner: UIViewControllerRepresentable {
+struct Scanner: UIViewControllerRepresentable {
     let complete: (String?) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(complete) }

@@ -124,7 +124,7 @@ struct AdvancedSettingsView: View {
                             catch { await Updater.alert("Puddle could not update the shared volume", error.localizedDescription) }
                         }
                     }))
-                    Text("Shows mounted pools and saved trusted domains together in Finder.")
+                    Text("Shows mounted pools together in Finder.")
                         .font(.callout).foregroundStyle(.secondary)
                     Button("Add Puddle to Finder Favorites") {
                         guard let folder = root.folder else { return }

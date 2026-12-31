@@ -76,6 +76,13 @@ pub struct PoolInfo {
     pub state: PoolState,
 }
 
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct PoolAddress {
+    pub name: String,
+    pub pool: String,
+    pub admin: String,
+}
+
 #[derive(uniffi::Enum, PartialEq, Debug, Copy, Clone)]
 pub enum Role { Admin, Editor, Reader, Storage }
 

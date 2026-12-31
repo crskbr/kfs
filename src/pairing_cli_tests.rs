@@ -338,34 +338,18 @@ async fn stalled_mailbox_poll_stops_at_the_local_deadline() {
 }
 
 #[test]
-fn one_saved_admin_among_offered_admins_is_enough() {
-    let dir = TempDir::new("offered-admin");
-    let (base, pool) = (dir.path(), SecretKey::generate().public());
-    let saved = SecretKey::generate().public();
-    domains::run(base, domains::Action::Trust {
-        domain: "work.example.org".into(), pool_id: pool, admin_id: saved,
-    }).unwrap();
-    let other = SecretKey::generate().public();
-    check_offered_name(base, "work.example.org", pool, &[other, saved]).unwrap();
-    assert!(check_offered_name(base, "work.example.org", pool, &[other]).is_err());
-}
-
-#[test]
-fn saved_domain_keeps_only_its_admin_peer() {
-    let dir = TempDir::new("domain-peer-filter");
+fn domain_like_pool_name_keeps_every_offered_admin() {
+    let dir = TempDir::new("domain-like-name");
     let base = dir.path();
     let (_, mut pool) = make_pool("work.example.org");
-    let saved = pool.admins[0].addr.id;
-    let rogue = SecretKey::generate().public();
-    pool.admins.insert(0, Admin { addr: EndpointAddr::from(rogue), permission: [9; 32] });
-    domains::run(base, domains::Action::Trust {
-        domain: pool.name.clone(), pool_id: pool.id, admin_id: saved,
-    }).unwrap();
+    let first = pool.admins[0].addr.id;
+    let second = SecretKey::generate().public();
+    pool.admins.insert(0, Admin { addr: EndpointAddr::from(second), permission: [9; 32] });
     let offer = PersonalOffer { user: SecretKey::generate().public(), pools: vec![pool] };
     let (accepted, refusals, _) = plan_personal_offer(base, &offer, "phone").unwrap();
     assert!(refusals.is_empty());
-    assert_eq!(accepted[0].1.peers.len(), 1);
-    assert_eq!(accepted[0].1.peers[0].id, saved);
+    let peers: Vec<_> = accepted[0].1.peers.iter().map(|p| p.id).collect();
+    assert_eq!(peers, vec![second, first]);
 }
 
 #[test]
@@ -1208,61 +1192,6 @@ async fn attempt_limit_persists_across_restarts() {
 }
 
 #[tokio::test]
-async fn domain_conflict_refuses_without_creating_dirs_or_sending_devices() {
-    let dir = TempDir::new("conflicts");
-    let base = dir.path().to_owned();
-    let (new_mail, app_mail, hub) = FakeMailbox::pair();
-    let identity = Identity::generate("Chris").unwrap();
-    let timing = fast_timing();
-
-    // 1. Create an existing pool "existing" in base, and a trusted domain "work.example.org".
-    let existing_pool = SecretKey::generate();
-    let existing_cfg = Config::new(existing_pool.public(), "existing".into(), "laptop".into());
-    existing_cfg.init(&base, &Log::new(existing_pool.public())).unwrap();
-    let original_config = fs::read(base.join("config.json")).unwrap();
-
-    let trusted_pool = SecretKey::generate().public();
-    let trusted_admin = SecretKey::generate().public();
-    domains::run(&base, domains::Action::Trust {
-        domain: "work.example.org".into(),
-        pool_id: trusted_pool,
-        admin_id: trusted_admin,
-    }).unwrap();
-
-    // A trusted domain points to a different pool.
-    let (_, domain_conflict) = make_pool("work.example.org");
-    let bad_pools = vec![domain_conflict];
-
-    let (code_tx, mut code_rx) = watch::channel(String::new());
-    let (_stop_tx, stop_rx) = watch::channel(false);
-    let base_new = base.clone();
-    let new_task = tokio::spawn(async move {
-        new_device_with(
-            &base_new, &new_mail, "laptop".into(), false, timing, stop_rx,
-            |_| {},
-            |_, code| { let _ = code_tx.send(code.to_owned()); },
-            |_, _, _| Box::pin(async { unreachable!("refused pools must not enroll") }),
-        ).await
-    });
-
-    code_rx.changed().await.unwrap();
-    let code = code_rx.borrow().clone();
-    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
-    // The new device refuses the pool before sending Devices.
-    let mut approver = matched.approver;
-    let offer_msg = approver.offer_personal(&identity, bad_pools).unwrap();
-    publish(&app_mail, matched.id, offer_msg, matched.start, timing, None).await.unwrap();
-
-    let err = new_task.await.unwrap().unwrap_err();
-    assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
-    // No Devices message (kind 4) was ever posted!
-    assert!(!hub.lock().unwrap().all_posts.iter().any(|m| m.first() == Some(&4)));
-    // No pool directories were created, and existing config.json is byte-for-byte untouched!
-    assert!(!base.join("pools").exists());
-    assert_eq!(fs::read(base.join("config.json")).unwrap(), original_config);
-}
-
-#[tokio::test]
 async fn several_pools_partial_failure_pending_permission_changed_and_retry() {
     let dir = TempDir::new("multi-outcome");
     let base = dir.path().to_owned();
@@ -1411,15 +1340,10 @@ async fn storage_offer_partial_conflict_joins_valid_pool_and_exits_nonzero() {
     let (new_mail, app_mail, _hub) = FakeMailbox::pair();
     let timing = fast_timing();
 
-    // Trust a domain that conflicts with the first storage ticket, while the second is valid.
-    let trusted_pool = SecretKey::generate().public();
-    let trusted_admin = SecretKey::generate().public();
-    domains::run(&base, domains::Action::Trust {
-        domain: "blocked.example.org".into(),
-        pool_id: trusted_pool,
-        admin_id: trusted_admin,
-    }).unwrap();
-    let (_, bad_ticket) = make_storage_ticket("blocked.example.org");
+    // An existing pool uses "blocked" so the first storage ticket collides, while the second is valid.
+    let existing = Config::new(SecretKey::generate().public(), "blocked".into(), "old".into());
+    existing.init(&base, &Log::new(existing.pool)).unwrap();
+    let (_, bad_ticket) = make_storage_ticket("blocked");
     let (_, good_ticket) = make_storage_ticket("good-vault");
 
     let (code_tx, mut code_rx) = watch::channel(String::new());
@@ -1441,9 +1365,10 @@ async fn storage_offer_partial_conflict_joins_valid_pool_and_exits_nonzero() {
 
     let err = task.await.unwrap().unwrap_err();
     assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
-    assert!(!base.join("pools/blocked.example.org").exists());
-    // The valid pool joined into base (since blocked was refused before touching base).
-    assert_eq!(puddle::pool_name(&base).unwrap(), "good-vault");
+    assert!(!base.join("pools/blocked").exists());
+    // The existing pool stays in base and the valid pool joins under pools/good-vault.
+    assert_eq!(puddle::pool_name(&base).unwrap(), "blocked");
+    assert_eq!(puddle::pool_name(&base.join("pools/good-vault")).unwrap(), "good-vault");
 }
 
 #[tokio::test]
@@ -1574,47 +1499,6 @@ fn cancel_advice_names_pool_and_device_for_admin_removal() {
 }
 
 #[tokio::test]
-async fn trusted_domain_saves_only_the_saved_admins_proof() {
-    let dir = TempDir::new("domain-saved-proofs");
-    let base = dir.path().to_owned();
-    let (new_mail, app_mail, _hub) = FakeMailbox::pair();
-    let identity = Identity::generate("Chris").unwrap();
-    let (_, mut pool) = make_pool("work.example.org");
-    let saved_admin = pool.admins[0].addr.id;
-    let rogue_admin = SecretKey::generate().public();
-    pool.admins.insert(0, Admin { addr: EndpointAddr::from(rogue_admin), permission: [9u8; 32] });
-    domains::run(&base, domains::Action::Trust {
-        domain: pool.name.clone(),
-        pool_id: pool.id,
-        admin_id: saved_admin,
-    }).unwrap();
-    let timing = fast_timing();
-    let (code_tx, mut code_rx) = watch::channel(String::new());
-    let (_stop_tx, stop_rx) = watch::channel(false);
-    let base_new = base.clone();
-    let pool_id = pool.id;
-    let task = tokio::spawn(async move {
-        new_device_with(
-            &base_new, &new_mail, "laptop".into(), false, timing, stop_rx,
-            |_| {},
-            |_, code| { let _ = code_tx.send(code.to_owned()); },
-            |_, _, _| Box::pin(async { Err(anyhow::anyhow!("admin offline")) }),
-        ).await
-    });
-    code_rx.changed().await.unwrap();
-    let code = code_rx.borrow().clone();
-    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
-    complete_personal_approval_with(&app_mail, matched, &identity, vec![pool], timing).await.unwrap();
-    assert!(task.await.unwrap().is_err());
-    let stage = stage_home(&base, pool_id).unwrap();
-    let (saved_cfg, saved_proofs) = load_pair_pending(&stage).unwrap().expect("pair-pending.json saved");
-    assert_eq!(saved_cfg.peers.len(), 1);
-    assert_eq!(saved_cfg.peers[0].id, saved_admin);
-    assert_eq!(saved_proofs.len(), 1, "expected only the saved admin's proof, got {}", saved_proofs.len());
-    assert_eq!(saved_proofs[0].admin.addr.id, saved_admin);
-}
-
-#[tokio::test]
 async fn joined_pool_and_taken_name_post_no_devices_message() {
     let identity = Identity::generate("Chris").unwrap();
     let timing = fast_timing();
@@ -1625,6 +1509,7 @@ async fn joined_pool_and_taken_name_post_no_devices_message() {
         let base = dir.path().to_owned();
         let existing = Config::new(joined_pool.id, "family".into(), "old".into());
         existing.init(&base, &Log::new(existing.pool)).unwrap();
+        let original_config = fs::read(base.join("config.json")).unwrap();
         let (new_mail, app_mail, hub) = FakeMailbox::pair();
         let (code_tx, mut code_rx) = watch::channel(String::new());
         let (_stop_tx, stop_rx) = watch::channel(false);
@@ -1647,6 +1532,8 @@ async fn joined_pool_and_taken_name_post_no_devices_message() {
         assert!(err.to_string().contains("1 pool(s) could not be joined"), "{label}: {err:#}");
         assert!(!hub.lock().unwrap().all_posts.iter().any(|m| m.first() == Some(&4)),
             "{label}: posted kind-4 Devices message for refused pool");
+        assert!(!base.join("pools").exists(), "{label}: created pools/ for refused pool");
+        assert_eq!(fs::read(base.join("config.json")).unwrap(), original_config, "{label}: modified config.json");
     }
 }
 
@@ -1714,7 +1601,7 @@ fn symlinked_pools_directory_is_refused() {
     let mut planned_names = Vec::new();
     let err2 = plan_offer_home(
         base, &existing_list, &mut used_base, &mut planned_homes, &mut planned_names,
-        second.pool, &second.name, &[], None,
+        second.pool, &second.name, None,
     ).err().expect("symlinked pools dir must be refused");
     assert!(format!("{err2:#}").contains("symbolic link"), "{err2:#}");
 }

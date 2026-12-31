@@ -28,56 +28,38 @@ struct SettingsTests {
         }
         let poolID = String(repeating: "cd", count: 32)
         let adminID = String(repeating: "ef", count: 32)
-        let record = PoolDNSRecord(name: "_puddle.team.example.org.", value: "public", pool: poolID, peer: adminID)
-        precondition(record.line == "_puddle.team.example.org. 300 IN TXT \"public\"")
-        let saved = try PoolDomain(verification: record.verification)
-        precondition(saved.id == "team.example.org" && saved.ids.pool == poolID && saved.ids.admin == adminID)
-        let normalized = try PoolDomain(verification: "Team.Example.ORG. \(poolID) \(adminID)")
-        precondition(normalized == saved)
-        precondition(saved.arguments(forgetting: false) == ["domain", "trust", "--", saved.id, poolID, adminID])
-        precondition(saved.arguments(forgetting: true) == ["domain", "forget", "--", saved.id, poolID, adminID])
-        let domainEnroll = try saved.enrollment(identity: identity)
-        precondition(domainEnroll == ["enroll", "--identity-id", user, "--require-saved",
-            "--expect", poolID, "--admin", adminID, "--", saved.id])
-        let domainRequest = try saved.enrollment(identity: identity, mode: .request)
-        precondition(domainRequest == ["enroll", "--request", "--identity-id", user, "--require-saved",
-            "--expect", poolID, "--admin", adminID, "--", saved.id])
-        let domainWithdraw = try saved.enrollment(identity: identity, mode: .withdraw)
-        precondition(domainWithdraw == ["enroll", "--withdraw", "--identity-id", user, "--require-saved",
-            "--expect", poolID, "--admin", adminID, "--", saved.id])
         let storageAddress = "puddle2storageaddress"
-        let domainViaStorage = try saved.enrollment(identity: identity, mode: .request, viaStorage: "  \(storageAddress)\n")
-        precondition(domainViaStorage == [
-            "enroll", "--request", "--via-storage", storageAddress, "--identity-id", user, "--require-saved",
-            "--expect", poolID, "--admin", adminID, "--", saved.id,
-        ])
-        precondition((try? saved.enrollment(identity: identity, mode: .enroll, viaStorage: storageAddress)) == nil)
-        precondition((try? saved.enrollment(identity: identity, mode: .withdraw, viaStorage: storageAddress)) == nil)
         let directAddress = "puddle2exampleaddress"
+        let normalizedDirect = try EnrollMode.validatedAddress("  \(directAddress.uppercased())\n")
+        precondition(normalizedDirect == directAddress)
         let directEnroll = try EnrollMode.enroll.directArguments(address: directAddress, identity: identity)
         precondition(directEnroll == ["enroll", "--identity-id", user, "--", "-"])
         let directRequest = try EnrollMode.request.directArguments(address: directAddress, identity: identity)
         precondition(directRequest == ["enroll", "--request", "--identity-id", user, "--", "-"])
-        let directViaStorage = try EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: " \(storageAddress) ")
+        let directViaStorage = try EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: " \(storageAddress.uppercased()) ")
         precondition(directViaStorage == ["enroll", "--request", "--via-storage", storageAddress, "--identity-id", user, "--", "-"])
         let directWithdraw = try EnrollMode.withdraw.directArguments(address: directAddress, identity: identity)
         precondition(directWithdraw == ["enroll", "--withdraw", "--identity-id", user, "--", "-"])
         precondition((try? EnrollMode.enroll.directArguments(address: directAddress, identity: identity, viaStorage: storageAddress)) == nil)
         precondition((try? EnrollMode.withdraw.directArguments(address: directAddress, identity: identity, viaStorage: storageAddress)) == nil)
         precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: directAddress)) == nil)
-        for badStorage in ["", "   ", "http://example.org", "puddle1old", "puddle2 bad", "puddle2" + String(repeating: "a", count: 16378)] {
+        for badStorage in ["", "   ", "kmbr.io", "http://example.org", "puddle1old", "puddle2.example.org",
+                           "puddle2 bad", "puddle2abc1", "puddle2" + String(repeating: "a", count: 16378)] {
             precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: badStorage)) == nil)
-            precondition((try? saved.enrollment(identity: identity, mode: .request, viaStorage: badStorage)) == nil)
         }
-        for badAddress in ["", "http://example.org", "puddle1old", "puddle2 bad", "puddle2" + String(repeating: "a", count: 16378)] {
+        for badAddress in ["", "kmbr.io", "docs.example.org", "puddle2.example.org", "http://example.org",
+                           "puddle1old", "puddle2 bad", "puddle2abc1", "puddle2" + String(repeating: "a", count: 16378)] {
+            precondition((try? EnrollMode.validatedAddress(badAddress)) == nil)
             precondition((try? EnrollMode.request.directArguments(address: badAddress, identity: identity)) == nil)
         }
+        let inspectedAddress = try decoder.decode(InspectedTicket.self, from: Data(
+            #"{"kind":"address","name":"kmbr.io","pool":"\#(poolID)","admin":"\#(adminID)"}"#.utf8))
+        precondition(inspectedAddress == InspectedTicket(kind: "address", name: "kmbr.io", pool: poolID, admin: adminID))
+        let inspectedInvite = try decoder.decode(InspectedTicket.self, from: Data(
+            #"{"kind":"invite","name":"family","pool":"\#(poolID)"}"#.utf8))
+        precondition(inspectedInvite == InspectedTicket(kind: "invite", name: "family", pool: poolID, admin: nil))
         let badIdentity = try decoder.decode(PersonalIdentity.self, from: Data(#"{"name":"Bad","id":"--help"}"#.utf8))
         precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: badIdentity)) == nil)
-        for invalid in ["", record.line, "team.example.org \(poolID) \(poolID)", record.verification + " extra",
-                        "/bad.example \(poolID) \(adminID)"] {
-            precondition((try? PoolDomain(verification: invalid)) == nil)
-        }
         let permissions = try decoder.decode([EnrollmentPermission].self, from: Data(#"[{"id":"\#(user)","role":"editor"}]"#.utf8))
         precondition(permissions.first?.role == .editor && permissions.first?.id == user)
         let allow = try EnrollmentPermission.arguments(pool: "-work", id: user, role: .reader)
@@ -262,16 +244,14 @@ struct SettingsTests {
           "error": null,
           "entries": [
             {"name": "family", "kind": "pool", "target": "/Users/me/Library/Puddle/family", "pool": "family"},
-            {"name": "kmbr.io", "kind": "domain", "target": "/Users/me/Library/Puddle/family", "pool": "family"},
-            {"name": "photos.example.org", "kind": "not_joined", "target": null, "pool": null}
+            {"name": "kmbr.io", "kind": "pool", "target": "/Users/me/Library/Puddle/kmbr.io", "pool": "kmbr.io"}
           ]
         }
         """
         let rootStatus = try decoder.decode(RootStatus.self, from: Data(rootJSON.utf8))
         precondition(rootStatus.enabled && rootStatus.mounted && rootStatus.folder?.path == "/Users/me/Library/Puddle-Root/Puddle")
-        precondition(!rootStatus.waitsForExtension && rootStatus.entries.count == 3)
-        precondition(rootStatus.entries[1] == RootEntry(name: "kmbr.io", kind: "domain", target: "/Users/me/Library/Puddle/family", pool: "family"))
-        precondition(rootStatus.entries[2].kind == "not_joined" && rootStatus.entries[2].target == nil)
+        precondition(!rootStatus.waitsForExtension && rootStatus.entries.count == 2)
+        precondition(rootStatus.entries[1] == RootEntry(name: "kmbr.io", kind: "pool", target: "/Users/me/Library/Puddle/kmbr.io", pool: "kmbr.io"))
         let rootWaitingJSON = """
         {"enabled":true,"mounted":false,"path":"/Users/me/Library/Puddle-Root/Puddle","error":"turn on the Puddle file system extension in System Settings","entries":[]}
         """

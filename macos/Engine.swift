@@ -813,8 +813,9 @@ final class Engine: ObservableObject {
         await refresh()
     }
 
-    func inspectTicket(_ value: String) async throws -> String {
-        try await run(["inspect-ticket"], input: value).trimmingCharacters(in: .whitespacesAndNewlines)
+    func inspectTicket(_ value: String) async throws -> InspectedTicket {
+        let text = try await run(["inspect-ticket", "--json"], input: value)
+        return try decode(InspectedTicket.self, text)
     }
 
     /// Adds this Mac to a pool as an admin. The code goes to puddle on standard input, never as an argument.
@@ -1232,6 +1233,13 @@ struct EnrollmentRequest: Decodable, Identifiable, Equatable {
     }
 }
 
+struct InspectedTicket: Decodable, Equatable {
+    let kind: String
+    let name: String
+    let pool: String
+    let admin: String?
+}
+
 enum EnrollMode: Equatable {
     case enroll
     case request
@@ -1245,28 +1253,32 @@ enum EnrollMode: Equatable {
         }
     }
 
+    static func validatedAddress(_ address: String) throws -> String {
+        guard let normalized = InviteCode.address(from: address) else {
+            throw CommandError(message: "Ask the admin for a public address from Copy Address or puddle address (starting with puddle2).")
+        }
+        return normalized
+    }
+
     static func validatedStorage(_ storage: String?) throws -> String? {
         guard let storage else { return nil }
-        let raw = storage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, raw.hasPrefix("puddle2"), raw.utf8.count <= 16384, !raw.contains(where: \.isWhitespace) else {
+        guard let normalized = InviteCode.address(from: storage) else {
             throw CommandError(message: "Ask for the storage device’s public address from puddle address.")
         }
-        return raw
+        return normalized
     }
 
     func directArguments(address: String, identity: PersonalIdentity, viaStorage: String? = nil) throws -> [String] {
         guard PersonalIdentity.validID(identity.id) else {
             throw CommandError(message: "Check the full personal ID.")
         }
-        guard address.hasPrefix("puddle2"), address.utf8.count <= 16384, !address.contains(where: \.isWhitespace) else {
-            throw CommandError(message: "Ask the admin for the address from Copy Address.")
-        }
+        let normalizedAddress = try Self.validatedAddress(address)
         var args = ["enroll"] + flags
         if let storage = try Self.validatedStorage(viaStorage) {
             guard self == .request else {
                 throw CommandError(message: "Storage forwarding is only available for Request Approval.")
             }
-            guard storage != address else {
+            guard storage != normalizedAddress else {
                 throw CommandError(message: "Use a separate storage device address, not the admin address.")
             }
             args += ["--via-storage", storage]
@@ -1395,9 +1407,10 @@ extension Engine {
     }
 
     func enroll(address: String, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil, localName: String = "") async throws -> EnrollmentResult {
-        var arguments = try mode.directArguments(address: address, identity: identity, viaStorage: viaStorage)
+        let normalized = try EnrollMode.validatedAddress(address)
+        var arguments = try mode.directArguments(address: normalized, identity: identity, viaStorage: viaStorage)
         if !localName.isEmpty { arguments.insert(contentsOf: ["--local-name", localName], at: 1) }
-        let text = try await run(arguments, input: address)
+        let text = try await run(arguments, input: normalized)
         let result = EnrollmentResult.parse(text)
         if mode != .withdraw && !result.isPending {
             await refresh()
@@ -1459,90 +1472,5 @@ extension Engine {
         let text = try await run(EnrolledDevice.revokeArguments(pool: pool.name, user: user))
         await refresh()
         return text
-    }
-}
-
-struct PoolDomain: Identifiable, Equatable {
-    struct IDs: Decodable, Equatable {
-        let pool: String
-        let admin: String
-    }
-
-    let id: String
-    let ids: IDs
-    var verification: String { "\(id) \(ids.pool) \(ids.admin)" }
-
-    init(name: String, ids: IDs) throws {
-        var canonical = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if canonical.hasSuffix(".") { canonical.removeLast() }
-        guard !canonical.isEmpty, canonical.utf8.count <= 64, canonical.contains("."),
-              canonical.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 46 }),
-              PersonalIdentity.validID(ids.pool), PersonalIdentity.validID(ids.admin), ids.pool != ids.admin else {
-            throw CommandError(message: "Check the domain, pool ID and admin device ID.")
-        }
-        id = canonical
-        self.ids = ids
-    }
-
-    init(verification: String) throws {
-        let fields = verification.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        guard fields.count == 3 else {
-            throw CommandError(message: "Ask the admin to copy the verification details from Domain Setup.")
-        }
-        try self.init(name: fields[0], ids: IDs(pool: fields[1], admin: fields[2]))
-    }
-
-    func arguments(forgetting: Bool) -> [String] {
-        ["domain", forgetting ? "forget" : "trust", "--", id, ids.pool, ids.admin]
-    }
-
-    func enrollment(identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) throws -> [String] {
-        var args = ["enroll"] + mode.flags
-        if let storage = try EnrollMode.validatedStorage(viaStorage) {
-            guard mode == .request else {
-                throw CommandError(message: "Storage forwarding is only available for Request Approval.")
-            }
-            args += ["--via-storage", storage]
-        }
-        args += ["--identity-id", identity.id, "--require-saved", "--expect", ids.pool, "--admin", ids.admin, "--", id]
-        return args
-    }
-}
-
-struct PoolDNSRecord: Decodable {
-    let name: String
-    let value: String
-    let pool: String
-    let peer: String
-    var line: String { "\(name) 300 IN TXT \"\(value)\"" }
-    var verification: String { "\(name.dropFirst("_puddle.".count).dropLast()) \(pool) \(peer)" }
-}
-
-extension Engine {
-    func dnsRecord(_ pool: Pool, domain: String) async throws -> PoolDNSRecord {
-        let text = try await run("--pool=\(pool.name)", "dns", "--json", "--", domain)
-        return try decode(PoolDNSRecord.self, text)
-    }
-
-    func domains() async throws -> [PoolDomain] {
-        let text = try await run("domain", "list", "--json")
-        let entries = try JSONDecoder().decode([String: PoolDomain.IDs].self, from: Data(text.utf8))
-        return try entries.map { try PoolDomain(name: $0.key, ids: $0.value) }.sorted { $0.id < $1.id }
-    }
-
-    func saveDomain(_ domain: PoolDomain, forgetting: Bool) async throws {
-        _ = try await run(domain.arguments(forgetting: forgetting))
-    }
-
-    func enroll(domain: PoolDomain, identity: PersonalIdentity, mode: EnrollMode = .enroll, viaStorage: String? = nil) async throws -> EnrollmentResult {
-        guard PersonalIdentity.validID(identity.id) else {
-            throw CommandError(message: "Check the full personal ID.")
-        }
-        let text = try await run(try domain.enrollment(identity: identity, mode: mode, viaStorage: viaStorage))
-        let result = EnrollmentResult.parse(text)
-        if mode != .withdraw && !result.isPending {
-            await refresh()
-        }
-        return result
     }
 }

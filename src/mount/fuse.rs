@@ -554,7 +554,6 @@ fn root_attr(a: &RootAttr) -> FileAttr {
         kind: match a.kind {
             RootKind::Dir => FileType::Directory,
             RootKind::Link => FileType::Symlink,
-            RootKind::File => FileType::RegularFile,
         },
         perm: a.mode as u16,
         nlink: a.nlink,

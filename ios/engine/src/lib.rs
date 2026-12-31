@@ -39,6 +39,14 @@ pub fn personal_identity_id(record: Vec<u8>) -> Result<String> {
     guarded(|| Ok(puddle::identity::Identity::decode(&record)?.id().to_string()))
 }
 
+#[uniffi::export]
+pub fn inspect_address(address: String) -> Result<PoolAddress> {
+    guarded(|| {
+        let info = embedded::inspect_address(&address)?;
+        Ok(PoolAddress { name: info.name, pool: info.pool, admin: info.admin })
+    })
+}
+
 /// Atomic replacement. Deleting an absent id succeeds. Called on arbitrary
 /// threads, including during startup and shutdown. Do not call back into puddle.
 #[uniffi::export(callback_interface)]
@@ -156,28 +164,28 @@ impl Engine {
         })
     }
 
-    pub fn enroll_domain(&self, domain: String, pool: String, admin: String, device: String,
-                         user: String, record: Vec<u8>, txt: Vec<String>) -> Result<String> {
+    pub fn enroll_address(&self, address: String, pool: String, admin: String, device: String,
+                          user: String, record: Vec<u8>) -> Result<String> {
         let record = Zeroizing::new(record);
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let identity = puddle::identity::Identity::decode(&record)?;
             if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
-            Ok(self.runtime.block_on(embedded::enroll_domain(&self.base, &domain, &pool, &admin,
-                txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone()))?)
+            Ok(self.runtime.block_on(embedded::enroll_address(&self.base, &address, &pool, &admin,
+                device, &identity, embedded::relay(&self.relay)?, self.keys.clone()))?)
         })
     }
 
-    pub fn approval_domain(&self, domain: String, pool: String, admin: String, device: String,
-                         user: String, record: Vec<u8>, txt: Vec<String>, withdraw: bool,
-                         storage: Option<String>) -> Result<Option<String>> {
+    pub fn approval_address(&self, address: String, pool: String, admin: String, device: String,
+                            user: String, record: Vec<u8>, withdraw: bool,
+                            storage: Option<String>) -> Result<Option<String>> {
         let record = Zeroizing::new(record);
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let identity = puddle::identity::Identity::decode(&record)?;
             if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
-            Ok(self.runtime.block_on(embedded::approval_domain(&self.base, &domain, &pool, &admin,
-                txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone(), withdraw,
+            Ok(self.runtime.block_on(embedded::approval_address(&self.base, &address, &pool, &admin,
+                device, &identity, embedded::relay(&self.relay)?, self.keys.clone(), withdraw,
                 storage.as_deref()))?)
         })
     }

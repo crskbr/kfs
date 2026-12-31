@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 # Source in Bash or Zsh. Leave custom cd implementations and real /puddle paths alone.
 if alias cd >/dev/null 2>&1 || typeset -f cd >/dev/null 2>&1; then
-    printf '%s\n' 'puddle: cd already customized. Use puddle path DOMAIN instead.' >&2
+    printf '%s\n' 'puddle: cd already customized. Use puddle path POOL instead.' >&2
     return 1
 fi
 
@@ -10,19 +10,14 @@ function cd {
         builtin cd "$@"
         return
     fi
-    local puddle_rest=${1#/puddle/} puddle_domain puddle_target
-    puddle_domain=${puddle_rest%%/*}
-    puddle_rest=${puddle_rest#"$puddle_domain"}
-    if [[ -z $puddle_domain || "$puddle_rest/" == */../* ]]; then
-        printf '%s\n' 'puddle: expected /puddle/DOMAIN and an optional subfolder without ..' >&2
+    local puddle_rest=${1#/puddle/} puddle_pool puddle_target
+    puddle_pool=${puddle_rest%%/*}
+    puddle_rest=${puddle_rest#"$puddle_pool"}
+    if [[ -z $puddle_pool || "$puddle_rest/" == */../* ]]; then
+        printf '%s\n' 'puddle: expected /puddle/POOL and an optional subfolder without ..' >&2
         return 1
     fi
-    local -a puddle_args
-    puddle_args=(path)
-    if [[ ${PUDDLE_CD_ENROLL:-0} == 1 ]]; then
-        puddle_args+=(--enroll)
-    fi
-    puddle_target=$(__PUDDLE_COMMAND__ "${puddle_args[@]}" -- "$puddle_domain") || return $?
+    puddle_target=$(__PUDDLE_COMMAND__ path -- "$puddle_pool") || return $?
     [[ $puddle_target == /* && $puddle_target != *$'\n'* ]] || return 1
     builtin cd -P -- "$puddle_target$puddle_rest"
 }

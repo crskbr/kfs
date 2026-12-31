@@ -3,7 +3,6 @@
 mod chunks;
 mod config;
 pub mod embedded;
-pub mod discovery;
 mod crypto;
 mod enroll;
 pub mod files;
@@ -47,7 +46,7 @@ pub mod cli {
     pub use crate::report::{ago, human};
     pub use crate::enroll::join_all;
     pub mod leave { pub use crate::leave::{clear_pairing_stage, pairing_stage, try_lock, OWN_FILES, OWN_DIRS}; }
-    pub mod supervisor { pub use crate::supervisor::{last_error, mounting, run, running}; }
+    pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
     pub fn pool_metadata(home: &std::path::Path) -> anyhow::Result<(iroh::EndpointId, String)> {
         let meta = crate::config::metadata(home)?;
         Ok((meta.pool, meta.name))
@@ -57,7 +56,7 @@ pub mod cli {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub mod root {
         pub use crate::mount::root::{
-            RootConfig, RootEntryInfo, RootStatus, enable_default_if_unconfigured, load_config, load_runtime, offline_entries, save_config,
+            RootConfig, RootEntryInfo, RootStatus, enable_default_if_unconfigured, load_config, load_runtime, save_config,
             validate_path,
         };
     }

@@ -285,9 +285,8 @@ one before it by the same author.
   authenticates a sealed exchange with an existing device that holds the
   person's identity. The approver selects locally known permissions, checks
   roles again after confirmation, and signs enrollment proofs. The new device
-  checks local pool names and trusted domains before creating directories or
-  sending device records. For a trusted domain, it keeps only the saved admin's
-  peer and proof. It saves its keys before sending device records, then uses
+  checks local pool names before creating directories or sending device records.
+  It saves its keys before sending device records, then uses
   the ordinary enrollment request and final member check. Unfinished keys and
   proofs stay in a private pairing directory until admission is checked. An
   entry with only keys needs `puddle up --code` to reuse those keys, or
@@ -563,47 +562,26 @@ file exclusively. The CLI and app continue using that local copy offline.
 Deleting the synchronized item leaves independent local copies in place.
 iOS uses the same Rust record decoder through the engine bindings.
 
-## Domain discovery
+## Admin address enrollment and shared root
 
-Only explicit commands look up `_puddle.<domain>.`. Each TXT record identifies a pool,
-a peer and a public HTTPS relay origin. Accept up to four records, each at most 255
-bytes, all for the same pool. Reject conflicting records. Domain enrollment requires
-an independently verified pool ID and admin endpoint ID, and selects only a configured
-relay. An explicit trust command saves both IDs under the canonical domain in
-`domains.json` in the Puddle home. It takes the directory lock and writes the file
-atomically. A lookup checks any saved IDs, even when explicit IDs are supplied.
-Forgetting requires the matching pair. The Mac app checks that the saved pair still
-matches the displayed selection when enrollment starts. A DNS answer alone never
-authorizes enrollment or updates the saved IDs. These local bindings are independent
-of pool membership and survive leaving a pool.
+Personal enrollment and one-device approval take the issuing admin's public
+address from `puddle address`. Both desktop and iOS apps decode the address and
+show the pool ID and admin device ID so the person can compare them with the
+admin before continuing.
 
-The Apple apps can explicitly save a domain in a separate synchronizable Keychain
-service scoped to a personal ID. Each account identifies the full canonical domain,
-pool and issuing admin tuple. Concurrent saves with different IDs coexist. The
-apps refuse to use a synced binding until conflicts are resolved. Mac imports use
-the same local trust command. Removing a synced binding leaves local pins intact.
+On iOS the app checks the selected identity and the confirmed pool and admin IDs
+before contacting the admin. Enrollment runs outside the queue used to stop open
+pools when the app backgrounds. During admission, `enrolling/` contains only
+public metadata, the owner and issuer IDs, and a device-only Keychain reference.
+The final pool config reuses that reference. A retry after a lost reply uses the
+original device keys. Discarding them requires the pending device ID and refuses
+a published or retiring pool.
 
-On iOS the app checks the selected tuple again and loads the selected identity
-before asking the system DNS-SD resolver for TXT records. The app rechecks
-the binding after lookup. Rust checks the personal ID again before contacting
-the admin and uses the same TXT parser and relay rules as the CLI. Enrollment
-runs outside the queue used to stop open pools when the app backgrounds.
-During admission, `enrolling/` contains
-only public metadata, the owner and issuer IDs, and a device-only Keychain
-reference. The final pool config reuses that reference. A retry after a lost
-reply uses the original device keys. Discarding them requires the pending device
-ID and refuses a published or retiring pool.
-
-The optional Bash and Zsh function maps an explicit `cd /puddle/DOMAIN` to
-`puddle path DOMAIN`. Lookup matches local pool metadata by saved pool ID and rejects
-duplicate matches or a conflicting local name. The running daemon checks membership,
-read access and pool ID over its local control socket. The CLI verifies the reported
-path against the platform mount table. A stale status file cannot supply the path.
-
-Only `path --enroll` (or `PUDDLE_CD_ENROLL=1` for the shortcut) may enroll a missing
-pool. It requires a live all-pool supervisor advertising mount support under the
-start lock. After enrollment the CLI waits up to 12 seconds for a mount. A timeout
-leaves the membership intact. No filesystem lookup performs enrollment.
+The optional Bash and Zsh function maps an explicit `cd /puddle/POOL` to
+`puddle path POOL`. Lookup matches local pool metadata by local pool name and
+rejects ambiguous matches. The running daemon checks membership, read access and
+pool ID over its local control socket. The CLI verifies the reported path
+against the platform mount table. A stale status file cannot supply the path.
 
 The Mac app enables the shared root on first launch if the home has no saved
 root preference. It checks and writes the preference under the same lock as
@@ -612,29 +590,27 @@ volume or selects another path, takes precedence. The CLI alone still requires
 `puddle root on` or `puddle start --root`.
 
 The shared root mounts a read-only filesystem (`~/Library/Puddle-Root/Puddle`
-with Finder volume name **Puddle** via FSKit on macOS, `~/puddle-root` via FUSE on Linux).
-It reads only the supervisor’s live mounted-pool registry, local pool metadata and
-`domains.json`. Mounted pools appear as symlinks under both their local name and
-matching saved domains, keeping file I/O direct to each pool’s mount and usable
-offline. Saved domains whose pool is not joined or not mounted appear as read-only
-folders containing a plain notice file directing the user to an explicit join or
-mount command. Unknown names return `ENOENT` immediately and mutations return
-`EROFS`. Inode IDs are monotonic and never reused when an entry changes kind, so
-FSKit push notifications (`GONE` and `CHANGED`) refresh Finder live without type
-collisions. The FSKit root server uses the existing wire version 2 protocol, so
-`PuddleVolume.appex` requires no changes. Storage devices never register mounted pools,
-and `--no-mount` disables the shared root.
+with Finder volume name **Puddle** via FSKit on macOS, `~/puddle-root` via FUSE
+on Linux). It reads only the supervisor's live mounted-pool registry. Mounted
+pools appear as symlinks under their local names, keeping file I/O direct to
+each pool's mount and usable offline. Case-insensitive duplicate pool names keep
+only the first entry. Unknown names return `ENOENT` immediately and mutations
+return `EROFS`. Inode IDs are monotonic and never reused, so FSKit push
+notifications (`GONE` and `CHANGED`) refresh Finder live without collisions. The
+FSKit root server uses the existing wire version 2 protocol, so
+`PuddleVolume.appex` requires no changes. Storage devices never register mounted
+pools, and `--no-mount` disables the shared root.
 
-The optional Mac `/puddle` shortcut uses a dedicated `/etc/synthetic.d/com.puddlefs.root`
-manifest. macOS makes the link at boot. It has one target for the whole
-machine, so the app offers it only for the current user’s default shared
-volume and asks for administrator authorization. Removal checks the exact
-manifest contents. Neither operation edits `synthetic.conf`. The Finder
-volume works independently of the shortcut.
+The optional Mac `/puddle` shortcut uses a dedicated
+`/etc/synthetic.d/com.puddlefs.root` manifest. macOS makes the link at boot. It
+has one target for the whole machine, so the app offers it only for the current
+user's default shared volume and asks for administrator authorization. Removal
+checks the exact manifest contents. Neither operation edits `synthetic.conf`.
+The Finder volume works independently of the shortcut.
 
 The Mac join sheet classifies invitations and public addresses through the
-bundled helper’s ticket decoder before choosing a join flow. Both inspection
-and invitation joining accept the ticket over standard input. An explicit
+bundled helper's ticket decoder before choosing a join flow. Both inspection and
+invitation joining accept the ticket over standard input. An explicit
 `--local-name` changes the name used to create the local pool configuration
 after validation. The pool ID stays the same. Addresses and invitations
 generated on this device carry that name in the existing ticket field.
@@ -653,7 +629,7 @@ generated on this device carry that name in the existing ticket field.
   all versions hold the same log.
 - Protocol version 2 has its own protocol names and invite prefix (`puddle2`), so incompatible
   formats ignore each other instead of misreading each other.
-- Local preference and state files (`root.json`, `root-mount.json`, `domains.json`,
+- Local preference and state files (`root.json`, `root-mount.json`,
   `identity.bin`, `deletes.bin`, `enrollments-v2.bin`, `settings.json`) stay private to the
   device and do not change the peer wire format.
 - When the shared root or enrollment features are updated, restart `puddle` so the local daemon

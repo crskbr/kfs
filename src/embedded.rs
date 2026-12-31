@@ -125,19 +125,45 @@ pub fn cancel_enrollment(base: &Path, name: &str, device: &str, store: Arc<dyn K
     Ok(())
 }
 
-pub async fn enroll_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+/// Decoded public fields from an admin's public address.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddressInfo {
+    pub name: String,
+    pub pool: String,
+    pub admin: String,
+}
+
+fn parse_address(address: &str) -> Result<(config::Ticket, String, iroh::EndpointId)> {
+    let trimmed = address.trim();
+    ensure!(!trimmed.is_empty() && trimmed.len() <= 16384 && !trimmed.chars().any(char::is_whitespace), Problem::BadInvite);
+    let lower = trimmed.to_ascii_lowercase();
+    let ticket = config::Ticket::decode(&lower).map_err(|_| Problem::BadInvite)?;
+    ensure!(ticket.invite.is_none(), Problem::BadInvite);
+    let name = nfc(&ticket.name);
+    validate_name(&name)?;
+    let admin = ticket.peers.first().ok_or(Problem::BadInvite)?.id;
+    ensure!(ticket.pool != admin, Problem::BadInvite);
+    Ok((ticket, name, admin))
+}
+
+pub fn inspect_address(address: &str) -> Result<AddressInfo> {
+    let (ticket, name, admin) = parse_address(address)?;
+    Ok(AddressInfo { name, pool: ticket.pool.to_string(), admin: admin.to_string() })
+}
+
+pub async fn enroll_address(base: &Path, address: &str, expected_pool: &str, expected_admin: &str, device: String,
     identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>) -> Result<String> {
-    let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
+    let (dir, cfg) = address_device(base, address, expected_pool, expected_admin, device)?;
     let name = cfg.name.clone();
     node::enroll_with(&dir, identity, cfg, relay, Discovery::default(), Some(store)).await?;
     Ok(name)
 }
 
-pub async fn approval_domain(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
+pub async fn approval_address(base: &Path, address: &str, expected_pool: &str, expected_admin: &str, device: String,
     identity: &crate::identity::Identity, relay: RelayMode, store: Arc<dyn KeyStore>, withdraw: bool,
     storage: Option<&str>) -> Result<Option<String>> {
     ensure!(!(withdraw && storage.is_some()), Problem::BadInvite);
-    let (dir, cfg) = domain_device(base, domain, pool, admin, txt, device, &relay)?;
+    let (dir, cfg) = address_device(base, address, expected_pool, expected_admin, device)?;
     let storage = storage.map(|address| storage_peer(address, cfg.pool, cfg.peers[0].id)).transpose()?;
     match node::approval_with(&dir, identity, cfg, relay, Discovery::default(), withdraw, Some(store), storage).await? {
         node::ApprovalResult::Pending(id) => Ok(Some(id.to_string())),
@@ -148,26 +174,22 @@ pub async fn approval_domain(base: &Path, domain: &str, pool: &str, admin: &str,
 fn storage_peer(address: &str, pool: iroh::EndpointId, admin: iroh::EndpointId) -> Result<iroh::EndpointAddr> {
     let address = address.trim();
     ensure!(!address.is_empty() && address.len() <= 16384 && !address.chars().any(char::is_whitespace), Problem::BadInvite);
-    let via = config::Ticket::decode(address).map_err(|_| Problem::BadInvite)?;
+    let lower = address.to_ascii_lowercase();
+    let via = config::Ticket::decode(&lower).map_err(|_| Problem::BadInvite)?;
     ensure!(via.invite.is_none() && via.pool == pool, Problem::BadInvite);
     let endpoint = via.peers.into_iter().next().ok_or(Problem::BadInvite)?;
     ensure!(endpoint.id != admin, Problem::BadInvite);
     Ok(endpoint)
 }
 
-fn domain_device(base: &Path, domain: &str, pool: &str, admin: &str, txt: Vec<String>, device: String,
-    relay: &RelayMode) -> Result<(PathBuf, Config)> {
-    crate::discovery::owner(domain)?;
-    let name = domain.trim_end_matches('.').to_ascii_lowercase();
-    let pool = pool.parse()?;
-    let admin = admin.parse()?;
-    ensure!(pool != admin, Problem::BadInvite);
-    let dir = vacant(base, &name, &device, Some(pool))?;
-    // The app resolves through DNS-SD so system and VPN DNS policy apply.
-    let (_, hints) = crate::discovery::records(txt.into_iter().map(|s| vec![s].into()), Some(pool))?;
-    let peer = crate::discovery::select_admin(&hints, admin, relay)?;
-    let mut cfg = Config::new(pool, name.clone(), device_name(Some(device))?);
-    cfg.peers = vec![peer];
+fn address_device(base: &Path, address: &str, expected_pool: &str, expected_admin: &str, device: String) -> Result<(PathBuf, Config)> {
+    let (ticket, name, admin) = parse_address(address)?;
+    let expected_pool: iroh::EndpointId = expected_pool.parse().map_err(|_| Problem::BadInvite)?;
+    let expected_admin: iroh::EndpointId = expected_admin.parse().map_err(|_| Problem::BadInvite)?;
+    ensure!(ticket.pool == expected_pool && admin == expected_admin, Problem::BadInvite);
+    let dir = vacant(base, &name, &device, Some(ticket.pool))?;
+    let mut cfg = Config::new(ticket.pool, name, device_name(Some(device))?);
+    cfg.peers = ticket.peers;
     Ok((dir, cfg))
 }
 
@@ -421,5 +443,48 @@ mod tests {
         assert!(storage_peer("", pool, admin).is_err());
         assert!(storage_peer("puddle2 bad", pool, admin).is_err());
         assert!(storage_peer(&format!("puddle2{}", "a".repeat(16378)), pool, admin).is_err());
+    }
+
+    #[test]
+    fn inspect_and_prepare_admin_address_checks_format_peers_and_pins() {
+        let pool = SecretKey::generate().public();
+        let admin = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let good = config::Ticket {
+            pool, name: "kmbr.io".into(), peers: vec![EndpointAddr::new(admin), EndpointAddr::new(other)], invite: None,
+        }.encode();
+        let info = inspect_address(&good).unwrap();
+        assert_eq!(info, AddressInfo { name: "kmbr.io".into(), pool: pool.to_string(), admin: admin.to_string() });
+        assert_eq!(inspect_address(&format!("  {}\n", good.to_uppercase())).unwrap(), info);
+
+        for bad in ["", "kmbr.io", "puddle2.example.org", "not-a-ticket", "puddle2 bad",
+            &format!("puddle2{}", "a".repeat(16378))] {
+            assert!(inspect_address(bad).is_err(), "{bad}");
+        }
+        let invite = config::Ticket {
+            pool, name: "family".into(), peers: vec![EndpointAddr::new(admin)],
+            invite: Some(config::Invite { seed: [1; 32], role: Role::Editor, expires: 0 }),
+        }.encode();
+        assert!(inspect_address(&invite).is_err());
+
+        let empty_peers = config::Ticket { pool, name: "family".into(), peers: vec![], invite: None }.encode();
+        assert!(inspect_address(&empty_peers).is_err());
+
+        let pool_is_admin = config::Ticket { pool, name: "family".into(), peers: vec![EndpointAddr::new(pool)], invite: None }.encode();
+        assert!(inspect_address(&pool_is_admin).is_err());
+
+        let bad_name = config::Ticket { pool, name: "../escape".into(), peers: vec![EndpointAddr::new(admin)], invite: None }.encode();
+        assert!(inspect_address(&bad_name).is_err());
+
+        let dir = std::env::temp_dir().join(format!("puddle-addr-dev-{:016x}", rand::random::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        let (_, cfg) = address_device(&dir, &good, &pool.to_string(), &admin.to_string(), "Phone".into()).unwrap();
+        assert_eq!(cfg.pool, pool);
+        assert_eq!(cfg.name, "kmbr.io");
+        assert_eq!(cfg.peers[0].id, admin);
+        assert!(address_device(&dir, &good, &other.to_string(), &admin.to_string(), "Phone".into()).is_err());
+        assert!(address_device(&dir, &good, &pool.to_string(), &other.to_string(), "Phone".into()).is_err());
+        assert!(address_device(&dir, &good, "not-a-key", &admin.to_string(), "Phone".into()).is_err());
+        fs::remove_dir_all(&dir).ok();
     }
 }
