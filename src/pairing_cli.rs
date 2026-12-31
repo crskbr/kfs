@@ -171,18 +171,19 @@ fn private_dir(path: &Path) -> Result<()> {
     if !root.exists() {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
     }
-    let mut current = root.to_owned();
+    if path == root { return Ok(()); }
+    let mut current = root.join("pairing");
     loop {
-        let meta = current.symlink_metadata()?;
-        ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "pairing directory is a symbolic link");
-        fs::set_permissions(&current, fs::Permissions::from_mode(0o700))?;
-        if current == path { break; }
-        current = if current == root { root.join("pairing") } else { path.to_owned() };
         match fs::create_dir(&current) {
             Ok(()) => fs::File::open(current.parent().unwrap())?.sync_all()?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
             Err(e) => return Err(e.into()),
         }
+        let meta = current.symlink_metadata()?;
+        ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "pairing directory is a symbolic link");
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o700))?;
+        if current == path { break; }
+        current = path.to_owned();
     }
     Ok(())
 }
@@ -1070,7 +1071,11 @@ fn stage_dirs(base: &Path) -> Result<Vec<PathBuf>> {
         Ok(list) => {
             for entry in list {
                 let entry = entry?;
-                dirs.push(entry.path());
+                let name = entry.file_name();
+                if name.to_str().is_some_and(|s| s.len() == 64
+                    && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+                    dirs.push(entry.path());
+                }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1096,15 +1101,22 @@ pub fn pending_pairings(base: &Path) -> Vec<String> {
 fn remove_half_made_home(base: &Path, cfg: &Config) -> Result<()> {
     for home in [base.to_owned(), base.join("pools").join(&cfg.name)] {
         if home.join("config.json").exists() || !home.join("members.bin").exists() { continue; }
+        ensure!(home.join("members.bin").symlink_metadata()?.is_file(), "unfinished member log is not a file");
         if Log::decode(cfg.pool, &fs::read(home.join("members.bin"))?).is_err() { continue; }
         let safe = |home: &Path| -> Result<bool> {
             for entry in fs::read_dir(home)? {
                 let entry = entry?;
                 let name = entry.file_name();
-                let allowed = matches!(name.to_str(), Some("members.bin" | "pool.lock"))
-                    || is_unfinished(&name)
-                    || (home == base && matches!(name.to_str(), Some("pairing" | "pairing.lock" | "pair-counters.json")));
-                if !allowed || (entry.file_type()?.is_symlink()) { return Ok(false); }
+                let own = matches!(name.to_str(), Some("members.bin" | "pool.lock"));
+                if home == base {
+                    let other_pool_file = name.to_str().is_some_and(|n|
+                        kfs::cli::leave::OWN_FILES.contains(&n) && !own);
+                    let other_pool_dir = name.to_str().is_some_and(|n|
+                        kfs::cli::leave::OWN_DIRS.contains(&n) || matches!(n, "work" | "leaving"));
+                    if other_pool_file || other_pool_dir || (own && entry.file_type()?.is_symlink()) { return Ok(false); }
+                } else if !(own || is_unfinished(&name)) || entry.file_type()?.is_symlink() {
+                    return Ok(false);
+                }
             }
             Ok(!home.join("config.json").exists())
         };
@@ -1114,7 +1126,7 @@ fn remove_half_made_home(base: &Path, cfg: &Config) -> Result<()> {
         fs::remove_file(home.join("members.bin"))?;
         for entry in fs::read_dir(&home)? {
             let entry = entry?;
-            if is_unfinished(&entry.file_name()) { fs::remove_file(entry.path())?; }
+            if home != base && is_unfinished(&entry.file_name()) { fs::remove_file(entry.path())?; }
         }
         drop(lock);
         remove_if_present(&home, "pool.lock")?;
@@ -1141,7 +1153,9 @@ pub async fn cancel(base: &Path) -> Result<()> {
         if home.join(PENDING_FILE).exists() {
             if let Ok(Some((cfg, _))) = load_pair_pending(&home) {
                 println!("{:?}: device {} may already be admitted; an admin may need to remove it.", cfg.name, cfg.key().public());
-                remove_half_made_home(base, &cfg)?;
+                if let Err(err) = remove_half_made_home(base, &cfg) {
+                    if first_error.is_none() { first_error = Some(err); }
+                }
             }
         }
         if let Err(err) = clear_stage(&home) {

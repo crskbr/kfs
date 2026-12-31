@@ -109,10 +109,9 @@ pub fn clear_pairing_stage(stage: &Path) -> Result<()> {
 
 /// The lock a running pool holds for its whole life. None if another kfs holds it.
 pub fn try_lock(home: &Path) -> Result<Option<File>> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let path = lock_path(home);
     let file = File::options().create(true).truncate(false).write(true).mode(0o600).open(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),

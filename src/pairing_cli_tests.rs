@@ -326,6 +326,56 @@ async fn cancel_warns_and_removes_only_unfinished_admitted_homes() {
 }
 
 #[tokio::test]
+async fn cancel_base_partial_keeps_link_and_identity() {
+    let dir = TempDir::new("cancel-linked-base");
+    let base = dir.path();
+    let key = SecretKey::generate();
+    let cfg = Config::new(key.public(), "family".into(), "phone".into());
+    let (log, _) = Log::create(&key, cfg.as_device(), 1).unwrap();
+    let stage = stage_home(base, cfg.pool).unwrap();
+    private_dir(&stage).unwrap();
+    write_durable(&stage.join(PENDING_FILE), &serde_json::to_vec(&(&cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
+    fs::write(base.join("members.bin"), log.encode()).unwrap();
+    fs::write(base.join("service.json"), b"link").unwrap();
+    fs::write(base.join("identity.bin"), b"identity").unwrap();
+    cancel(base).await.unwrap();
+    assert!(!base.join("members.bin").exists());
+    assert_eq!(fs::read(base.join("service.json")).unwrap(), b"link");
+    assert_eq!(fs::read(base.join("identity.bin")).unwrap(), b"identity");
+}
+
+#[tokio::test]
+async fn cancel_continues_after_a_half_home_read_error() {
+    let dir = TempDir::new("cancel-error");
+    let base = dir.path();
+    let cfg = Config::new(SecretKey::generate().public(), "bad".into(), "phone".into());
+    let bad = stage_home(base, cfg.pool).unwrap();
+    private_dir(&bad).unwrap();
+    write_durable(&bad.join(PENDING_FILE), &serde_json::to_vec(&(&cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
+    let blocked = base.join("members.bin");
+    fs::create_dir(&blocked).unwrap();
+    let good = loop {
+        let path = stage_home(base, SecretKey::generate().public()).unwrap();
+        if path > bad { break path; }
+    };
+    private_dir(&good).unwrap();
+    write_durable(&good.join(KEY_FILE), b"keys").unwrap();
+    assert!(cancel(base).await.is_err());
+    assert!(!good.exists());
+}
+
+#[tokio::test]
+async fn unrelated_pairing_folder_files_are_ignored() {
+    let dir = TempDir::new("pairing-dotfile");
+    let base = dir.path();
+    private_dir(&base.join("pairing")).unwrap();
+    fs::write(base.join("pairing/.DS_Store"), b"keep").unwrap();
+    assert!(pending_pairings(base).is_empty());
+    cancel(base).await.unwrap();
+    assert_eq!(fs::read(base.join("pairing/.DS_Store")).unwrap(), b"keep");
+}
+
+#[tokio::test]
 async fn cancel_removes_keys_left_by_an_interrupted_write() {
     let dir = TempDir::new("cancel-tmp");
     let base = dir.path();
@@ -392,6 +442,31 @@ fn private_pairing_dirs_tighten_permissions_and_refuse_parent_symlinks() {
     fs::remove_dir(&root).unwrap();
     std::os::unix::fs::symlink(base, &root).unwrap();
     assert!(private_dir(&stage).is_err());
+}
+
+#[test]
+fn symlinked_base_keeps_its_chosen_mode() {
+    let dir = TempDir::new("linked-base");
+    let real = dir.path().join("real");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+    let base = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &base).unwrap();
+    let stage = stage_home(&base, SecretKey::generate().public()).unwrap();
+    private_dir(&stage).unwrap();
+    assert_eq!(mode_of(&real), 0o755);
+    assert_eq!(mode_of(&real.join("pairing")), 0o700);
+}
+
+#[test]
+fn existing_pool_lock_keeps_its_owner_chosen_mode() {
+    let dir = TempDir::new("lock-mode");
+    let path = dir.path().join("pool.lock");
+    fs::write(&path, b"").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let lock = kfs::cli::leave::try_lock(dir.path()).unwrap().unwrap();
+    assert_eq!(mode_of(&path), 0o644);
+    drop(lock);
 }
 
 #[test]
@@ -475,13 +550,13 @@ async fn symlink_loop_entry_is_reported_without_blocking_other_stages() {
     let dir = TempDir::new("bad-stage");
     let base = dir.path();
     private_dir(&base.join("pairing")).unwrap();
-    let bad = base.join("pairing/bad");
+    let bad = base.join("pairing").join("a".repeat(64));
     std::os::unix::fs::symlink(&bad, &bad).unwrap();
     let cfg = Config::new(SecretKey::generate().public(), "good".into(), "phone".into());
     let good = stage_home(base, cfg.pool).unwrap();
     private_dir(&good).unwrap();
     write_durable(&good.join(PENDING_FILE), &serde_json::to_vec(&(&cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
-    assert!(pending_pairings(base).iter().any(|name| name.contains("bad")));
+    assert!(pending_pairings(base).iter().any(|name| name.contains(&"a".repeat(64))));
     let _ = retry_pending_with(base, |home, cfg, _| {
         let role = fake_join_success(home, &cfg);
         Box::pin(async move { role })
