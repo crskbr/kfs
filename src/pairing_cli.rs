@@ -465,7 +465,10 @@ async fn enroll_and_publish(base: &Path, stage: &Path, cfg: Config, proofs: Vec<
             let saved = Config::load(&home)?;
             ensure!(saved.as_device() == cfg.as_device(), "this pool is already joined with a different device key");
             let log = Log::decode(cfg.pool, &fs::read(home.join("members.bin"))?)?;
-            let role = log.view().role(&cfg.key().public()).context("joined device has no role")?;
+            let Some(role) = log.view().role(&cfg.key().public()) else {
+                clear_stage(stage)?;
+                bail!("joined device no longer has a role; ask an admin before pairing again");
+            };
             clear_stage(stage)?;
             return Ok(role);
         }

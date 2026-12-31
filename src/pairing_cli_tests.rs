@@ -445,6 +445,21 @@ async fn symlink_loop_entry_is_reported_without_blocking_other_stages() {
     assert!(!good.exists());
 }
 
+#[tokio::test]
+async fn removed_joined_device_clears_matching_staging() {
+    let dir = TempDir::new("removed-joined");
+    let base = dir.path();
+    let cfg = Config::new(SecretKey::generate().public(), "family".into(), "phone".into());
+    cfg.init(base, &Log::new(cfg.pool)).unwrap();
+    let stage = stage_home(base, cfg.pool).unwrap();
+    private_dir(&stage).unwrap();
+    write_durable(&stage.join(KEY_FILE), &serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let err = enroll_and_publish(base, &stage, cfg, vec![], RelayMode::Disabled,
+        node::Discovery::default()).await.unwrap_err();
+    assert!(format!("{err:#}").contains("no longer has a role"));
+    assert!(!stage.exists());
+}
+
 fn assert_no_secrets_in_mailbox(state: &Arc<Mutex<FakeHubState>>, needles: &[&[u8]]) {
     let st = state.lock().unwrap();
     for msg in &st.all_posts {
