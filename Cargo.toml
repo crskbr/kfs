@@ -9,7 +9,7 @@ repository = "https://github.com/crskbr/kfs"
 default = ["cli"]
 cli = ["dep:clap", "dep:tracing-subscriber"]
 service = ["dep:reqwest", "dep:rustls", "dep:url"]
-pairing = ["dep:spake2", "dep:subtle"]
+pairing = ["dep:spake2", "dep:subtle", "rustix/termios"]
 
 [[bin]]
 name = "kfs"

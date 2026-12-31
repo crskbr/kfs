@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use data_encoding::{BASE64, HEXLOWER};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use std::{fmt, time::Duration};
+use std::{collections::BTreeSet, fmt, time::Duration};
 
 use super::{StoredLink, build_client, read_bounded, validate_service_url, format_service_error};
 
@@ -87,9 +87,9 @@ impl Mailbox {
     pub fn machine_id(&self) -> &str { &self.machine }
 
     async fn send<T: Serialize>(&self, method: Method, path: &str, body: Option<&T>,
-        request_scoped: bool) -> MailboxResult<(StatusCode, Vec<u8>)> {
+        request_scoped: bool, timeout: Duration) -> MailboxResult<(StatusCode, Vec<u8>)> {
         let mut req = self.client.request(method, format!("{}{}", self.url, path))
-            .bearer_auth(&self.token).timeout(Duration::from_secs(30));
+            .bearer_auth(&self.token).timeout(timeout);
         if let Some(body) = body {
             let encoded = serde_json::to_vec(body).map_err(|e| MailboxError::Other(e.to_string()))?;
             req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(encoded);
@@ -126,7 +126,7 @@ impl Mailbox {
 
     pub async fn open(&self, id: [u8; 16]) -> MailboxResult<()> {
         let hex = HEXLOWER.encode(&id);
-        let (status, _) = self.send(Method::POST, "/v1/mailbox", Some(&Open { request_id: &hex, version: "2" }), false).await?;
+        let (status, _) = self.send(Method::POST, "/v1/mailbox", Some(&Open { request_id: &hex, version: "2" }), false, Duration::from_secs(15)).await?;
         if status != StatusCode::CREATED {
             return Err(MailboxError::Other("unexpected mailbox response".into()));
         }
@@ -134,19 +134,8 @@ impl Mailbox {
     }
 
     pub async fn list(&self) -> MailboxResult<Vec<OpenRequest>> {
-        let (_, raw) = self.send::<()>(Method::GET, "/v1/mailbox", None, false).await?;
-        let rows: Vec<OpenRequest> = serde_json::from_slice(&raw)
-            .map_err(|_| MailboxError::Other("malformed mailbox list".into()))?;
-        if rows.len() > 4 {
-            return Err(MailboxError::Other("service listed too many pairing requests".into()));
-        }
-        for row in &rows {
-            request_id(&row.request_id).map_err(|e| MailboxError::Other(format!("{e:#}")))?;
-            if row.version.len() > 120 {
-                return Err(MailboxError::Other("invalid mailbox version".into()));
-            }
-        }
-        Ok(rows)
+        let (_, raw) = self.send::<()>(Method::GET, "/v1/mailbox", None, false, Duration::from_secs(15)).await?;
+        parse_open_requests(&raw)
     }
 
     pub async fn post(&self, id: [u8; 16], bytes: &[u8]) -> MailboxResult<u64> {
@@ -155,7 +144,7 @@ impl Mailbox {
         }
         let path = format!("/v1/mailbox/{}/messages", HEXLOWER.encode(&id));
         let encoded = BASE64.encode(bytes);
-        let (_, raw) = self.send(Method::POST, &path, Some(&Body { body: &encoded }), true).await?;
+        let (_, raw) = self.send(Method::POST, &path, Some(&Body { body: &encoded }), true, Duration::from_secs(15)).await?;
         #[derive(Deserialize)] struct Sent { seq: u64 }
         let seq = serde_json::from_slice::<Sent>(&raw)
             .map_err(|_| MailboxError::Other("malformed mailbox post response".into()))?.seq;
@@ -165,12 +154,14 @@ impl Mailbox {
         Ok(seq)
     }
 
-    pub async fn messages(&self, id: [u8; 16], after: u64) -> MailboxResult<Vec<(u64, String, String, Vec<u8>)>> {
+    pub async fn messages(&self, id: [u8; 16], after: u64, wait: Duration) -> MailboxResult<Vec<(u64, String, String, Vec<u8>)>> {
         if after > MAX_MESSAGES {
             return Err(MailboxError::Other("mailbox message limit reached".into()));
         }
-        let path = format!("/v1/mailbox/{}/messages?after={after}&wait=25", HEXLOWER.encode(&id));
-        let (_, raw) = self.send::<()>(Method::GET, &path, None, true).await?;
+        let wait_secs = wait.as_secs().min(25);
+        let path = format!("/v1/mailbox/{}/messages?after={after}&wait={wait_secs}", HEXLOWER.encode(&id));
+        let timeout = Duration::from_secs(wait_secs.saturating_add(5)).max(Duration::from_secs(10));
+        let (_, raw) = self.send::<()>(Method::GET, &path, None, true, timeout).await?;
         let rows: Vec<Message> = serde_json::from_slice(&raw)
             .map_err(|_| MailboxError::Other("malformed mailbox messages".into()))?;
         if rows.len() > MAX_MESSAGES as usize {
@@ -194,9 +185,49 @@ impl Mailbox {
 
     pub async fn close(&self, id: [u8; 16]) -> MailboxResult<()> {
         let path = format!("/v1/mailbox/{}", HEXLOWER.encode(&id));
-        self.send::<()>(Method::DELETE, &path, None, true).await?;
+        self.send::<()>(Method::DELETE, &path, None, true, Duration::from_secs(15)).await?;
         Ok(())
     }
 
     pub fn parse_id(raw: &str) -> Result<[u8; 16]> { request_id(raw) }
+}
+
+fn parse_open_requests(raw: &[u8]) -> MailboxResult<Vec<OpenRequest>> {
+    let rows: Vec<OpenRequest> = serde_json::from_slice(raw)
+        .map_err(|_| MailboxError::Other("malformed mailbox list".into()))?;
+    if rows.len() > 4 {
+        return Err(MailboxError::Other("service listed too many pairing requests".into()));
+    }
+    let mut seen = BTreeSet::new();
+    for row in &rows {
+        let id = request_id(&row.request_id).map_err(|e| MailboxError::Other(format!("{e:#}")))?;
+        if !seen.insert(id) {
+            return Err(MailboxError::Other("service listed duplicate pairing request IDs".into()));
+        }
+        if row.version.len() > 120 {
+            return Err(MailboxError::Other("invalid mailbox version".into()));
+        }
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_rejects_duplicate_request_ids() {
+        let dup = br#"[
+            {"request_id":"00112233445566778899aabbccddeeff","opened":1,"expires":2,"version":"2"},
+            {"request_id":"00112233445566778899aabbccddeeff","opened":1,"expires":2,"version":"2"}
+        ]"#;
+        let err = parse_open_requests(dup).unwrap_err();
+        assert!(matches!(err, MailboxError::Other(ref msg) if msg.contains("duplicate")), "{err:?}");
+
+        let ok = br#"[
+            {"request_id":"00112233445566778899aabbccddeeff","opened":1,"expires":2,"version":"2"},
+            {"request_id":"ffeeddccbbaa99887766554433221100","opened":1,"expires":2,"version":"2"}
+        ]"#;
+        assert_eq!(parse_open_requests(ok).unwrap().len(), 2);
+    }
 }

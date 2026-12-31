@@ -861,7 +861,8 @@ prompt. It shows the new device and the pools before asking you to confirm. Use
 repeated `--pool NAME` options to choose pools. For storage, use
 `kfs up --code --storage` and `kfs approve --storage` on an admin device. If an
 issuing admin is offline, run `kfs up --retry` later. Run `kfs start` to mount
-joined personal pools or connect a storage device.
+joined personal pools or connect a storage device. `kfs up --status` lists
+unfinished pairings. `kfs up --cancel` discards them, even when offline.
 
 ## How it works
 

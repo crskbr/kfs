@@ -310,7 +310,8 @@ def pairing(t):
     token_ids = {"admin-token": "admin-machine", "new-token": "new-machine",
                  "storage-token": "storage-machine", "revoked-token": "revoked-machine",
                  "restart-token": "restart-machine", "crash-token": "crash-machine",
-                 "offline-token": "offline-machine", "waiting-token": "waiting-machine"}
+                 "offline-token": "offline-machine", "waiting-token": "waiting-machine",
+                 "orphan-token": "orphan-machine"}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_): pass
         def answer(self, status, obj=None):
@@ -376,6 +377,8 @@ def pairing(t):
         p = node.home / "service.json"
         p.write_text(json.dumps({"url": url, "machine_id": token_ids[token], "token": token}))
         p.chmod(0o600)
+    def stage(node):
+        return next((node.home / "pairing").iterdir())
     def open_new(node, storage=False):
         master, slave = pty.openpty()
         node.proc = subprocess.Popen([BIN, "--home", str(node.home), "up", "--code",
@@ -395,6 +398,7 @@ def pairing(t):
         admin.create().start().wait_role("admin")
         person = json.loads(admin.cli("identity", "create", "--json", "Chris"))["id"]
         admin.cli("enrollment", "allow", person, "--role", "editor")
+        admin.cli("create", "stopped")
         for node, token in [(admin, "admin-token"), (new, "new-token"), (storage, "storage-token")]:
             linked(node, token)
         master, code = open_new(new)
@@ -403,8 +407,10 @@ def pairing(t):
             wrong = "000000" if code != "000000" else "111111"
             new_error = admin.refusal("approve", input=wrong + "\n", contains="wrong or expired code")
             assert code not in new_error
+            admin.refusal("approve", "--pool", "unknown", input=code + "\n", contains="no pool named")
             result = admin.cli("approve", input=code + "\nyes\n")
-            assert "Enrollment proofs sent" in result
+            assert "Enrollment proofs sent" in result and "stopped" in result
+            assert "offer as editor" in result
             assert new.proc.wait(120) == 0
             assert (new.home / "config.json").exists()
             assert not (new.home / "pair-keys.json").exists()
@@ -427,7 +433,7 @@ def pairing(t):
         master, code = open_new(revoked)
         try:
             admin.cli("approve", input=code + "\nyes\n")
-            admin.cli("enrollment", "disable", person)
+            admin.cli("enrollment", "disable", person, "--pool", POOL)
             phase["hold_proofs"] = False
             assert revoked.proc.wait(120) != 0
             assert not (revoked.home / "config.json").exists()
@@ -435,7 +441,7 @@ def pairing(t):
             assert not (revoked.home / "pair-keys.json").exists()
             t.ok("revoking permission before enrollment fails non-zero and leaves no secret files")
         finally: os.close(master)
-        admin.cli("enrollment", "allow", person, "--role", "editor")
+        admin.cli("enrollment", "allow", person, "--role", "editor", "--pool", POOL)
 
         crashed = t.node("crashed")
         linked(crashed, "crash-token")
@@ -443,8 +449,9 @@ def pairing(t):
         master, code = open_new(crashed)
         try:
             admin.cli("approve", input=code + "\nyes\n")
-            key_file = crashed.home / "pair-keys.json"
-            until("device keys saved before proofs", key_file.exists)
+            key_file = until("device keys saved before proofs",
+                lambda: (p if (p := stage(crashed) / "pair-keys.json").exists() else None)
+                if (crashed.home / "pairing").exists() else None)
             assert stat.S_IMODE(os.stat(key_file).st_mode) == 0o600
             saved_key = json.loads(key_file.read_text())["node_key"]
             crashed.proc.kill()
@@ -474,7 +481,7 @@ def pairing(t):
             try:
                 phase["hold_proofs"] = False
                 assert offline.proc.wait(120) != 0
-                pending_file = offline.home / "pair-pending.json"
+                pending_file = stage(offline) / "pair-pending.json"
                 assert pending_file.exists() and stat.S_IMODE(os.stat(pending_file).st_mode) == 0o600
                 assert not (offline.home / "config.json").exists()
                 assert not (offline.home / "pair-keys.json").exists()
@@ -506,6 +513,25 @@ def pairing(t):
             assert not (waiting.home / "pair-counters.json").exists()
             t.ok("kfs up --status and kfs down return promptly while kfs up --code waits")
         finally: os.close(master)
+
+        orphan = t.node("orphan")
+        linked(orphan, "orphan-token")
+        phase["hold_proofs"] = True
+        master, code = open_new(orphan)
+        try:
+            admin.cli("approve", input=code + "\nyes\n")
+            until("orphan staged keys", lambda: (orphan.home / "pairing").exists()
+                  and any((p / "pair-keys.json").is_file() for p in (orphan.home / "pairing").iterdir()))
+            orphan.proc.kill()
+            orphan.proc.wait(30)
+            orphan.cli("down")
+            assert orphan.cli("up", "--cancel").strip() == "Pending pairing cancelled."
+            assert not (orphan.home / "pairing").exists()
+            assert not (orphan.home / "config.json").exists()
+            t.ok("up --cancel clears staging after a crash and unlink, without joining")
+        finally:
+            phase["hold_proofs"] = False
+            os.close(master)
 
         restart = t.node("restart")
         linked(restart, "restart-token")

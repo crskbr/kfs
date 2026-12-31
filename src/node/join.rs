@@ -783,41 +783,32 @@ impl std::fmt::Display for EnrollPairedError {
 #[cfg(all(feature = "service", feature = "pairing"))]
 impl std::error::Error for EnrollPairedError {}
 
-/// Wire refusal text from a remote admin indicating the offered grant is no longer valid.
+/// Wire refusal text from a remote admin indicating the offered grant is no longer valid
+/// or this device was removed from the pool.
 #[cfg(all(feature = "service", feature = "pairing"))]
 fn permission_changed_reply(message: &str) -> bool {
-    message.contains("enrollment permission changed")
+    message == REMOVED
+        || message.contains("enrollment permission changed")
         || message.contains("enrollment disabled")
         || message.contains("enrollment is not enabled")
         || message.contains("permission changed")
+        || message.contains("revoked")
 }
 
+/// Contact the offered issuing admins for a paired enrollment without creating
+/// any pool home on disk. Returns the verified member log and admitted role once
+/// an admin admits this device, or `EnrollPairedError::PermissionChanged` only
+/// when every offered admin gave a final refusal.
 #[cfg(all(feature = "service", feature = "pairing"))]
-pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
-    proofs: &[crate::pair::Enrollment], relay: RelayMode, discovery: Discovery) -> Result<Role> {
-    use crate::pair::Enrollment;
-    use zeroize::Zeroizing;
+pub async fn enroll_paired(cfg: &Config, proofs: &[crate::pair::Enrollment],
+    relay: RelayMode, discovery: Discovery) -> Result<(Log, Role)> {
     ensure!(!proofs.is_empty() && proofs.len() <= 4, "invalid paired enrollment");
-    crate::config::create_home(&std::path::absolute(home)?)?;
-    let _lock = crate::leave::try_lock(home)?.context("this pool home is already in use")?;
-    ensure!(!home.join("config.json").try_exists()? && !crate::leave::is_leaving(home),
-        "this pool is already joined");
-    let pending = home.join("pair-pending.json");
-    let cfg: Config = if pending.try_exists()? {
-        let raw = Zeroizing::new(std::fs::read(&pending)?);
-        let (saved, _previous): (Config, Vec<Enrollment>) = serde_json::from_slice(&raw)?;
-        ensure!(saved.pool == cfg.pool && saved.as_device() == cfg.as_device(),
-            "another paired enrollment is pending here");
-        saved
-    } else { cfg };
     for proof in proofs {
         ensure!(proof.pool == cfg.pool && proof.device == cfg.as_device()
             && proof.admin.addr.id != cfg.key().public(), "invalid paired enrollment");
         check_enrollment(cfg.pool, proof.admin.addr.id, proof.user, &proof.device,
             Some(proof.admin.permission), &proof.proof)?;
     }
-    let raw = Zeroizing::new(serde_json::to_vec(&(&cfg, proofs))?);
-    write_durable(&pending, &raw)?;
     let ep = endpoint(&cfg.key(), &MemoryLookup::new(), relay, discovery)?.bind().await
         .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
     let mut last = anyhow::anyhow!("no issuing admin is online; retry with `kfs up --retry`");
@@ -826,13 +817,10 @@ pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
         let request = Request::Enroll { user: proof.user, device: proof.device.clone(),
             grant: Some(proof.admin.permission), proof: proof.proof.to_vec() };
         match ask(&ep, &cfg.pool, proof.admin.addr.clone(), &request).await {
-            Ok(Ok(bytes)) => match verified_enrollment(&cfg, &bytes, Some((proof.user, proof.admin.addr.id))) {
-                Ok((log, role)) => {
+            Ok(Ok(bytes)) => match verified_enrollment(cfg, &bytes, Some((proof.user, proof.admin.addr.id))) {
+                Ok(admitted) => {
                     ep.close().await;
-                    cfg.init_locked(home, &log)?;
-                    std::fs::remove_file(&pending)?;
-                    std::fs::File::open(home)?.sync_all()?;
-                    return Ok(role);
+                    return Ok(admitted);
                 }
                 Err(e) => last = e,
             },
@@ -847,8 +835,6 @@ pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
     }
     ep.close().await;
     if changed == proofs.len() {
-        std::fs::remove_file(&pending)?;
-        std::fs::File::open(home)?.sync_all()?;
         return Err(anyhow::Error::new(EnrollPairedError::PermissionChanged));
     }
     Err(last)

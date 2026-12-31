@@ -276,7 +276,8 @@ one before it by the same author.
   enrollment proofs; the new device checks local pool names and trusted domains
   before creating directories or sending device records, saves its keys before
   sending device records, then uses the ordinary enrollment request and final
-  member check. Attempt counters persist across transient or permanent service
+  member check. Unfinished keys stay in a private pairing directory until
+  admission is checked. Attempt counters persist across service
   failures and are cleared only on completion, cancellation, expiry, the attempt
   limit, or a request disappearing from the mailbox. For storage, an admin sends
   a single-use invite through the sealed exchange. The service can relay or block

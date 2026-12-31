@@ -48,7 +48,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | An editor puts a symbolic link in the pool that leads to a file elsewhere on another member's computer | Yes. kfs neither makes nor follows a link that leads out of the pool. An older kfs shows it as a file |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
 | An optional hosted service is linked or compromised | Partly. It only runs in builds with the `service` feature and after `kfs up`. It sees device names, IP addresses, online status, pool names, derived pool IDs, sizes, roles and storage use. It never receives file names, contents, member lists, addresses, keys, invites or recovery codes, and its responses cannot change any pool, setting or file. `kfs down` unlinks locally and stops reporting |
-| Someone enters an attacker's pairing code | No. The approver shows the authenticated device name, platform and version and asks for confirmation. Check that the code came from the device in front of you |
+| Someone enters an attacker's pairing code | No. One `kfs approve` tries the code on up to four open requests, giving up to four guesses. The approver shows the authenticated device name, platform and version and asks for confirmation. Check that the code came from the device in front of you |
 | Someone sees the pairing code and controls the service or account | Not fully. They can race the real device before the code expires. Cancel the request and start with a fresh code |
 
 ## Access requests

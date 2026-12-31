@@ -150,10 +150,22 @@ fn file_path(base: &Path) -> PathBuf {
 }
 
 fn lock_home(base: &Path) -> Result<File> {
-    std::fs::create_dir_all(base)?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
     let dir = File::open(base)?;
     dir.lock()?;
     Ok(dir)
+}
+
+fn clear_pairing_counters_unlocked(base: &Path, dir: &File) -> Result<()> {
+    match std::fs::remove_file(base.join("pair-counters.json")) {
+        Ok(()) => {
+            dir.sync_all()?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("removing pair-counters.json"),
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -203,8 +215,9 @@ pub struct LinkStatus {
 fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
     match std::fs::read(file_path(base)) {
         Ok(raw) => {
+            let raw = zeroize::Zeroizing::new(raw);
             let link: StoredLink = serde_json::from_slice(&raw)
-                .context("service.json is damaged; run `kfs down` to clear it")?;
+                .map_err(|_| anyhow!("service.json is damaged; run `kfs down` to clear it"))?;
             Ok(Some(link))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -240,7 +253,7 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
 }
 
 fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> Result<()> {
-    let _lock = lock_home(base)?;
+    let dir = lock_home(base)?;
     let link = StoredLink {
         url,
         machine_id,
@@ -249,7 +262,8 @@ fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> R
         ended: false,
     };
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&link)?);
-    write_durable(&file_path(base), &bytes)
+    write_durable(&file_path(base), &bytes)?;
+    clear_pairing_counters_unlocked(base, &dir)
 }
 
 /// Remove `service.json` under lock. Works offline and touches no pool.
@@ -259,14 +273,16 @@ pub fn unlink(base: &Path) -> Result<bool> {
         return Ok(false);
     }
     let dir = lock_home(base)?;
-    match std::fs::remove_file(file_path(base)) {
+    let removed = match std::fs::remove_file(file_path(base)) {
         Ok(()) => {
             dir.sync_all()?;
-            Ok(true)
+            true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).context("removing service.json"),
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).context("removing service.json"),
+    };
+    clear_pairing_counters_unlocked(base, &dir)?;
+    Ok(removed)
 }
 
 /// Update `last_report` only if `service.json` still holds the same active link.

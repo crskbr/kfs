@@ -409,10 +409,11 @@ pub(crate) fn delete_external_config(home: &Path, store: Option<&dyn KeyStore>) 
 
 // A sync inside a new directory does not persist its name in its parent.
 pub(crate) fn create_home(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     if !dir.try_exists()? {
         let parent = dir.parent().context("no parent for the pool home")?;
         create_home(parent)?;
-        fs::create_dir(dir)?;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
         File::open(parent)?.sync_all()?;
     }
     Ok(())

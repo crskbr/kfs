@@ -67,6 +67,7 @@ struct FakeHubState {
     permanent_fault: Option<MailboxError>,
     // Reverse message rows returned by messages() to simulate reordering:
     reverse_rows: bool,
+    stall_messages: bool,
     // Drop next posted message matching kind (1..=5):
     drop_kinds: VecDeque<u8>,
     // Duplicate next posted message matching kind under a new seq:
@@ -150,7 +151,10 @@ impl MailboxApi for FakeMailbox {
         Ok(seq)
     }
 
-    async fn messages(&self, id: [u8; 16], after: u64) -> MailboxResult<Vec<RawMessage>> {
+    async fn messages(&self, id: [u8; 16], after: u64, _wait: Duration) -> MailboxResult<Vec<RawMessage>> {
+        if self.state.lock().unwrap().stall_messages {
+            std::future::pending::<()>().await;
+        }
         let mut st = self.state.lock().unwrap();
         if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
         if let Some(err) = st.msg_faults.pop_front() { return Err(err); }
@@ -202,8 +206,88 @@ fn mode_of(path: &Path) -> u32 {
 
 fn fake_join_success(home: &Path, cfg: &Config) -> Result<Role> {
     let log = Log::new(cfg.pool);
-    cfg.init(home, &log)?;
+    let final_home = if home.parent().and_then(Path::file_name).is_some_and(|n| n == "pairing") {
+        let base = home.parent().unwrap().parent().unwrap();
+        layout::new_home(base, &cfg.name, None)?
+    } else { home.to_owned() };
+    cfg.init(&final_home, &log)?;
     Ok(Role::Editor)
+}
+
+#[tokio::test]
+async fn stalled_mailbox_poll_stops_at_the_local_deadline() {
+    let (mail, _, hub) = FakeMailbox::pair();
+    let id = [9; 16];
+    mail.open(id).await.unwrap();
+    hub.lock().unwrap().stall_messages = true;
+    let start = Instant::now();
+    let err = Inbox::default().next_message(&mail, id, "approver",
+        Duration::from_millis(35), fast_timing(), None).await.unwrap_err();
+    assert!(matches!(err, PairingError::Timeout), "{err:#}");
+    assert!(start.elapsed() < Duration::from_millis(300));
+}
+
+#[test]
+fn one_saved_admin_among_offered_admins_is_enough() {
+    let dir = TempDir::new("offered-admin");
+    let (base, pool) = (dir.path(), SecretKey::generate().public());
+    let saved = SecretKey::generate().public();
+    domains::run(base, domains::Action::Trust {
+        domain: "work.example.org".into(), pool_id: pool, admin_id: saved,
+    }).unwrap();
+    let other = SecretKey::generate().public();
+    check_offered_name(base, "work.example.org", pool, &[other, saved]).unwrap();
+    assert!(check_offered_name(base, "work.example.org", pool, &[other]).is_err());
+}
+
+#[tokio::test]
+async fn offline_cancel_removes_damaged_staging_and_counters() {
+    let dir = TempDir::new("cancel-stage");
+    let base = dir.path();
+    let stage = stage_home(base, SecretKey::generate().public()).unwrap();
+    private_dir(&stage).unwrap();
+    write_durable(&stage.join(KEY_FILE), b"damaged").unwrap();
+    write_durable(&stage.join(PENDING_FILE), b"damaged").unwrap();
+    write_durable(&base.join(COUNT_FILE), b"damaged").unwrap();
+    cancel(base).await.unwrap();
+    assert!(!stage.exists() && !base.join("pairing").exists());
+    assert!(!base.join(COUNT_FILE).exists());
+}
+
+#[test]
+fn joined_name_collision_leaves_staged_keys_outside_pool_home() {
+    let dir = TempDir::new("stage-name-collision");
+    let base = dir.path();
+    let old = Config::new(SecretKey::generate().public(), "same".into(), "old".into());
+    old.init(base, &Log::new(old.pool)).unwrap();
+    let fresh = Config::new(SecretKey::generate().public(), "same".into(), "new".into());
+    let stage = stage_home(base, fresh.pool).unwrap();
+    private_dir(&stage).unwrap();
+    write_durable(&stage.join(KEY_FILE), &serde_json::to_vec(&fresh).unwrap()).unwrap();
+    let err = final_pair_home(base, &fresh).unwrap_err();
+    assert!(err.to_string().contains("different pool"), "{err:#}");
+    assert!(stage.join(KEY_FILE).exists());
+    assert_eq!(fs::read(base.join("config.json")).is_ok(), true);
+}
+
+#[tokio::test]
+async fn damaged_pending_entry_does_not_block_another_pool() {
+    let dir = TempDir::new("pending-damage");
+    let base = dir.path();
+    let good = Config::new(SecretKey::generate().public(), "good".into(), "new".into());
+    let bad = SecretKey::generate().public();
+    for pool in [good.pool, bad] { private_dir(&stage_home(base, pool).unwrap()).unwrap(); }
+    let good_stage = stage_home(base, good.pool).unwrap();
+    write_durable(&good_stage.join(PENDING_FILE), &serde_json::to_vec(&(&good, Vec::<Enrollment>::new())).unwrap()).unwrap();
+    let bad_stage = stage_home(base, bad).unwrap();
+    write_durable(&bad_stage.join(PENDING_FILE), b"{bad").unwrap();
+    let result = retry_pending_with(base, |home, cfg, _| {
+        let role = fake_join_success(home, &cfg);
+        Box::pin(async move { role })
+    }).await;
+    assert!(result.is_err());
+    assert!(base.join("config.json").exists());
+    assert!(bad_stage.join(PENDING_FILE).exists());
 }
 
 fn assert_no_secrets_in_mailbox(state: &Arc<Mutex<FakeHubState>>, needles: &[&[u8]]) {
@@ -716,7 +800,7 @@ async fn attempt_limit_persists_across_restarts() {
 }
 
 #[tokio::test]
-async fn offer_name_conflicts_refuse_without_creating_dirs_or_sending_devices() {
+async fn domain_conflict_refuses_without_creating_dirs_or_sending_devices() {
     let dir = TempDir::new("conflicts");
     let base = dir.path().to_owned();
     let (new_mail, app_mail, hub) = FakeMailbox::pair();
@@ -737,15 +821,9 @@ async fn offer_name_conflicts_refuse_without_creating_dirs_or_sending_devices() 
         admin_id: trusted_admin,
     }).unwrap();
 
-    // Offer 3 conflicting pools:
-    // (a) already joined pool ID (under a different name)
-    // (b) different pool ID with same name "existing"
-    // (c) "work.example.org" with wrong pool ID
-    let mut already_joined = make_pool("renamed").1;
-    already_joined.id = existing_pool.public();
-    let (_, same_name_diff_pool) = make_pool("existing");
+    // A trusted domain points to a different pool.
     let (_, domain_conflict) = make_pool("work.example.org");
-    let bad_pools = vec![already_joined, same_name_diff_pool, domain_conflict];
+    let bad_pools = vec![domain_conflict];
 
     let (code_tx, mut code_rx) = watch::channel(String::new());
     let (_stop_tx, stop_rx) = watch::channel(false);
@@ -762,13 +840,13 @@ async fn offer_name_conflicts_refuse_without_creating_dirs_or_sending_devices() 
     code_rx.changed().await.unwrap();
     let code = code_rx.borrow().clone();
     let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
-    // Approver posts Offer; new device refuses ALL pools before sending Devices!
+    // The new device refuses the pool before sending Devices.
     let mut approver = matched.approver;
     let offer_msg = approver.offer_personal(&identity, bad_pools).unwrap();
     publish(&app_mail, matched.id, offer_msg, matched.start, timing, None).await.unwrap();
 
     let err = new_task.await.unwrap().unwrap_err();
-    assert!(err.to_string().contains("3 pool(s) could not be joined"), "{err:#}");
+    assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
     // No Devices message (kind 4) was ever posted!
     assert!(!hub.lock().unwrap().all_posts.iter().any(|m| m.first() == Some(&4)));
     // No pool directories were created, and existing config.json is byte-for-byte untouched!
@@ -827,10 +905,10 @@ async fn several_pools_partial_failure_pending_permission_changed_and_retry() {
     // "revoked" has no config, no pair-keys, no pair-pending, and its empty dir was cleaned up.
     assert!(!base.join("pools/revoked").exists());
     // "offline" has 0600 pair-pending.json and no redundant pair-keys.json.
-    let pending_path = base.join("pools/offline").join(PENDING_FILE);
+    let pending_path = stage_home(&base, pool_offline.id).unwrap().join(PENDING_FILE);
     assert!(pending_path.is_file());
     assert_eq!(mode_of(&pending_path), 0o600);
-    assert!(!base.join("pools/offline").join(KEY_FILE).exists());
+    assert!(!stage_home(&base, pool_offline.id).unwrap().join(KEY_FILE).exists());
 
     // First retry while admin is still offline -> fails naming `kfs up --retry`, pending file survives.
     let err_still = retry_pending_with(&base, |_, _, _| {
@@ -884,10 +962,10 @@ async fn crash_after_pair_keys_saved_recovers_with_same_device_key() {
     assert!(matches!(err1.downcast_ref::<PairingError>(), Some(PairingError::Timeout)));
 
     // pair-keys.json survived (0600) with the device's keypair!
-    let key_path = base.join(KEY_FILE);
+    let key_path = stage_home(&base, pool.id).unwrap().join(KEY_FILE);
     assert!(key_path.is_file());
     assert_eq!(mode_of(&key_path), 0o600);
-    let saved_dev_id = load_pair_keys(&base).unwrap().unwrap().key().public();
+    let saved_dev_id = load_pair_keys(&stage_home(&base, pool.id).unwrap()).unwrap().unwrap().key().public();
 
     // Run 2: pair again -> must reuse the exact same device keypair and clean up pair-keys.json!
     let (code_tx2, mut code_rx2) = watch::channel(String::new());
