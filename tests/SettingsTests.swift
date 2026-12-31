@@ -248,7 +248,7 @@ struct SettingsTests {
         }
 
         let reset = PoolUser.RoleConfirmation(user: decodedUsers[0], role: .reader, resetDevices: true)
-        precondition(reset.message.contains("expires everyone") && !reset.message.contains("keep their existing roles"))
+        precondition(reset.message.contains("expires all outstanding invites") && !reset.message.contains("keep their existing roles"))
         let resetArgs = try PoolUser.roleArguments(pool: "work", id: user, role: .reader, resetDevices: true)
         precondition(resetArgs == ["--pool=work", "users", "role", user, "--role", "reader", "--reset-devices"])
         precondition(!PoolUser.validName("spoof\u{202e}"))

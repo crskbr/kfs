@@ -52,7 +52,7 @@ enum UserAction {
     Role {
         id: iroh::EndpointId,
         #[arg(long)] role: Role,
-        /// Remove linked devices and require re-enrollment. Expires all permissions and invites.
+        /// Remove linked devices and require re-enrollment. Expires all invites.
         #[arg(long)] reset_devices: bool,
     },
     /// Stop future enrollments on this admin for one ID
@@ -73,11 +73,11 @@ enum EnrollmentAction {
     Pending { #[arg(long)] json: bool },
     /// Discard pending local keys. Remove the device separately if it was admitted.
     Cancel { device: iroh::EndpointId },
-    /// Permit new devices until disabled or the pool key changes
+    /// Permit new devices until disabled or revoked
     Allow { id: iroh::EndpointId, #[arg(long)] role: Role },
     /// Stop new enrollments here. Existing devices remain members.
     Disable { id: iroh::EndpointId },
-    /// Remove this identity's enrolled devices. Rotating the key ends all permissions and invites.
+    /// Remove this identity's enrolled devices and end its permissions. Rotating the key ends all invites.
     Revoke { id: iroh::EndpointId },
     /// Show active permissions issued by this admin device
     List { #[arg(long)] json: bool },

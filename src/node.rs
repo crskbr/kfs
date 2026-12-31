@@ -4,6 +4,7 @@
 //! `control` answers the command line.
 pub mod control;
 pub mod deletes;
+pub(crate) mod enrollments;
 mod info;
 mod join;
 pub(crate) mod light;
@@ -1129,12 +1130,25 @@ impl Core {
     /// Change the member list, then act on the result.
     fn change_members<T>(&self, f: impl FnOnce(&mut Log, &Ring) -> Result<T>) -> Result<T> {
         // Serialize writers, but let the mount read the current role during the sync.
-        let _writer = self.member_writer.lock().unwrap();
+        let writer = self.member_writer.lock().unwrap();
+        self.change_members_locked(&writer, true, f)
+    }
+
+    fn change_members_locked<T>(
+        &self,
+        _writer: &std::sync::MutexGuard<'_, ()>,
+        always_publish: bool,
+        f: impl FnOnce(&mut Log, &Ring) -> Result<T>,
+    ) -> Result<T> {
         let m = self.members.read().unwrap();
         let mut log = m.log.clone();
+        let before = log.ops().len();
         let out = f(&mut log, &m.ring)?;
-        // On disk first: an operation others have seen must never be forgotten here.
         drop(m);
+        if !always_publish && log.ops().len() == before {
+            return Ok(out);
+        }
+        // On disk first: an operation others have seen must never be forgotten here.
         write_durable(&self.set.home.join("members.bin"), &log.encode())?;
         let mut m = self.members.write().unwrap();
         let keep = m.view.keep();
@@ -1151,6 +1165,14 @@ impl Core {
         drop(m);
         self.role_changed();
         Ok(out)
+    }
+
+    fn renew_enrollments(&self) -> Result<()> {
+        let writer = self.member_writer.lock().unwrap();
+        self.change_members_locked(&writer, false, |log, ring| {
+            enrollments::renew_enrollments(&self.set.home, log, &self.key, ring, now_ms())
+        })?;
+        Ok(())
     }
 
     fn role_changed(&self) {
@@ -1220,10 +1242,24 @@ impl Core {
             if self.leaving.load(Ordering::Relaxed) || !self.role().is_some_and(Role::trusted) {
                 continue;
             }
-            let (revoke, rotate, lacking) = {
+            let (revoke, rotate, lacking, renew) = {
                 let m = self.members.read().unwrap();
-                (!m.view.revocation_targets(self.ep.id()).is_empty(),
-                    m.view.needs_rotation() && m.view.may_rotate(&self.ep.id()), m.view.without_key(now_ms()))
+                let me = self.ep.id();
+                let revoke = !m.view.revocation_targets(me).is_empty();
+                let rotate = m.view.needs_rotation() && m.view.may_rotate(&me);
+                let lacking = m.view.without_key(now_ms());
+                let renew = if !revoke && !rotate && lacking.is_empty() {
+                    match enrollments::has_pending_renewal(&self.set.home, &m.log, &m.view, me, &m.ring) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!("reading enrollment permissions: {e:#}");
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                (revoke, rotate, lacking, renew)
             };
             let result = if revoke {
                 self.change_members(|log, ring| log.finish_revocations(&self.key, ring, now_ms()))
@@ -1233,6 +1269,8 @@ impl Core {
                 self.change_members(|log, ring| {
                     lacking.iter().try_for_each(|to| log.grant(&self.key, *to, ring, now_ms()))
                 })
+            } else if renew {
+                self.renew_enrollments()
             } else {
                 continue;
             };

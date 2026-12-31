@@ -183,6 +183,38 @@ async fn concurrent_stop_while_joining() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_storage_invite_cannot_hide_another_role() -> Result<()> {
+    let source = Home::new()?;
+    let _source_lock = leave::try_lock(&source.0)?.unwrap();
+    let admin = source.open(false).await?;
+    let port = admin.ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+    let addr = EndpointAddr::new(admin.ep.id()).with_ip_addr(([127, 0, 0, 1], port).into());
+    // The role in an invite is not signed. Only the admin's member log says what the seed gives.
+    for (claimed, allowed) in [(Role::Storage, false), (Role::Editor, true)] {
+        let seed = admin.change_members(|log, _| log.invite(&admin.key, Role::Editor, 1, now_ms() + 60_000, now_ms()))?;
+        let dest = Home(std::env::temp_dir().join(format!("kfs-role-{}", rand::random::<u64>())));
+        let mut cfg = Config::new(admin.pool, "test".into(), "two".into());
+        cfg.peers = vec![addr.clone()];
+        cfg.joining = Some(crate::config::Invite { seed, role: claimed, expires: now_ms() + 60_000 });
+        cfg.init(&dest.0, &Log::new(admin.pool))?;
+        let _dest_lock = leave::try_lock(&dest.0)?.unwrap();
+        let core = dest.open(false).await?;
+        if allowed {
+            until(|| core.role() == Some(Role::Editor)).await;
+        } else {
+            until(|| core.waiting.read().unwrap().as_deref().is_some_and(|w| w.contains("this invite says"))).await;
+            assert!(core.role().is_none());
+            assert!(core.members.read().unwrap().ring.is_empty());
+            let saved = Log::decode(admin.pool, &fs::read(dest.0.join("members.bin"))?)?;
+            assert!(saved.view().epoch().is_none(), "saved a member list that holds the sealed pool key");
+        }
+        stop(core).await;
+    }
+    stop(admin).await;
+    Ok(())
+}
+
 async fn check_file(home: &Home, data: &[u8]) -> Result<()> {
     assert!(!home.0.join("work/draft").exists(), "published plaintext left behind");
     assert_eq!(fs::read_dir(home.0.join("tmp"))?.count(), 0);

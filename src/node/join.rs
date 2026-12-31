@@ -243,9 +243,7 @@ impl Core {
     // A capped log may lose the tail of an author's history, including a disable.
     // Only the issuing admin needs this extra local check. Missing state fails closed.
     pub(super) fn enabled_grants(&self) -> Result<BTreeMap<EndpointId, [u8; 32]>> {
-        let path = self.set.home.join("enrollments.bin");
-        if !path.try_exists()? { return Ok(BTreeMap::new()) }
-        postcard::from_bytes(&std::fs::read(path)?).context("cannot read local enrollment permissions")
+        enrollments::load_grants(&self.set.home)
     }
 
     fn let_in(&self, from: EndpointId, request: Request) -> Result<Vec<u8>> {
@@ -274,9 +272,12 @@ impl Core {
                 ensure!(from == device.id, "wrong device");
                 crate::members::check_device(&device)?;
                 check_enrollment(self.pool, admin, user, &device, grant, &proof)?;
-                let permission = || self.members.read().unwrap().view.enrollment(admin, user);
-                let (current, _) = permission().context("enrollment is not enabled here for this identity")?;
-                ensure!(self.enabled_grants()?.get(&user) == Some(&current), "enrollment disabled");
+                let current = {
+                    let m = self.members.read().unwrap();
+                    let (current, _) = m.view.enrollment(admin, user).context("enrollment is not enabled here for this identity")?;
+                    ensure!(self.enabled_grants()?.get(&user) == Some(&current), "enrollment disabled");
+                    current
+                };
                 let Some(grant) = grant else { return Ok(current.to_vec()) };
                 ensure!(current == grant, "enrollment permission changed");
                 self.change_members(|log, ring| {
@@ -382,6 +383,9 @@ impl Core {
                     // The invite text is untrusted. Check its signed role as well.
                     ensure!(!cfg.external_keys() || !self.set.transient || role != Role::Storage,
                         "a phone cannot join as storage");
+                    // Refused before the member list is kept: it can hold the pool key sealed for this device.
+                    ensure!(role == invite.role,
+                        "this invite says {}, but the pool let this device in as {role}. Ask for a new invite", invite.role);
                     return self.change_members(|log, _| {
                         log.merge(theirs.ops());
                         Ok(())
