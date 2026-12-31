@@ -274,10 +274,12 @@ fn grant_ctx(pool: &EndpointId, key: &KeyId, to: &EndpointId) -> Vec<u8> {
 }
 
 pub(crate) fn check_device(device: &Device) -> Result<()> {
+    check_device_name(&device.name)
+}
+
+pub(crate) fn check_device_name(name: &str) -> Result<()> {
     ensure!(
-        !device.name.is_empty()
-            && device.name.len() <= MAX_NAME
-            && !device.name.chars().any(char::is_control),
+        !name.is_empty() && name.len() <= MAX_NAME && !name.chars().any(char::is_control),
         "bad device name"
     );
     Ok(())
