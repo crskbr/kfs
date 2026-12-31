@@ -23,7 +23,7 @@ fn owner() -> crate::orders::Passkey {
 /// A linked device without pools.
 fn linked(name: &str, url: &str) -> PathBuf {
     let base = scratch(name);
-    save_linked(&base, url.into(), "01".repeat(16), name.into(), None).unwrap();
+    save_linked(&base, url.into(), "01".repeat(16), name, name.into(), None).unwrap();
     let mut link = load(&base).unwrap().unwrap();
     link.pinned = Some(PinnedPasskeys { org_id: owner().org_id, at_ms: 1, passkeys: vec![owner()] });
     write_durable(&file_path(&base), &serde_json::to_vec(&link).unwrap()).unwrap();
@@ -360,13 +360,20 @@ async fn running_devices_get_a_pool_from_the_console() {
     until("the recovery code is backed up", &|| !home(0).unwrap().join("recovery.key").exists()).await;
     assert_eq!(state.lock().unwrap().backups.len(), 1);
 
+    // Each has the name it was linked with, once it said so itself.
+    until("the names arrive", &|| ["d0", "d1", "d2"].iter().all(|n| opened(&home(0).unwrap()).1.view().members.values().any(|m| m.device.name == *n))).await;
     let (cfg, _) = opened(&home(0).unwrap());
     let first = opened(&home(1).unwrap()).0.key().public();
     let add = order(Some(cfg.pool), first, Action::AddDevices { members: members(&[(&bases[3], KeepMode::Recent)]) });
     // Not the device that made the pool. The order comes again, as if its result was lost.
     state.lock().unwrap().orders.insert("d1".into(), vec![("a2".repeat(16), add.clone()), ("a3".repeat(16), add)]);
+    // An order for a device that has only just joined, whose pool does not run yet.
+    until("the fourth has the pool", &|| home(3).is_some()).await;
+    let fourth = opened(&home(3).unwrap()).0.key().public();
+    let set = Action::SetDevice { device: fourth, settings: DeviceSettings { keep: KeepMode::All, limit: Some(7_000_000_000), mount: false } };
+    state.lock().unwrap().orders.insert("d3".into(), vec![("a5".repeat(16), order(Some(cfg.pool), fourth, set))]);
     until("the fourth joins", &|| (0..4).all(|n| status(n).is_some_and(|s| s.peers.iter().filter(|p| p.online).count() == 3))).await;
-    until("both are reported", &|| state.lock().unwrap().results.len() == 3).await;
+    until("all are reported", &|| state.lock().unwrap().results.len() == 4).await;
     assert!(state.lock().unwrap().results.iter().all(|r| r.1 == "done"));
     until("no welcome is left", &|| state.lock().unwrap().welcomes.is_empty()).await;
     assert!(bases.iter().all(|b| layout::private_homes(b).unwrap().len() == 1));

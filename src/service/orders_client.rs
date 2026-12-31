@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Small untrusted mailbox boundary for passkey orders. The local pool daemon
 //! performs every authorization check; this client only carries JSON.
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use super::{OrgPasskeys, pools, read_bounded};
 
 const MAX_ORDERS_BYTES: usize = 128 * 1024;
 /// Four at a time, as base64url in JSON.
+const POOL_START: Duration = Duration::from_secs(20);
 const MAX_WELCOMES_BYTES: usize = 4 * (pools::MAX_WELCOME / 3 * 4 + 1024);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -87,7 +88,21 @@ pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &
     Ok(())
 }
 
-pub struct LocalExecutor { pub homes: BTreeMap<String, PathBuf>, pub base: PathBuf }
+pub struct LocalExecutor { pub registry: Arc<super::PoolRegistry>, pub base: PathBuf }
+
+impl LocalExecutor {
+    /// Looked up for each order: the device can have joined since it asked for one, and a refused
+    /// order has to be signed again. So wait for a pool that is here but has not started yet.
+    async fn home(&self, pool_id: &str) -> Result<PathBuf> {
+        let end = std::time::Instant::now() + POOL_START;
+        loop {
+            if let Some(home) = self.registry.order_homes().remove(pool_id) { return Ok(home) }
+            ensure!(pools::is_here(&self.base, pool_id)?, "order is for another pool");
+            ensure!(std::time::Instant::now() < end, "the pool is not running");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
 
 impl OrderExecutor for LocalExecutor {
     async fn execute(&self, order: Order, assertion: Assertion) -> Result<String> {
@@ -95,8 +110,8 @@ impl OrderExecutor for LocalExecutor {
             let home = pools::make(&self.base, SignedOrder { order, assertion })?;
             return Ok(format!("made the pool in {}", home.display()));
         }
-        let home = self.homes.get(&order.pool_id).context("order is for another pool")?;
-        let reply = request(home, &Request::RunOrder { order, assertion }).await?;
+        let home = self.home(&order.pool_id).await?;
+        let reply = request(&home, &Request::RunOrder { order, assertion }).await?;
         reply.as_str().map(str::to_owned).context("pool returned an invalid order result")
     }
 }

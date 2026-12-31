@@ -134,7 +134,7 @@ pub fn join(base: &Path, order_id: &Hex32, sealed: &str) -> Result<()> {
     let governed = view.governed.as_ref().expect("checked");
     let settings = governed.settings.get(&join.device().public()).context("the pool has no settings for this device")?;
     let name = founded_name(&governed.founding)?;
-    let mut cfg = Config::with_keys(view.pool, name, crate::device_name(None)?, &join.device(), &join.seal());
+    let mut cfg = Config::with_keys(view.pool, name, crate::device_name(link.name.clone())?, &join.device(), &join.seal());
     cfg.peers = peers;
     log.name_self(&cfg.key(), cfg.as_device(), now_ms())?;
     let home = publish(base, cfg, &log, settings, |_| Ok(()))?;
@@ -165,7 +165,7 @@ pub fn make(base: &Path, create: SignedOrder) -> Result<PathBuf> {
     let Action::CreatePool { members, .. } = &founding.create.order.action else { bail!("not a create order") };
     let settings = members.iter().find(|m| m.device == me).context("the order does not name this device")?.settings.clone();
     let root = SecretKey::generate();
-    let cfg = Config::with_keys(root.public(), name, crate::device_name(None)?, &join.device(), &join.seal());
+    let cfg = Config::with_keys(root.public(), name, crate::device_name(link.name.clone())?, &join.device(), &join.seal());
     let (mut log, _) = Log::found(&root, &cfg.as_device(), founding, now_ms())?;
     log.name_self(&cfg.key(), cfg.as_device(), now_ms())?;
     let home = publish(base, cfg, &log, &settings, |dir| {
@@ -183,6 +183,11 @@ fn own_pool(base: &Path, want: impl Fn(&Config, &Log) -> bool) -> Result<Option<
         if want(&cfg, &log) { return Ok(Some(home)) }
     }
     Ok(None)
+}
+
+/// Whether this device has the pool, running or not.
+pub fn is_here(base: &Path, pool_id: &str) -> Result<bool> {
+    Ok(own_pool(base, |cfg, _| service_pool_id(&cfg.pool) == pool_id)?.is_some())
 }
 
 /// Fills a folder nobody looks at, and moves it into place. Cut off before that, the next

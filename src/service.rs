@@ -166,6 +166,9 @@ fn lock_home(base: &Path) -> Result<File> {
 pub struct StoredLink {
     pub url: String,
     pub machine_id: String,
+    /// What this device was called when it was linked, which pools call it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,7 +401,7 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
     }
 }
 
-fn save_linked(base: &Path, url: String, machine_id: String, token: String, org: Option<OrgPasskeys>) -> Result<()> {
+fn save_linked(base: &Path, url: String, machine_id: String, name: &str, token: String, org: Option<OrgPasskeys>) -> Result<()> {
     let _dir = lock_home(base)?;
     let pinned = match org {
         Some(org) => {
@@ -410,6 +413,7 @@ fn save_linked(base: &Path, url: String, machine_id: String, token: String, org:
     let link = StoredLink {
         url,
         machine_id,
+        name: Some(name.into()),
         token: Some(token),
         last_report: None,
         ended: false,
@@ -727,7 +731,7 @@ async fn link_machine_with(
                     polled.token.as_deref().unwrap_or(""),
                     MAX_TOKEN_LEN,
                 )?);
-                save_linked(base, base_url.clone(), machine_id.clone(), std::mem::take(&mut *token), polled.org.clone())?;
+                save_linked(base, base_url.clone(), machine_id.clone(), name, std::mem::take(&mut *token), polled.org.clone())?;
                 return Ok(LinkOutcome::Linked { url: base_url, machine_id });
             }
             other => {
@@ -1128,7 +1132,7 @@ async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: w
                         })
                     } else { Ok(()) };
                     match pinned {
-                        Ok(()) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes, base: base.clone() }, orders,
+                        Ok(()) => orders_client::process(&mailbox, &orders_client::LocalExecutor { registry: registry.clone(), base: base.clone() }, orders,
                             || active_link(&base).as_ref() == Some(&link)).await,
                         Err(e) => Err(e),
                     }
@@ -1320,7 +1324,7 @@ mod tests {
     fn first_passkeys_are_pinned_to_the_link_and_join_key_rotates_once() {
         let base = scratch("pin-join");
         let url = "https://console.example";
-        save_linked(&base, url.into(), "01".repeat(16), "token".into(), None).unwrap();
+        save_linked(&base, url.into(), "01".repeat(16), "studio", "token".into(), None).unwrap();
         let link = load(&base).unwrap().unwrap();
         let signing = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
         let credential = OrgCredential {
@@ -1852,7 +1856,7 @@ mod tests {
             }
         })
         .await;
-        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "tok-401".into(), None).unwrap();
+        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "studio", "tok-401".into(), None).unwrap();
 
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1901,7 +1905,7 @@ mod tests {
             }
         })
         .await;
-        save_linked(&base, url, "44444444444444444444444444444444".into(), "tok-inflight".into(), None).unwrap();
+        save_linked(&base, url, "44444444444444444444444444444444".into(), "studio", "tok-inflight".into(), None).unwrap();
 
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1944,7 +1948,7 @@ mod tests {
             async { TestReply::status(204, "No Content") }
         })
         .await;
-        save_linked(&base, url, "66666666666666666666666666666666".into(), "tok-pace".into(), None).unwrap();
+        save_linked(&base, url, "66666666666666666666666666666666".into(), "studio", "tok-pace".into(), None).unwrap();
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         let cfg = ReporterConfig {
@@ -2019,7 +2023,7 @@ mod tests {
                 if polls >= 2 { TestReply::json(200, "OK", &order) } else { TestReply::json(200, "OK", &serde_json::json!([])) }
             }
         }).await;
-        save_linked(&base, url, "55".repeat(16), "tok".into(), None).unwrap();
+        save_linked(&base, url, "55".repeat(16), "studio", "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
         registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
             role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, recovery_unsaved: false });
@@ -2071,7 +2075,7 @@ mod tests {
         assert!(received.lock().unwrap().is_empty());
 
         // Link while running: reporter picks it up and sends initial report.
-        save_linked(&base, url, "55555555555555555555555555555555".into(), "tok-live".into(), None).unwrap();
+        save_linked(&base, url, "55555555555555555555555555555555".into(), "studio", "tok-live".into(), None).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(received.lock().unwrap().len(), 1);
         assert!(status(&base).unwrap().last_report.is_some());

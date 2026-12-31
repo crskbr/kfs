@@ -797,8 +797,8 @@ nothing on any of them.
 All devices in such a pool are equals: each one can read and change every file. What differs is
 how each is set up, which you also choose in the console:
 
-- **Keep everything**: holds a copy of every file that fits in its limit, for a server that is
-  always on. It has the pool key, so do not use it on a computer that you do not trust. For that,
+- **Keep everything**: holds a copy of every file, up to its limit, for a server that is always
+  on. With several of these you can instead choose how many of them hold each file. It has the pool key, so do not use it on a computer that you do not trust. For that,
   make a pool on the command line and add a [storage device](#storage-devices).
 - **Keep what is used**: keeps the files you open there, up to its limit.
 - **Keep recent files**: frees space sooner, once other devices hold a file.
