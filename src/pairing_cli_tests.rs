@@ -1558,3 +1558,159 @@ async fn approve_stops_if_roles_change_after_confirmation() {
     assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
     assert!(!*invite_called.lock().unwrap(), "must not mint storage invite after role changed");
 }
+
+#[test]
+fn cancel_advice_names_pool_and_device_for_admin_removal() {
+    let cfg = Config::new(SecretKey::generate().public(), "family".into(), "phone".into());
+    let advice = cancel_advice(&cfg);
+    assert!(advice.contains("family"), "{advice}");
+    assert!(advice.contains(&cfg.key().public().to_string()), "{advice}");
+    assert!(advice.contains("already be admitted"), "{advice}");
+    assert!(advice.contains("admin may need to remove it"), "{advice}");
+}
+
+#[tokio::test]
+async fn trusted_domain_saves_only_the_saved_admins_proof() {
+    let dir = TempDir::new("domain-saved-proofs");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, _hub) = FakeMailbox::pair();
+    let identity = Identity::generate("Chris").unwrap();
+    let (_, mut pool) = make_pool("work.example.org");
+    let saved_admin = pool.admins[0].addr.id;
+    let rogue_admin = SecretKey::generate().public();
+    pool.admins.insert(0, Admin { addr: EndpointAddr::from(rogue_admin), permission: [9u8; 32] });
+    domains::run(&base, domains::Action::Trust {
+        domain: pool.name.clone(),
+        pool_id: pool.id,
+        admin_id: saved_admin,
+    }).unwrap();
+    let timing = fast_timing();
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let pool_id = pool.id;
+    let task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "laptop".into(), false, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { Err(anyhow::anyhow!("admin offline")) }),
+        ).await
+    });
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    complete_personal_approval_with(&app_mail, matched, &identity, vec![pool], timing).await.unwrap();
+    assert!(task.await.unwrap().is_err());
+    let stage = stage_home(&base, pool_id).unwrap();
+    let (saved_cfg, saved_proofs) = load_pair_pending(&stage).unwrap().expect("pair-pending.json saved");
+    assert_eq!(saved_cfg.peers.len(), 1);
+    assert_eq!(saved_cfg.peers[0].id, saved_admin);
+    assert_eq!(saved_proofs.len(), 1, "expected only the saved admin's proof, got {}", saved_proofs.len());
+    assert_eq!(saved_proofs[0].admin.addr.id, saved_admin);
+}
+
+#[tokio::test]
+async fn joined_pool_and_taken_name_post_no_devices_message() {
+    let identity = Identity::generate("Chris").unwrap();
+    let timing = fast_timing();
+    let (_, joined_pool) = make_pool("family");
+    let (_, taken_name_pool) = make_pool("family");
+    for (label, offered) in [("already-joined", joined_pool.clone()), ("taken-name", taken_name_pool)] {
+        let dir = TempDir::new(label);
+        let base = dir.path().to_owned();
+        let existing = Config::new(joined_pool.id, "family".into(), "old".into());
+        existing.init(&base, &Log::new(existing.pool)).unwrap();
+        let (new_mail, app_mail, hub) = FakeMailbox::pair();
+        let (code_tx, mut code_rx) = watch::channel(String::new());
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let base_new = base.clone();
+        let task = tokio::spawn(async move {
+            new_device_with(
+                &base_new, &new_mail, "phone".into(), false, timing, stop_rx,
+                |_| {},
+                |_, code| { let _ = code_tx.send(code.to_owned()); },
+                |_, _, _| Box::pin(async { unreachable!("refused pool must not enroll") }),
+            ).await
+        });
+        code_rx.changed().await.unwrap();
+        let code = code_rx.borrow().clone();
+        let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+        let mut approver = matched.approver;
+        let offer = approver.offer_personal(&identity, vec![offered]).unwrap();
+        publish(&app_mail, matched.id, offer, matched.start, timing, None).await.unwrap();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("1 pool(s) could not be joined"), "{label}: {err:#}");
+        assert!(!hub.lock().unwrap().all_posts.iter().any(|m| m.first() == Some(&4)),
+            "{label}: posted kind-4 Devices message for refused pool");
+    }
+}
+
+#[tokio::test]
+async fn unreadable_mode_000_stage_does_not_block_other_entries() {
+    if rustix::process::geteuid().is_root() { return; }
+    let dir = TempDir::new("mode-000");
+    let base = dir.path();
+    let bad_pool = SecretKey::generate().public();
+    let bad_stage = stage_home(base, bad_pool).unwrap();
+    // Pick a good stage that sorts after bad_stage so bad_stage is visited first.
+    let (good_cfg, good_stage) = loop {
+        let cfg = Config::new(SecretKey::generate().public(), "good".into(), "phone".into());
+        let stage = stage_home(base, cfg.pool).unwrap();
+        if stage > bad_stage { break (cfg, stage); }
+    };
+    private_dir(&bad_stage).unwrap();
+    write_durable(&bad_stage.join(PENDING_FILE), b"blocked").unwrap();
+    private_dir(&good_stage).unwrap();
+    write_durable(&good_stage.join(PENDING_FILE),
+        &serde_json::to_vec(&(&good_cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
+    // Lock down bad_stage with mode 000 and restore permissions on drop so TempDir cleans up.
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    fs::set_permissions(&bad_stage, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = RestoreMode(bad_stage.clone());
+
+    let listed = pending_pairings(base);
+    assert!(listed.iter().any(|s| s == "good"), "{listed:?}");
+
+    let retry = retry_pending_with(base, |home, cfg, _| {
+        let role = fake_join_success(home, &cfg);
+        Box::pin(async move { role })
+    }).await;
+    assert!(retry.is_err());
+    assert!(base.join("config.json").exists(), "mode 000 entry blocked good pool retry");
+
+    // Re-stage good_stage and verify cancel still clears good_stage despite bad_stage failing.
+    private_dir(&good_stage).unwrap();
+    write_durable(&good_stage.join(KEY_FILE), b"keys").unwrap();
+    assert!(cancel(base).await.is_err());
+    assert!(!good_stage.exists(), "mode 000 entry blocked cancel of good stage");
+}
+
+#[test]
+fn symlinked_pools_directory_is_refused() {
+    let dir = TempDir::new("symlink-pools");
+    let base = dir.path();
+    let outside = TempDir::new("outside-pools");
+    let existing = Config::new(SecretKey::generate().public(), "first".into(), "phone".into());
+    existing.init(base, &Log::new(existing.pool)).unwrap();
+    std::os::unix::fs::symlink(outside.path(), base.join("pools")).unwrap();
+
+    let second = Config::new(SecretKey::generate().public(), "second".into(), "phone".into());
+    let err = final_pair_home(base, &second).unwrap_err();
+    assert!(format!("{err:#}").contains("symbolic link"), "{err:#}");
+
+    let existing_list = existing_pools(base).unwrap();
+    let mut used_base = false;
+    let mut planned_homes = BTreeSet::new();
+    let mut planned_names = Vec::new();
+    let err2 = plan_offer_home(
+        base, &existing_list, &mut used_base, &mut planned_homes, &mut planned_names,
+        second.pool, &second.name, &[], None,
+    ).err().expect("symlinked pools dir must be refused");
+    assert!(format!("{err2:#}").contains("symbolic link"), "{err2:#}");
+}

@@ -549,6 +549,8 @@ fn plan_offer_home(
     admins: &[EndpointId],
     personal_device: Option<&str>,
 ) -> Result<(PathBuf, Option<Config>)> {
+    ensure!(!base.join("pools").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
+        "pools directory is a symbolic link");
     layout::validate(pool_name)?;
     check_offered_name(base, pool_name, pool_id, admins)?;
     for (_, existing_id, existing_name) in existing {
@@ -1162,6 +1164,10 @@ fn remove_half_made_home(base: &Path, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+fn cancel_advice(cfg: &Config) -> String {
+    format!("{:?}: device {} may already be admitted; an admin may need to remove it.", cfg.name, cfg.key().public())
+}
+
 pub async fn cancel(base: &Path) -> Result<()> {
     let _lock = lock_pairing(base)?;
     let request = private_record(&base.join(COUNT_FILE)).ok()
@@ -1179,7 +1185,7 @@ pub async fn cancel(base: &Path) -> Result<()> {
     for home in stage_dirs(base)? {
         if home.join(PENDING_FILE).exists() {
             if let Ok(Some((cfg, _))) = load_pair_pending(&home) {
-                println!("{:?}: device {} may already be admitted; an admin may need to remove it.", cfg.name, cfg.key().public());
+                println!("{}", cancel_advice(&cfg));
                 if let Err(err) = remove_half_made_home(base, &cfg) {
                     if first_error.is_none() { first_error = Some(err); }
                 }
