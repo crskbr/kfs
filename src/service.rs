@@ -663,6 +663,12 @@ pub struct ReportPool {
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_id: Option<String>,
+    /// Signatures by those two keys. Without them another machine could report these keys as
+    /// its own, and somebody would sign the removal of the wrong device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_proof: Option<String>,
 }
 
 pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
@@ -694,6 +700,8 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 complete: s.complete,
                 device_id: Some(s.device.to_string()),
                 person_id: s.person.map(|id| id.to_string()),
+                device_proof: None,
+                person_proof: None,
             });
         }
     }
@@ -719,6 +727,32 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         kind: kind.to_string(),
         admin,
         pools,
+    }
+}
+
+/// What a reported key signs. It names the service and this machine's ID there, so the proof is
+/// worth nothing to another machine or another service.
+pub fn key_proof_message(kind: &str, url: &str, machine_id: &str, pool_id: &str) -> Vec<u8> {
+    format!("puddle service key proof v1\n{kind}\n{url}\n{machine_id}\n{pool_id}").into_bytes()
+}
+
+/// Sign for the keys in a report. A key this device cannot sign for is left out.
+fn prove_keys(report: &mut ReportRequest, homes: &BTreeMap<String, PathBuf>, base: &Path, url: &str, machine_id: &str) {
+    let person = crate::identity::Identity::load_optional(base).ok().flatten();
+    // The service chose this ID. Only its real form is signed.
+    let plain = machine_id.len() == 32 && machine_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    for pool in &mut report.pools {
+        let sign = |kind: &str, claimed: &Option<String>, key: Option<&iroh::SecretKey>| {
+            let key = key.filter(|k| plain && claimed.as_deref() == Some(k.public().to_string().as_str()))?;
+            let message = key_proof_message(kind, url, machine_id, &pool.id);
+            Some(data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()))
+        };
+        let device = homes.get(&pool.id).and_then(|home| crate::config::Config::load(home).ok()).map(|c| c.key());
+        let device_proof = sign("device", &pool.device_id, device.as_ref());
+        let person_proof = sign("person", &pool.person_id, person.as_ref().map(|p| p.signing_key()));
+        if device_proof.is_none() { pool.device_id = None }
+        if person_proof.is_none() { pool.person_id = None }
+        (pool.device_proof, pool.person_proof) = (device_proof, person_proof);
     }
 }
 
@@ -756,6 +790,10 @@ impl PoolRegistry {
         let snaps: Vec<PoolSnapshot> = map.values().cloned().collect();
         drop(map);
         build_report_from_snapshots(&snaps)
+    }
+
+    fn homes(&self) -> BTreeMap<String, PathBuf> {
+        self.pools.lock().unwrap().iter().map(|(home, snap)| (service_pool_id(&snap.pool), home.clone())).collect()
     }
 
     #[cfg(feature = "cli")]
@@ -886,9 +924,8 @@ async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: w
                 _ = stop.wait_for(|s| *s) => return,
             };
             let done = match answer {
-                // `puddle down` may have run while the request was open.
-                Ok(_) if active_link(&base).as_ref() != Some(&link) => Ok(()),
-                Ok(orders) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders).await,
+                Ok(orders) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders,
+                    || active_link(&base).as_ref() == Some(&link)).await,
                 Err(e) => Err(e),
             };
             pause = match done {
@@ -979,8 +1016,10 @@ async fn run_reporter_with(
         let due = !opening && last_sent_at.is_none_or(|t| t.elapsed() >= wait_for);
 
         if due {
+            let mut proven = report.clone();
+            prove_keys(&mut proven, &registry.homes(), &base, &url, &machine_id);
             let outcome = tokio::select! {
-                r = send_report(&client, &url, &token, &report) => r,
+                r = send_report(&client, &url, &token, &proven) => r,
                 _ = stop.wait_for(|s| *s) => break,
             };
             match outcome {
@@ -1864,6 +1903,22 @@ mod tests {
         assert_eq!(report.pools[0].id, service_pool_id(&pool_id));
         assert_eq!(report.pools[0].device_id, Some(alice_id.to_string()));
         assert_eq!(report.pools[0].person_id, None);
+
+        // Each reported key signs for this machine at this service. One it cannot sign for goes.
+        let machine = "0a".repeat(16);
+        let homes = BTreeMap::from([(service_pool_id(&pool_id), dir.clone())]);
+        let mut proven = report.clone();
+        proven.pools[0].person_id = Some(bob_id.to_string());
+        prove_keys(&mut proven, &homes, &dir, "https://console.example", &machine);
+        let raw = data_encoding::HEXLOWER.decode(proven.pools[0].device_proof.as_ref().unwrap().as_bytes())?;
+        let signature = iroh::Signature::from_bytes(raw.as_slice().try_into()?);
+        let message = |machine: &str| key_proof_message("device", "https://console.example", machine, &service_pool_id(&pool_id));
+        alice_id.verify(&message(&machine), &signature)?;
+        assert!(alice_id.verify(&message(&"0b".repeat(16)), &signature).is_err(), "another machine could use it");
+        assert_eq!((&proven.pools[0].person_id, &proven.pools[0].person_proof), (&None, &None));
+        let mut odd = report.clone();
+        prove_keys(&mut odd, &homes, &dir, "https://console.example", "chosen\nby the service");
+        assert_eq!((&odd.pools[0].device_id, &odd.pools[0].device_proof), (&None, &None));
         assert_eq!(report.pools[0].name, "Studio");
         assert_eq!(report.pools[0].role, "admin");
         assert_eq!(report.pools[0].size, file_size);

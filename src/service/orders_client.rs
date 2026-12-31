@@ -39,10 +39,12 @@ pub trait OrderExecutor {
 }
 
 pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &E,
-    orders: Vec<WaitingOrder>) -> Result<()>
+    orders: Vec<WaitingOrder>, linked: impl Fn() -> bool) -> Result<()>
 {
     ensure!(orders.len() <= 8, "too many waiting orders");
     for waiting in orders {
+        // `puddle down` may have run since these arrived, or since the last one.
+        if !linked() { return Ok(()) }
         ensure!(waiting.id.len() == 32 && waiting.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid service action id");
         ensure!(waiting.text.as_ref().is_none_or(|s| s.len() <= 256), "service action text is too long");
@@ -134,9 +136,15 @@ mod tests {
                 authenticator_data: "x".into(), signature: "x".into() },
             text: Some("Remove every device".into()) }], results: Mutex::new(Vec::new()) };
         let recorder = Recorder(Mutex::new(Vec::new()));
-        process(&server, &recorder, server.orders.clone()).await.unwrap();
+        process(&server, &recorder, server.orders.clone(), || true).await.unwrap();
         assert_eq!(recorder.0.lock().unwrap().as_slice(), &[order]);
         assert_eq!(server.results.lock().unwrap()[0].2, "Done", "local text stays on this device");
+
+        // Unlinking after the first of two orders leaves the second one alone.
+        recorder.0.lock().unwrap().clear();
+        let two = [server.orders.clone(), server.orders.clone()].concat();
+        process(&server, &recorder, two, || recorder.0.lock().unwrap().is_empty()).await.unwrap();
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -188,7 +196,7 @@ mod tests {
                 text: Some("Remove this pool".into()) },
         ], results: Mutex::new(Vec::new()) };
         let executor = Verified { home: home.clone(), pool, me, seen: Mutex::new(Vec::new()) };
-        process(&server, &executor, server.orders.clone()).await.unwrap();
+        process(&server, &executor, server.orders.clone(), || true).await.unwrap();
         assert_eq!(executor.seen.lock().unwrap().as_slice(), &[order.action]);
         let results = server.results.lock().unwrap();
         assert_eq!(results[0].1, Status::Refused);

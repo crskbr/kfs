@@ -368,8 +368,11 @@ one before it by the same author.
   revoke a credential on each admin device that should accept it. Older builds
   ignore these local files, so a mixed-version pool retains the same member log.
   Each linked device reports its own public key in the pool, and the key of the
-  person it was enrolled for, because an order has to name them. Both are
-  hints: the executor checks its member log, never the report.
+  person it was enrolled for, because an order has to name them. Each key signs
+  the service URL, the machine's ID there and the derived pool ID, so one member
+  cannot report another's key as their own and have the wrong device removed.
+  A service that checks nothing can still mislabel a target. The executor checks
+  its member log, never the report.
   A linked admin device that trusts a passkey keeps one request for orders open,
   so an approval takes effect within seconds rather than at the next report.
   An order binds the organization, derived pool ID, one executor, exact target
