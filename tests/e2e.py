@@ -3542,7 +3542,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

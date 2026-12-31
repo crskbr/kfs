@@ -7,7 +7,10 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
 ## Never break these
 
 - **Storage devices never get a pool key,** and never see a file name or contents. The
-  `storage` scenario searches one's disk for both.
+  `storage` scenario searches one's disk for both. That is the storage role. In a pool made in the
+  console every member has the key, also one that is set to keep everything.
+- **In a pool made in the console, only passkeys and the recovery code change who is a member.**
+  No device can, and a removal is final.
 - **Encrypt only what was hashed.** A file's key comes from its contents, so encrypting other
   contents under that key breaks the cipher. `seal_file` hashes again while it encrypts and
   fails if the file changed. Keep that check.

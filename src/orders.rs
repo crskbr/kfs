@@ -641,8 +641,9 @@ mod tests {
     fn device_code_covers_every_field() {
         let (key, _) = testing::passkey(7);
         let mut codes = vec![key.device_code()];
-        for change in [|k: &mut Passkey| k.org_id.push('x'), |k| k.credential_id.push('x'), |k| k.public_key.push('x'),
-            |k| k.rp_id.push('x'), |k| k.origin.push('x'), |k| k.backup_key = Some("x".into())] {
+        let changes: [fn(&mut Passkey); 6] = [|k| k.org_id.push('x'), |k| k.credential_id.push('x'), |k| k.public_key.push('x'),
+            |k| k.rp_id.push('x'), |k| k.origin.push('x'), |k| k.backup_key = Some("x".into())];
+        for change in changes {
             let mut k = key.clone();
             change(&mut k);
             codes.push(k.device_code());
