@@ -512,10 +512,13 @@ from the blob hash and device ID. The N lowest eligible scores win. A complete h
 eligible; a missing holder must announce enough free space. This spreads equal-sized boxes
 roughly evenly and gives a larger box proportionally more blobs. A full box falls out of the
 missing candidates, so the next box takes its place. Free space is only a claim: a box that
-has completed nothing for 15 minutes while copies are owed is passed over until it does. The copy loop launches at most eight
+has completed nothing for 15 minutes while copies are owed is passed over until it does. A single blob owed for a day is copied by the next box in
+any case. The copy loop launches at most eight
 placement moves per two-second pass, with the existing transfer budget, and checks disk space
 again before each transfer. Joining, removal and a changed limit alter the candidate set.
 Extra copies may remain while there is room; they are removed only to free needed space.
+A blob that has its N copies moves only when that lets a nearly full box drop one: the new
+holder must rank ahead of that box in the fixed order below.
 
 An offline storage member's last complete listing is reserved for 15 minutes after its last
 live announcement. The timer is monotonic, not the sender's clock; after restart an old

@@ -119,6 +119,9 @@ const PLACEMENT_BATCH: usize = 8;
 const STORAGE_OFFLINE_WAIT: Duration = Duration::from_secs(15 * 60);
 /// A device that completes nothing for this long while copies are owed is passed over.
 const STALLED_AFTER: Duration = Duration::from_secs(15 * 60);
+/// One blob owed for this long is copied by the next device, even if the others keep busy with
+/// different ones. Long, because a device may be working through a large backlog.
+const OVERDUE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn offline_wait() -> Duration {
     #[cfg(debug_assertions)]
@@ -140,22 +143,38 @@ enum Place {
 /// Storage devices that hold nothing new while the pool is short of copies. Free space is only
 /// a claim, so a device that never uses it must not keep the others from making the copy.
 #[derive(Default)]
-pub struct Stalls(HashMap<EndpointId, (Instant, usize)>);
+pub struct Stalls {
+    /// Since when each device holds the same number of blobs.
+    peers: HashMap<EndpointId, (Instant, usize)>,
+    /// Since when each blob is owed.
+    blobs: HashMap<Hash, Instant>,
+}
 
 impl Stalls {
     /// `held` is each online storage device with the number of blobs it holds in full.
     fn stalled(&mut self, now: Instant, held: &HashMap<EndpointId, usize>) -> HashSet<EndpointId> {
-        self.0.retain(|id, _| held.contains_key(id));
-        self.0.iter_mut().filter_map(|(id, (since, had))| {
+        self.peers.retain(|id, _| held.contains_key(id));
+        self.peers.iter_mut().filter_map(|(id, (since, had))| {
             if held[id] != *had { (*since, *had) = (now, held[id]) }
             (now.duration_since(*since) >= STALLED_AFTER).then_some(*id)
         }).collect()
     }
 
-    /// After a full pass: start timing the others while copies are owed, stop once none are.
-    fn passed(&mut self, now: Instant, held: &HashMap<EndpointId, usize>, owed: bool) {
-        if !owed { return self.0.clear() }
-        for (&id, &n) in held { self.0.entry(id).or_insert((now, n)); }
+    fn overdue(&self, now: Instant, hash: &Hash) -> bool {
+        self.blobs.get(hash).is_some_and(|since| now.duration_since(*since) >= OVERDUE_AFTER)
+    }
+
+    /// After a pass that found these blobs owed: start timing them and the devices. A pass that
+    /// saw every blob (`whole`) also stops the clocks of what is no longer owed.
+    fn passed(&mut self, now: Instant, held: &HashMap<EndpointId, usize>, owed: HashSet<Hash>, whole: bool) {
+        if whole {
+            self.blobs.retain(|h, _| owed.contains(h));
+            if owed.is_empty() { self.peers.clear() }
+        }
+        if !owed.is_empty() {
+            for (&id, &n) in held { self.peers.entry(id).or_insert((now, n)); }
+        }
+        for h in owed { self.blobs.entry(h).or_insert(now); }
     }
 }
 
@@ -469,7 +488,9 @@ impl State {
             return Place::Leave;
         }
         let live = self.storage_holders(hash, storage);
-        if live >= target && !allow_move { return Place::Leave }
+        if live >= target {
+            return if allow_move && live == target && self.makes_room(hash, size, me, storage, stalled) { Place::Take } else { Place::Leave };
+        }
         // Wait for an offline box only while another online box holds the blob.
         // A restart starts its own monotonic grace period for previously known peers.
         if live > 0 && live < target {
@@ -491,6 +512,24 @@ impl State {
         }).count();
         if ahead < target { Place::Take } else if live < target { Place::Owed } else { Place::Leave }
     }
+
+    /// Whether a copy here lets a nearly full device drop its own. Only the last holder in the
+    /// fixed order may drop one, so any other move would use up space here for nothing. Moves
+    /// only go to an earlier device in that order, so they come to an end.
+    fn makes_room(&self, hash: &Hash, size: u64, me: EndpointId, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>) -> bool {
+        let boxes = || self.peers.values().filter(|p| {
+            let id = p.ann.addr.id;
+            p.online() && storage.contains(&id) && p.ann.capacity.is_some() && !self.pending.contains_key(&id)
+        });
+        let last = self.copies(boxes(), hash).reduce(|a, b| {
+            if fixed_ahead(hash, a.ann.addr.id, b.ann.addr.id) { b } else { a }
+        });
+        last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded())
+            // One device takes it, the first that has the room.
+            && !boxes().any(|p| !p.complete.contains(hash) && !stalled.contains(&p.ann.addr.id)
+                && p.ann.free >= size.saturating_mul(3) && fixed_ahead(hash, p.ann.addr.id, me))
+    }
+
     fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
         if !online.iter().any(|p| p.complete.contains(hash)) {
             return 0;
@@ -2387,13 +2426,14 @@ impl Core {
         let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
         // Moving a blob that has enough copies only helps when another box is running out of room.
-        let crowded = target.is_some() && online.iter().any(|p| storage.contains(&p.ann.addr.id)
-            && p.ann.capacity.is_some_and(|c| p.ann.free < c / 10));
+        let crowded = target.is_some() && online.iter().any(|p| storage.contains(&p.ann.addr.id) && p.crowded());
         let held: HashMap<EndpointId, usize> = if target.is_some() {
             online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
         } else { HashMap::new() };
-        let stalled = self.stalls.lock().unwrap().stalled(Instant::now(), &held);
-        let mut owed_copies = false;
+        let mut stalls = self.stalls.lock().unwrap();
+        let stalled = stalls.stalled(Instant::now(), &held);
+        let everyone: HashSet<EndpointId> = held.keys().copied().collect();
+        let mut owed_blobs = HashSet::new();
         let mut batch = Vec::new();
         // Explicit requests go first, even when automatic replication is off.
         for hash in marked {
@@ -2429,9 +2469,10 @@ impl Core {
                 continue;
             }
             let chosen = if let Some(target) = target {
-                let place = st.storage_place(hash, size, me, capacity, &storage, &stalled, target as usize, self.started,
+                let passed_over = if stalls.overdue(Instant::now(), hash) { &everyone } else { &stalled };
+                let place = st.storage_place(hash, size, me, capacity, &storage, passed_over, target as usize, self.started,
                     crowded && free >= size.saturating_mul(3));
-                owed_copies |= place == Place::Owed;
+                if place == Place::Owed { owed_blobs.insert(*hash); }
                 place == Place::Take
             } else {
                 let needed = st.needs_replica(&online, hash, replicas);
@@ -2450,9 +2491,8 @@ impl Core {
                 if target.is_some() && batch.len() >= PLACEMENT_BATCH { break }
             }
         }
-        if owed_copies || batch.is_empty() {
-            self.stalls.lock().unwrap().passed(Instant::now(), &held, owed_copies);
-        }
+        if target.is_some() { stalls.passed(Instant::now(), &held, owed_blobs, batch.is_empty()) }
+        drop(stalls);
         if role == Role::Storage {
             let mut room = self.room.lock().unwrap();
             (room.blobs, room.short) = (blocked, bytes.saturating_sub(free));
@@ -2750,7 +2790,7 @@ mod tests {
         let mut stalls = Stalls::default();
         let mut held = HashMap::from([(holds, 1), (idle, 0)]);
         assert_eq!(place(&stalls.stalled(begun, &held)), Place::Owed);
-        stalls.passed(begun, &held, true);
+        stalls.passed(begun, &held, HashSet::from([h]), true);
         // The holder made progress just before the wait was over, the other one did not.
         held.insert(holds, 2);
         let nearly = begun + STALLED_AFTER - Duration::from_secs(1);
@@ -2761,8 +2801,14 @@ mod tests {
         // Its first copy counts again, and so does its free space.
         held.insert(idle, 1);
         assert!(stalls.stalled(begun + STALLED_AFTER, &held).is_empty());
-        stalls.passed(begun, &held, false);
-        assert!(stalls.0.is_empty(), "nothing is owed, so nobody is timed");
+        // It keeps busy with other blobs and never makes this copy: the next device does it.
+        assert!(!stalls.overdue(begun + OVERDUE_AFTER - Duration::from_secs(1), &h));
+        assert!(stalls.overdue(begun + OVERDUE_AFTER, &h));
+        assert_eq!(place(&HashSet::from([holds, idle])), Place::Take);
+        stalls.passed(begun, &held, HashSet::new(), false);
+        assert!(!stalls.blobs.is_empty(), "a partial pass proves nothing");
+        stalls.passed(begun, &held, HashSet::new(), true);
+        assert!(stalls.peers.is_empty() && stalls.blobs.is_empty(), "nothing is owed, so nobody is timed");
     }
 
     #[tokio::test]
@@ -2806,20 +2852,26 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_with_enough_copies_moves_only_when_asked_to() {
+    fn a_blob_with_enough_copies_moves_only_to_let_a_full_device_drop_it() {
         let ids: Vec<_> = (0..3).map(|_| SecretKey::generate().public()).collect();
         let (me, storage) = (ids[2], ids.iter().copied().collect::<HashSet<_>>());
-        let h = (0u64..1000).map(|n| Hash::new(&n.to_le_bytes()))
-            .find(|h| ahead(h, (me, 1), (ids[0], 1)) && ahead(h, (me, 1), (ids[1], 1))).unwrap();
-        let mut st = State::default();
-        for &id in &ids[..2] {
-            let mut p = holder(h, false);
-            p.ann.addr.id = id;
-            p.ann.capacity = Some(1);
-            st.peers.insert(id, p);
+        for n in 0u64..50 {
+            let h = Hash::new(&n.to_le_bytes());
+            let last = if fixed_ahead(&h, ids[0], ids[1]) { ids[1] } else { ids[0] };
+            let mut st = State::default();
+            for &id in &ids[..2] {
+                let mut p = holder(h, false);
+                p.ann.addr.id = id;
+                p.ann.capacity = Some(1000);
+                st.peers.insert(id, p);
+            }
+            let place = |st: &State, moves| st.storage_place(&h, 10, me, 1000, &storage, &HashSet::new(), 2, Instant::now(), moves);
+            let useful = fixed_ahead(&h, me, last);
+            assert_eq!(place(&st, true) == Place::Take, useful, "taken only if the last holder can then drop its copy");
+            assert_eq!(place(&st, false), Place::Leave, "nothing moves while there is room");
+            st.peers.get_mut(&last).unwrap().ann.free = 500;
+            assert_eq!(place(&st, true), Place::Leave, "the one that could drop it is not full");
         }
-        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take, "a new box takes its share");
-        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), false), Place::Leave, "nothing moves while there is room");
     }
 
     #[test]

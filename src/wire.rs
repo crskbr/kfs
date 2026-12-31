@@ -243,6 +243,11 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// A storage device with little room left.
+    pub fn crowded(&self) -> bool {
+        self.ann.capacity.is_some_and(|c| self.ann.free < c / 10)
+    }
+
     pub fn online(&self) -> bool {
         self.last_seen.is_some_and(|t| t.elapsed() < OFFLINE_AFTER)
     }
