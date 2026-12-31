@@ -753,6 +753,10 @@ pub struct PoolSnapshot {
     pub offload: bool,
     pub transient: bool,
     pub complete: bool,
+    /// How much of the pool this device could hold, if it is there to keep every file.
+    pub capacity: Option<u64>,
+    /// How many devices should have each file, if the pool sets it.
+    pub copies: Option<u8>,
     /// The recovery code is only on this device so far.
     pub recovery_unsaved: bool,
 }
@@ -795,6 +799,10 @@ pub struct ReportPool {
     pub person_proof: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub recovery_unsaved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u8>,
 }
 
 pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
@@ -829,6 +837,8 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 device_proof: None,
                 person_proof: None,
                 recovery_unsaved: s.recovery_unsaved,
+                capacity: s.capacity.map(cap),
+                copies: s.copies,
             });
         }
     }
@@ -1972,7 +1982,9 @@ mod tests {
             offload: false,
             transient: false,
             complete: false,
-            recovery_unsaved: false,
+            capacity: None,
+                copies: None,
+                recovery_unsaved: false,
         };
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_millis(900) {
@@ -2022,7 +2034,7 @@ mod tests {
         save_linked(&base, url, "55".repeat(16), "studio", "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
         registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
-            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, recovery_unsaved: false });
+            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, capacity: None, copies: None, recovery_unsaved: false });
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2093,6 +2105,8 @@ mod tests {
                 offload: false,
                 transient: false,
                 complete: true,
+                capacity: None,
+                copies: None,
                 recovery_unsaved: false,
             },
         );

@@ -571,7 +571,8 @@ tie. Wall clocks do not choose the value. Storage devices can read this operatio
 pool key. With no value, replication and eviction use the old rules exactly. With a value N,
 updated storage devices aim to put each wanted blob on N distinct storage devices. Copies on
 computers and phones do not count. An updated storage device signs its stable capacity in a
-trailing announcement field: the smaller of its cache limit and volume size. A device without
+trailing announcement field: the smaller of its cache limit and volume size. A device that the
+console told to keep every file, with no limit set, has only its volume as a limit. A device without
 that field still supplies downloads but does not count toward the new target. Free space is
 announced separately and can change often. Both the size of a wanted blob and a peer's claim
 to free space are untrusted; the existing limits and local disk check still apply.

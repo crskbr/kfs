@@ -382,6 +382,21 @@ fn owed(st: &State, flight: &HashMap<Hash, u64>) -> u64 {
     flight.iter().map(|(h, &size)| remaining(st, h, size)).sum()
 }
 
+/// Below this many free bytes a volume of `total` bytes is low.
+fn low_disk(total: u64) -> u64 {
+    (total / 20).clamp(LOW_DISK_MIN, LOW_DISK_MAX)
+}
+
+/// How many more bytes of copies fit, given what they use now. Without a limit, the disk is
+/// left the free space below which it counts as low.
+fn copy_room(limit: Option<u64>, used: u64, available: u64, total: u64) -> u64 {
+    let disk = disk_budget(available);
+    match limit {
+        Some(limit) => limit.saturating_sub(used).min(disk),
+        None => disk.min(available.saturating_sub(low_disk(total))),
+    }
+}
+
 pub(super) fn disk_budget(available: u64) -> u64 {
     let room = available.saturating_sub(256 << 20);
     room - room / 100
@@ -453,8 +468,7 @@ impl Pressure {
             return 0;
         }
         self.hold = None;
-        let low = (total / 20).clamp(LOW_DISK_MIN, LOW_DISK_MAX);
-        low.saturating_sub(available)
+        low_disk(total).saturating_sub(available)
     }
 
     /// Count a copy dropped in the round that started with `before` free bytes.
@@ -2130,8 +2144,27 @@ impl Core {
         }
         let st = self.state.read().unwrap();
         let flight = self.inflight.lock().unwrap();
-        self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight))
-            .min(self.disk_room(&st, &flight))
+        self.copy_room(&st).saturating_sub(owed(&st, &flight))
+    }
+
+    /// Room for more copies of what others added, before what is on its way here.
+    fn copy_room(&self, st: &TrackedRead<'_, State>) -> u64 {
+        let limit = (!self.set.whole_disk()).then(|| self.set.cache_limit());
+        copy_room(limit, self.cache_used(st), self.disk_available(), self.volume().1)
+    }
+
+    /// How much of the pool this device could hold in all, now that it holds `holds`. Free
+    /// space moves all the time, so the room is rounded down to 100 MB unless a limit sets it.
+    #[cfg(feature = "service")]
+    pub(super) fn room_for_pool(&self, holds: u64) -> u64 {
+        const STEP: u64 = 100_000_000;
+        let st = self.state.read().unwrap();
+        let used = self.cache_used(&st);
+        let room = self.copy_room(&st);
+        if !self.set.whole_disk() && room == self.set.cache_limit().saturating_sub(used) {
+            return holds.saturating_add(room);
+        }
+        (holds.saturating_add(room) / STEP * STEP).max(holds)
     }
 
     /// Keep up to `BUDGET` units of copies running. A finished copy frees its units
@@ -2429,7 +2462,7 @@ impl Core {
         let marked = if role.trusted() && marks.current(st.generation) { &marks.blobs } else { &empty };
         if !automatic && marked.is_empty() { return vec![] }
         let mut disk = self.disk_room(&st, &flight);
-        let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
+        let mut free = self.copy_room(&st).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
         let held: HashMap<EndpointId, usize> = if target.is_some() {
             online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
@@ -3540,6 +3573,12 @@ mod tests {
 
     #[test]
     fn background_copies_leave_disk_space() {
+        const G: u64 = 1 << 30;
+        assert_eq!(copy_room(Some(5 * G), 2 * G, 100 * G, 200 * G), 3 * G);
+        assert_eq!(copy_room(Some(5 * G), 6 * G, 100 * G, 200 * G), 0);
+        assert_eq!(copy_room(Some(500 * G), 0, 100 * G, 200 * G), disk_budget(100 * G));
+        assert_eq!(copy_room(None, 60 * G, 100 * G, 200 * G), 90 * G, "a disk without a limit keeps a reserve");
+        assert_eq!(copy_room(None, 0, G, 30 * G), 0);
         assert_eq!(disk_budget(0), 0);
         assert_eq!(disk_budget(256 << 20), 0);
         assert_eq!(disk_budget(356 << 20), 99 << 20);

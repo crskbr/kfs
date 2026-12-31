@@ -38,7 +38,7 @@ fn members(devices: &[(&Path, KeepMode)]) -> Vec<OrderMember> {
     let mut out: Vec<_> = devices.iter().map(|(base, keep)| {
         let key = join_key(base);
         OrderMember { device: key.device().public(), seal_key: Hex32(key.seal().public()),
-            settings: DeviceSettings { keep: *keep, limit: Some(1 << 30), mount: false } }
+            settings: DeviceSettings { keep: *keep, limit: (*keep != KeepMode::All).then_some(1 << 30), mount: false } }
     }).collect();
     out.sort_by_key(|m| *m.device.as_bytes());
     out
@@ -378,6 +378,9 @@ async fn running_devices_get_a_pool_from_the_console() {
     let set = Action::SetDevice { device: fourth, settings: DeviceSettings { keep: KeepMode::All, limit: Some(7_000_000_000), mount: false } };
     state.lock().unwrap().orders.insert("d3".into(), vec![("a5".repeat(16), order(Some(cfg.pool), fourth, set))]);
     until("the fourth joins", &|| (0..4).all(|n| status(n).is_some_and(|s| s.peers.iter().filter(|p| p.online).count() == 3))).await;
+    // Without a limit in the console, the disk is the limit.
+    until("the limits apply", &|| [(0, false), (1, true), (3, true)].iter().all(|&(n, limited)| status(n).is_some_and(|s| s.cache_limited == limited))).await;
+    assert_eq!(status(3).unwrap().cache_limit, 7_000_000_000);
     until("all are reported", &|| state.lock().unwrap().results.len() == 4).await;
     assert!(state.lock().unwrap().results.iter().all(|r| r.1 == "done"));
     until("no welcome is left", &|| state.lock().unwrap().welcomes.is_empty()).await;

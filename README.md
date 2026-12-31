@@ -781,7 +781,8 @@ device there with your passkey, and it belongs to your organization. The link is
 `service.json` (mode `0600`). While `puddle start` runs, the device reports its Puddle version,
 storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
 size, role, held bytes and completeness, with this device's own public key there and its
-owner's. It never sends file names, paths, contents, member lists, addresses, private keys or
+owner's. A device that keeps everything also reports how much of the pool it could hold, and how
+many copies the pool asks for. It never sends file names, paths, contents, member lists, addresses, private keys or
 invites.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without
@@ -798,9 +799,11 @@ All devices in such a pool are equals: each one can read and change every file. 
 how each is set up, which you also choose in the console:
 
 - **Keep everything**: holds a copy of every file, up to its limit, for a server that is always
-  on. With several of these you can instead choose how many of them hold each file. It has the pool key, so do not use it on a computer that you do not trust. For that,
-  make a pool on the command line and add a [storage device](#storage-devices).
-- **Keep what is used**: keeps the files you open there, up to its limit.
+  on. Without a limit it uses the free space of its disk, but leaves 5% of the disk free (at
+  least 2 GB, at most 20 GB). With several of these you can instead choose how many of them
+  hold each file. It has the pool key, so do not use it on a computer that you do not trust.
+  For that, make a pool on the command line and add a [storage device](#storage-devices).
+- **Keep what is used**: keeps the files you open there, up to its limit, or 5 GB if none is set.
 - **Keep recent files**: frees space sooner, once other devices hold a file.
 
 Adding a device, removing one and changing its settings are also approved with a passkey. No
