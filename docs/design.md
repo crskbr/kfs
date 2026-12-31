@@ -283,18 +283,24 @@ one before it by the same author.
   the current key before making the pool visible. A lost reply can be retried with
   the same device. The resulting membership lasts independently of the permission.
 - **Code pairing.** When both optional features are built, a linked new device
-  opens a bounded service mailbox and displays a short code locally. The code
+  opens a bounded service mailbox and shows a short code locally. The code
   authenticates a sealed exchange with an existing device that holds the
-  person's identity. The approver selects locally known permissions and signs
-  enrollment proofs; the new device checks local pool names and trusted domains
-  before creating directories or sending device records, saves its keys before
-  sending device records, then uses the ordinary enrollment request and final
-  member check. Unfinished keys stay in a private pairing directory until
-  admission is checked. Attempt counters persist across service
-  failures and are cleared only on completion, cancellation, expiry, the attempt
-  limit, or a request disappearing from the mailbox. For storage, an admin sends
-  a single-use invite through the sealed exchange. The service can relay or block
-  messages but cannot choose a pool or a role.
+  person's identity. The approver selects locally known permissions, checks
+  roles again after confirmation, and signs enrollment proofs. The new device
+  checks local pool names and trusted domains before creating directories or
+  sending device records. For a trusted domain, it keeps only the saved admin's
+  peer and proof. It saves its keys before sending device records, then uses
+  the ordinary enrollment request and final member check. Unfinished keys and
+  proofs stay in a private pairing directory until admission is checked. An
+  entry with only keys needs `kfs up --code` to reuse those keys, or
+  `kfs up --cancel` to drop them. An entry with proofs can finish with
+  `kfs up --retry`. Cancelling clears staged files and any unfinished local
+  home, and prints the device ID for entries that had proofs so an admin can
+  remove an already admitted device. Attempt counters persist across service
+  failures and are cleared on completion, cancellation, expiry, the attempt
+  limit, unlinking, relinking, or a request disappearing from the mailbox. For
+  storage, an admin sends a single-use invite through the sealed exchange. The
+  service can relay or block messages but cannot choose a pool or a role.
 - **Personal devices.** Immediately after the ordinary Add, the issuing admin
   records the signed personal proof and permission hash. Replay links the
   device only if that Add won admission, the full device and role match, and
