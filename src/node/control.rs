@@ -543,7 +543,10 @@ impl Core {
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
         let registry = Registry::load(&self.set.home)?;
-        let passkey = crate::orders::authorized_key(&registry, assertion)?;
+        let pinned = crate::service::pinned_for_home(&self.set.home)?;
+        let passkey = pinned.iter().find(|p| p.credential_id == assertion.credential_id)
+            .or_else(|| registry.passkeys.iter().find(|p| p.credential_id == assertion.credential_id))
+            .context("passkey is not pinned or registered on this device")?;
         crate::orders::verify(order, assertion, passkey)?;
 
         // Refuse unsupported operations before consuming the ID. No server text

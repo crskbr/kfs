@@ -165,6 +165,8 @@ pub struct Passkey {
     pub public_key: String,
     pub rp_id: String,
     pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_key: Option<String>,
 }
 
 fn base64(field: &str, value: &str, max: usize) -> Result<Vec<u8>> {
@@ -192,6 +194,11 @@ impl Passkey {
         ensure!(host == self.rp_id || host.ends_with(&format!(".{}", self.rp_id)), "RP ID does not match origin");
         ensure!(origin.scheme() == "https" || (host == "localhost" && origin.scheme() == "http"),
             "origin must use HTTPS");
+        if let Some(backup) = &self.backup_key {
+            let key = base64("backup key", backup, 65)?;
+            ensure!(key.len() == 65 && key[0] == 4, "backup key must be uncompressed P-256");
+            VerifyingKey::from_sec1_bytes(&key).map_err(|_| anyhow!("invalid P-256 backup key"))?;
+        }
         Ok(())
     }
 
@@ -352,7 +359,7 @@ mod tests {
         let signing = SigningKey::from_slice(&[7; 32]).unwrap();
         let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
             public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
-            rp_id: "console.example".into(), origin: "https://console.example".into() };
+            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None };
         let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: service_pool_id(&pool),
             executor: me, action: Action::SetStorageLimit { device: me, bytes: 500_000_000 },
             id: Hex32([9; 32]), issued_ms: 1_700_000_000_000, expires_ms: 1_700_000_060_000 };

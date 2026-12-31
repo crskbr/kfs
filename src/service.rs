@@ -15,12 +15,13 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
+use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{config::write_durable, members::Role, node::now_ms};
+use crate::{config::write_durable, crypto::SealKey, members::Role, node::now_ms};
 
 #[cfg(feature = "cli")]
 pub mod orders_client;
@@ -177,6 +178,130 @@ pub struct StoredLink {
     pub last_report: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<PinnedPasskeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_key: Option<JoinKey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PinnedPasskeys {
+    pub org_id: String,
+    pub at_ms: u64,
+    pub passkeys: Vec<crate::orders::Passkey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JoinKey {
+    device_secret: [u8; 32],
+    seal_secret: [u8; 32],
+}
+
+impl JoinKey {
+    fn fresh() -> Self {
+        Self { device_secret: SecretKey::generate().to_bytes(), seal_secret: SealKey::generate().to_bytes() }
+    }
+    pub fn device(&self) -> SecretKey { SecretKey::from_bytes(&self.device_secret) }
+    pub fn seal(&self) -> SealKey { SealKey::from_bytes(&self.seal_secret) }
+    fn report(&self, url: &str, machine_id: &str) -> JoinReport {
+        let device = self.device();
+        let seal_key = data_encoding::HEXLOWER.encode(&self.seal().public());
+        let message = format!("puddle service join key v1\n{url}\n{machine_id}\n{seal_key}");
+        JoinReport { device_key: device.public().to_string(), seal_key,
+            proof: data_encoding::BASE64URL_NOPAD.encode(&device.sign(message.as_bytes()).to_bytes()) }
+    }
+}
+
+impl Drop for JoinKey {
+    fn drop(&mut self) { self.device_secret.zeroize(); self.seal_secret.zeroize(); }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinReport {
+    pub device_key: String,
+    pub seal_key: String,
+    pub proof: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OrgPasskeys {
+    pub org_id: String,
+    pub passkeys: Vec<OrgCredential>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OrgCredential {
+    pub credential_id: String,
+    pub public_key: String,
+    pub rp_id: String,
+    pub origin: String,
+    #[serde(default)]
+    pub backup_key: Option<String>,
+}
+
+fn checked_passkeys(url: &str, org: &OrgPasskeys) -> Result<Vec<crate::orders::Passkey>> {
+    let service = Url::parse(url)?;
+    let origin = service.origin().ascii_serialization();
+    let host = service.host_str().context("service URL has no host")?;
+    ensure!(org.passkeys.len() <= 16, "service offered too many passkeys");
+    let mut keys = Vec::with_capacity(org.passkeys.len());
+    for row in &org.passkeys {
+        ensure!(row.origin == origin && row.rp_id == host, "passkey does not match service URL");
+        let key = crate::orders::Passkey { org_id: org.org_id.clone(), credential_id: row.credential_id.clone(),
+            public_key: row.public_key.clone(), rp_id: row.rp_id.clone(), origin: row.origin.clone(),
+            backup_key: row.backup_key.clone() };
+        key.validate()?;
+        ensure!(!keys.iter().any(|prior: &crate::orders::Passkey| prior.credential_id == key.credential_id),
+            "service offered duplicate passkeys");
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// The first non-empty list is bound to the active link. Later service lists cannot replace it.
+pub fn pin_passkeys(base: &Path, expected: &StoredLink, org: &OrgPasskeys) -> Result<()> {
+    let _dir = lock_home(base)?;
+    let mut current = load_unlocked(base)?.context("service link was removed")?;
+    ensure!(current.is_active() && current.url == expected.url && current.machine_id == expected.machine_id
+        && current.token == expected.token, "service link changed");
+    if current.pinned.is_some() { return Ok(()); }
+    let keys = checked_passkeys(&expected.url, org)?;
+    if keys.is_empty() { return Ok(()); }
+    current.pinned = Some(PinnedPasskeys { org_id: org.org_id.clone(), at_ms: now_ms(), passkeys: keys });
+    write_durable(&file_path(base), &serde_json::to_vec_pretty(&current)?)?;
+    Ok(())
+}
+
+pub fn pinned_for_home(home: &Path) -> Result<Vec<crate::orders::Passkey>> {
+    let base = if home.parent().and_then(Path::file_name).is_some_and(|name| name == "pools") {
+        home.parent().and_then(Path::parent).context("pool has no base home")?
+    } else { home };
+    Ok(load(base)?.filter(StoredLink::is_active).and_then(|link| link.pinned.clone())
+        .map_or_else(Vec::new, |pinned| pinned.passkeys))
+}
+
+fn join_report(base: &Path, url: &str, machine_id: &str, token: &str) -> Result<Option<JoinReport>> {
+    let _dir = lock_home(base)?;
+    let Some(mut link) = load_unlocked(base)? else { return Ok(None) };
+    if !link.is_active() || link.url != url || link.machine_id != machine_id
+        || link.token.as_deref() != Some(token) { return Ok(None) }
+    if link.join_key.is_none() {
+        link.join_key = Some(JoinKey::fresh());
+        write_durable(&file_path(base), &serde_json::to_vec_pretty(&link)?)?;
+    }
+    Ok(link.join_key.as_ref().map(|key| key.report(url, machine_id)))
+}
+
+/// Rotate only after the old key has become a verified member of a published pool.
+pub fn use_join_key(base: &Path, expected: &StoredLink, device: EndpointId) -> Result<()> {
+    let _dir = lock_home(base)?;
+    let mut link = load_unlocked(base)?.context("service link was removed")?;
+    ensure!(link.is_active() && link.url == expected.url && link.machine_id == expected.machine_id
+        && link.token == expected.token, "service link changed");
+    let key = link.join_key.as_ref().context("missing join key")?;
+    ensure!(key.device().public() == device, "join key changed");
+    link.join_key = Some(JoinKey::fresh());
+    write_durable(&file_path(base), &serde_json::to_vec_pretty(&link)?)
 }
 
 impl fmt::Debug for StoredLink {
@@ -187,6 +312,7 @@ impl fmt::Debug for StoredLink {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("last_report", &self.last_report)
             .field("ended", &self.ended)
+            .field("pinned_passkeys", &self.pinned.as_ref().map(|p| p.passkeys.len()))
             .finish()
     }
 }
@@ -215,6 +341,9 @@ pub struct LinkStatus {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_report: Option<u64>,
+    pub pinned_passkeys: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at_ms: Option<u64>,
 }
 
 fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
@@ -246,6 +375,8 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
             url: None,
             machine_id: None,
             last_report: None,
+            pinned_passkeys: 0,
+            pinned_at_ms: None,
         }),
         Some(s) => Ok(LinkStatus {
             linked: s.is_active(),
@@ -253,18 +384,29 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
             url: Some(s.url.clone()),
             machine_id: Some(s.machine_id.clone()),
             last_report: s.last_report,
+            pinned_passkeys: s.pinned.as_ref().map_or(0, |p| p.passkeys.len()),
+            pinned_at_ms: s.pinned.as_ref().map(|p| p.at_ms),
         }),
     }
 }
 
-fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> Result<()> {
+fn save_linked(base: &Path, url: String, machine_id: String, token: String, org: Option<OrgPasskeys>) -> Result<()> {
     let _dir = lock_home(base)?;
+    let pinned = match org {
+        Some(org) => {
+            let keys = checked_passkeys(&url, &org)?;
+            (!keys.is_empty()).then_some(PinnedPasskeys { org_id: org.org_id, at_ms: now_ms(), passkeys: keys })
+        }
+        None => None,
+    };
     let link = StoredLink {
         url,
         machine_id,
         token: Some(token),
         last_report: None,
         ended: false,
+        pinned,
+        join_key: Some(JoinKey::fresh()),
     };
     let bytes = Zeroizing::new(serde_json::to_vec_pretty(&link)?);
     write_durable(&file_path(base), &bytes)?;
@@ -405,6 +547,8 @@ struct LinkPollResponse {
     machine_id: Option<String>,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    org: Option<OrgPasskeys>,
 }
 
 impl Drop for LinkPollResponse {
@@ -575,7 +719,7 @@ async fn link_machine_with(
                     polled.token.as_deref().unwrap_or(""),
                     MAX_TOKEN_LEN,
                 )?);
-                save_linked(base, base_url.clone(), machine_id.clone(), std::mem::take(&mut *token))?;
+                save_linked(base, base_url.clone(), machine_id.clone(), std::mem::take(&mut *token), polled.org.clone())?;
                 return Ok(LinkOutcome::Linked { url: base_url, machine_id });
             }
             other => {
@@ -617,6 +761,8 @@ pub struct ReportRequest {
     pub kind: String,
     pub admin: bool,
     pub pools: Vec<ReportPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<JoinReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -696,6 +842,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         kind: kind.to_string(),
         admin,
         pools,
+        join: None,
     }
 }
 
@@ -768,7 +915,6 @@ impl PoolRegistry {
     #[cfg(feature = "cli")]
     fn order_homes(&self) -> BTreeMap<String, PathBuf> {
         self.pools.lock().unwrap().iter()
-            .filter(|(home, snap)| snap.role == Some(Role::Admin) && home.join("orders-passkeys.json").is_file())
             .map(|(home, snap)| (service_pool_id(&snap.pool), home.clone()))
             .collect()
     }
@@ -883,7 +1029,7 @@ async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: w
     let mut failures = 0u32;
     while !*stop.borrow() {
         let homes = registry.order_homes();
-        let link = if homes.is_empty() { None } else { active_link(&base) };
+        let link = active_link(&base);
         let mut pause = RELOAD_INTERVAL.min(interval);
         if let Some(link) = link {
             let begun = Instant::now();
@@ -893,8 +1039,19 @@ async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: w
                 _ = stop.wait_for(|s| *s) => return,
             };
             let done = match answer {
-                Ok(orders) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders,
-                    || active_link(&base).as_ref() == Some(&link)).await,
+                Ok((orders, org)) => {
+                    let pinned = if let Some(org) = org {
+                        load(&base).and_then(|link| {
+                            let expected = link.context("service link ended")?;
+                            pin_passkeys(&base, &expected, &org)
+                        })
+                    } else { Ok(()) };
+                    match pinned {
+                        Ok(()) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders,
+                            || active_link(&base).as_ref() == Some(&link)).await,
+                        Err(e) => Err(e),
+                    }
+                }
                 Err(e) => Err(e),
             };
             pause = match done {
@@ -987,9 +1144,15 @@ async fn run_reporter_with(
         if due {
             let mut proven = report.clone();
             prove_keys(&mut proven, &registry.homes(), &base, &url, &machine_id);
-            let outcome = tokio::select! {
-                r = send_report(&client, &url, &token, &proven) => r,
-                _ = stop.wait_for(|s| *s) => break,
+            let outcome = match join_report(&base, &url, &machine_id, &token) {
+                Ok(join) => {
+                    proven.join = join;
+                    tokio::select! {
+                        r = send_report(&client, &url, &token, &proven) => r,
+                        _ = stop.wait_for(|s| *s) => break,
+                    }
+                }
+                Err(e) => Err(e),
             };
             match outcome {
                 Ok(ReportOutcome::Accepted) => {
@@ -1050,6 +1213,7 @@ async fn run_reporter_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::Signature;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1064,6 +1228,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn first_passkeys_are_pinned_to_the_link_and_join_key_rotates_once() {
+        let base = scratch("pin-join");
+        let url = "https://console.example";
+        save_linked(&base, url.into(), "01".repeat(16), "token".into(), None).unwrap();
+        let link = load(&base).unwrap().unwrap();
+        let signing = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let credential = OrgCredential {
+            credential_id: data_encoding::BASE64URL_NOPAD.encode(&[3; 16]),
+            public_key: data_encoding::BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
+            rp_id: "console.example".into(), origin: url.into(), backup_key: None,
+        };
+        let org = OrgPasskeys { org_id: "02".repeat(16), passkeys: vec![credential.clone()] };
+        let mut bad = org.clone();
+        bad.passkeys[0].origin = "https://attacker.example".into();
+        assert!(pin_passkeys(&base, &link, &bad).is_err());
+        assert_eq!(status(&base).unwrap().pinned_passkeys, 0);
+        pin_passkeys(&base, &link, &org).unwrap();
+        let first = load(&base).unwrap().unwrap().pinned.clone().unwrap();
+        assert_eq!(first.passkeys.len(), 1);
+        let other = OrgPasskeys { org_id: "03".repeat(16), passkeys: vec![OrgCredential {
+            credential_id: "changed".into(), ..credential
+        }] };
+        pin_passkeys(&base, &link, &other).unwrap();
+        assert_eq!(load(&base).unwrap().unwrap().pinned.clone().unwrap().org_id, first.org_id);
+
+        let report = join_report(&base, url, &link.machine_id, "token").unwrap().unwrap();
+        let device: EndpointId = report.device_key.parse().unwrap();
+        let message = format!("puddle service join key v1\n{url}\n{}\n{}", link.machine_id, report.seal_key);
+        let sig = data_encoding::BASE64URL_NOPAD.decode(report.proof.as_bytes()).unwrap();
+        device.verify(message.as_bytes(), &Signature::from_bytes(&sig.try_into().unwrap())).unwrap();
+        use_join_key(&base, &link, device).unwrap();
+        assert!(use_join_key(&base, &link, device).is_err());
+        assert_ne!(join_report(&base, url, &link.machine_id, "token").unwrap().unwrap().device_key, report.device_key);
+        unlink(&base).unwrap();
+        assert_eq!(status(&base).unwrap().pinned_passkeys, 0);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[derive(Clone, Debug)]
@@ -1560,7 +1763,7 @@ mod tests {
             }
         })
         .await;
-        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "tok-401".into()).unwrap();
+        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "tok-401".into(), None).unwrap();
 
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1609,7 +1812,7 @@ mod tests {
             }
         })
         .await;
-        save_linked(&base, url, "44444444444444444444444444444444".into(), "tok-inflight".into()).unwrap();
+        save_linked(&base, url, "44444444444444444444444444444444".into(), "tok-inflight".into(), None).unwrap();
 
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1652,7 +1855,7 @@ mod tests {
             async { TestReply::status(204, "No Content") }
         })
         .await;
-        save_linked(&base, url, "66666666666666666666666666666666".into(), "tok-pace".into()).unwrap();
+        save_linked(&base, url, "66666666666666666666666666666666".into(), "tok-pace".into(), None).unwrap();
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         let cfg = ReporterConfig {
@@ -1700,7 +1903,7 @@ mod tests {
 
     #[cfg(feature = "cli")]
     #[tokio::test]
-    async fn orders_are_asked_for_only_with_a_trusted_passkey_and_dropped_after_unlinking() {
+    async fn orders_are_polled_for_linked_devices_and_dropped_after_unlinking() {
         let base = scratch("orders-poll");
         let home = base.join("pool-a");
         std::fs::create_dir_all(&home).unwrap();
@@ -1726,17 +1929,13 @@ mod tests {
                 if polls >= 2 { TestReply::json(200, "OK", &order) } else { TestReply::json(200, "OK", &serde_json::json!([])) }
             }
         }).await;
-        save_linked(&base, url, "55".repeat(16), "tok".into()).unwrap();
+        save_linked(&base, url, "55".repeat(16), "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
         registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
             role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true });
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(seen.lock().unwrap().is_empty(), "asked for orders without a trusted passkey");
-
-        std::fs::write(home.join("orders-passkeys.json"), "{}").unwrap();
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let paths = seen.lock().unwrap().clone();
         let result = format!("/v1/actions/{}/result", "03".repeat(16));
         assert_eq!(paths, ["/v1/actions?wait=25", "/v1/actions?wait=25", &result, "/v1/actions?wait=25"],
@@ -1782,7 +1981,7 @@ mod tests {
         assert!(received.lock().unwrap().is_empty());
 
         // Link while running: reporter picks it up and sends initial report.
-        save_linked(&base, url, "55555555555555555555555555555555".into(), "tok-live".into()).unwrap();
+        save_linked(&base, url, "55555555555555555555555555555555".into(), "tok-live".into(), None).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(received.lock().unwrap().len(), 1);
         assert!(status(&base).unwrap().last_report.is_some());

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{node::control::{Request, request}, orders::{Assertion, Order}};
 
-use super::read_bounded;
+use super::{OrgPasskeys, read_bounded};
 
 const MAX_ORDERS_BYTES: usize = 128 * 1024;
 
@@ -22,6 +22,17 @@ pub struct WaitingOrder {
     pub assertion: Assertion,
     #[serde(default)]
     pub text: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WaitingResponse {
+    Legacy(Vec<WaitingOrder>),
+    Current {
+        #[serde(alias = "orders")]
+        actions: Vec<WaitingOrder>,
+        org: OrgPasskeys,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -83,14 +94,17 @@ pub struct HttpMailbox<'a> {
 
 impl HttpMailbox<'_> {
     /// Asks the service to answer once there is an order, or with none after `wait`.
-    pub async fn waiting(&self, wait: Duration) -> Result<Vec<WaitingOrder>> {
+    pub async fn waiting(&self, wait: Duration) -> Result<(Vec<WaitingOrder>, Option<OrgPasskeys>)> {
         let resp = self.client.get(format!("{}/v1/actions?wait={}", self.base_url, wait.as_secs()))
             .timeout(wait + super::REQUEST_TIMEOUT)
             .bearer_auth(self.token).send().await
             .map_err(|e| anyhow::anyhow!("order request failed: {}", e.without_url()))?;
         ensure!(resp.status().is_success(), "service refused order poll");
         let bytes = read_bounded(resp, MAX_ORDERS_BYTES).await?;
-        serde_json::from_slice(&bytes).context("service returned invalid order JSON")
+        match serde_json::from_slice(&bytes).context("service returned invalid order JSON")? {
+            WaitingResponse::Legacy(actions) => Ok((actions, None)),
+            WaitingResponse::Current { actions, org } => Ok((actions, Some(org))),
+        }
     }
 }
 
@@ -171,7 +185,7 @@ mod tests {
         let signing = SigningKey::from_slice(&[7; 32]).unwrap();
         let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
             public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
-            rp_id: "console.example".into(), origin: "https://console.example".into() };
+            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None };
         Registry::add(&home, key.clone()).unwrap();
         let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: crate::service::service_pool_id(&pool),
             executor: me, action: Action::SetStorageLimit { device: me, bytes: 500 }, id: Hex32([9; 32]),

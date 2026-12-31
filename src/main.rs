@@ -756,7 +756,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 PasskeyAction::Add { org_id, credential_id, public_key, rp_id, origin } => {
-                    let key = Passkey { org_id, credential_id, public_key, rp_id, origin };
+                    let key = Passkey { org_id, credential_id, public_key, rp_id, origin, backup_key: None };
                     check(&key)?;
                     Registry::add(&home, key)?;
                     println!("Passkey added to this admin device for this pool.");
@@ -1344,6 +1344,10 @@ fn format_up_status(st: &puddle::cli::service::LinkStatus, json: bool) -> Result
     if st.linked {
         lines.push(format!("Linked to {}", st.url.as_deref().unwrap_or_default()));
         lines.push(format!("Machine ID: {}", st.machine_id.as_deref().unwrap_or_default()));
+        lines.push(match st.pinned_at_ms {
+            Some(at) => format!("Pinned passkeys: {} (since {})", st.pinned_passkeys, ago(at)),
+            None => "Pinned passkeys: none yet".to_owned(),
+        });
         match st.last_report {
             Some(ms) => lines.push(format!("Last report: {}", ago(ms))),
             None => lines.push("Last report: none yet".to_owned()),
