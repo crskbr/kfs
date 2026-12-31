@@ -177,7 +177,8 @@ enum Cmd {
     },
     /// Print the live mount for a local pool
     Path {
-        pool: String,
+        #[arg(value_name = "POOL")]
+        name: String,
     },
     /// Print a Bash/Zsh function for cd /puddle/POOL
     Shell,
@@ -704,9 +705,9 @@ async fn main() -> Result<()> {
         print!("{}", include_str!("puddle-cd.sh.in").replace("__PUDDLE_COMMAND__", &quoted));
         return Ok(());
     }
-    if let Cmd::Path { pool } = cli.cmd {
+    if let Cmd::Path { name } = cli.cmd {
         ensure!(pool_empty, "path selects the pool by name, omit --pool");
-        return pool_path(&base, &pool).await;
+        return pool_path(&base, &name).await;
     }
     if let Cmd::Root { action, json } = cli.cmd {
         ensure!(pool_empty, "the shared root applies to the whole home, omit --pool");
@@ -1878,6 +1879,12 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(removed.split_whitespace()).is_err(), "{removed}");
         }
+
+        let path_cli = Cli::try_parse_from(["puddle", "path", "kmbr.io"]).unwrap();
+        assert!(path_cli.pool_empty());
+        assert!(matches!(path_cli.cmd, super::Cmd::Path { ref name } if name == "kmbr.io"));
+        let path_with_flag = Cli::try_parse_from(["puddle", "--pool", "other", "path", "kmbr.io"]).unwrap();
+        assert!(!path_with_flag.pool_empty());
     }
 
     #[cfg(all(feature = "service", feature = "pairing"))]

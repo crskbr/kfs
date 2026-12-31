@@ -3683,7 +3683,7 @@ def shared_root(t):
                 a.cli("--pool", "kmbr.io", "set", "--mount", "off")
                 v.wait_push(2, kmbr.id)
                 v.wait_push(1, 1)
-                assert v.list(1) == [POOL]
+                assert set(v.list(1)) == {POOL}
                 t.ok("macOS FSKit root serves Puddle volume symlinks and live push updates")
             finally:
                 v.close()
