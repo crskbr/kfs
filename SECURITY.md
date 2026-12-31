@@ -19,7 +19,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Storage device | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, including the size of each chunk of a large file, when they change, device names, roles, Puddle versions and builds, the transient flag and advertised holdings. For a large file whose link it serves, see which chunks make it up | Read file names, folders or contents, or hold a key |
 | Reader | Read everything in the pool | Change files |
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
-| Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
+| Admin | Also invite, set how long history is kept and the storage copy target, remove devices that are not admins, and remove admins it brought in | Remove other admins |
 | Holder of the recovery code | Read everything, make any device an admin, remove any device | |
 | Optional hosted service (only in `service` builds, after `puddle up`) | See IP addresses, when linked devices are online, device names, platforms, Puddle versions, storage use, limits, offload state, and per-pool derived IDs, names, sizes, roles, held bytes and completeness, with the public keys of the linked device and its owner in each pool. An order also reveals its exact target public keys, value, timing and passkey assertion | Read file or folder names, contents, pool keys, member lists, invites or recovery codes, or change a pool or setting without a locally registered admin passkey assertion |
 | Optional pairing mailbox (only in builds with `service,pairing`) | See request IDs, timing, machine IDs and sealed messages | Read the pairing code, identity, pool key, real pool ID or storage invite from the messages |
@@ -91,6 +91,10 @@ may collide and never prove identity. Its view still says things about the files
 - **Old versions.** Editors tell it which blobs only the history still needs, so that it can
   put current files first. So it knows when a blob's file was changed or deleted, and when an
   old version is restored.
+- **Storage copy target.** The signed member log tells every storage device the target. Each
+  storage device also announces its capacity, free space and encrypted blob holdings. These
+  reveal storage use and placement, not names, contents or the pool key. A claimed complete
+  copy is not proof that its disk will remain available; keep an independent backup.
 - **Serving a link.** To serve a link to a large file, the device reads the chunk hashes from the
   person downloading it, and checks them against the link. So it learns which chunks make up that
   file, and from their sizes roughly how large it is. It learns no name and no key.

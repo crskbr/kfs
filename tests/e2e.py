@@ -1004,6 +1004,91 @@ def long_history(t):
 
 # ---- storage members ----
 
+def spread_storage(t):
+    """Small boxes share two copies; a replacement restores the target after one dies."""
+    if not knows("PUDDLE_TEST_STORAGE_WAIT_SECS"):
+        raise Skip("needs a debug build for the short offline wait")
+    a = t.node("alice")
+    data = {f"part-{i}.bin": os.urandom(MB) for i in range(8)}
+    for name, contents in data.items():
+        (a.work / name).write_bytes(contents)
+    a.create().start().wait_role("admin")
+    until("writer publishes all eight files", lambda: a.status()["files"] == len(data))
+    assert "Storage devices aim for 2 copies" in a.cli("set", "--copies", "2")
+    assert json.loads(a.cli("set", "--json"))["copies"] == 2
+    boxes = []
+    for i in range(3):
+        box = t.node(f"box-{i}", flags=["--cache", "7M"])
+        box.extra_env.update({"PUDDLE_TEST_STORAGE_WAIT_SECS": "2", "PUDDLE_TEST_RECENT_SECS": "2"})
+        boxes.append(t.admit(a, box, "storage"))
+    until("each blob has two storage copies", lambda: (c := a.status()["copies"])["short_bytes"] == 0
+          and c["short_items"] == 0 and sum(b.status()["cached"] for b in boxes) >= 16 * sealed(MB), 120)
+    assert all(b.status()["cached"] < 8 * sealed(MB) for b in boxes)
+    t.ok("three boxes together hold two copies although none can hold the whole pool")
+    boxes[0].stop(signal.SIGKILL)
+    a.loses(boxes[0].name)
+    replacement = t.node("replacement", flags=["--cache", "7M"])
+    replacement.extra_env.update({"PUDDLE_TEST_STORAGE_WAIT_SECS": "2", "PUDDLE_TEST_RECENT_SECS": "2"})
+    t.admit(a, replacement, "storage")
+    until("two copies after the replacement joins", lambda: (c := a.status()["copies"])["short_bytes"] == 0
+          and c["short_items"] == 0 and sum(b.status()["cached"] for b in boxes[1:] + [replacement]) >= 16 * sealed(MB), 120)
+    links = {name: a.cli("share", name) for name in data}
+    a.stop()
+    guest = t.node("guest")
+    for name, contents in data.items():
+        dest = guest.dir / name
+        guest.cli("get", links[name], "--to", str(dest), "--relay", "none", "--no-discovery")
+        assert dest.read_bytes() == contents, name
+    t.ok("every file reads byte for byte from storage with the writer offline")
+
+def growing_storage(t):
+    """Two boxes are nearly full. A third one makes room for new files with two copies each."""
+    if not knows("PUDDLE_TEST_STORAGE_WAIT_SECS"):
+        raise Skip("needs a debug build for the short offline wait")
+    a = t.node("alice")
+    size = MB // 4
+    data = {f"old-{i}.bin": os.urandom(size) for i in range(26)}
+    for name, contents in data.items():
+        (a.work / name).write_bytes(contents)
+    a.create().start().wait_role("admin")
+    until("writer publishes the first files", lambda: a.status()["files"] == len(data))
+    a.cli("set", "--copies", "2")
+
+    def add_box(i):
+        box = t.node(f"box-{i}", flags=["--cache", "7M"])
+        box.extra_env.update({"PUDDLE_TEST_STORAGE_WAIT_SECS": "2", "PUDDLE_TEST_RECENT_SECS": "2"})
+        return t.admit(a, box, "storage")
+
+    def safe(files, boxes):
+        c = a.status()["copies"]
+        return (c["short_bytes"] == 0 and c["short_items"] == 0 and a.status()["files"] == files
+                and sum(b.status()["cached"] for b in boxes) >= 2 * files * sealed(size))
+
+    boxes = [add_box(0), add_box(1)]
+    until("both boxes hold everything", lambda: safe(26, boxes), 60)
+    boxes.append(add_box(2))
+    for i in range(10):
+        data[f"new-{i}.bin"] = os.urandom(size)
+        (a.work / f"new-{i}.bin").write_bytes(data[f"new-{i}.bin"])
+    until("every old and new file has two storage copies", lambda: safe(36, boxes), 90)
+    assert all(b.status()["cached"] <= 7 * MB for b in boxes), [b.status()["cached"] for b in boxes]
+    t.ok("a third box takes files over from two full ones, and new files get two copies")
+    # Any one box can go, and what the other two hold is still the whole pool.
+    links = {name: a.cli("share", name) for name in data}
+    boxes[0].stop(signal.SIGKILL)
+    a.stop()
+    guest = t.node("guest")
+
+    def read_back(name):
+        dest = guest.dir / name
+        guest.cli("get", links[name], "--to", str(dest), "--relay", "none", "--no-discovery")
+        assert dest.read_bytes() == data[name], name
+
+    # Trying the dead box first takes a few seconds for each file.
+    with ThreadPoolExecutor(9) as pool:
+        list(pool.map(read_back, data))
+    t.ok("with one box dead and the writer offline, every file still reads back")
+
 def storage(t):
     """A storage member copies everything but can read nothing. A newcomer joins through it alone."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
@@ -3270,7 +3355,8 @@ def settings(t):
     assert s["cache_limit"] == MB and s["replicas"] == 0, s
     shown = b.cli("--pool", "e2e", "set").splitlines()
     assert shown == ['Pool "e2e": cache 1.0 MB (saved), replicas 0 (saved)',
-                     "Old versions are kept for 90 days on every device (default)"], shown
+                     "Old versions are kept for 90 days on every device (default)",
+                     "Storage devices keep as much as they can (default)"], shown
     t.ok("saved settings survive a restart")
 
     assert a.status()["history_days"] == 90 and s["history_days"] == 90
@@ -3283,10 +3369,17 @@ def settings(t):
     assert "kept for 7 days on every device (set by an admin)" in b.cli("set")
     a.cli("set", "--history", "forever")
     until("forever reaches bob", lambda: b.status()["history_days"] is None)
+    b.refusal("set", "--copies", "2", "--cache", "3M", contains="only an admin")
+    assert b.status()["cache_limit"] == MB
+    a.cli("set", "--copies", "2")
+    until("copy target reaches bob", lambda: (b.status().get("copies") or {}).get("target") == 2)
+    assert json.loads(b.cli("set", "--json"))["copies"] == 2
+    a.cli("set", "--copies", "default")
+    until("default copy behavior returns", lambda: b.status().get("copies") is None)
     a.stop()
     a.start()
     assert a.status()["history_days"] is None
-    t.ok("an admin sets how long history is kept for the whole pool; an editor cannot")
+    t.ok("an admin changes and clears pool-wide history and copy settings; an editor cannot")
 
 
 # ---- macOS volume ----
@@ -3718,7 +3811,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

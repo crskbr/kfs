@@ -53,6 +53,9 @@ pub struct Announcement {
     /// An older puddle ignores it and keeps to the newest versions, which `index` has.
     #[serde(skip)]
     pub older: Option<Hash>,
+    /// Stable limit for weighted placement, signed but absent from older announcements.
+    #[serde(skip)]
+    pub capacity: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,7 +83,7 @@ impl Puddle {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None }
+        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None, capacity: None }
     }
 
     /// Whether the sender's build knows chunked files and includes their chunks in `wanted`.
@@ -110,6 +113,10 @@ impl Signed {
                 if let Some(older) = &a.older {
                     body.extend(postcard::to_stdvec(older).expect("hash serializes"));
                 }
+                if let Some(capacity) = a.capacity {
+                    body.push(0xff);
+                    body.extend(postcard::to_stdvec(&capacity).expect("capacity serializes"));
+                }
             }
         }
         let sig = key.sign(&Self::message(pool, &body)).to_bytes().to_vec();
@@ -131,7 +138,18 @@ impl Signed {
             if let Some((puddle, rest)) = Puddle::decode(tail) {
                 a.puddle = Some(puddle);
                 a.transient = rest.first() == Some(&1);
-                a.older = rest.get(1..).and_then(|b| read(b).ok());
+                let tail = rest.get(1..).unwrap_or_default();
+                let tail = if tail.len() >= 32 {
+                    if let Ok((older, rest)) = postcard::take_from_bytes::<Hash>(tail) {
+                        a.older = Some(older);
+                        rest
+                    } else { &[] }
+                } else { tail };
+                if let Some(bytes) = tail.strip_prefix(&[0xff]) {
+                    a.capacity = postcard::take_from_bytes::<u64>(bytes).ok()
+                        .filter(|(n, rest)| (1..=1 << 60).contains(n) && rest.is_empty())
+                        .map(|(n, _)| n);
+                }
             }
         }
         Ok(a)
@@ -225,6 +243,11 @@ pub struct Peer {
 }
 
 impl Peer {
+    /// A storage device with little room left, or none for one more blob of this size.
+    pub fn crowded(&self, size: u64) -> bool {
+        self.ann.capacity.is_some_and(|c| self.ann.free < size.max(c / 10))
+    }
+
     pub fn online(&self) -> bool {
         self.last_seen.is_some_and(|t| t.elapsed() < OFFLINE_AFTER)
     }
@@ -306,6 +329,26 @@ mod tests {
             assert_eq!(old_open(&with, &pool).unwrap().cancelled, ann.cancelled);
             assert!(with.body.len() < 6000, "gossip messages are limited to 8192 bytes");
         }
+    }
+
+    #[test]
+    fn capacity_is_signed_and_old_readers_ignore_it() {
+        let (box_key, pool) = (SecretKey::generate(), SecretKey::generate().public());
+        let mut ann = Announcement::new(EndpointAddr::new(box_key.public()), 1, Hash::new("l"), Hash::new("h"));
+        ann.cancelled = Some(vec![]);
+        ann.capacity = Some(7 << 30);
+        let signed = Signed::new(&ann, &box_key, &pool);
+        assert_eq!(signed.open(&pool).unwrap().capacity, ann.capacity);
+        assert_eq!(old_open(&signed, &pool).unwrap().older, None);
+        assert_eq!(read::<Announcement>(&signed.body).unwrap().free, ann.free);
+        ann.older = Some(Hash::from_bytes([0xff; 32]));
+        let with_history = Signed::new(&ann, &box_key, &pool).open(&pool).unwrap();
+        assert_eq!((with_history.older, with_history.capacity), (ann.older, ann.capacity));
+        ann.older = None;
+        ann.capacity = Some(1 << 61);
+        assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
+        ann.capacity = Some(0);
+        assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
     }
 
     // The previous reader, including how it discarded bytes after the build.

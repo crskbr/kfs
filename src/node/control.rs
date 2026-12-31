@@ -56,6 +56,7 @@ pub enum Request {
     #[cfg(feature = "service")]
     RunOrder { order: crate::orders::Order, assertion: crate::orders::Assertion },
     KeepHistory { keep: Keep },
+    SetCopies { copies: Option<u8> },
     Share { path: String, days: u32 },
     Shares,
     CancelShare { id: String },
@@ -311,6 +312,13 @@ impl Core {
             Request::KeepHistory { keep } => {
                 self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
                 return Ok(json!(format!("Every device in the pool now keeps old versions {keep}")));
+            }
+            Request::SetCopies { copies } => {
+                self.change_members(|log, _| log.set_copies(&self.key, copies, now_ms()))?;
+                return Ok(json!(match copies {
+                    Some(n) => format!("Storage devices now aim for {n} copies of each blob"),
+                    None => "Storage devices use their individual replica settings again".into(),
+                }));
             }
             _ => ensure!(trusted, "this device only stores encrypted data; use a device that can read the pool"),
         }
