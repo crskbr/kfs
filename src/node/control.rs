@@ -576,7 +576,9 @@ impl Core {
             }
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("not supported: cache time is not implemented on this device"),
-            Action::AdmitDevice { .. } => bail!("not supported: admission needs a device possession proof"),
+            Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
+            Action::AddDevices { .. } => bail!("not supported: device admission is not implemented"),
+            Action::SetDevice { .. } => bail!("not supported: device settings are not implemented"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;

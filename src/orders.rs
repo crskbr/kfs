@@ -9,8 +9,9 @@ use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use iroh::EndpointId;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
-use crate::{config::write_durable, members::Role, service::service_pool_id};
+use crate::{config::write_durable, service::service_pool_id};
 
 pub const CHALLENGE_CONTEXT: &str = "puddle console order challenge v1";
 const CHECK_CONTEXT: &str = "puddle console passkey check v1";
@@ -46,9 +47,66 @@ pub enum Action {
     SetStorageLimit { device: EndpointId, bytes: u64 },
     SetOffload { device: EndpointId, mode: OffloadMode },
     SetCacheDays { device: EndpointId, days: u32 },
-    AdmitDevice { device: EndpointId, seal_key: Hex32, role: Role },
     RemoveDevice { device: EndpointId },
     RemovePerson { person: EndpointId },
+    CreatePool { name: String, copies: Option<u8>, members: Vec<OrderMember> },
+    AddDevices { members: Vec<OrderMember> },
+    SetDevice { device: EndpointId, settings: DeviceSettings },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepMode { All, Used, Recent }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSettings {
+    pub keep: KeepMode,
+    pub limit: Option<u64>,
+    pub mount: bool,
+}
+
+impl DeviceSettings {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.limit.is_none_or(|n| (1..=9_007_199_254_740_991).contains(&n)),
+            "device space limit is invalid");
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(match self.keep { KeepMode::All => 1, KeepMode::Used => 2, KeepMode::Recent => 3 });
+        out.extend_from_slice(&self.limit.unwrap_or(0).to_be_bytes());
+        out.push(u8::from(self.mount));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderMember {
+    pub device: EndpointId,
+    pub seal_key: Hex32,
+    pub settings: DeviceSettings,
+}
+
+fn check_members(members: &[OrderMember]) -> Result<()> {
+    ensure!((1..=64).contains(&members.len()), "order must name 1 to 64 devices");
+    let mut previous: Option<EndpointId> = None;
+    for member in members {
+        member.settings.validate()?;
+        ensure!(previous.is_none_or(|p| p.as_bytes() < member.device.as_bytes()),
+            "order devices must be unique and sorted by key");
+        previous = Some(member.device);
+    }
+    Ok(())
+}
+
+fn encode_members(out: &mut Vec<u8>, members: &[OrderMember]) {
+    out.extend_from_slice(&(members.len() as u16).to_be_bytes());
+    for member in members {
+        out.extend_from_slice(member.device.as_bytes());
+        out.extend_from_slice(&member.seal_key.0);
+        member.settings.encode(out);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +147,30 @@ impl Order {
         if let Action::SetCacheDays { days, .. } = &self.action {
             ensure!(*days <= 3650, "cache days exceed limit");
         }
+        match &self.action {
+            Action::CreatePool { name, copies, members } => {
+                ensure!(self.pool_id == "00".repeat(32), "create order must not name an existing pool");
+                ensure!(!name.is_empty() && name.len() <= 64 && name.nfc().eq(name.chars())
+                    && name.trim() == name && name != "." && name != ".."
+                    && !name.contains('/') && !name.chars().any(char::is_control), "invalid pool name");
+                // A local pool home also disallows these path characters and hidden names.
+                crate::layout::validate(name)?;
+                ensure!(copies.is_none_or(|n| (1..=8).contains(&n)), "invalid copy count");
+                check_members(members)?;
+                ensure!(members.iter().any(|member| member.device == self.executor),
+                    "maker is not a named member");
+            }
+            Action::AddDevices { members } => {
+                check_members(members)?;
+                ensure!(!members.iter().any(|member| member.device == self.executor),
+                    "executor is already a member");
+            }
+            Action::SetDevice { device, settings } => {
+                settings.validate()?;
+                ensure!(*device == self.executor, "device setting must be executed by its target");
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -119,12 +201,19 @@ impl Order {
             Action::SetCacheDays { device, days } => {
                 action.push(3); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&days.to_be_bytes());
             }
-            Action::AdmitDevice { device, seal_key, role } => {
-                action.push(4); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&seal_key.0);
-                action.push(match role { Role::Reader => 1, Role::Editor => 2, Role::Admin => 3, Role::Storage => 4 });
-            }
             Action::RemoveDevice { device } => { action.push(5); action.extend_from_slice(device.as_bytes()); }
             Action::RemovePerson { person } => { action.push(6); action.extend_from_slice(person.as_bytes()); }
+            Action::CreatePool { name, copies, members } => {
+                action.push(7);
+                action.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                action.extend_from_slice(name.as_bytes());
+                action.push(copies.unwrap_or(0));
+                encode_members(&mut action, members);
+            }
+            Action::AddDevices { members } => { action.push(8); encode_members(&mut action, members); }
+            Action::SetDevice { device, settings } => {
+                action.push(9); action.extend_from_slice(device.as_bytes()); settings.encode(&mut action);
+            }
         }
         field(&mut out, &action);
         field(&mut out, &self.id.0);
@@ -139,8 +228,18 @@ impl Order {
 
     pub fn check_scope(&self, pool: &EndpointId, me: &EndpointId, now: u64) -> Result<()> {
         self.validate()?;
+        ensure!(!matches!(&self.action, Action::CreatePool { .. }), "create order has no pool yet");
         ensure!(self.pool_id == service_pool_id(pool), "order is for another pool");
         ensure!(self.executor == *me, "order is for another admin device");
+        ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
+        ensure!(self.expires_ms > now, "order has expired");
+        Ok(())
+    }
+
+    pub fn check_create_scope(&self, me: &EndpointId, now: u64) -> Result<()> {
+        self.validate()?;
+        ensure!(matches!(&self.action, Action::CreatePool { .. }), "not a create order");
+        ensure!(self.executor == *me, "create order is for another device");
         ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
         ensure!(self.expires_ms > now, "order has expired");
         Ok(())
@@ -319,9 +418,11 @@ pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
         Action::SetStorageLimit { device, .. } => (1u8, device.as_bytes()),
         Action::SetOffload { device, .. } => (2, device.as_bytes()),
         Action::SetCacheDays { device, .. } => (3, device.as_bytes()),
-        Action::AdmitDevice { device, .. } => (4, device.as_bytes()),
         Action::RemoveDevice { device } => (5, device.as_bytes()),
         Action::RemovePerson { person } => (6, person.as_bytes()),
+        Action::CreatePool { .. } => (7, &order.id.0),
+        Action::AddDevices { .. } => (8, &order.id.0),
+        Action::SetDevice { device, .. } => (9, device.as_bytes()),
     };
     for record in old.chunks_exact(RECORD_LEN) {
         ensure!(record[..32] != order.id.0, "order already used");
@@ -506,12 +607,92 @@ mod tests {
     }
 
     #[test]
-    fn vector() {
-        let (order, _, _) = sample();
-        let vector = serde_json::json!({"order":order,
-            "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
-            "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())});
+    fn vectors() {
+        let (base, _, _) = sample();
+        let settings = DeviceSettings { keep: KeepMode::All, limit: Some(1_000_000_000), mount: false };
+        let mut members: Vec<_> = (2..=4).map(|n| OrderMember {
+            device: iroh::SecretKey::from_bytes(&[n; 32]).public(),
+            seal_key: Hex32([n + 10; 32]), settings: settings.clone(),
+        }).collect();
+        members.sort_by(|a, b| a.device.as_bytes().cmp(b.device.as_bytes()));
+        let mut create = base.clone();
+        create.id = Hex32([10; 32]);
+        create.pool_id = "00".repeat(32);
+        create.action = Action::CreatePool { name: "family".into(), copies: Some(2), members: members.clone() };
+        let mut add = base.clone();
+        add.id = Hex32([11; 32]);
+        add.action = Action::AddDevices { members: members.into_iter().filter(|m| m.device != base.executor).collect() };
+        let mut set = base.clone();
+        set.id = Hex32([12; 32]);
+        set.action = Action::SetDevice { device: base.executor, settings };
+        let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
+            ("add_devices", add), ("set_device", set)].into_iter().map(|(name, order)| {
+            serde_json::json!({"name":name, "order":order,
+                "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
+                "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())})
+        }).collect();
         let expected: serde_json::Value = serde_json::from_str(include_str!("../tests/order_vectors.json")).unwrap();
-        assert_eq!(vector, expected, "generated vector: {}", serde_json::to_string_pretty(&vector).unwrap());
+        assert_eq!(serde_json::json!(vector), expected, "generated vector: {}", serde_json::to_string_pretty(&vector).unwrap());
+    }
+
+    #[test]
+    fn new_actions_check_names_counts_settings_and_targets() {
+        let (base, _, _) = sample();
+        let good = DeviceSettings { keep: KeepMode::Used, limit: None, mount: true };
+        let member = OrderMember { device: base.executor, seal_key: Hex32([4; 32]), settings: good.clone() };
+        let mut order = base.clone();
+        order.pool_id = "00".repeat(32);
+        order.action = Action::CreatePool { name: "pool".into(), copies: None, members: vec![member.clone()] };
+        order.validate().unwrap();
+        order.check_create_scope(&base.executor, order.issued_ms).unwrap();
+        for bad in ["", ".", "..", "bad/name", "bad\\name", " bad", "e\u{301}", ".hidden"] {
+            let mut altered = order.clone();
+            altered.action = Action::CreatePool { name: bad.into(), copies: None, members: vec![member.clone()] };
+            assert!(altered.validate().is_err(), "accepted {bad:?}");
+        }
+        for invalid in [0, 9] {
+            let mut altered = order.clone();
+            altered.action = Action::CreatePool { name: "pool".into(), copies: Some(invalid), members: vec![member.clone()] };
+            assert!(altered.validate().is_err());
+        }
+        let mut altered = order.clone();
+        altered.action = Action::CreatePool { name: "pool".into(), copies: None, members: vec![member.clone(), member.clone()] };
+        assert!(altered.validate().is_err());
+        altered.action = Action::SetDevice { device: base.executor, settings: DeviceSettings { limit: Some(0), ..good } };
+        altered.pool_id = base.pool_id.clone();
+        assert!(altered.validate().is_err());
+    }
+
+    #[test]
+    fn create_assertion_binds_name_member_keys_settings_copies_and_executor() {
+        let (mut order, key, signing) = sample();
+        let settings = DeviceSettings { keep: KeepMode::Used, limit: None, mount: true };
+        let member = OrderMember { device: order.executor, seal_key: Hex32([4; 32]), settings };
+        order.pool_id = "00".repeat(32);
+        order.action = Action::CreatePool { name: "family".into(), copies: Some(2), members: vec![member] };
+        let signed = assertion(&order, &key, &signing);
+        verify(&order, &signed, &key).unwrap();
+        order.check_create_scope(&order.executor, order.issued_ms).unwrap();
+        assert!(order.check_create_scope(&order.executor, order.expires_ms).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { name, .. } = &mut changed.action { *name = "other".into(); }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { copies, .. } = &mut changed.action { *copies = Some(3); }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { members, .. } = &mut changed.action { members[0].seal_key = Hex32([5; 32]); }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { members, .. } = &mut changed.action { members[0].settings.keep = KeepMode::All; }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { members, .. } = &mut changed.action {
+            members[0].device = iroh::SecretKey::from_bytes(&[5; 32]).public();
+        }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        changed.executor = iroh::SecretKey::from_bytes(&[5; 32]).public();
+        assert!(verify(&changed, &signed, &key).is_err());
     }
 }
