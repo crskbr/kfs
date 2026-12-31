@@ -13,7 +13,7 @@ should then hold for families, small teams and, later, companies.
    pools that turn out to be unprotected.
 2. **A storage device only stores.** It never gets a key and never mounts. A device that
    should read files is an editor or a reader.
-3. **The kfs folder is enough.** kfs does not sync an existing folder in place. That would
+3. **The Puddle folder is enough.** Puddle does not sync an existing folder in place. That would
    take twice the space, since files are kept encrypted.
 4. **Editors can delete other people's files.** History makes that safe, so it is not optional.
 5. **Only admins invite.** There is no pool setting for it.
@@ -63,8 +63,7 @@ index pointer, keys and member log are each written to a private file and synced
 rename, then the directory is synced. If a sync fails, the publication failed and is tried
 again. The old and the new index both point to committed blobs.
 
-The index has the newest 30 replaced versions of each file, which is all that an older kfs
-accepts. The others are in a second listing, which `history.json` points to. It is split by
+The index has the newest 30 replaced versions of each file. The others are in a second listing, which `history.json` points to. It is split by
 path and by the day a version was replaced, so saving a file with a long history sends that
 day again and not all of it.
 
@@ -89,8 +88,7 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   lose it. Moving one out of the pool does too, because programs copy it and then delete it.
 - The Mac volume refuses to have a `.Trashes` folder, so Finder deletes at once, as on a network
   drive. A trash is only on one device, so moving a file there deletes it for the others anyway,
-  and first had to download it. The history is what brings files back. A trash with files in it from an older kfs
-  stays until it is empty. An older kfs on the same pool makes a trash as before.
+  and first had to download it. The history is what brings files back.
 - Overwritten files are counted too, apart from deletions and with the same limit, against programs
   that scramble files. The change itself is refused, before the file is touched. Each file counts
   once, when it is first written to or when another is renamed over it, and one that is
@@ -105,31 +103,31 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   start after the update they are added as new files, so different ones become conflicts.
 - A symbolic link is stored as a file with the target as contents. The last 8 bytes of its key
   are a hash of the rest and of the contents' hash, which marks it as a link: a device sees that
-  in the file list, without fetching the contents. An older kfs shows a small file with the
+  in the file list, without fetching the contents. On platforms without symlink support it shows as a small file with the
   target in it. If someone edits that there, it becomes a file everywhere.
 - The system follows links on the computer that reads them, so a link that leaves the pool could
-  have a program there change any file of the user. kfs refuses to make one, and to say where
+  have a program there change any file of the user. Puddle refuses to make one, and to say where
   it leads if another device made it or it was moved. ".." may only come first in a target, as
   after another link it goes up from an unknown place. Links in a trash stay on the device and
   may lead anywhere, so a shared one may not lead to a name that stays on the device.
-- A new link goes straight into the index and never into `work`, where kfs itself could follow
+- A new link goes straight into the index and never into `work`, where Puddle itself could follow
   it. When a device leaves the pool, links are saved as links.
 - Changed contents are found by a scan every two seconds, and published once the file has
   stayed the same for one full scan.
 - A file that keeps changing is shared every five minutes anyway, or it would be on one
   device for as long as a program writes to it. Large files wait longer, one second for each
   256 KiB, because all of it is read and encrypted again. Only changed chunks are sent.
-  kfs encrypts a copy made in one moment, as contents must not change while they are
+  Puddle encrypts a copy made in one moment, as contents must not change while they are
   encrypted. On Linux, changes through the mount do not wait for the copy of a file over 64 MB,
   so it can mix two moments. The next such version replaces the last one without putting it in
   the history, unless another device edited it.
 - The readable copy normally goes away about a minute after the last change. This spares
-  editors that save often from encrypting and decrypting each time. When kfs stops,
+  editors that save often from encrypting and decrypting each time. When Puddle stops,
   it removes unused copies without waiting for that minute. An edit stays until
   its index is safely on disk. Failed publications are retried. After a restart the scan
   checks the files again if the list of edits in `work.json` was lost.
 
-`kfs keep` saves paths in the pool's private `keep.json`. They stay on this device.
+`puddle keep` saves paths in the pool's private `keep.json`. They stay on this device.
 A mark belongs to a name, so a rename needs no special handling and a replacement at
 the same name is kept. The live tree gives the current blobs under each marked path,
 including visible conflict copies. Names are compared in NFC. Eviction waits for this
@@ -141,30 +139,30 @@ reserve their missing bytes and leave 256 MiB plus room for overhead on disk. Th
 offered to peers is bounded by both the cache and the disk after reservations. A long
 copy checks the disk again before asking for each piece.
 
-On a Mac, pools are mounted in `~/Library/KFS`, out of sight. Each pool is a file system
+On a Mac, pools are mounted in `~/Library/Puddle`, out of sight. Each pool is a file system
 extension (FSKit) volume with the pool's own name. It is a local disk, and no server is
 involved. The earlier NFS mount always showed the socket path as the server's name.
-Both pools and the shared KFS volume mount with `nobrowse` to keep drive icons off the
+Both pools and the shared Puddle volume mount with `nobrowse` to keep drive icons off the
 desktop without changing how Finder shows other disks. Once the shared volume mounts,
 the Mac app uses SharedFileList to add its path to Finder’s Favorites. This API is
 deprecated, so the app also opens the mount paths directly. It remembers a successful
 addition or an existing Favorite in user defaults so removing it in Finder sticks.
 A File Provider extension, as cloud drives use, was still rejected: macOS would keep readable
-copies of files on disk. While kfs is stopped the mount folder is removed, so that nobody saves
+copies of files on disk. While Puddle is stopped the mount folder is removed, so that nobody saves
 files in what only looks like the pool.
 
-The extension is a thin client. It connects to kfs on a socket in the app group's folder.
-Only the user can open the socket: it is mode 0600, and kfs accepts only peers with the same
+The extension is a thin client. It connects to Puddle on a socket in the app group's folder.
+Only the user can open the socket: it is mode 0600, and Puddle accepts only peers with the same
 user ID. The extension holds no keys and no pool logic, and
 its sandbox gives it no network access. It forwards each file operation,
-and kfs does the rest. A write is answered only once it is in the `work` folder. When a
-file or folder changes on another device, kfs tells the extension, which drops what it had
+and Puddle does the rest. A write is answered only once it is in the `work` folder. When a
+file or folder changes on another device, Puddle tells the extension, which drops what it had
 cached. Linux uses FUSE.
 
-`kfs set --mount off` unmounts a pool that keeps running (`mount` in `settings.json`). It is
-separate from ejecting, which macOS and other programs also do, and which kfs undoes. kfs
-never forces this unmount: a program with a file open could then not save it, so kfs keeps
-trying until the pool is no longer in use. An older kfs ignores the setting and mounts the pool.
+`puddle set --mount off` unmounts a pool that keeps running (`mount` in `settings.json`). It is
+separate from ejecting, which macOS and other programs also do, and which Puddle undoes. Puddle
+never forces this unmount: a program with a file open could then not save it, so Puddle keeps
+trying until the pool is no longer in use.
 
 ## The Files app
 
@@ -184,7 +182,7 @@ iPhone or iPad the app and the extension share the work:
 - **Edits go into a journal.** The extension encrypts what was changed, and it is on the disk
   before iOS is told that it is saved. The extension shows the list with the journal on top.
   The app makes the changes in the pool in the same order when it runs, so other devices get
-  them the next time KFS is opened or syncs in the background. Each change is marked before it is made, and
+  them the next time Puddle is opened or syncs in the background. Each change is marked before it is made, and
   again once the pool has saved it: after a crash the app checks what is in the pool instead of
   making it twice.
 - **An edit from the Files app never replaces what it did not start from.** If a file has
@@ -198,7 +196,7 @@ iOS also wakes the app now and then to sync: for about half a minute, and for so
 the device is idle. The app opens its pools, makes the changes waiting in the journals, and
 closes them again once other devices have the files and it has heard what is new, or when the
 time is up. It leaves a pool alone that the extension is using. iOS decides when this happens,
-and it never does after the user closes KFS in the app switcher or turns off Background App
+and it never does after the user closes Puddle in the app switcher or turns off Background App
 Refresh. So a phone cannot be counted on to hold a copy for others.
 
 ## Members
@@ -292,9 +290,9 @@ one before it by the same author.
   peer and proof. It saves its keys before sending device records, then uses
   the ordinary enrollment request and final member check. Unfinished keys and
   proofs stay in a private pairing directory until admission is checked. An
-  entry with only keys needs `kfs up --code` to reuse those keys, or
-  `kfs up --cancel` to drop them. An entry with proofs can finish with
-  `kfs up --retry`. Cancelling clears staged files and any unfinished local
+  entry with only keys needs `puddle up --code` to reuse those keys, or
+  `puddle up --cancel` to drop them. An entry with proofs can finish with
+  `puddle up --retry`. Cancelling clears staged files and any unfinished local
   home, and prints the device ID for entries that had proofs so an admin can
   remove an already admitted device. Attempt counters persist across service
   failures and are cleared on completion, cancellation, expiry, the attempt
@@ -346,8 +344,7 @@ one before it by the same author.
   invite. So a new pool key or a history setting only counts from a device that was given the
   key by the recovery code, or by a device that was itself given it that way. A device let in
   by an admin without the key is not handed it either. This needs no clock and does not depend
-  on order. A new admin can invite once it has the key, usually within seconds. An older kfs
-  does not check this, and would follow the extra admin's key.
+  on order. A new admin can invite once it has the key, usually within seconds.
 - **Size.** The log holds 20,000 operations and 32 MB. Anybody can sign operations and any
   member can pass them on, so beyond that a fixed order decides what stays: the root's, then
   admins' and joins, then other members', then strangers'. Within a group every author gets
@@ -367,13 +364,13 @@ one before it by the same author.
   and fetched from every device that has it. Without the secret, nobody can test for a known
   file.
 - **The file must not change** between computing its key and encrypting it, or two contents
-  would share a key. kfs hashes the file, then hashes it again while encrypting, and gives up
+  would share a key. Puddle hashes the file, then hashes it again while encrypting, and gives up
   if the two differ.
 - **Contents are cut into 64 KiB segments,** numbered and with the last one marked, so none
   can be moved or cut off. Seeking in a video fetches only the parts it needs. The cost is 16
   bytes for each segment.
 - **Blobs are named by the hash of their encrypted bytes,** so storage devices can check what
-  they hold. `kfs verify` streams each complete file blob from the local store and hashes
+  they hold. `puddle verify` streams each complete file blob from the local store and hashes
   it again. It bypasses the swarm so a check cannot fetch data or refresh cache use.
   The daemon's inventory determines which copies to expect. A rename or restore can
   make this device the latest author without it ever having read the file.
@@ -388,7 +385,7 @@ one before it by the same author.
   again. Files keep their keys, because the removed device could already read them, so removal
   is quick however large the pool is.
 - **Only the encrypted copy is kept on disk.** A readable copy exists only while a file is
-  being edited. `kfs leave` therefore needs free space to decrypt into. It writes each file
+  being edited. `puddle leave` therefore needs free space to decrypt into. It writes each file
   under a temporary name first, so one cut short is never taken for a saved one.
 
 | Alternative | Why not |
@@ -412,7 +409,7 @@ blob of its own.
   four times it.
 - **Chunks.** Each chunk is an ordinary sealed blob. Its key comes from its own contents and
   the pool's file secret, so the same bytes give the same blob in any file and any version.
-- **The list.** It starts with a readable notice, which an older kfs shows, followed by each
+- **The list.** It starts with a readable notice, followed by each
   chunk's hash, size and key: about 68 bytes a chunk. It is sealed as one blob and never cut.
   Its key carries the real file size, masked, and a mark. So the index shows that a file is
   chunked, and how large it is, without fetching the list. A list over 64 MiB is refused,
@@ -427,7 +424,7 @@ blob of its own.
   to it, so storage never keeps less than before. If it has never had a complete list, it
   publishes none. While a list is unread, the editor drops nothing for being unwanted. It can
   still offload a copy that a storage device has. It retries a failed read after 15 seconds.
-  `kfs info` says that the chunk list has not been read on this device, so it is not known
+  `puddle info` says that the chunk list has not been read on this device, so it is not known
   whether a storage device has all of the file. A damaged local copy of a list is repaired like
   any other damaged copy.
 - **Departed editors.** A storage device keeps a departed editor's `wanted` list for 30 days.
@@ -447,7 +444,7 @@ blob of its own.
   storage device without room for a current file drops an old version's blob if an online editor
   that marks it as old holds a full copy. That editor in turn never drops its copy because of a
   storage device's, or both could go at once. So under pressure an old version can be left with
-  one copy, but never none. If that frees too little, `kfs status` on the storage device and its
+  one copy, but never none. If that frees too little, `puddle status` on the storage device and its
   log say that there is no room.
 - **Copies.** A large file counts as held on a device only with its list and every chunk.
 - **Links.** A link to a large file holds the list's key and two grants with the same id,
@@ -481,7 +478,7 @@ still learns neither. A large file's grant names its list. See [Large files](#la
 | Alternative | Why not |
 | --- | --- |
 | A role that sees part of a pool | Needs a key and an index for each part. A second pool does that |
-| A web page for people without kfs | Whoever serves the page could take the key |
+| A web page for people without Puddle | Whoever serves the page could take the key |
 
 ## Large pools
 
@@ -546,15 +543,13 @@ The Mac app samples local daemon status to measure the rate of verified piece do
 A whole-blob fetch also reports its verified and total sealed bytes for a progress bar.
 The app estimates time remaining from that fetch's own progress over successive samples.
 The running pool makes a new status each second and keeps it in memory. The command line asks
-for it over the control socket, so nothing is written for it. An older kfs writes
-`status.json` each second instead, and the command line reads that if the pool cannot be asked.
-Older versions can omit the transfer counters, and the peer protocol and disk formats are
+for it over the control socket, so nothing is written for it. The peer protocol and disk formats are
 independent of this data.
 
 ## Personal identity sync
 
 The main Mac and iOS apps share the team-prefixed Keychain group
-`io.kmbr.kfs.identity`. The CLI, volume and Files extensions do not get that
+`io.kmbr.puddle.identity`. The CLI, volume and Files extensions do not get that
 entitlement. The synchronizable generic password service uses one account per
 public ID. Only the personal credential is synchronized. The app adds a new
 item only when the service appears empty and never updates an existing item.
@@ -570,12 +565,12 @@ iOS uses the same Rust record decoder through the engine bindings.
 
 ## Domain discovery
 
-Only explicit commands look up `_kfs.<domain>.`. Each TXT record identifies a pool,
+Only explicit commands look up `_puddle.<domain>.`. Each TXT record identifies a pool,
 a peer and a public HTTPS relay origin. Accept up to four records, each at most 255
 bytes, all for the same pool. Reject conflicting records. Domain enrollment requires
 an independently verified pool ID and admin endpoint ID, and selects only a configured
 relay. An explicit trust command saves both IDs under the canonical domain in
-`domains.json` in the kfs home. It takes the directory lock and writes the file
+`domains.json` in the Puddle home. It takes the directory lock and writes the file
 atomically. A lookup checks any saved IDs, even when explicit IDs are supplied.
 Forgetting requires the matching pair. The Mac app checks that the saved pair still
 matches the displayed selection when enrollment starts. A DNS answer alone never
@@ -599,13 +594,13 @@ reference. The final pool config reuses that reference. A retry after a lost
 reply uses the original device keys. Discarding them requires the pending device
 ID and refuses a published or retiring pool.
 
-The optional Bash and Zsh function maps an explicit `cd /kfs/DOMAIN` to
-`kfs path DOMAIN`. Lookup matches local pool metadata by saved pool ID and rejects
+The optional Bash and Zsh function maps an explicit `cd /puddle/DOMAIN` to
+`puddle path DOMAIN`. Lookup matches local pool metadata by saved pool ID and rejects
 duplicate matches or a conflicting local name. The running daemon checks membership,
 read access and pool ID over its local control socket. The CLI verifies the reported
 path against the platform mount table. A stale status file cannot supply the path.
 
-Only `path --enroll` (or `KFS_CD_ENROLL=1` for the shortcut) may enroll a missing
+Only `path --enroll` (or `PUDDLE_CD_ENROLL=1` for the shortcut) may enroll a missing
 pool. It requires a live all-pool supervisor advertising mount support under the
 start lock. After enrollment the CLI waits up to 12 seconds for a mount. A timeout
 leaves the membership intact. No filesystem lookup performs enrollment.
@@ -614,10 +609,10 @@ The Mac app enables the shared root on first launch if the home has no saved
 root preference. It checks and writes the preference under the same lock as
 explicit changes. An existing `root.json`, including one that disables the
 volume or selects another path, takes precedence. The CLI alone still requires
-`kfs root on` or `kfs start --root`.
+`puddle root on` or `puddle start --root`.
 
-The shared root mounts a read-only filesystem (`~/Library/KFS-Root/KFS`
-with Finder volume name **KFS** via FSKit on macOS, `~/kfs-root` via FUSE on Linux).
+The shared root mounts a read-only filesystem (`~/Library/Puddle-Root/Puddle`
+with Finder volume name **Puddle** via FSKit on macOS, `~/puddle-root` via FUSE on Linux).
 It reads only the supervisor’s live mounted-pool registry, local pool metadata and
 `domains.json`. Mounted pools appear as symlinks under both their local name and
 matching saved domains, keeping file I/O direct to each pool’s mount and usable
@@ -627,10 +622,10 @@ mount command. Unknown names return `ENOENT` immediately and mutations return
 `EROFS`. Inode IDs are monotonic and never reused when an entry changes kind, so
 FSKit push notifications (`GONE` and `CHANGED`) refresh Finder live without type
 collisions. The FSKit root server uses the existing wire version 2 protocol, so
-`KFSVolume.appex` requires no changes. Storage devices never register mounted pools,
+`PuddleVolume.appex` requires no changes. Storage devices never register mounted pools,
 and `--no-mount` disables the shared root.
 
-The optional Mac `/kfs` shortcut uses a dedicated `/etc/synthetic.d/com.kfs.root`
+The optional Mac `/puddle` shortcut uses a dedicated `/etc/synthetic.d/com.puddle.root`
 manifest. macOS makes the link at boot. It has one target for the whole
 machine, so the app offers it only for the current user’s default shared
 volume and asks for administrator authorization. Removal checks the exact
@@ -646,118 +641,32 @@ generated on this device carry that name in the existing ticket field.
 
 ## Compatibility
 
-- The shared root volume stores its setting in `root.json` and runtime
-  summary in `root-mount.json` in the kfs home. Older builds ignore both files,
-  and the existing FSKit wire version 2 extension serves the root volume without
-  protocol changes. No peer message or pool format changes here.
-
-- Older supervisors leave the start lock empty and cannot opt into automatic
-  enrollment. Older local daemons reject the new mount path request. Restart kfs
-  after updating to use the shortcut. No peer message or pool format changes here.
-
-- Personal enrollment uses an additional join request and trailing member
-  operations (`Enrollment`, `EnrolledDevice`, `RenewEnrollment`). Peers that
-  preserve unknown operations keep and forward `RenewEnrollment` unchanged
-  without acting on it, leaving `prev`-chain rules unaffected. They understand
-  the resulting ordinary admin add and key grant. Older servers cannot answer
-  enrollment requests, older admins do not renew automatically, and builds
-  predating unknown operations reject the updated log. Upgrade those devices
-  before enabling enrollment. Existing pools create no permissions automatically.
-  On first settled run with only legacy `enrollments.bin`, only permissions
-  usable right now under the current key are migrated to `enrollments-v2.bin`
-  and already-expired entries are dropped; `enrollments.bin` is then deleted so
-  downgrading to an older kfs sees no `enrollments.bin` and fails closed.
-
-- Storage forwarding appends three join requests. Older storage peers cannot
-  take deposits and older admins cannot receive them. Direct approval still
-  works between supporting peers. The storage queue is local and does not
-  change the membership log or file format.
-
-- Explicit approval adds a trailing join request and a trailing member
-  operation. Older servers cannot answer the request. Peers supporting unknown
-  operations forward the attribution and enforce ordinary adds, grants and
-  removals. They cannot include these devices in identity-wide revocation.
-  Upgrade admins before relying on the roster. Older desktop clients cannot
-  resume the new three-field pending record. Automatic enrollment retains
-  its two-field record. On iOS, the staged owner metadata includes the
-  approval mode alongside the personal and admin IDs. An older engine cannot
-  resume it as automatic enrollment. The device-only Keychain reference
-  survives approval and interrupted publication. Withdrawal deletes the
-  staged keys only after the admin acknowledges it. No peer format changes
-  are needed for iOS.
-
-- The encrypted name is a trailing operation. Peers supporting unknown kinds
-  retain it without displaying it. Older daemons reject the new user commands.
-  Role replacement and device reset use existing permission, removal and
-  rotation operations. Builds predating unknown kinds reject the updated log.
-
-- Peers that preserve unknown operations forward the personal revocation and
-  renewal markers. They enforce ordinary removals and rotations, but builds from
-  before `RenewEnrollment` and the equal-number competing-epoch rule only withhold
-  keys from admissions with a lower epoch number and can grant keys to a device
-  admitted through a renewal on an equal- or higher-number competing branch until
-  an updated admin removes it. Older daemons reject the local revoke command. No
-  new network request is required.
-
-- Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
-  other instead of misreading each other.
 - Announcements carry a version, and readers ignore bytes after the fields they know. New
-  fields go at the end. One that older versions leave out is read on its own, as the list of
-  cancelled links is. Its absence shows that a device cannot serve links.
+  fields go at the end. Optional trailing fields (cancelled links, Puddle version and build,
+  the transient flag, and the older-history root) are each decoded in order; missing or
+  malformed trailing bytes leave earlier fields usable.
 - The member log is stricter: an operation has exactly one valid encoding, and one that is not
   valid makes a device reject the log it came in. The exception is a kind of operation the
   device does not know. It keeps that and passes it on, and it has no effect there. So a new
-  kind must be safe to ignore: a device with an older kfs goes on as if it had not been sent.
-  Contents of a new kind that a newer kfs cannot use are ignored too, never rejected, so that
+  kind must be safe to ignore: a device with an older Puddle build goes on as if it had not been sent.
+  Contents of a new kind that a newer Puddle build cannot use are ignored too, never rejected, so that
   all versions hold the same log.
-- A kfs from before unknown kinds were accepted still rejects the log. After
-  `kfs set --history`, devices with a kfs from before that setting stop syncing with those that
-  have it.
-- After the cancelled links come the device's kfs version and build, then one byte saying
-  whether the device is transient. Only 1 after a valid version and build means yes. Older
-  readers stop at the build, after the links or before them. A missing or malformed version
-  leaves earlier fields usable and the device counts as an ordinary member.
-  Devices compare the builds in the latest announcements they have from members with
+- Protocol version 2 has its own protocol names and invite prefix (`puddle2`), so incompatible
+  formats ignore each other instead of misreading each other.
+- Local preference and state files (`root.json`, `root-mount.json`, `domains.json`,
+  `identity.bin`, `deletes.bin`, `enrollments-v2.bin`, `settings.json`) stay private to the
+  device and do not change the peer wire format.
+- When the shared root or enrollment features are updated, restart `puddle` so the local daemon
+  and supervisor speak the current control socket protocol.
+- Devices compare the builds in the latest announcements they have from members with
   their own. These builds are claims by members, used only for display.
-- Next comes the hash of the listing with the replaced versions beyond the newest 30 per file,
-  if there are any. An older kfs does not read it. It goes on syncing, shows the newest 30 and
-  removes its copies of the others, even of versions made on it. What it sends back takes
-  nothing away from the history on newer devices. An older kfs started on a newer one's data
-  ignores `history.json`. After the next upgrade other devices supply what that lost.
-- Older readers count every complete copy they see. To avoid discouraging a second ordinary
-  copy, a phone withdraws even partial listings for blobs that an online ordinary member lists
-  in full. It waits for signed announcements and verified listing buckets. A changed claim
-  under review, a withdrawal or a timeout makes the phone offer its copy again. Phones never
+- A phone withdraws even partial listings for blobs that an online ordinary member lists
+  in full, waiting for signed announcements and verified listing buckets. Phones never
   withdraw in favour of each other. On a clean stop the final announcement also takes account
   of ordinary members heard live during this run, even if now offline.
-- An old reader can still count the phone before withdrawal, after a crash or missed update,
-  or when the phone cannot see the other holder. Two phones alone can look like two copies
-  to an old reader. This may postpone replication or permit eviction of the last ordinary
-  copy. Upgrade all members to enforce the counting rule.
-- Members treat an offloading computer as they do a phone, so builds that do not know the
-  transient byte have the same limits with it. Builds from before `offload` ignore it in
-  `settings.json` and keep files as before. A build with `offload` but not `recent` ignores
-  `recent`, so it treats `offload` as plain offload with the old rule: a copy leaves once any
-  ordinary member has a full copy. Until every member runs this version, that is what such a
-  device does, so upgrade them all before relying on the storage rule.
-- Running as a phone belongs to one run. Older builds and ordinary sessions ignore
-  `deletes.bin`. It contains local paths and version hashes, so use a current build to
-  leave a pool that has run in transient mode. Older builds leave the file behind.
-- Large files need a kfs that knows them, so update storage devices first, then the other
-  devices. Storage devices come first because an older one does not keep a departed editor's
-  list, so it can drop chunks that the remaining editors still need.
-- An older storage device does not read the bits for old versions in `wanted`, and works as
-  before: once full, it copies nothing new. An older editor does not send them, so while one is
-  online, a storage device takes everything on its list for current.
-- An older editor or reader cannot read a large file. It sees a short file that starts with the
-  notice, and it does not list the chunks in `wanted`. While a newer editor is online, its list
-  keeps the chunks, so an older editor does no harm. If an older editor saves over the file, the
-  file is replaced there, and the earlier version stays in the history.
-- An older phone shows a large file as the notice and cannot fetch it. A newer phone refuses
-  a list over 4 MiB (see Large files). An older phone that saves a large file saves it as one
-  blob, which a newer kfs reads like any other file.
-- An older `kfs get` refuses a link to a large file, and needs a newer kfs. A device that serves
-  such a link needs a newer kfs too, so update storage devices first.
+- Large chunked files keep their chunk list prefixed with a readable notice and carry a
+  chunk-list mark and masked size in the key. `wanted` buckets append one bit per blob to
+  distinguish old versions from current files. Links to large files use link version 2.
 
 ## Mac notifications
 
@@ -778,7 +687,7 @@ share one notification. No notification data is exchanged between devices.
 A maintainer publishes a numbered alpha from `main` after choosing the package version.
 The updater keeps its original download URLs so installed copies can follow the releases.
 Builds are ordered by the time of their commit in seconds. The same number goes in the
-app, the `KFS.json` published beside it and the kfs binary. Docker builds get it from
+app, the `Puddle.json` published beside it and the Puddle binary. Docker builds get it from
 the workflow. A build without a known commit time uses zero and cannot be compared.
 
 An app never installs an older build. The new app is downloaded and checked while the
