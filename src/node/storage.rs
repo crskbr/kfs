@@ -2233,7 +2233,8 @@ impl Core {
         let storage_member = self.keeps_copies();
         let storage_set = if storage_member && copies_target.is_some() { storage() } else { HashSet::new() };
         // Others may still be counting on the copies here, and dropping theirs.
-        let relied_on = uncounted && !self.may_rely_on_others();
+        let was_keeper = self.was_keeper();
+        let relied_on = was_keeper || uncounted && !self.may_rely_on_others();
         let trusted = self.role().is_some_and(Role::trusted);
         let keepers = if uncounted { self.keepers(storage) } else { None };
         let quiet = quiet_for();
@@ -2343,7 +2344,7 @@ impl Core {
                     let offload_safe = if uncounted {
                         copies_target.is_none_or(|n| keepers.as_ref().is_none_or(|ids| st.backed_up_by_n(h, ids, n as usize)))
                     } else { true };
-                    let old_fallback = !(storage_member && copies_target.is_some())
+                    let old_fallback = !was_keeper && !(storage_member && copies_target.is_some())
                         && freed < room.short && st.old_and_elsewhere(h);
                     let go = ((normal || old_fallback) && offload_safe)
                         && !trusted_lists.contains(*h);
@@ -3248,6 +3249,74 @@ mod tests {
         core.set_offload(true)?;
         since(long_ago);
         assert_eq!(evict(storage.clone()).await, (true, false), "only the marked file stays");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    /// Others go by another rule for a device that keeps everything. Until they know that this
+    /// one no longer does, both could drop the last copy.
+    #[cfg(feature = "service")]
+    #[tokio::test]
+    async fn a_device_told_to_keep_less_waits_until_others_know() -> Result<()> {
+        use crate::orders::{Action, DeviceSettings, Founding, Hex32, KeepMode, Order, OrderMember, SignedOrder, service_pool_id, testing::{assertion, passkey}};
+        let home = std::env::temp_dir().join(format!("puddle-keeper-{}", rand::random::<u64>()));
+        let root = SecretKey::generate();
+        let cfg = Config::new(root.public(), "test".into(), "a".into());
+        let me = cfg.key().public();
+        let (key, signing) = passkey(7);
+        let sign = |pool_id: String, action| {
+            let order = Order { version: 1, org_id: key.org_id.clone(), pool_id, executor: me, action, id: Hex32(rand::random()),
+                issued_ms: now_ms(), expires_ms: now_ms() + 60_000 };
+            SignedOrder { assertion: assertion(&order, &key, &signing), order }
+        };
+        let settings = |keep| DeviceSettings { keep, limit: None, mount: false };
+        let create = sign("00".repeat(32), Action::CreatePool { name: "test".into(), copies: Some(1), members: vec![
+            OrderMember { device: me, seal_key: Hex32(cfg.seal().public()), settings: settings(KeepMode::All) }] });
+        let (log, _) = Log::found(&root, &cfg.as_device(), Founding { passkeys: vec![key.clone()], create }, now_ms())?;
+        cfg.init(&home, &log)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        assert!(core.keeps_copies());
+        std::fs::write(work.join("file"), "file")?;
+        core.import_now().await;
+        let generation = core.state.read().unwrap().generation;
+        assert!(core.wait_for_import(generation).await);
+        core.refresh_wanted().await;
+        core.settle_on_stop().await;
+        core.rebuild();
+        let h = {
+            let mut st = core.state.write().unwrap();
+            let Body::File(f) = &st.index.records["file"].heads[0].body else { panic!("not a file") };
+            let h = f.hash;
+            st.mine.clear();
+            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT * 2;
+            h
+        };
+        // Not members here, so they are soon forgotten again.
+        let others = || {
+            let mut st = core.state.write().unwrap();
+            for mut p in [holder(h, false), holder(h, false)] {
+                p.last_seen = Some(Instant::now());
+                st.peers.insert(p.ann.addr.id, p);
+            }
+        };
+        let limit = |n| { settings::save(&home, settings::Saved { cache: Some(n), ..Default::default() }).unwrap(); core.set.reload(); };
+        let present = || core.state.read().unwrap().blobs.contains_key(&h);
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
+        core.change_members(|log, ring| log.carry_out(&cfg.key(), sign(service_pool_id(&root.public()),
+            Action::SetDevice { device: me, settings: settings(KeepMode::Used) }), ring, now_ms()))?;
+        limit(1);
+        assert!(!core.keeps_copies());
+        others();
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
+        assert!(present(), "others may still go by the old rule");
+        *core.keeper_until.lock().unwrap() = Instant::now();
+        others();
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
+        assert!(!present(), "two others have it");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         Ok(())

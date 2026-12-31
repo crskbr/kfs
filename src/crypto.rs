@@ -495,8 +495,6 @@ impl SealKey {
     }
 }
 
-/// Check that HPKE's X25519 exchange accepts this sealing public key.
-
 /// HPKE base mode (X25519, HKDF-SHA256, ChaCha20-Poly1305). Output is the
 /// ephemeral key followed by the ciphertext.
 pub fn seal_to(public: &[u8; 32], context: &[u8], data: &[u8]) -> Result<Vec<u8>> {

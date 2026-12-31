@@ -198,6 +198,11 @@ fn a_false_welcome_is_refused() {
     let ring = later.view().unlock(&cfg.key().public(), &cfg.seal());
     later.carry_out(&cfg.key(), order(Some(cfg.pool), cfg.key().public(), Action::RemoveDevice { device: me }), &ring, now_ms()).unwrap();
     refused("a pool it was removed from", &id, &craft(&cfg.key(), me, &id, cfg.pool, &later));
+    // What is wrong with the welcome stays wrong. A full disk, or no passkey yet, does not.
+    assert!(pools::join(&b, &id, "AAAA").unwrap_err().is::<pools::Unusable>());
+    std::fs::write(b.join("making-pool"), "in the way").unwrap();
+    assert!(!pools::join(&b, &id, &list[&me]).unwrap_err().is::<pools::Unusable>());
+    std::fs::remove_file(b.join("making-pool")).unwrap();
     pools::join(&b, &id, &list[&me]).unwrap();
     for base in [a, b, c] { std::fs::remove_dir_all(base).unwrap(); }
 }

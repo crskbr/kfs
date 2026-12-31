@@ -269,14 +269,6 @@ pub fn pin_passkeys(base: &Path, expected: &StoredLink, org: &OrgPasskeys) -> Re
     Ok(())
 }
 
-pub fn pinned_for_home(home: &Path) -> Result<Vec<crate::orders::Passkey>> {
-    let base = if home.parent().and_then(Path::file_name).is_some_and(|name| name == "pools") {
-        home.parent().and_then(Path::parent).context("pool has no base home")?
-    } else { home };
-    Ok(load(base)?.filter(StoredLink::is_active).and_then(|link| link.pinned.clone())
-        .map_or_else(Vec::new, |pinned| pinned.passkeys))
-}
-
 fn join_report(base: &Path, url: &str, machine_id: &str, token: &str) -> Result<Option<JoinReport>> {
     let _dir = lock_home(base)?;
     let Some(mut link) = load_unlocked(base)? else { return Ok(None) };
@@ -1071,10 +1063,14 @@ async fn run_welcomes_with(base: PathBuf, mut stop: watch::Receiver<bool>, inter
                     if refused.contains(&w) { continue }
                     match pools::join(&base, &w.order_id, &w.sealed) {
                         Ok(()) => mailbox.welcomed(&w.order_id).await?,
-                        Err(e) => {
+                        Err(e) if e.is::<pools::Unusable>() => {
                             tracing::warn!("not joining a pool from the console: {e:#}");
                             if refused.len() >= 64 { refused.clear() }
                             refused.insert(w);
+                        }
+                        Err(e) => {
+                            tracing::warn!("joining a pool from the console, will try again: {e:#}");
+                            return Err(e);
                         }
                     }
                 }

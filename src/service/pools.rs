@@ -8,6 +8,7 @@
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -34,6 +35,17 @@ pub(super) const BACKUP_INFO: &[u8] = b"puddle pool backup v1";
 const DUE: &str = "welcome-";
 const RECOVERY: &str = "recovery.key";
 const BACKUP: &str = "backup.json";
+
+/// One pool is prepared at a time, since they share a folder and the join key.
+static PREPARING: Mutex<()> = Mutex::new(());
+
+/// The welcome itself is at fault, so trying again changes nothing.
+#[derive(Debug)]
+pub struct Unusable;
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("this welcome cannot be used") }
+}
 
 /// What a new member needs to find the pool and check that it belongs there.
 #[derive(Serialize, Deserialize)]
@@ -123,13 +135,15 @@ fn names(order: &Order, device: EndpointId) -> bool {
 
 /// Joins the pool a welcome is for. Also fine if that was done before.
 pub fn join(base: &Path, order_id: &Hex32, sealed: &str) -> Result<()> {
+    let _one = PREPARING.lock().unwrap();
     let link = super::load(base)?.filter(StoredLink::is_active).context("this device is not linked")?;
     let join = link.join_key.clone().context("no join key")?;
     if own_pool(base, |_, log| log.admitting().iter().any(|o| o.id == *order_id))?.is_some() {
         // Stopped after joining, before the service heard of it.
         return super::settle_join_key(base);
     }
-    let (mut log, view, peers) = open_welcome(&link, &join, order_id, sealed)?;
+    ensure!(link.pinned.is_some(), "this device knows no passkey of its owner yet");
+    let (mut log, view, peers) = open_welcome(&link, &join, order_id, sealed).context(Unusable)?;
     ensure!(own_pool(base, |cfg, _| cfg.pool == view.pool)?.is_none(), "this device is already in that pool");
     let governed = view.governed.as_ref().expect("checked");
     let settings = governed.settings.get(&join.device().public()).context("the pool has no settings for this device")?;
@@ -151,6 +165,7 @@ fn founded_name(founding: &Founding) -> Result<String> {
 
 /// Makes the pool that was ordered, or finds it if that was done before.
 pub fn make(base: &Path, create: SignedOrder) -> Result<PathBuf> {
+    let _one = PREPARING.lock().unwrap();
     if let Some(home) = own_pool(base, |_, log| log.view().governed.is_some_and(|g| g.founding.create.order == create.order))? {
         super::settle_join_key(base)?;
         return Ok(home);

@@ -814,7 +814,7 @@ the console says so. Run this on the device that made the pool and write the cod
 
     puddle recovery-code
 
-Until the code is saved in one of these ways, that device refuses to leave the pool.
+Write it down even if the console has it, in case the console is ever gone. Until the code is saved in one of these ways, that device refuses to leave the pool.
 With the code, [recover the pool](#recover-a-pool) as usual. It opens only what some device still
 holds: the console has no copy of your files.
 

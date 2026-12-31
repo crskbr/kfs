@@ -394,9 +394,16 @@ admin device to lose or to steal.
   nothing the owner did not approve, and removal still wins.
 - **Settings** of a device travel in the orders too. The device applies its own; the others read
   only whether it keeps everything, to count it as a copy.
-- **Size.** Approved orders are the last thing dropped from a full log, next to the root's
-  operations. Orders are stored as the canonical JSON that was signed, and never copied under a
-  second operation in that count, so a member cannot push them out with repeats.
+- **Size.** Approved orders, and that a device left, are the last things dropped from a full log,
+  next to the root's operations. Each counts once, so a member cannot push them out with repeats.
+  Orders are stored as the canonical JSON that was signed. A welcome holds all of them and may be
+  256 KiB, so a pool can add and replace roughly a hundred devices, one order each. After that it
+  needs a shorter form.
+- **A key that nobody has.** Any member can announce a new pool key, also a false one. Until that
+  member is removed, no device can be added. Removal therefore does not need the current key.
+- **Keeping less.** A device that is told to stop keeping everything drops nothing until the
+  others have had time to hear of it. Otherwise it and another keeper could go by different rules
+  and both drop the last copy.
 - **Join keys.** A linked device makes the keys for its next pool ahead of time and reports the
   public halves with a signature. They are used for one pool only, so pools cannot be linked by
   their members' keys. An order names a device by those keys.
@@ -411,11 +418,11 @@ admin device to lose or to steal.
 - **Interruption.** A new pool is prepared in `making-pool` and appears under `pools/` in one rename.
   What is left to do is a file in it: `welcome-<order>` until the service has the welcomes,
   `recovery.key` until the code is saved. Orders are repeated safely: the log is asked first
-  whether it was done.
+  whether it was done. An order in the log is finished even after it expired.
 - **Recovery backup.** The browser derives a P-256 key from the passkey (WebAuthn PRF) and
   registers its public half. The device that made the pool seals the recovery code to it with
-  HPKE, bound to the pool and the passkey, uploads it once and then deletes its own copy. The
-  service refuses to replace a backup. Without such a key the code stays on that device, and
+  HPKE, bound to the pool and the passkey, uploads it once, reads it back and then deletes its own copy. The
+  service refuses to replace a backup, and can still lose it. Without such a key the code stays on that device, and
   `puddle leave` refuses until `puddle recovery-code` has shown it.
 
 ## Encryption

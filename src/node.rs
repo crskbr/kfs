@@ -515,6 +515,8 @@ pub struct Core {
     inflight: Mutex<HashMap<Hash, u64>>,
     /// When this run first announced that its copies do not count. None while they do.
     uncounted_since: Mutex<Option<Instant>>,
+    /// Until when others may still take this device for one that keeps everything.
+    keeper_until: Mutex<Instant>,
     /// Pace of the rounds that free space when the disk runs low in recent mode.
     pressure: Mutex<storage::Pressure>,
     stalls: Mutex<storage::Stalls>,
@@ -986,6 +988,8 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         pins: Default::default(),
         skip: Default::default(),
         uncounted_since: Default::default(),
+        // It may have been told otherwise just before it stopped.
+        keeper_until: Mutex::new(Instant::now() + NOT_COUNTED_AFTER),
         pressure: Default::default(),
         stalls: Default::default(),
         inflight: Default::default(),
@@ -1939,6 +1943,16 @@ impl Core {
     /// drop one because another member has it. A phone's copies never counted.
     fn may_rely_on_others(&self) -> bool {
         self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > NOT_COUNTED_AFTER)
+    }
+
+    /// Whether the console told this device to stop keeping everything so recently that others
+    /// may not know. They choose what to drop by other rules than this device then would, and
+    /// both could drop the last copy.
+    fn was_keeper(&self) -> bool {
+        if self.members.read().unwrap().view.governed.is_none() { return false }
+        let mut until = self.keeper_until.lock().unwrap();
+        if self.keeps_copies() { *until = Instant::now() + NOT_COUNTED_AFTER; return false }
+        Instant::now() < *until
     }
 
     pub(crate) fn set_offload(&self, on: bool) -> Result<()> {
