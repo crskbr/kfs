@@ -33,12 +33,12 @@ You can close the app window and keep working in Finder.
 
 Click **+** in the Puddle window to add a pool:
 
-- **Join Pool** accepts a domain, an invitation or an admin's public address.
-  You can also scan an invitation QR code. A private pool needs no DNS record.
-  To join by domain, check the pool and admin IDs with the admin first.
-- **Create Pool** makes a private pool. Give it a name such as `Family`.
+- **Join Pool** accepts an invitation or an admin's public address.
+  You can also scan a QR code. Compare the pool ID and admin ID with the admin
+  before enrolling.
+- **Create Pool** makes a pool. Give it a name such as `Family`.
   Save the recovery code offline. Puddle shows it once and asks for part of it
-  back to check that you saved it. You can invite others without publishing a domain.
+  back to check that you saved it.
 
 Pools mount through a file system extension, which macOS 27 starts turned off. Turn it
 on once in System Settings > General > Login Items & Extensions: choose By Category, then the ⓘ next
@@ -112,7 +112,7 @@ By default, Puddle uses addresses from invites, links, other members and previou
 Relays stay enabled. The Mac app and Docker use the same defaults. If all known addresses
 stop working, devices may be unable to reconnect until a member becomes reachable again.
 
-For `puddle start`, `puddle get`, `puddle recover`, `puddle enroll` and `puddle path`, you can enable
+For `puddle start`, `puddle get`, `puddle recover` and `puddle enroll`, you can enable
 either or both kinds of discovery for that run. Both are off by default. Older commands
 with `--no-discovery` still work.
 
@@ -203,8 +203,10 @@ without a local identity, open the same panel, compare the full public ID and ch
 Mac separately in each pool. No pool, device or recovery keys are copied.
 
 On iPhone or iPad, tap the person icon in **Pools** to check and share the public
-ID or create an identity in Keychain. Choose **Join by Domain** below the approved
-ID to enroll without an invitation. Invitations still work without iCloud.
+ID or create an identity in Keychain. Choose **Join with Admin Address** below the
+approved ID to enroll without an invitation. Paste or scan the admin's public
+address, compare the pool ID and admin ID with the admin, and choose **Enroll This
+Device** or **Request Approval**. Invitations still work without iCloud.
 If an ID hasn't arrived, wait and choose **Refresh**. Saving on one device cannot
 confirm delivery to another. If two devices created identities offline, compare
 the IDs with the one your admin approved. Puddle never switches your local identity
@@ -239,11 +241,12 @@ discards the pending keys. Use the same `--pool` selection as for enrollment, or
 
 ### Request approval for one device
 
-Use **Request Approval** on Mac with a saved, verified domain or an address
-from the admin. On the CLI, use a domain you already trust or substitute the
-admin's public address. Create or restore your personal identity first.
+Use **Request Approval** in **Personal Identity** on Mac, or **Join with Admin
+Address** on iPhone and iPad, with the admin's public address. On the CLI, pass
+the admin's public address from `puddle address`. Create or restore your personal
+identity first.
 
-    puddle enroll --request kmbr.io --name laptop
+    puddle enroll --request ADDRESS --name laptop
 
 For a direct request the admin must be online. Pending means the device
 has no access yet. Compare the full personal ID and device ID with the admin
@@ -263,36 +266,37 @@ enrollment disabled for the identity on every admin. Existing permissions
 continue to work independently. Use invitations for storage devices.
 
 Choose **Check Approval** or repeat the same request command to finish.
-If you closed the window, request again with the original identity and admin.
-To withdraw before approval, choose **Withdraw Request** or run
-`puddle enroll --withdraw kmbr.io`. Once approved, ask an admin to remove the
+If you closed the window, request again with the original identity and admin
+address. To withdraw before approval, choose **Withdraw Request** or run
+`puddle enroll --withdraw ADDRESS`. Once approved, ask an admin to remove the
 device instead. After a decline, use `puddle enrollment pending` and
 `puddle enrollment cancel DEVICE_ID` to discard the local keys. Local cancellation
 alone does not withdraw a request.
 
 The admin keeps a local request queue. Pending requests expire after
 24 hours or a pool key change. Retrying after expiry can submit a new
-request. Merely looking up a domain or opening a folder never queues one.
-On iPhone and iPad you can also request approval through a verified domain.
-Review incoming requests on the Mac or CLI that received them.
+request. Opening a folder never queues a request. On iPhone and iPad, review
+pending keys under **Pending Devices** and keep the same identity and admin
+address until you finish. Review incoming requests on the Mac or CLI that
+received them.
 
 ### Queue a request while the admin is offline
 
 Use a trusted storage device as a temporary mailbox when the admin is offline.
 Obtain its public address from `puddle address` on that device. Verify it
 independently before sending your public IDs and device name. A storage address
-is separate from the admin address or trusted domain.
+is separate from the admin address.
 
-    puddle enroll --request kmbr.io --via-storage STORAGE_ADDRESS --name laptop
+    puddle enroll --request ADDRESS --via-storage STORAGE_ADDRESS --name laptop
 
-You can substitute the admin’s public address for the domain. On Mac, enable
-**Queue via storage device (admin offline)** in **Personal Identity** or
-**Join by Domain**. On iPhone and iPad, enable **Queue via storage device** in
-**Join by Domain**. A pending reply means the storage peer accepted the request.
-Leave storage running. When the selected admin and storage peer reconnect, the
-request appears in the admin’s **Requests** list. Verify both IDs and approve as
-usual. After the membership change syncs to storage, repeat the request or tap
-**Check via Storage** to finish, even if the admin is offline again.
+On Mac, enable **Queue via storage device (admin offline)** in **Personal
+Identity**. On iPhone and iPad, enable **Queue via storage device** in **Join
+with Admin Address**. A pending reply means the storage peer accepted the
+request. Leave storage running. When the selected admin and storage peer
+reconnect, the request appears in the admin's **Requests** list. Verify both
+IDs and approve as usual. After the membership change syncs to storage, repeat
+the request or tap **Check via Storage** to finish, even if the admin is offline
+again.
 
 Only the selected admin can approve. Storage cannot grant access or read
 pool files. It can delay or discard the request. To check for a decline or
@@ -372,137 +376,63 @@ remove those devices manually after sync. Devices can keep files they already ha
 identity with `puddle identity forget USER_ID` leaves devices, permissions and
 backups intact.
 
-## Find a pool by domain
+## Browse pools in one shared Puddle volume
 
-On the admin Mac, open **Device Enrollment → Domain Setup**. Enter your domain
-and generate a TXT record. Publish it with your DNS provider, then use **Copy
-Verification Details** to send the domain and both public IDs directly to the
-person you approved. Never take the IDs from an unverified DNS lookup.
+The **Puddle** volume groups your mounted pools in Finder (macOS FSKit) or at
+`~/puddle-root` (Linux FUSE). The top level is read-only. Open a pool inside it
+to work with files according to your role. The Mac app turns the volume on if
+you have no saved preference. It keeps an existing custom path or explicit off
+setting. On the command line, use these commands to enable, disable or inspect
+the volume.
 
-On the new Mac, open **Personal Identity → Join by Domain**. Paste the details,
-check the IDs with the admin and choose **Trust and Save**. Choose **Enroll** for an existing permission or **Request Approval** for one device. **Forget** removes the saved domain from this Mac and leaves
-existing memberships alone.
+    puddle root on
+    puddle root status
+    puddle root off
 
-To share a saved domain with your other devices, choose **iCloud Keychain** in
-**Join by Domain**, then **Save to iCloud** beside that domain. On another Mac,
-use **Trust on This Mac** to make the binding available offline to the app and CLI.
-A synced domain belongs to the selected personal ID. Saving it does not enroll a
-device or change a different local binding.
+You can also change **Shared Puddle volume** in the Mac app's **Advanced
+Settings**, or pass `puddle start --root` for a single session. On macOS, choose
+**Open Puddle in Finder** from the menu bar or go to
+`~/Library/Puddle-Root/Puddle` by default. On Linux, it mounts at
+`~/puddle-root`. You can pass `--path PATH` to `puddle root on` or a path to
+`puddle start --root PATH` to choose another location outside `~/.puddle` and
+the per-pool mount folder.
 
-On iPhone or iPad, choose **Join a pool → Join by Domain with iCloud Keychain**,
-then **Join by Domain** under your identity. Select a synced domain or paste the
-admin’s verification details under **Add a domain** and choose **Review**.
-Compare both IDs and set your device name. Choose **Enroll This Device** for
-automatic enrollment or **Request Approval** for one device. For approval,
-compare your full personal and pending device IDs with the admin. Return to
-the same domain and choose **Check Approval** to finish, or **Withdraw Request**
-before approval. Keep the original identity and domain until you finish.
-The device keys stay in this device’s Keychain while you wait.
-The issuing admin must be online. If a reply is lost, retry with the same identity
-and domain. **Pending Devices** shows the device ID to check with the admin
-before discarding pending keys. Discarding keys cannot withdraw a request or remove an admitted device.
+To remove the **Puddle** Favorite, Control-click it in Finder and choose **Remove
+from Sidebar**. The app leaves it removed. If it is missing or you want it back,
+choose **Advanced Settings > Add Puddle to Finder Favorites** while the shared
+volume is mounted.
 
-If two entries for the same domain disagree, verify both IDs with the admin.
-Remove only the obsolete entry and refresh. **Remove from iCloud** affects all
-synced devices. Local Mac bindings, personal identities and memberships remain.
-Remove synced domains before deleting your last copy of the personal identity.
-
-On a running device with an HTTPS relay, `puddle dns kmbr.io` prints a TXT record to
-publish at `_puddle.kmbr.io.` with your DNS provider. It exposes the pool ID, this
-device's ID and its relay. Anyone can read those. Nothing is published automatically.
-
-    puddle resolve kmbr.io
-    puddle resolve kmbr.io --expect POOL_ID
-
-A lookup uses the system DNS resolver and shows unverified contact details. For
-enrollment, publish the issuing admin's record and obtain **both** IDs from that
-admin over a trusted channel. The relay must be in the configured relay list.
-
-    puddle domain trust kmbr.io POOL_ID ADMIN_DEVICE_ID
-    puddle domain list
-    puddle enroll kmbr.io --name laptop
-
-The saved IDs apply to `resolve` and domain enrollment. If either ID changes, check
-with the admin, then use `puddle domain forget kmbr.io OLD_POOL_ID OLD_ADMIN_DEVICE_ID`
-before saving the new details. A different relay is fine if it is configured locally.
-For a one-time enrollment without saving the IDs, use
-`puddle enroll kmbr.io --expect POOL_ID --admin ADMIN_DEVICE_ID` on an unsaved domain.
-
-This uses the domain as the local pool name. The pool ID and admin device ID differ
-from the personal ID. Once enrolled, the device uses its saved membership.
+The volume lists your mounted pools under their local names. Storage devices do
+not mount pools, and `--no-mount` never mounts the shared root.
 
 ### Use /puddle in Finder, Terminal and other Mac apps
 
 The Finder volume works without a restart. For a shorter path, open
 **Advanced Settings** and turn on **Use /puddle shortcut**. This requires the
 default shared volume location, administrator approval and a restart. After
-restarting, open Puddle and try `/puddle/Family` or `/puddle/kmbr.io` in Finder’s
-**Go → Go to Folder**.
+restarting, open Puddle and try `/puddle/Family` in Finder's **Go → Go to
+Folder**.
 
-The shortcut is system-wide and points to one Mac user’s shared volume.
+The shortcut is system-wide and points to one Mac user's shared volume.
 On a shared Mac, use the Finder volume directly if each person needs their
 own path. To remove the shortcut, turn it off before uninstalling Puddle and
 restart. Removing the shortcut leaves pools and their contents alone.
 
-### Enter a saved domain from Bash or Zsh
+### Enter a pool from Bash or Zsh
 
-With Puddle running and the domain saved using `puddle domain trust` or the Mac app,
-load the shortcut in the current shell.
+With Puddle running, load the shortcut in the current shell.
 
     source <(puddle shell)
-    cd /puddle/kmbr.io
-    cd "/puddle/kmbr.io/Shared notes"
+    cd /puddle/Family
+    cd "/puddle/Family/Shared notes"
 
 The shortcut goes to the actual mounted folder, so `pwd` shows its local path.
-It finds an existing pool by ID even under a different name, without DNS. Use
-`puddle path kmbr.io` to print that path from a script. Both commands fail if the
-mount is unavailable. They leave your mount settings alone.
+Use `puddle path Family` to print that path from a script. Both commands fail if
+the pool is not mounted. They leave your mount settings alone.
 
-To enroll a new device as you enter the pool, start Puddle with mounting enabled,
-restore your personal identity and check with the admin that enrollment is allowed.
-Then opt in for that command.
-
-    PUDDLE_CD_ENROLL=1 cd /puddle/kmbr.io
-
-This allows a DNS lookup and enrollment only for a saved domain with no matching
-local pool. It can rejoin a pool you previously left. If mounting takes too long,
-check `puddle status` and retry ordinary `cd`. The equivalent CLI is `puddle path --enroll kmbr.io`.
-
-The shortcut only changes `cd` in this shell. It leaves existing `cd` customizations
-and a real `/puddle` alone. Finder, other commands and tab completion see the usual
-mount locations and cannot trigger enrollment. Run `unset -f cd` to remove the
+The shortcut only changes `cd` in this shell. It leaves existing `cd`
+customizations and a real `/puddle` alone. Run `unset -f cd` to remove the
 function if you installed it.
-
-### Browse pools and domains in one shared Puddle volume
-
-The **Puddle** volume groups your pools in Finder (macOS FSKit) or at `~/puddle-root`
-(Linux FUSE). The top level is read-only. Open a pool inside it to work with
-files according to your role. The Mac app turns the volume on if you have
-no saved preference. It keeps an existing custom path or explicit off setting.
-On the command line, use these commands to
-enable, disable or inspect the volume.
-
-    puddle root on
-    puddle root status
-    puddle root off
-
-You can also change **Shared Puddle volume** in the Mac app’s **Advanced Settings**, or
-pass `puddle start --root` for a single session. On macOS, choose **Open Puddle in Finder**
-from the menu bar or go to `~/Library/Puddle-Root/Puddle` by default. On Linux, it mounts
-at `~/puddle-root`. You can pass `--path PATH` to `puddle root on` or a path
-to `puddle start --root PATH` to choose another location outside `~/.puddle` and the
-per-pool mount folder.
-
-To remove the **Puddle** Favorite, Control-click it in Finder and choose **Remove from
-Sidebar**. The app leaves it removed. If it’s missing or you want it back, choose
-**Advanced Settings > Add Puddle to Finder Favorites** while the shared volume is mounted.
-
-The volume lists your mounted pools under both their local names and any saved
-trusted domain pointing to them. Saved domains that are not yet joined appear as
-read-only folders containing `Join this pool.txt` with explicit join instructions.
-Opening the volume, searching with Spotlight or using tab completion reads only
-local state and never sends DNS queries, access requests or approval prompts.
-Storage devices do not mount pools, and `--no-mount` never mounts the shared root.
 
 ## Editing, deleting and conflicts
 
@@ -853,10 +783,10 @@ After linking a device with no pools, `puddle up` shows a six-character code. Us
 already has your personal identity, run `puddle approve` and enter the code at the
 prompt. It shows the new device and the pools before asking you to confirm. Use
 repeated `--pool NAME` options to choose pools. For storage, use
-`puddle up --code --storage` and `puddle approve --storage` on an admin device. For a
-saved domain, pairing only uses its saved admin. If an issuing admin is offline,
-run `puddle up --retry` later. If pairing stopped with saved keys but no proof, run
-`puddle up --code` to finish with those keys, or `puddle up --cancel` to drop them.
+`puddle up --code --storage` and `puddle approve --storage` on an admin device. If
+an issuing admin is offline, run `puddle up --retry` later. If pairing stopped with
+saved keys but no proof, run `puddle up --code` to finish with those keys, or
+`puddle up --cancel` to drop them.
 Run `puddle start` to mount joined personal pools or connect a storage device.
 `puddle up --status` lists unfinished pairings. `puddle up --cancel` discards them,
 even when offline. If proofs were already saved, it prints each device ID

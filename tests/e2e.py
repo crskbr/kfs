@@ -614,17 +614,10 @@ def mixed_versions(t):
         t.ok(f"{name} shares edits both ways and the old device upgrades in place")
 
 
-def trust_mount(a):
-    pool = json.loads((a.home / "config.json").read_text())["pool"]
-    peer = json.loads(a.cli("identity", "create", "local", "--json"))["id"]
-    a.cli("domain", "trust", "docs.example.org", pool, peer)
-
-
 def sharing(t):
     """Writes on one mount reach every other mount, with everything a folder can hold."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
-    trust_mount(a)
-    path = a.cli("path", "Docs.Example.org.", "--relay", "none", "--no-discovery")
+    path = a.cli("path", POOL)
     assert os.path.samefile(path, a.mnt), path
     b = t.admit(a, t.node("bob", mount=True)).wait_mounted()
     c = t.admit(a, t.node("carol", mount=True)).wait_mounted()
@@ -1364,6 +1357,7 @@ def shell_cd(a):
         return
     script = a.cli("shell")
     assert "__PUDDLE_COMMAND__" not in script
+    assert "PUDDLE_CD_ENROLL" not in script and "--enroll" not in script
     helper = a.dir / "cd.sh"
     exe = "'" + str(pathlib.Path(a.binary).resolve()) + "'"
     assert exe in script
@@ -1378,18 +1372,19 @@ def shell_cd(a):
                 [[ $1 == --home && $2 == "$TEST_HOME" ]] || return 41
                 shift 2
                 case "$*" in
-                    'path -- docs.example.org'|'path --enroll -- join.example.org')
+                    'path -- family'|'path -- kmbr.io')
                         printf '%s\n' "$HOME/pool with spaces" ;;
                     *) return 42 ;;
                 esac
             }
             source ./cd.sh
-            cd "/puddle/docs.example.org/sub folder"
+            cd "/puddle/family/sub folder"
             [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
-            if cd /puddle/join.example.org; then exit 2; fi
-            if cd /puddle/docs.example.org/..; then exit 3; fi
-            [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
-            PUDDLE_CD_ENROLL=1 cd /puddle/join.example.org/
+            cd /puddle/kmbr.io/
+            [[ $PWD == "$HOME/pool with spaces" ]]
+            if cd /puddle/missing; then exit 2; fi
+            if PUDDLE_CD_ENROLL=1 cd /puddle/missing; then exit 2; fi
+            if cd /puddle/family/..; then exit 3; fi
             [[ $PWD == "$HOME/pool with spaces" ]]
             cd ..
             cd -
@@ -1431,35 +1426,11 @@ def enrollment(t):
     a.cli("identity", "backup", str(backup))
     for n in (b, c):
         n.cli("identity", "recover", input=backup.read_text())
-    # No network lookups. A conflict with either saved ID fails before DNS.
-    pool_id = json.loads(t.node("domainpool").cli("identity", "create", "pool", "--json"))["id"]
-    peer_id = json.loads(t.node("domainpeer").cli("identity", "create", "peer", "--json"))["id"]
-    b.cli("domain", "trust", "Docs.Example.org.", pool_id, peer_id)
-    assert json.loads(b.cli("domain", "list", "--json")) == {"docs.example.org": {"pool": pool_id, "admin": peer_id}}
-    path = ["path", "docs.example.org", "--relay", "none", "--no-discovery"]
-    b.refusal(*path, contains="not joined")
-    b.refusal(*path, "--enroll", contains="mounting enabled")
-    # An empty supervisor can advertise mount support without attaching a volume.
-    supervisor = t.node("supervisor")
-    supervisor.cli("domain", "trust", "docs.example.org", pool_id, peer_id)
-    lock = supervisor.home / "start.lock"
-    start = ["start", "--relay", "none", "--no-discovery"]
-    supervisor.proc = subprocess.Popen([BIN, "--home", str(supervisor.home), *start],
-                                      env=supervisor.env(), stdout=subprocess.DEVNULL)
-    until("supervisor can mount", lambda: lock.exists() and lock.read_bytes() == b"mount")
-    supervisor.refusal(*start, "--no-mount", contains="already running")
-    assert lock.read_bytes() == b"mount"
-    supervisor.stop()
-    supervisor.refusal(*path, "--enroll", contains="mounting enabled")
-    b.refusal("enroll", "docs.example.org", "--expect", pool_id, "--admin", user,
-              "--relay", "none", "--no-discovery", contains="conflict")
-    b.refusal("resolve", "docs.example.org", "--expect", user, contains="conflict")
-    b.cli("domain", "forget", "docs.example.org", pool_id, peer_id)
-    b.refusal(*path, "--enroll", contains="domain trust")
-    b.refusal("enroll", "docs.example.org", "--require-saved", "--expect", pool_id, "--admin", peer_id,
-              "--relay", "none", "--no-discovery", contains="no longer saved")
-    b.refusal("enroll", "docs.example.org", "--relay", "none", "--no-discovery", contains="verify both")
-    t.ok("domain enrollment requires the saved pool and admin, and forgetting removes trust")
+    # Enrollment takes a public address, never a domain name.
+    b.refusal("enroll", "docs.example.org", "--relay", "none", "--no-discovery", contains="puddle address")
+    b.refusal("enroll", "kmbr.io", "--request", "--relay", "none", "--no-discovery", contains="puddle address")
+    b.refusal("path", POOL, contains="no local pool")
+    t.ok("enroll refuses domain names and path requires a local pool")
     (a.work / "first").write_text("the original")
     a.create().start().wait_role("admin")
     def enrolled(n):
@@ -1490,9 +1461,7 @@ def enrollment(t):
     for cmd in (["list", "--json"], ["name", user, "--name=Nope"], ["unname", user],
                 ["role", user, "--role", "reader"], ["disable", user]):
         invited.refusal("users", *cmd, contains="only an admin")
-    pool = json.loads((a.home / "config.json").read_text())["pool"]
-    a.cli("domain", "trust", "docs.example.org", pool, peer_id)
-    a.refusal(*path, "--enroll", contains="not mounted")
+    a.refusal("path", POOL, contains="not mounted")
     address = a.cli("address")
     args = ["enroll", address, "--name", "second", "--relay", "none", "--no-discovery"]
     b.refusal(*args, contains="not enabled")
@@ -3456,9 +3425,8 @@ def mac_volume(t):
         a.extra_env = {"PUDDLE_TEST_NO_ATTACH": "1", "PUDDLE_SOCKET_DIR": str(sockdir)}
         a.create().start()
         socks = until("alice serves her volume", lambda: sorted(sockdir.glob("*.sock")), 60)
-        trust_mount(a)
         until("mount reported", lambda: a.status()["mount"])
-        a.refusal("path", "docs.example.org", "--relay", "none", "--no-discovery", contains="no longer active")
+        a.refusal("path", POOL, contains="no longer active")
         assert len(socks) == 1, socks
         sock = socks[0]
         assert stat.S_IMODE(os.stat(sock).st_mode) == 0o600, oct(os.stat(sock).st_mode)
@@ -3634,11 +3602,15 @@ def chunked(t):
 
 
 def shared_root(t):
-    """The shared read-only Puddle root lists mounted pools and trusted domains without network joins."""
+    """The shared read-only Puddle root lists mounted pools only."""
     a = t.node("alice", flags=[])
     (a.work / "note.txt").write_text("hello root")
     a.create()
-    # Read pool and admin IDs via `puddle dns --json` after a brief start, or via a single pool start.
+    # A pool whose name looks like a domain is treated like any other pool.
+    a.cli("create", "kmbr.io", "--name", "alice")
+    kmbr_work = a.home / "pools/kmbr.io/work"
+    kmbr_work.mkdir(parents=True, exist_ok=True)
+    (kmbr_work / "note.txt").write_text("hello kmbr")
     sockdir = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp")) if sys.platform == "darwin" else None
     if sockdir is not None:
         a.extra_env = {"PUDDLE_TEST_NO_ATTACH": "1", "PUDDLE_SOCKET_DIR": str(sockdir)}
@@ -3654,27 +3626,26 @@ def shared_root(t):
     def root_status():
         return json.loads(a.cli("root", "status", "--json"))
 
-    other_pool = "11" * 32
-    other_admin = "22" * 32
     try:
         before = root_status()
-        assert before["enabled"] is False and before["mounted"] is False, before
+        assert before["enabled"] is False and before["mounted"] is False and before["entries"] == [], before
 
         start_supervisor()
-        until("pool is mounted", lambda: (s := a.status()) and s.get("mount") is not None, 30)
-        pool_id = json.loads((a.home / "config.json").read_text())["pool"]
-        admin_id = "33" * 32
-        a.cli("domain", "trust", "kmbr.io", pool_id, admin_id)
-        a.cli("domain", "trust", "later.example.org", other_pool, other_admin)
+        until("both pools are mounted", lambda: all(
+            p.get("status") and p["status"].get("mount") is not None
+            for p in json.loads(a.cli("pools", "--json"))
+        ) and len(json.loads(a.cli("pools", "--json"))) == 2, 30)
         a.cli("root", "on")
 
-        until("shared root is mounted", lambda: root_status()["mounted"], 20)
+        until("shared root is mounted with both pools", lambda: (
+            (st := root_status()) and st["mounted"] and len(st["entries"]) == 2
+        ), 20)
         st = root_status()
         by_name = {e["name"]: e for e in st["entries"]}
+        assert set(by_name) == {POOL, "kmbr.io"}, by_name
         assert by_name[POOL]["kind"] == "pool" and by_name[POOL]["target"], by_name
-        assert by_name["kmbr.io"]["kind"] == "domain" and by_name["kmbr.io"]["target"] == by_name[POOL]["target"], by_name
-        assert by_name["later.example.org"]["kind"] == "not_joined" and by_name["later.example.org"]["target"] is None, by_name
-        t.ok("puddle root on mounts the shared root with local pools, domain aliases and unjoined domains")
+        assert by_name["kmbr.io"]["kind"] == "pool" and by_name["kmbr.io"]["target"], by_name
+        t.ok("puddle root on mounts the shared root with mounted pools only")
 
         if sys.platform == "darwin":
             # Connect directly to the FSKit root socket (works even without the signed extension).
@@ -3694,7 +3665,7 @@ def shared_root(t):
             try:
                 assert stat.S_IMODE(os.stat(root_sock).st_mode) == 0o600
                 names = v.list(1)
-                assert {POOL, "kmbr.io", "later.example.org"}.issubset(names), names
+                assert set(names) == {POOL, "kmbr.io"}, names
                 err, _ = v.lookup(1, "stranger.example")
                 assert err == errno.ENOENT, err
                 err, _ = v.call(5, struct.pack(">Q", 1) + wire_str("blocked") + b"\x00" + struct.pack(">I", 0o644))
@@ -3706,44 +3677,35 @@ def shared_root(t):
                 assert err == 0, err
                 r = Reader(body)
                 r.attr()
-                assert r.str() == by_name[POOL]["target"]
-
-                err, later = v.lookup(1, "later.example.org")
-                assert err == 0 and later.dir, (err, later)
-                err, notice = v.lookup(later.id, "Join this pool.txt")
-                assert err == 0 and not notice.dir, (err, notice)
-                err, data = v.read(notice.id)
-                assert err == 0 and b"puddle enroll later.example.org" in data and b"No network request" in data, (err, data)
+                assert r.str() == by_name["kmbr.io"]["target"]
 
                 v.pushes.clear()
-                a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
-                v.wait_push(2, later.id)
+                a.cli("--pool", "kmbr.io", "set", "--mount", "off")
+                v.wait_push(2, kmbr.id)
                 v.wait_push(1, 1)
-                assert "later.example.org" not in v.list(1)
-                t.ok("macOS FSKit root serves Puddle volume, read-only notices, symlinks and live push updates")
+                assert v.list(1) == [POOL]
+                t.ok("macOS FSKit root serves Puddle volume symlinks and live push updates")
             finally:
                 v.close()
         else:
             root_path = pathlib.Path(st["path"])
             assert os.path.ismount(root_path), root_path
-            assert (root_path / "kmbr.io/note.txt").read_text() == "hello root"
             assert (root_path / POOL / "note.txt").read_text() == "hello root"
+            assert (root_path / "kmbr.io/note.txt").read_text() == "hello kmbr"
             info_file = json.loads(a.cli("info", str(root_path / "kmbr.io/note.txt"), "--json"))
-            assert info_file["pool"] == POOL, info_file
-            info_dir = json.loads(a.cli("info", str(root_path / "kmbr.io"), "--json"))
+            assert info_file["pool"] == "kmbr.io", info_file
+            info_dir = json.loads(a.cli("info", str(root_path / POOL), "--json"))
             assert info_dir["pool"] == POOL, info_dir
-            notice_text = (root_path / "later.example.org/Join this pool.txt").read_text()
-            assert "puddle enroll later.example.org" in notice_text and "No network request" in notice_text
             assert not (root_path / "stranger.example").exists()
             try:
                 (root_path / "blocked").write_text("no")
                 raise AssertionError("shared root accepted a write")
             except OSError as e:
                 assert e.errno == errno.EROFS, e
-            a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
-            until("forgotten domain disappears from FUSE root",
-                  lambda: not (root_path / "later.example.org").exists(), 15)
-            t.ok("Linux FUSE root serves pool symlinks, puddle info, read-only notices and live updates")
+            a.cli("--pool", "kmbr.io", "set", "--mount", "off")
+            until("unmounted pool disappears from FUSE root",
+                  lambda: not (root_path / "kmbr.io").exists(), 15)
+            t.ok("Linux FUSE root serves pool symlinks, puddle info and live updates")
 
         a.cli("root", "off")
         until("shared root unmounts on puddle root off", lambda: not root_status()["mounted"] and not root_status()["enabled"], 20)
