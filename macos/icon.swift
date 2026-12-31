@@ -47,7 +47,7 @@ let pixels = drawn.bitmapData!
 var shape = [Bool](repeating: false, count: w * h)
 var lines = [Bool](repeating: false, count: w * h)
 for i in 0..<(w * h) {
-    // The plum body is dark but has a strong red channel. Only ink is dark in all three.
+    // The body is dark in some channels but strong in blue. Only ink is dark in all three.
     let alpha = Int(pixels[i * 4 + 3])
     let brightest = max(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2])
     shape[i] = alpha > 128
