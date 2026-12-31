@@ -163,9 +163,27 @@ fn default_open() -> bool { true }
 fn now(start: Instant) -> u64 { start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64 }
 
 fn private_dir(path: &Path) -> Result<()> {
-    ensure!(!path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
-        "pairing directory is a symbolic link");
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let root = if path.parent().is_some_and(|p| p.file_name().is_some_and(|n| n == "pairing")) {
+        path.parent().unwrap().parent().context("no pairing home")?
+    } else if path.file_name().is_some_and(|n| n == "pairing") {
+        path.parent().context("no pairing home")?
+    } else { path };
+    if !root.exists() {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    }
+    let mut current = root.to_owned();
+    loop {
+        let meta = current.symlink_metadata()?;
+        ensure!(meta.is_dir() && !meta.file_type().is_symlink(), "pairing directory is a symbolic link");
+        fs::set_permissions(&current, fs::Permissions::from_mode(0o700))?;
+        if current == path { break; }
+        current = if current == root { root.join("pairing") } else { path.to_owned() };
+        match fs::create_dir(&current) {
+            Ok(()) => fs::File::open(current.parent().unwrap())?.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {},
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(())
 }
 
@@ -385,6 +403,8 @@ fn is_unfinished(name: &std::ffi::OsStr) -> bool {
 }
 
 fn final_pair_home(base: &Path, cfg: &Config) -> Result<PathBuf> {
+    ensure!(!base.join("pools").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
+        "pools directory is a symbolic link");
     for (_, id, name) in existing_pools(base)? {
         if id != cfg.pool && names_collide(&name, &cfg.name) {
             bail!("a different pool already uses the name {:?}; pairing remains pending", cfg.name);
@@ -652,11 +672,10 @@ where
 {
     let start = Instant::now();
     let flow = if storage { Flow::Storage } else { Flow::Personal };
-    let mut saved = match fs::read(base.join(COUNT_FILE)) {
-        Ok(raw) => Some(serde_json::from_slice::<SavedCounters>(&raw).context("damaged pairing counters")?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
+    let mut saved = if base.join(COUNT_FILE).try_exists()? {
+        let raw = private_record(&base.join(COUNT_FILE))?;
+        Some(serde_json::from_slice::<SavedCounters>(&raw).context("damaged pairing counters")?)
+    } else { None };
     if let Some(record) = &saved {
         let ended = NewDevice::restore(record.state.clone(), hello(record.name.clone()), now(start))?
             .status(now(start)) == Status::Ended;

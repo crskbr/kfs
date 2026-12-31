@@ -345,6 +345,22 @@ fn half_made_base_home_is_reused_only_by_its_pool() {
     assert_eq!(final_pair_home(base, &other).unwrap(), base.join("pools/other"));
 }
 
+#[test]
+fn private_pairing_dirs_tighten_permissions_and_refuse_parent_symlinks() {
+    let dir = TempDir::new("private-dirs");
+    let base = dir.path();
+    let root = base.join("pairing");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    let stage = root.join("stage");
+    private_dir(&stage).unwrap();
+    assert_eq!(mode_of(&root), 0o700);
+    fs::remove_dir(&stage).unwrap();
+    fs::remove_dir(&root).unwrap();
+    std::os::unix::fs::symlink(base, &root).unwrap();
+    assert!(private_dir(&stage).is_err());
+}
+
 #[tokio::test]
 async fn keys_only_pairing_explains_how_to_resume_or_cancel() {
     let dir = TempDir::new("keys-only");
