@@ -87,6 +87,12 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --lib --locked --features pairing pair
       - if: steps.changes.outputs.code == 'true'
+        run: cargo test --lib --bin kfs --locked --features service,pairing pair
+      - if: steps.changes.outputs.code == 'true'
+        run: |
+          cargo build --locked --features service,pairing
+          python3 tests/e2e.py pairing
+      - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'
         run: python3 tests/e2e.py
