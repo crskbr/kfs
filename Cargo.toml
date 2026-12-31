@@ -8,7 +8,7 @@ repository = "https://github.com/puddlefs/puddle"
 [features]
 default = ["cli"]
 cli = ["dep:clap", "dep:tracing-subscriber"]
-service = ["dep:reqwest", "dep:rustls", "dep:url"]
+service = ["dep:reqwest", "dep:rustls", "dep:url", "dep:p256"]
 pairing = ["dep:spake2", "dep:subtle", "rustix/termios"]
 
 [[bin]]
@@ -28,6 +28,7 @@ iroh-blobs = "0.105"
 iroh-gossip = "0.103"
 n0-future = "0.3.2"
 postcard = { version = "1.2.0", features = ["use-std"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
 rand = "0.10.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"], optional = true }
 ring = "0.17.14"

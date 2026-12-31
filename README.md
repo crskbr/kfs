@@ -775,6 +775,19 @@ names, paths, contents, member lists, addresses, keys, invites or recovery codes
 printing the token. `puddle down` removes `service.json` offline and stops reporting without
 touching any pool.
 
+On a running admin device, `puddle passkey add --org-id ID --credential-id ID
+--public-key KEY --rp-id HOST --origin URL` registers one ES256 passkey for the
+selected pool. Use `--pool NAME` when you have several pools. The command shows
+a check number and requires you to type it locally. `puddle passkey list` shows
+registered keys and `puddle passkey remove ID` revokes one on this device. Add
+or remove it separately on other admin devices. The service must supply a signed
+order and WebAuthn assertion; its own action text is ignored. The admin device
+can currently change its own per-pool storage limit or offload mode, remove a
+member, and revoke a person's enrollment. Cache time, new-device admission, and
+settings on another device return `not supported`. A crash after an order is
+recorded may leave it unapplied; sign a fresh order then. Console orders have
+not had an outside security review.
+
 ### Add a device with a code
 
 Only in builds with both `service` and `pairing` (`cargo build --features service,pairing`).

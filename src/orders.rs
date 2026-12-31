@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Passkey-authorized console orders. The service carries these bytes but is never
+//! an authority. A pool's admin device holds its own passkey allowlist and replay log.
+use std::{fs::{self, File, OpenOptions}, io::Write, path::Path};
+use std::os::unix::fs::OpenOptionsExt;
+
+use anyhow::{Context, Result, anyhow, ensure};
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use iroh::EndpointId;
+use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
+use serde::{Deserialize, Serialize};
+
+use crate::{config::write_durable, members::Role, service::service_pool_id};
+
+pub const CHALLENGE_CONTEXT: &str = "puddle console order challenge v1";
+const CHECK_CONTEXT: &str = "puddle console passkey check v1";
+const DOMAIN: &[u8] = b"puddle-console-order\0";
+const MAX_ORDER_AGE: u64 = 60 * 60 * 1000;
+const MAX_FUTURE: u64 = 5 * 60 * 1000;
+const MAX_JOURNAL: usize = 32 * 1024 * 1024;
+const RECORD_LEN: usize = 73;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hex32(pub [u8; 32]);
+
+impl Serialize for Hex32 {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&HEXLOWER.encode(&self.0))
+    }
+}
+impl<'de> Deserialize<'de> for Hex32 {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        let bytes = HEXLOWER.decode(s.as_bytes()).map_err(serde::de::Error::custom)?;
+        if bytes.len() != 32 || HEXLOWER.encode(&bytes) != s {
+            return Err(serde::de::Error::custom("expected 32 lowercase hex bytes"));
+        }
+        Ok(Self(bytes.try_into().expect("checked length")))
+    }
+}
+
+/// Every action has one exact target. The executor is separately bound by `Order`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    SetStorageLimit { device: EndpointId, bytes: u64 },
+    SetOffload { device: EndpointId, mode: OffloadMode },
+    SetCacheDays { device: EndpointId, days: u32 },
+    AdmitDevice { device: EndpointId, seal_key: Hex32, role: Role },
+    RemoveDevice { device: EndpointId },
+    RemovePerson { person: EndpointId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffloadMode { Off, On, Recent }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Order {
+    pub version: u16,
+    /// 16-byte service organization identifier, represented as lowercase hex.
+    pub org_id: String,
+    /// The locally derived service pool ID, never the raw pool public key.
+    pub pool_id: String,
+    /// Exactly one admin is allowed to execute this order.
+    pub executor: EndpointId,
+    pub action: Action,
+    pub id: Hex32,
+    pub issued_ms: u64,
+    pub expires_ms: u64,
+}
+
+fn lower_hex(s: &str, bytes: usize) -> Result<Vec<u8>> {
+    ensure!(s.len() == bytes * 2, "invalid identifier length");
+    let decoded = HEXLOWER.decode(s.as_bytes()).context("identifier is not hex")?;
+    ensure!(HEXLOWER.encode(&decoded) == s, "identifier must be lowercase hex");
+    Ok(decoded)
+}
+
+impl Order {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.version == 1, "unsupported order version");
+        lower_hex(&self.org_id, 16)?;
+        lower_hex(&self.pool_id, 32)?;
+        ensure!(self.id.0 != [0; 32], "order id is empty");
+        ensure!(self.issued_ms < self.expires_ms && self.expires_ms - self.issued_ms <= MAX_ORDER_AGE,
+            "order lifetime is invalid");
+        if let Action::SetCacheDays { days, .. } = &self.action {
+            ensure!(*days <= 3650, "cache days exceed limit");
+        }
+        Ok(())
+    }
+
+    /// Canonical encoding: domain followed by eight u16-BE length-prefixed
+    /// fields: version, org, derived pool, executor, action, id, issue, expiry.
+    /// Integers are BE; the action begins with a one-byte tag.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(DOMAIN);
+        fn field(out: &mut Vec<u8>, data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            out.extend_from_slice(data);
+        }
+        field(&mut out, &self.version.to_be_bytes());
+        field(&mut out, &lower_hex(&self.org_id, 16)?);
+        field(&mut out, &lower_hex(&self.pool_id, 32)?);
+        field(&mut out, self.executor.as_bytes());
+        let mut action = Vec::with_capacity(66);
+        match &self.action {
+            Action::SetStorageLimit { device, bytes } => {
+                action.push(1); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&bytes.to_be_bytes());
+            }
+            Action::SetOffload { device, mode } => {
+                action.push(2); action.extend_from_slice(device.as_bytes());
+                action.push(match mode { OffloadMode::Off => 0, OffloadMode::On => 1, OffloadMode::Recent => 2 });
+            }
+            Action::SetCacheDays { device, days } => {
+                action.push(3); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&days.to_be_bytes());
+            }
+            Action::AdmitDevice { device, seal_key, role } => {
+                action.push(4); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&seal_key.0);
+                action.push(match role { Role::Reader => 1, Role::Editor => 2, Role::Admin => 3, Role::Storage => 4 });
+            }
+            Action::RemoveDevice { device } => { action.push(5); action.extend_from_slice(device.as_bytes()); }
+            Action::RemovePerson { person } => { action.push(6); action.extend_from_slice(person.as_bytes()); }
+        }
+        field(&mut out, &action);
+        field(&mut out, &self.id.0);
+        field(&mut out, &self.issued_ms.to_be_bytes());
+        field(&mut out, &self.expires_ms.to_be_bytes());
+        Ok(out)
+    }
+
+    pub fn challenge(&self) -> Result<[u8; 32]> {
+        Ok(blake3::derive_key(CHALLENGE_CONTEXT, &self.encode()?))
+    }
+
+    pub fn check_scope(&self, pool: &EndpointId, me: &EndpointId, now: u64) -> Result<()> {
+        self.validate()?;
+        ensure!(self.pool_id == service_pool_id(pool), "order is for another pool");
+        ensure!(self.executor == *me, "order is for another admin device");
+        ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
+        ensure!(self.expires_ms > now, "order has expired");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Assertion {
+    pub credential_id: String,
+    pub client_data_json: String,
+    pub authenticator_data: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Passkey {
+    pub org_id: String,
+    pub credential_id: String,
+    /// Uncompressed SEC1 P-256 point, base64url without padding.
+    pub public_key: String,
+    pub rp_id: String,
+    pub origin: String,
+}
+
+fn base64(field: &str, value: &str, max: usize) -> Result<Vec<u8>> {
+    ensure!(value.len() <= max * 2, "{field} is too long");
+    let decoded = BASE64URL_NOPAD.decode(value.as_bytes()).with_context(|| format!("invalid {field}"))?;
+    ensure!(!decoded.is_empty() && decoded.len() <= max && BASE64URL_NOPAD.encode(&decoded) == value,
+        "invalid {field} encoding or length");
+    Ok(decoded)
+}
+
+impl Passkey {
+    pub fn validate(&self) -> Result<()> {
+        lower_hex(&self.org_id, 16)?;
+        base64("credential id", &self.credential_id, 1024)?;
+        let key = base64("public key", &self.public_key, 65)?;
+        ensure!(key.len() == 65 && key[0] == 4, "public key must be uncompressed P-256");
+        VerifyingKey::from_sec1_bytes(&key).map_err(|_| anyhow!("invalid P-256 public key"))?;
+        ensure!(!self.rp_id.is_empty() && self.rp_id.len() <= 253 && self.rp_id.is_ascii()
+            && self.rp_id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-'),
+            "invalid RP ID");
+        ensure!(self.origin.len() <= 512, "origin is too long");
+        let origin = url::Url::parse(&self.origin).context("invalid origin")?;
+        ensure!(origin.origin().ascii_serialization() == self.origin, "origin must be exact scheme, host and port");
+        let host = origin.host_str().context("origin has no host")?;
+        ensure!(host == self.rp_id || host.ends_with(&format!(".{}", self.rp_id)), "RP ID does not match origin");
+        ensure!(origin.scheme() == "https" || (host == "localhost" && origin.scheme() == "http"),
+            "origin must use HTTPS");
+        Ok(())
+    }
+
+    pub fn check_number(&self, pool: &EndpointId) -> Result<String> {
+        self.validate()?;
+        let mut bytes = Vec::new();
+        for part in [self.org_id.as_bytes(), pool.as_bytes(), self.credential_id.as_bytes(),
+            self.public_key.as_bytes(), self.rp_id.as_bytes(), self.origin.as_bytes()] {
+            bytes.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(part);
+        }
+        let digest = blake3::derive_key(CHECK_CONTEXT, &bytes);
+        Ok(format!("{:06}", u32::from_be_bytes(digest[..4].try_into().unwrap()) % 1_000_000))
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry { pub passkeys: Vec<Passkey> }
+
+fn registry_path(home: &Path) -> std::path::PathBuf { home.join("orders-passkeys.json") }
+
+impl Registry {
+    pub fn load(home: &Path) -> Result<Self> {
+        let bytes = match fs::read(registry_path(home)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).context("reading passkey registry"),
+        };
+        ensure!(bytes.len() <= 32 * 1024, "passkey registry is too large");
+        let registry: Self = serde_json::from_slice(&bytes).context("damaged passkey registry")?;
+        ensure!(registry.passkeys.len() <= 16, "too many passkeys");
+        for key in &registry.passkeys { key.validate()?; }
+        Ok(registry)
+    }
+
+    pub fn add(home: &Path, passkey: Passkey) -> Result<()> {
+        passkey.validate()?;
+        let dir = File::open(home)?;
+        dir.lock()?;
+        let mut registry = Self::load(home)?;
+        ensure!(registry.passkeys.len() < 16, "too many passkeys");
+        ensure!(!registry.passkeys.iter().any(|p| p.credential_id == passkey.credential_id), "passkey already added");
+        registry.passkeys.push(passkey);
+        write_durable(&registry_path(home), &serde_json::to_vec(&registry)?)
+    }
+
+    pub fn remove(home: &Path, credential_id: &str) -> Result<()> {
+        let dir = File::open(home)?;
+        dir.lock()?;
+        let mut registry = Self::load(home)?;
+        let before = registry.passkeys.len();
+        registry.passkeys.retain(|p| p.credential_id != credential_id);
+        ensure!(registry.passkeys.len() != before, "passkey not found");
+        write_durable(&registry_path(home), &serde_json::to_vec(&registry)?)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientData {
+    #[serde(rename = "type")]
+    kind: String,
+    challenge: String,
+    origin: String,
+    #[serde(default)]
+    cross_origin: Option<bool>,
+}
+
+pub fn verify(order: &Order, assertion: &Assertion, key: &Passkey) -> Result<()> {
+    key.validate()?;
+    ensure!(order.org_id == key.org_id, "order is for another organization");
+    let credential = base64("credential id", &assertion.credential_id, 1024)?;
+    ensure!(credential == base64("credential id", &key.credential_id, 1024)?, "passkey is not registered");
+    let client = base64("client data", &assertion.client_data_json, 4096)?;
+    let client_data: ClientData = serde_json::from_slice(&client).context("invalid clientDataJSON")?;
+    ensure!(client_data.kind == "webauthn.get", "wrong WebAuthn type");
+    ensure!(client_data.challenge == BASE64URL_NOPAD.encode(&order.challenge()?), "wrong WebAuthn challenge");
+    ensure!(client_data.origin == key.origin, "wrong WebAuthn origin");
+    ensure!(client_data.cross_origin != Some(true), "cross-origin assertion refused");
+    let auth = base64("authenticator data", &assertion.authenticator_data, 1024)?;
+    ensure!(auth.len() == 37, "unsupported or trailing authenticator data");
+    let hash = ring::digest::digest(&ring::digest::SHA256, key.rp_id.as_bytes());
+    ensure!(auth[..32] == hash.as_ref()[..], "wrong RP ID hash");
+    ensure!(auth[32] & 0x05 == 0x05, "user presence and verification required");
+    ensure!(auth[32] & 0xe2 == 0, "unsupported authenticator flags");
+    let sig = base64("signature", &assertion.signature, 128)?;
+    let signature = Signature::from_der(&sig).map_err(|_| anyhow!("invalid ES256 DER signature"))?;
+    ensure!(signature.to_der().as_bytes() == sig, "non-canonical ES256 signature");
+    ensure!(signature.normalize_s().is_none(), "high-S ES256 signature refused");
+    let public = base64("public key", &key.public_key, 65)?;
+    let verifier = VerifyingKey::from_sec1_bytes(&public).map_err(|_| anyhow!("invalid P-256 key"))?;
+    let mut message = auth;
+    message.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &client).as_ref());
+    verifier.verify(&message, &signature).map_err(|_| anyhow!("invalid WebAuthn signature"))
+}
+
+/// The ID is fsynced before the caller can act. A crash after this point may
+/// lose the action, but it can never make it run again on this executor.
+pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
+    order.validate()?;
+    let dir = File::open(home)?;
+    dir.lock()?;
+    let path = home.join("orders-used.bin");
+    let old = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).context("reading used order IDs"),
+    };
+    ensure!(old.len() <= MAX_JOURNAL && old.len() % RECORD_LEN == 0, "damaged or full order ID journal");
+    let (tag, target) = match &order.action {
+        Action::SetStorageLimit { device, .. } => (1u8, device.as_bytes()),
+        Action::SetOffload { device, .. } => (2, device.as_bytes()),
+        Action::SetCacheDays { device, .. } => (3, device.as_bytes()),
+        Action::AdmitDevice { device, .. } => (4, device.as_bytes()),
+        Action::RemoveDevice { device } => (5, device.as_bytes()),
+        Action::RemovePerson { person } => (6, person.as_bytes()),
+    };
+    for record in old.chunks_exact(RECORD_LEN) {
+        ensure!(record[..32] != order.id.0, "order already used");
+        if record[40] == tag && record[41..] == target[..] {
+            let prior_time = u64::from_be_bytes(record[32..40].try_into().unwrap());
+            ensure!((prior_time, &record[..32]) < (order.issued_ms, &order.id.0[..]),
+                "older order refused after a newer order for this setting or target");
+        }
+    }
+    ensure!(old.len() <= MAX_JOURNAL - RECORD_LEN, "order ID journal is full");
+    let new_file = old.is_empty() && !path.exists();
+    let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
+    file.write_all(&order.id.0)?;
+    file.write_all(&order.issued_ms.to_be_bytes())?;
+    file.write_all(&[tag])?;
+    file.write_all(target)?;
+    file.sync_all()?;
+    if new_file { dir.sync_all()?; }
+    Ok(())
+}
+
+pub fn authorized_key<'a>(registry: &'a Registry, assertion: &Assertion) -> Result<&'a Passkey> {
+    registry.passkeys.iter().find(|p| p.credential_id == assertion.credential_id)
+        .context("passkey is not registered on this admin device")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::{SigningKey, signature::Signer};
+
+    fn sample() -> (Order, Passkey, SigningKey) {
+        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let me = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let signing = SigningKey::from_slice(&[7; 32]).unwrap();
+        let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
+            public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
+            rp_id: "console.example".into(), origin: "https://console.example".into() };
+        let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: service_pool_id(&pool),
+            executor: me, action: Action::SetStorageLimit { device: me, bytes: 500_000_000 },
+            id: Hex32([9; 32]), issued_ms: 1_700_000_000_000, expires_ms: 1_700_000_060_000 };
+        (order, key, signing)
+    }
+
+    fn assertion(order: &Order, key: &Passkey, signing: &SigningKey) -> Assertion {
+        let client = serde_json::json!({"type":"webauthn.get",
+            "challenge":BASE64URL_NOPAD.encode(&order.challenge().unwrap()),
+            "origin":key.origin,"crossOrigin":false});
+        let client = serde_json::to_vec(&client).unwrap();
+        let mut auth = Vec::from(ring::digest::digest(&ring::digest::SHA256, key.rp_id.as_bytes()).as_ref());
+        auth.extend_from_slice(&[0x05, 0, 0, 0, 0]); // synced passkeys may report counter zero
+        let mut message = auth.clone();
+        message.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &client).as_ref());
+        let signature: Signature = signing.sign(&message);
+        let signature = signature.normalize_s().unwrap_or(signature);
+        Assertion { credential_id: key.credential_id.clone(),
+            client_data_json: BASE64URL_NOPAD.encode(&client),
+            authenticator_data: BASE64URL_NOPAD.encode(&auth),
+            signature: BASE64URL_NOPAD.encode(signature.to_der().as_bytes()) }
+    }
+
+    fn replace_client(a: &mut Assertion, f: impl FnOnce(&mut serde_json::Value)) {
+        let bytes = BASE64URL_NOPAD.decode(a.client_data_json.as_bytes()).unwrap();
+        let mut data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        f(&mut data);
+        a.client_data_json = BASE64URL_NOPAD.encode(&serde_json::to_vec(&data).unwrap());
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("puddle-orders-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn real_shaped_assertion_and_independent_failures() {
+        let (order, key, signing) = sample();
+        let good = assertion(&order, &key, &signing);
+        verify(&order, &good, &key).unwrap();
+        let mut a = good.clone(); replace_client(&mut a, |v| v["type"] = "webauthn.create".into());
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone(); replace_client(&mut a, |v| v["challenge"] = "other".into());
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone(); replace_client(&mut a, |v| v["origin"] = "https://other.example".into());
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone(); replace_client(&mut a, |v| v["crossOrigin"] = true.into());
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone(); a.credential_id = BASE64URL_NOPAD.encode(&[4; 16]);
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone();
+        let mut auth = BASE64URL_NOPAD.decode(a.authenticator_data.as_bytes()).unwrap();
+        auth[0] ^= 1; a.authenticator_data = BASE64URL_NOPAD.encode(&auth);
+        assert!(verify(&order, &a, &key).is_err());
+        for flags in [0x00, 0x01, 0x04, 0x25, 0x45, 0x85] {
+            let mut a = good.clone();
+            let mut auth = BASE64URL_NOPAD.decode(a.authenticator_data.as_bytes()).unwrap();
+            auth[32] = flags; a.authenticator_data = BASE64URL_NOPAD.encode(&auth);
+            assert!(verify(&order, &a, &key).is_err(), "flags {flags:#x}");
+        }
+        let mut a = good.clone();
+        let mut auth = BASE64URL_NOPAD.decode(a.authenticator_data.as_bytes()).unwrap();
+        auth.push(0); a.authenticator_data = BASE64URL_NOPAD.encode(&auth);
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone();
+        let mut sig = BASE64URL_NOPAD.decode(a.signature.as_bytes()).unwrap();
+        sig.push(0); a.signature = BASE64URL_NOPAD.encode(&sig);
+        assert!(verify(&order, &a, &key).is_err());
+        let mut a = good.clone();
+        let mut sig = BASE64URL_NOPAD.decode(a.signature.as_bytes()).unwrap();
+        sig[10] ^= 1; a.signature = BASE64URL_NOPAD.encode(&sig);
+        assert!(verify(&order, &a, &key).is_err());
+    }
+
+    #[test]
+    fn signed_fields_scope_and_clock_cannot_be_changed() {
+        let (order, key, signing) = sample();
+        let a = assertion(&order, &key, &signing);
+        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let me = order.executor;
+        order.check_scope(&pool, &me, order.issued_ms).unwrap();
+        assert!(order.check_scope(&pool, &me, order.expires_ms).is_err());
+        assert!(order.check_scope(&pool, &me, order.issued_ms - MAX_FUTURE - 1).is_err());
+        assert!(order.check_scope(&iroh::SecretKey::from_bytes(&[4; 32]).public(), &me, order.issued_ms).is_err());
+        assert!(order.check_scope(&pool, &iroh::SecretKey::from_bytes(&[5; 32]).public(), order.issued_ms).is_err());
+        let mut altered = order.clone(); altered.org_id = "02".repeat(16);
+        assert!(verify(&altered, &a, &key).is_err());
+        let mut altered = order.clone(); altered.action = Action::SetStorageLimit { device: me, bytes: 1 };
+        assert!(verify(&altered, &a, &key).is_err());
+        let mut altered = order.clone(); altered.issued_ms += 1;
+        assert!(verify(&altered, &a, &key).is_err());
+    }
+
+    #[test]
+    fn revoked_key_replay_restart_crash_and_reordering() {
+        let (order, key, signing) = sample();
+        let a = assertion(&order, &key, &signing);
+        let home = scratch();
+        Registry::add(&home, key.clone()).unwrap();
+        assert!(authorized_key(&Registry::load(&home).unwrap(), &a).is_ok());
+        Registry::remove(&home, &key.credential_id).unwrap();
+        assert!(authorized_key(&Registry::load(&home).unwrap(), &a).is_err());
+        assert!(!home.join("orders-used.bin").exists()); // crash before consumption
+        consume_order(&home, &order).unwrap();
+        assert!(consume_order(&home, &order).is_err()); // restarted executor
+        let mut older = order.clone(); older.id = Hex32([8; 32]); older.issued_ms -= 1;
+        assert!(consume_order(&home, &older).is_err());
+        let mut newer = order.clone(); newer.id = Hex32([10; 32]); newer.issued_ms += 1;
+        consume_order(&home, &newer).unwrap();
+        let other = scratch();
+        consume_order(&other, &older).unwrap();
+        consume_order(&other, &order).unwrap();
+        fs::write(other.join("orders-used.bin"), [1, 2]).unwrap(); // torn append fails closed
+        assert!(consume_order(&other, &newer).is_err());
+        fs::remove_dir_all(home).unwrap(); fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn vector() {
+        let (order, _, _) = sample();
+        let vector = serde_json::json!({"order":order,
+            "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
+            "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())});
+        let expected: serde_json::Value = serde_json::from_str(include_str!("../tests/order_vectors.json")).unwrap();
+        assert_eq!(vector, expected, "generated vector: {}", serde_json::to_string_pretty(&vector).unwrap());
+    }
+}

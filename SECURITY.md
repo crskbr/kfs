@@ -3,7 +3,7 @@
 What Puddle protects, what it does not, and which rules a change must keep. How the parts work
 is in [docs/design.md](docs/design.md).
 
-**Encryption has not had an outside review.** It uses established libraries, but how Puddle
+**Encryption and console orders have not had an outside review.** They use established libraries, but how Puddle
 combines them is its own code. Keep another copy of anything important.
 
 To report a problem, open an issue that asks for a private contact. Leave the details out.
@@ -21,7 +21,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
 | Holder of the recovery code | Read everything, make any device an admin, remove any device | |
-| Optional hosted service (only in `service` builds, after `puddle up`) | See IP addresses, when linked devices are online, device names, platforms, Puddle versions, storage use, limits, offload state, and per-pool derived IDs, names, sizes, roles, held bytes and completeness | Read file or folder names, contents, pool keys, member lists, invites or recovery codes, or change any pool, setting or file |
+| Optional hosted service (only in `service` builds, after `puddle up`) | See IP addresses, when linked devices are online, device names, platforms, Puddle versions, storage use, limits, offload state, and per-pool derived IDs, names, sizes, roles, held bytes and completeness. An order also reveals its exact target public keys, value, timing and passkey assertion | Read file or folder names, contents, pool keys, member lists, invites or recovery codes, or change a pool or setting without a locally registered admin passkey assertion |
 | Optional pairing mailbox (only in builds with `service,pairing`) | See request IDs, timing, machine IDs and sealed messages | Read the pairing code, identity, pool key, real pool ID or storage invite from the messages |
 
 ## Threats
@@ -47,7 +47,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Files opened from the Files app on an iPhone or iPad | No. iOS keeps a readable copy of each file opened there, and its list of names, protected by the device's passcode. Turning off "Show in Files app" removes them. Edits made there wait for the app encrypted. Puddle's own list for the Files app is encrypted under a key in the Keychain, and shows only how many files there are and when they change |
 | An editor puts a symbolic link in the pool that leads to a file elsewhere on another member's computer | Yes. Puddle neither makes nor follows a link that leads out of the pool |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
-| An optional hosted service is linked or compromised | Partly. It only runs in builds with the `service` feature and after `puddle up`. It sees device names, IP addresses, online status, pool names, derived pool IDs, sizes, roles and storage use. It never receives file names, contents, member lists, addresses, keys, invites or recovery codes, and its responses cannot change any pool, setting or file. `puddle down` unlinks locally and stops reporting |
+| An optional hosted service is linked or compromised | Partly. It only runs in builds with the `service` feature and after `puddle up`. It sees device names, IP addresses, online status, pool names, derived pool IDs, sizes, roles and storage use. Orders also reveal target public keys, values and passkey assertions. It never receives file names, contents, member lists, private keys, invites or recovery codes. It can hide, delay or lie about an order on the page, or ask a person to sign a different order; a registered passkey must sign the exact bytes before a device acts. If a compromised page supplies both the first passkey key and its check number, matching numbers do not establish who owns the key. Check registration against an independent authenticator source. `puddle down` unlinks locally and stops reporting |
 | Someone enters an attacker's pairing code | No. One `puddle approve` tries the code on up to four open requests, giving up to four guesses. The approver shows the authenticated device name, platform, version and pool roles, and checks those roles again after you confirm. Check that the code came from the device in front of you |
 | Someone sees the pairing code and controls the service or account | Not fully. They can race the real device before the code expires. That race can also make pairing fail, so pair again with a fresh code |
 | A pairing is cancelled after proofs were saved | No. An admin may already have admitted the device before the reply reached it. `puddle up --cancel` removes local keys and prints the device ID so an admin can remove it. An entry with only keys has no proof yet; run `puddle up --code` to reuse those keys or `puddle up --cancel` to drop them |

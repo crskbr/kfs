@@ -2,7 +2,8 @@
 //! Optional client for linking this machine to a hosted puddle-service and sending
 //! periodic pool summaries. The service is untrusted: every response is size-bounded
 //! and validated, redirects are refused, HTTPS is required outside loopback, and
-//! nothing in a response can change a pool, setting or file.
+//! a response alone cannot change a pool, setting or file. Optional orders need
+//! a locally registered passkey assertion and are checked by the pool daemon.
 use std::{
     collections::BTreeMap,
     fmt,
@@ -23,6 +24,8 @@ use crate::{config::write_durable, members::Role, node::now_ms};
 
 #[cfg(feature = "pairing")]
 pub mod mailbox;
+#[cfg(feature = "cli")]
+pub mod orders_client;
 
 /// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
 /// same opaque ID without sending the raw pool public key.
@@ -58,7 +61,8 @@ pub fn disclosure(service_url: &str) -> String {
     format!(
         "Linking this device to {service_url}.\n\
          The service will see this device's name, pool names, sizes, roles, storage use and when it is online.\n\
-         It never sees file names, contents or keys."
+         An approved console order also reveals its target public keys, value and passkey assertion.\n\
+         It never sees file names, contents or private keys."
     )
 }
 
@@ -736,6 +740,14 @@ impl PoolRegistry {
         build_report_from_snapshots(&snaps)
     }
 
+    #[cfg(feature = "cli")]
+    fn order_homes(&self) -> BTreeMap<String, PathBuf> {
+        self.pools.lock().unwrap().iter()
+            .filter(|(home, snap)| snap.role == Some(Role::Admin) && home.join("orders-passkeys.json").is_file())
+            .map(|(home, snap)| (service_pool_id(&snap.pool), home.clone()))
+            .collect()
+    }
+
     async fn notified(&self) {
         self.changed.notified().await;
     }
@@ -915,6 +927,16 @@ async fn run_reporter_with(
                         match record_report(&base, &url, &machine_id, &token, now_ms()) {
                             Ok(_) => last_saved_at = Some(Instant::now()),
                             Err(e) => tracing::debug!("updating service.json after report: {e:#}"),
+                        }
+                    }
+                    #[cfg(feature = "cli")]
+                    {
+                        let homes = registry.order_homes();
+                        if !homes.is_empty() {
+                            let mailbox = orders_client::HttpMailbox { client: &client, base_url: &url, token: &token };
+                            if let Err(e) = orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }).await {
+                                tracing::debug!("service order poll failed: {e:#}");
+                            }
                         }
                     }
                 }
@@ -1216,7 +1238,7 @@ mod tests {
                 machine_id: "11111111111111111111111111111111".into(),
             }
         );
-        assert!(disclosed.contains("never sees file names, contents or keys"));
+        assert!(disclosed.contains("never sees file names, contents or private keys"));
         assert_eq!(shown_url, "https://service.example/d/ABCD1234");
 
         // File mode must be 0600.
