@@ -1072,8 +1072,10 @@ fn pending_pair_homes(base: &Path) -> Result<Vec<PathBuf>> {
 
 pub fn pending_pairings(base: &Path) -> Vec<String> {
     pending_pair_homes(base).unwrap_or_default().into_iter().map(|home| {
-        pending_home_cfg(&home).ok().flatten().map(|cfg| cfg.name)
-            .unwrap_or_else(|| home.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        let name = pending_home_cfg(&home).ok().flatten().map(|cfg| cfg.name)
+            .unwrap_or_else(|| home.file_name().unwrap_or_default().to_string_lossy().into_owned());
+        if home.join(PENDING_FILE).exists() { name }
+        else { format!("{name} (run `kfs up --code` or `kfs up --cancel`)") }
     }).collect()
 }
 
@@ -1142,8 +1144,14 @@ where
     let mut joined = 0usize;
     let mut pending = 0usize;
     let mut failed = 0usize;
+    let mut keys_only = 0usize;
     for home in homes {
-        if !home.join(PENDING_FILE).try_exists()? { pending += 1; continue; }
+        if !home.join(PENDING_FILE).try_exists()? {
+            eprintln!("Pairing has saved keys but no proof; run `kfs up --code` or `kfs up --cancel`.");
+            failed += 1;
+            keys_only += 1;
+            continue;
+        }
         let raw = match private_record(&home.join(PENDING_FILE)) {
             Ok(raw) => raw,
             Err(_) => { eprintln!("A pending pairing file is unsafe or damaged; use `kfs up --cancel`."); failed += 1; continue; }
@@ -1172,6 +1180,9 @@ where
     }
     if joined > 0 {
         println!("Run `kfs start` to mount joined pools.");
+    }
+    if keys_only > 0 {
+        bail!("{keys_only} pairing(s) need `kfs up --code` or `kfs up --cancel`; {pending} enrollment(s) remain pending; {failed} pool(s) did not join");
     }
     finish_pool_summary(pending, failed)
 }

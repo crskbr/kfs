@@ -345,6 +345,19 @@ fn half_made_base_home_is_reused_only_by_its_pool() {
     assert_eq!(final_pair_home(base, &other).unwrap(), base.join("pools/other"));
 }
 
+#[tokio::test]
+async fn keys_only_pairing_explains_how_to_resume_or_cancel() {
+    let dir = TempDir::new("keys-only");
+    let base = dir.path();
+    let cfg = Config::new(SecretKey::generate().public(), "family".into(), "phone".into());
+    let stage = stage_home(base, cfg.pool).unwrap();
+    private_dir(&stage).unwrap();
+    write_durable(&stage.join(KEY_FILE), &serde_json::to_vec(&cfg).unwrap()).unwrap();
+    assert!(pending_pairings(base)[0].contains("up --code"));
+    let err = retry_pending_with(base, |_, _, _| Box::pin(async { Ok(Role::Editor) })).await.unwrap_err();
+    assert!(format!("{err:#}").contains("up --code"));
+}
+
 #[test]
 fn publishing_leaves_another_pools_files_alone() {
     let dir = TempDir::new("publish-other");
@@ -443,6 +456,8 @@ async fn honest_personal_flow_single_and_multi_pool_with_0600_cleanup_and_no_lea
     let (_stop_tx, stop_rx) = watch::channel(false);
     let keys_modes = Arc::new(Mutex::new(Vec::<(PathBuf, u32)>::new()));
     let keys_modes_cb = keys_modes.clone();
+    let stages = [pool1.id, pool2.id].map(|id| stage_home(&base, id).unwrap());
+    let first_pool = pool1.id;
 
     let base_new = base.clone();
     let new_task = tokio::spawn(async move {
@@ -457,6 +472,11 @@ async fn honest_personal_flow_single_and_multi_pool_with_0600_cleanup_and_no_lea
             |_, code| { let _ = code_tx.send(code.to_owned()); },
             move |home, cfg, proofs| {
                 assert_eq!(proofs.len(), 1);
+                if cfg.pool == first_pool {
+                    for stage in &stages {
+                        assert!(stage.join(PENDING_FILE).is_file(), "all pools must be pending before first enrollment");
+                    }
+                }
                 let kp = home.join(KEY_FILE);
                 assert!(kp.is_file(), "pair-keys.json must exist before enroll");
                 keys_modes_cb.lock().unwrap().push((kp.clone(), mode_of(&kp)));
