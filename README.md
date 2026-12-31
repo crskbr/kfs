@@ -638,13 +638,13 @@ downloaded.
 
 ## Snapshots
 
-    kfs tag holiday              # save every file in the pool under a name
-    kfs tag                      # list snapshots; the one on display has a star
+    kfs snapshot holiday         # save every file in the pool under a name
+    kfs snapshot                 # list snapshots; the one on display has a star
     kfs checkout holiday         # show a snapshot in your mount, read-only
     kfs checkout HEAD            # back to the live pool
-    kfs tag -d holiday           # delete a snapshot
+    kfs snapshot -d holiday      # delete a snapshot
 
-`kfs tag` refuses while changes from this device are still being shared. While a
+`kfs snapshot` refuses while changes from this device are still being shared. While a
 snapshot is shown, your mount is read-only. A snapshot keeps its files in the pool. Any
 admin or editor can delete a snapshot, not only the device that made it.
 
