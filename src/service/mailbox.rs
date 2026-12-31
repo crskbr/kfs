@@ -5,6 +5,7 @@ use data_encoding::{BASE64, HEXLOWER};
 use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, time::Duration};
+use zeroize::Zeroizing;
 
 use super::{StoredLink, build_client, read_bounded, validate_service_url, format_service_error};
 
@@ -45,7 +46,7 @@ pub type MailboxResult<T> = std::result::Result<T, MailboxError>;
 pub struct Mailbox {
     client: Client,
     url: String,
-    token: String,
+    token: Zeroizing<String>,
     machine: String,
 }
 
@@ -81,7 +82,8 @@ impl Mailbox {
     pub fn new(link: &StoredLink) -> Result<Self> {
         ensure!(link.is_active(), "the service link has ended; run `kfs up` again");
         Ok(Self { client: build_client()?, url: validate_service_url(&link.url)?,
-            token: link.token.clone().context("service link has no token")?, machine: link.machine_id.clone() })
+            token: Zeroizing::new(link.token.as_deref().context("service link has no token")?.to_owned()),
+            machine: link.machine_id.clone() })
     }
 
     pub fn machine_id(&self) -> &str { &self.machine }
@@ -89,7 +91,7 @@ impl Mailbox {
     async fn send<T: Serialize>(&self, method: Method, path: &str, body: Option<&T>,
         request_scoped: bool, timeout: Duration) -> MailboxResult<(StatusCode, Vec<u8>)> {
         let mut req = self.client.request(method, format!("{}{}", self.url, path))
-            .bearer_auth(&self.token).timeout(timeout);
+            .bearer_auth(&*self.token).timeout(timeout);
         if let Some(body) = body {
             let encoded = serde_json::to_vec(body).map_err(|e| MailboxError::Other(e.to_string()))?;
             req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(encoded);

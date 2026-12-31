@@ -775,8 +775,7 @@ where
 
     let id = device.counters().request();
     on_open(opened);
-    let initial_code = device.code(now(start)).context("pairing request ended")?.as_str().to_owned();
-    on_code(false, &initial_code);
+    on_code(false, device.code(now(start)).context("pairing request ended")?.as_str());
 
     let mut inbox = Inbox::default();
     let mut incoming_begin: Option<Vec<u8>> = None;
@@ -789,8 +788,7 @@ where
                 Status::RefreshCode => {
                     device.rotate_code(now(start))?;
                     incoming_begin = None;
-                    let fresh = device.code(now(start)).context("code missing")?.as_str().to_owned();
-                    on_code(true, &fresh);
+                    on_code(true, device.code(now(start)).context("code missing")?.as_str());
                 }
                 _ => {}
             }
@@ -1257,10 +1255,19 @@ fn prompt(line: &str) -> Result<String> {
     Ok(input.trim().to_owned())
 }
 
+fn prompt_secret(line: &str) -> Result<Zeroizing<String>> {
+    print!("{line}");
+    io::stdout().flush()?;
+    let mut input = Zeroizing::new(String::new());
+    io::stdin().read_line(&mut input)?;
+    ensure!(input.len() <= 128, "input too long");
+    Ok(Zeroizing::new(input.trim().to_owned()))
+}
+
 fn prompt_code() -> Result<Zeroizing<String>> {
     use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
     let stdin = io::stdin();
-    if !stdin.is_terminal() { return Ok(Zeroizing::new(prompt("Code shown on the new device: ")?)); }
+    if !stdin.is_terminal() { return prompt_secret("Code shown on the new device: "); }
     let original = tcgetattr(&stdin)?;
     let mut hidden = original.clone();
     hidden.local_modes.remove(LocalModes::ECHO);
@@ -1272,10 +1279,10 @@ fn prompt_code() -> Result<Zeroizing<String>> {
     }
     tcsetattr(&stdin, OptionalActions::Now, &hidden)?;
     let guard = Restore(&stdin, original);
-    let answer = prompt("Code shown on the new device: ")?;
+    let answer = prompt_secret("Code shown on the new device: ")?;
     drop(guard);
     println!();
-    Ok(Zeroizing::new(answer))
+    Ok(answer)
 }
 
 struct MatchedRequest {
