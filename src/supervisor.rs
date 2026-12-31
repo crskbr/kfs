@@ -73,12 +73,6 @@ pub fn running(base: &Path) -> bool {
     File::open(lock_path(base)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
 
-/// The lock is only held while a supervisor can pick up new pools. Older
-/// supervisors leave it empty, so they cannot trigger automatic enrollment.
-pub fn mounting(base: &Path) -> bool {
-    running(base) && std::fs::read(lock_path(base)).is_ok_and(|mode| mode == b"mount")
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct ActiveRoot {
     dir: PathBuf,
@@ -111,17 +105,13 @@ pub async fn run(
 ) -> Result<()> {
     std::fs::create_dir_all(&base)?;
     // Do not truncate the running supervisor's mode when a second start fails.
-    let mut lock = File::options().write(true).create(true).truncate(false).open(lock_path(&base))?;
+    let lock = File::options().write(true).create(true).truncate(false).open(lock_path(&base))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => bail!("puddle is already running; new pools are picked up automatically"),
         Err(TryLockError::Error(e)) => return Err(e).context("locking the puddle home"),
     }
     lock.set_len(0)?;
-    if options.mount.is_some() && options.control {
-        use std::io::Write;
-        lock.write_all(b"mount")?;
-    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     root::clear_runtime(&base);
     // Only now that no other puddle can be running these pools.
@@ -292,7 +282,7 @@ pub async fn run(
                                             path: dir,
                                             mounted: false,
                                             error: Some(msg),
-                                            entries: root::offline_entries(&base),
+                                            entries: Vec::new(),
                                         };
                                         root::save_runtime(&base, &rt).ok();
                                         root_retry = Instant::now() + RETRY;
@@ -322,7 +312,7 @@ pub async fn run(
                                 path: raw_dir,
                                 mounted: false,
                                 error: Some(msg),
-                                entries: root::offline_entries(&base),
+                                entries: Vec::new(),
                             };
                             root::save_runtime(&base, &rt).ok();
                         }

@@ -1,7 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-use puddle::discovery;
-mod discovery_cli;
-mod domains;
 #[cfg(all(feature = "service", feature = "pairing"))]
 mod pairing_cli;
 
@@ -28,7 +25,7 @@ use tokio::sync::watch;
 enum RootAction {
     /// Show shared root status, mount path and exposed entries
     Status { #[arg(long)] json: bool },
-    /// Mount a shared read-only Puddle root volume listing pools and trusted domains
+    /// Mount a shared read-only Puddle root volume listing mounted pools
     On {
         /// Optional custom mount point outside ~/.puddle and per-pool mount folders
         #[arg(long)]
@@ -141,9 +138,10 @@ impl Cli {
 enum Cmd {
     /// Identify a public address or invitation read from standard input
     #[command(hide = true)]
-    InspectTicket,
-    /// Manage locally trusted domain names and their public IDs
-    Domain { #[command(subcommand)] action: domains::Action },
+    InspectTicket {
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage named users and their enrollment permissions in a pool
     Users { #[command(subcommand)] action: UserAction },
     /// Manage automatic enrollment on this admin device
@@ -162,23 +160,14 @@ enum Cmd {
         /// Withdraw a pending approval request from the original admin
         #[arg(long)]
         withdraw: bool,
-        /// Fail if another command forgot the saved binding since it was displayed
-        #[arg(long, requires = "expect", hide = true)]
-        require_saved: bool,
         /// Require this local personal ID before contacting the admin
         #[arg(long)]
         identity_id: Option<iroh::EndpointId>,
         /// Local folder name for this pool
         #[arg(long)]
         local_name: Option<String>,
-        /// Public address (- reads it from stdin), or a DNS domain when both IDs are supplied
+        /// Public address from the authorizing admin (- reads it from stdin)
         address: String,
-        /// Independently verified pool ID for a DNS lookup
-        #[arg(long, requires = "admin")]
-        expect: Option<iroh::EndpointId>,
-        /// Independently verified admin device ID for a DNS lookup
-        #[arg(long, requires = "expect")]
-        admin: Option<iroh::EndpointId>,
         #[arg(long = "name")]
         device: Option<String>,
         #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
@@ -186,20 +175,13 @@ enum Cmd {
         #[command(flatten)]
         discovery: node::Discovery,
     },
-    /// Print the live mount for a saved domain
+    /// Print the live mount for a local pool
     Path {
-        domain: String,
-        /// Enroll with your personal identity if this pool is not already joined
-        #[arg(long)]
-        enroll: bool,
-        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
-        relay: RelayMode,
-        #[command(flatten)]
-        discovery: node::Discovery,
+        pool: String,
     },
-    /// Print a Bash/Zsh function for cd /puddle/DOMAIN
+    /// Print a Bash/Zsh function for cd /puddle/POOL
     Shell,
-    /// Manage the shared Puddle root volume listing mounted pools and trusted domains
+    /// Manage the shared Puddle root volume listing mounted pools
     Root {
         #[command(subcommand)]
         action: Option<RootAction>,
@@ -427,25 +409,8 @@ enum Cmd {
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
-    /// Print where to find this pool, for `puddle recover --from` (lets nobody in by itself)
+    /// Print where to find this pool, for `puddle recover --from` or `puddle enroll` (lets nobody in by itself)
     Address,
-    /// Print a public TXT record for this device and its HTTPS relay
-    ///
-    /// Publishing it reveals the pool ID, this device's ID and its relay.
-    Dns {
-        domain: String,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Look up an unverified pool address without connecting or joining
-    Resolve {
-        domain: String,
-        /// Fail if DNS gives a different pool ID from the one an admin supplied
-        #[arg(long, value_name = "POOL_ID")]
-        expect: Option<iroh::EndpointId>,
-        #[arg(long)]
-        json: bool,
-    },
     /// List the devices in a pool
     Members {
         #[arg(long)]
@@ -637,6 +602,21 @@ fn parse_size(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{s:?} is not a size like 500M or 20G"))
 }
 
+fn parse_enroll_address(address: &str) -> Result<Ticket> {
+    ensure!(address.len() <= 16384, "address too long");
+    let trimmed = address.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("puddle2") || lower.contains('.') || lower.chars().any(char::is_whitespace) {
+        bail!("expected a public address from `puddle address` (starting with \"puddle2\"), not a domain name");
+    }
+    let t = Ticket::decode(&lower).context("invalid public address from `puddle address`")?;
+    ensure!(t.invite.is_none(), "use a public address from `puddle address`, not an invite");
+    let admin = t.peers.first().context("the address names no devices")?;
+    ensure!(admin.id != t.pool, "invalid admin address");
+    layout::validate(&t.name)?;
+    Ok(t)
+}
+
 async fn enroll_device(
     home: &Path, identity: &puddle::identity::Identity, t: Ticket, device: Option<String>,
     relay: RelayMode, discovery: node::Discovery,
@@ -647,53 +627,29 @@ async fn enroll_device(
     node::enroll(home, identity, cfg, relay, discovery).await
 }
 
-async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, discovery: node::Discovery) -> Result<()> {
-    use tokio::time::{Duration, sleep, timeout};
-
-    let name = domains::canonical(domain)?;
-    let pin = domains::binding(base, &name, None, None)?.context("verify both IDs and use puddle domain trust first")?;
+async fn pool_path(base: &Path, name: &str) -> Result<()> {
+    layout::validate(name)?;
+    let wanted = layout::nfc(name);
     let mut found = None;
     for home in layout::private_homes(base)? {
         let (pool, local) = puddle::cli::pool_metadata(&home)?;
-        if pool == pin.pool {
-            ensure!(found.is_none(), "multiple local copies of this pool");
-            found = Some(home);
-        } else {
-            ensure!(!local.eq_ignore_ascii_case(&name), "another pool uses this domain as its local name");
+        if layout::nfc(&local) == wanted {
+            ensure!(found.is_none(), "multiple local pools named {name:?}");
+            found = Some((home, pool));
         }
     }
-    let home = if let Some(home) = found {
-        home
-    } else {
-        ensure!(enroll, "pool is not joined, use puddle enroll {name}");
-        ensure!(supervisor::mounting(base), "start puddle with mounting enabled before enrolling");
-        let identity = puddle::identity::Identity::load(base)?;
-        let t = discovery_cli::address(&name, pin.pool, pin.admin, &relay).await?;
-        let home = layout::new_home(base, &name, None)?;
-        enroll_device(&home, &identity, t, None, relay, discovery).await?;
-        home
-    };
-
-    // The supervisor picks up newly enrolled pools on its next scan. Never use
-    // the status file here, as it can outlive both the daemon and the mount.
-    timeout(Duration::from_secs(12), async {
-        loop {
-            match request(&home, &Request::MountedPath { pool: pin.pool }).await {
-                Ok(Value::String(path)) => {
-                    let dir = Path::new(&path);
-                    ensure!(dir.is_absolute() && !path.contains(char::is_control), "invalid mount path");
-                    ensure!(puddle::cli::is_mounted(dir).await?, "pool mount is no longer active");
-                    println!("{path}");
-                    return Ok(());
-                }
-                Ok(Value::Null) => ensure!(supervisor::mounting(base), "pool is not mounted"),
-                Ok(_) => bail!("invalid mount response"),
-                Err(e) if e.downcast_ref::<std::io::Error>().is_some() && supervisor::mounting(base) => {}
-                Err(e) => return Err(e),
-            }
-            sleep(Duration::from_millis(250)).await;
+    let (home, pool) = found.with_context(|| format!("no local pool named {name:?}"))?;
+    match request(&home, &Request::MountedPath { pool }).await? {
+        Value::String(path) => {
+            let dir = Path::new(&path);
+            ensure!(dir.is_absolute() && !path.contains(char::is_control), "invalid mount path");
+            ensure!(puddle::cli::is_mounted(dir).await?, "pool mount is no longer active");
+            println!("{path}");
+            Ok(())
         }
-    }).await.context("pool is joined but the mount is not ready, check puddle status")?
+        Value::Null => bail!("pool {name:?} is not mounted"),
+        _ => bail!("invalid mount response"),
+    }
 }
 
 #[tokio::main]
@@ -714,20 +670,32 @@ async fn main() -> Result<()> {
     } else {
         logs.init();
     }
-    if matches!(cli.cmd, Cmd::InspectTicket) {
+    if let Cmd::InspectTicket { json } = cli.cmd {
         use std::io::Read;
         let mut text = String::new();
         std::io::stdin().take(16386).read_to_string(&mut text)?;
         ensure!(text.len() < 16386, "address too long");
-        let ticket = Ticket::decode(text.trim()).context("invalid address or invitation")?;
-        println!("{}", if ticket.invite.is_some() { "invite" } else { "address" });
+        let lower = text.trim().to_ascii_lowercase();
+        let ticket = Ticket::decode(&lower).context("invalid address or invitation")?;
+        layout::validate(&ticket.name)?;
+        if json {
+            if ticket.invite.is_some() {
+                println!("{}", serde_json::json!({ "kind": "invite", "name": ticket.name, "pool": ticket.pool }));
+            } else {
+                let admin = ticket.peers.first().context("the address names no devices")?.id;
+                ensure!(admin != ticket.pool, "invalid admin address");
+                println!("{}", serde_json::json!({ "kind": "address", "name": ticket.name, "pool": ticket.pool, "admin": admin }));
+            }
+        } else {
+            println!("{}", if ticket.invite.is_some() { "invite" } else { "address" });
+        }
         return Ok(());
     }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.clone().unwrap_or_else(|| user.join(".puddle"));
     if let Cmd::Shell = cli.cmd {
         // Keep using this executable even when puddle is an alias or PATH changes.
-        ensure!(pool_empty, "shell selects pools by domain, omit --pool");
+        ensure!(pool_empty, "shell selects pools by name, omit --pool");
         let quote = |path: PathBuf| -> Result<String> {
             let path = path.to_str().context("shell integration requires UTF-8 paths")?;
             Ok(format!("'{}'", path.replace('\'', "'\\''")))
@@ -736,21 +704,13 @@ async fn main() -> Result<()> {
         print!("{}", include_str!("puddle-cd.sh.in").replace("__PUDDLE_COMMAND__", &quoted));
         return Ok(());
     }
-    if let Cmd::Path { domain, enroll, relay, discovery } = cli.cmd {
-        ensure!(pool_empty, "path selects the pool by domain, omit --pool");
-        return domain_path(&base, &domain, enroll, relay, discovery).await;
+    if let Cmd::Path { pool } = cli.cmd {
+        ensure!(pool_empty, "path selects the pool by name, omit --pool");
+        return pool_path(&base, &pool).await;
     }
     if let Cmd::Root { action, json } = cli.cmd {
         ensure!(pool_empty, "the shared root applies to the whole home, omit --pool");
         return run_root(&base, &user, action.unwrap_or(RootAction::Status { json }), json).await;
-    }
-    if let Cmd::Domain { action } = cli.cmd {
-        ensure!(pool_empty, "domain bindings apply to the whole home, omit --pool");
-        return domains::run(&base, action);
-    }
-    if let Cmd::Resolve { domain, expect, json } = cli.cmd {
-        ensure!(pool_empty, "resolve takes a domain, omit --pool");
-        return discovery_cli::resolve(&base, &domain, expect, json).await;
     }
     if let Cmd::Identity { action, json } = cli.cmd {
         ensure!(pool_empty, "a personal identity applies to the whole home, omit --pool");
@@ -803,7 +763,7 @@ async fn main() -> Result<()> {
         home.clone()
     };
     match cli.cmd {
-        Cmd::InspectTicket | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        Cmd::InspectTicket { .. } | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Identity { .. } => unreachable!(),
         #[cfg(feature = "service")]
         Cmd::Up { .. } | Cmd::Down => unreachable!(),
         #[cfg(all(feature = "service", feature = "pairing"))]
@@ -892,42 +852,29 @@ async fn main() -> Result<()> {
                 EnrollmentAction::Disable { id } => say(request(&home, &Request::SetEnrollment { user: id, role: None }).await?),
             }
         }
-        Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw, via_storage, local_name } => {
+        Cmd::Enroll { address, device, relay, discovery, identity_id, request, withdraw, via_storage, local_name } => {
             let identity = puddle::identity::Identity::load(&base)?;
             ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
-            let stdin = address == "-" && expect.is_none();
-            let address = if stdin {
+            let address = if address == "-" {
                 use std::io::Read;
                 let mut text = String::new();
                 std::io::stdin().take(16386).read_to_string(&mut text)?;
                 ensure!(text.len() < 16386, "address too long");
                 text.trim().to_owned()
             } else { address };
-            ensure!(address.len() <= 16384, "address too long");
-            let mut t = if expect.is_some() || (!stdin && address.contains('.')) {
-                let saved = domains::binding(&base, &address, expect, admin)?;
-                ensure!(!require_saved || saved.is_some(), "domain is no longer saved, refresh the list");
-                let (pool, admin) = expect.zip(admin).or_else(|| saved.map(|s| (s.pool, s.admin)))
-                    .context("verify both IDs with the admin, then use puddle domain trust or --expect and --admin")?;
-                discovery_cli::address(&address, pool, admin, &relay).await?
-            } else {
-                Ticket::decode(&address)?
-            };
-            layout::validate(&t.name)?;
+            let mut t = parse_enroll_address(&address)?;
             if let Some(local) = local_name {
                 layout::validate(&local)?;
-                domains::check_local_name(&base, &local, t.pool, t.peers.first().map(|p| p.id))?;
                 t.name = local;
             }
             let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let name = t.name.clone();
             let role = if request || withdraw {
-                ensure!(t.invite.is_none(), "use a public address from puddle address");
                 let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
                 cfg.peers = t.peers;
                 let storage = if let Some(address) = via_storage {
                     ensure!(address.len() <= 16384, "storage address too long");
-                    let via = Ticket::decode(&address)?;
+                    let via = Ticket::decode(&address.trim().to_ascii_lowercase())?;
                     ensure!(via.invite.is_none() && via.pool == cfg.pool, "use a storage address for this pool");
                     let endpoint = via.peers.into_iter().next().context("empty storage address")?;
                     ensure!(cfg.peers.first().is_some_and(|p| p.id != endpoint.id), "use a separate storage device");
@@ -970,12 +917,6 @@ async fn main() -> Result<()> {
                 ensure!(text.len() < 16386, "invite too long");
                 text.trim().to_owned()
             } else { ticket };
-            if let Some(local) = &local_name {
-                layout::validate(local)?;
-                let t = Ticket::decode(&ticket)?;
-                layout::validate(&t.name)?;
-                domains::check_local_name(&base, local, t.pool, None)?;
-            }
             let (name, role) = puddle::join_local(&home, selected_pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
@@ -1111,9 +1052,6 @@ async fn main() -> Result<()> {
             ensure!(reply["ok"] == true, "local verification failed");
         }
         Cmd::Address => say(request(&first, &Request::Address).await?),
-        Cmd::Dns { domain, json } => {
-            discovery_cli::dns(if all { only_pool(&base)? } else { home }, &domain, json).await?;
-        }
         Cmd::Members { json } => {
             let mut reply = request(&first, &Request::Members).await?;
             let s = read_status(&first)?;
@@ -1327,7 +1265,7 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                     _ => false,
                 };
                 let error = rt.as_ref().and_then(|r| r.error.clone());
-                let entries = rt.map(|r| r.entries).unwrap_or_else(|| root::offline_entries(base));
+                let entries = rt.map(|r| r.entries).unwrap_or_default();
                 let status = root::RootStatus { enabled: cfg.enabled, mounted, path, error, entries };
                 if json {
                     println!("{}", serde_json::to_string_pretty(&status)?);
@@ -1344,7 +1282,7 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                         println!("Error: {err}");
                     }
                     if status.entries.is_empty() {
-                        println!("No mounted pools or saved domains yet.");
+                        println!("No mounted pools yet.");
                     } else {
                         for e in &status.entries {
                             match &e.target {
@@ -1698,7 +1636,7 @@ fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
     bail!("{path:?} is not in a pool that is mounted now")
 }
 
-/// Without --pool, require an unambiguous selection for `puddle leave` and `puddle dns`.
+/// Without --pool, require an unambiguous selection for pool-scoped commands.
 fn only_pool(base: &Path) -> Result<PathBuf> {
     let mut homes = layout::private_homes(base)?;
     match homes.len() {
@@ -1879,12 +1817,12 @@ mod tests {
     #[test]
     fn discovery_is_opt_in_for_every_network_command() {
         use super::{Cli, Cmd, Parser};
-        for command in ["start", "get link", "recover --from address", "enroll address", "path example.org --enroll"] {
+        for command in ["start", "get link", "recover --from address", "enroll address"] {
             let parse = |flags: &str| {
                 let args = format!("puddle {command} {flags}");
                 Cli::try_parse_from(args.split_whitespace()).map(|cli| match cli.cmd {
                     Cmd::Start(args) => args.discovery,
-                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } | Cmd::Path { discovery, .. } => discovery,
+                    Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } => discovery,
                     _ => unreachable!(),
                 })
             };
@@ -1900,6 +1838,45 @@ mod tests {
             }
             assert!(parse("--no-discovery --dht").is_err());
             assert!(parse("--no-discovery --local-discovery").is_err());
+        }
+    }
+
+    #[test]
+    fn enroll_refuses_domains_and_removed_domain_commands() {
+        use super::{Cli, Parser, Ticket, parse_enroll_address};
+        use iroh::{EndpointAddr, SecretKey};
+
+        for domain in ["kmbr.io", "docs.example.org", "puddle2.example.org", "https://example.org", "not a ticket"] {
+            let err = parse_enroll_address(domain).unwrap_err().to_string();
+            assert!(err.contains("puddle address") && err.contains("puddle2"), "{domain}: {err}");
+        }
+        let pool = SecretKey::generate().public();
+        let admin = SecretKey::generate().public();
+        let good = Ticket {
+            pool, name: "kmbr.io".into(), invite: None, peers: vec![EndpointAddr::new(admin)],
+        }.encode();
+        let decoded = parse_enroll_address(&good).unwrap();
+        assert_eq!((decoded.pool, decoded.name.as_str(), decoded.peers[0].id), (pool, "kmbr.io", admin));
+        assert_eq!(parse_enroll_address(&format!("  {}\n", good.to_uppercase())).unwrap().pool, pool);
+
+        let invite = Ticket {
+            pool, name: "family".into(), peers: vec![EndpointAddr::new(admin)],
+            invite: Some(puddle::cli::config::Invite { seed: [1; 32], role: puddle::Role::Editor, expires: 0 }),
+        }.encode();
+        assert!(parse_enroll_address(&invite).unwrap_err().to_string().contains("not an invite"));
+
+        let same_id = Ticket { pool, name: "family".into(), invite: None, peers: vec![EndpointAddr::new(pool)] }.encode();
+        assert!(parse_enroll_address(&same_id).is_err());
+
+        for removed in [
+            "puddle dns kmbr.io",
+            "puddle resolve kmbr.io",
+            "puddle domain list",
+            "puddle path kmbr.io --enroll",
+            "puddle enroll kmbr.io --expect 11 --admin 22",
+            "puddle enroll kmbr.io --require-saved",
+        ] {
+            assert!(Cli::try_parse_from(removed.split_whitespace()).is_err(), "{removed}");
         }
     }
 

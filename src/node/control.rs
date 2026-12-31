@@ -178,7 +178,7 @@ impl Core {
             Request::Verify => return Ok(self.verify(false).await),
             Request::Repair => return Ok(self.verify(true).await),
             Request::MountedPath { pool } => {
-                ensure!(pool == self.pool, "the running pool does not match the saved domain");
+                ensure!(pool == self.pool, "the running pool does not match");
                 ensure!(!self.leaving.load(Ordering::Relaxed), "leaving this pool");
                 ensure!(trusted, "storage devices cannot mount pools");
                 ensure!(self.readable(), "the pool key is not available yet");

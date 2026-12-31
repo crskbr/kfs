@@ -1675,10 +1675,8 @@ mod tests {
         let home = std::env::temp_dir().join(format!("puddle-fskit-root-{}", rand::random::<u64>()));
         let base = home.join("home");
         std::fs::create_dir_all(&base).unwrap();
-        let pool_id = iroh::SecretKey::generate().public();
-        let admin_id = iroh::SecretKey::generate().public();
-        let domains = serde_json::json!({ "kmbr.io": { "pool": pool_id, "admin": admin_id } });
-        std::fs::write(base.join("domains.json"), serde_json::to_vec(&domains).unwrap()).unwrap();
+        let pool_a = iroh::SecretKey::generate().public();
+        let pool_b = iroh::SecretKey::generate().public();
 
         let reg = RootRegistry::new();
         let root = RootFs::new(base.clone(), 501, 20, reg.clone());
@@ -1693,38 +1691,25 @@ mod tests {
         let r = attr_from(&mut hello);
         assert_eq!((r.id, r.parent, r.dir), (1, 1, true));
 
-        // Unknown name returns ENOENT without network; writes return EROFS.
-        assert_eq!(c.call(LOOKUP, &[&n(1)[..], &string("nope.example")].concat()).await.err(), Some(Errno::NOENT.raw_os_error() as u32));
+        // Unknown name returns ENOENT; writes return EROFS.
+        assert_eq!(c.call(LOOKUP, &[&n(1)[..], &string("nope")].concat()).await.err(), Some(Errno::NOENT.raw_os_error() as u32));
         let create = [&n(1)[..], &string("file"), &[0], &0o644u32.to_be_bytes()].concat();
         assert_eq!(c.call(CREATE, &create).await.err(), Some(Errno::ROFS.raw_os_error() as u32));
 
-        // Unjoined domain appears as a directory with a readable Join this pool.txt file.
-        let mut kmbr = c.call(LOOKUP, &[&n(1)[..], &string("kmbr.io")].concat()).await.ok().unwrap();
-        let kmbr_dir = attr_from(&mut kmbr);
-        assert!(kmbr_dir.dir);
-        let mut notice = c.call(LOOKUP, &[&n(kmbr_dir.id)[..], &string("Join this pool.txt")].concat()).await.ok().unwrap();
-        let notice_attr = attr_from(&mut notice);
-        assert!(!notice_attr.dir && !notice_attr.link);
-        c.call(OPEN, &n(notice_attr.id)).await.ok().unwrap();
-        let mut data = c.call(READ, &[&n(notice_attr.id)[..], &n(0), &4096u32.to_be_bytes()].concat()).await.ok().unwrap();
-        attr_from(&mut data);
-        let text = String::from_utf8(data.bytes().unwrap().to_vec()).unwrap();
-        assert!(text.contains("puddle enroll kmbr.io"));
-        c.call(CLOSE, &n(notice_attr.id)).await.ok().unwrap();
-
-        // Mounting the pool transitions kmbr.io to a symlink and pushes GONE + CHANGED.
-        let mnt = home.join("mnt/family");
-        reg.set_mounted(base.join("pools/family"), MountedPool { name: "family".into(), pool_id, dir: mnt.clone() });
+        // Mounting pools (including one named like a domain) exposes them as symlinks and pushes CHANGED.
+        let mnt_family = home.join("mnt/family");
+        let mnt_kmbr = home.join("mnt/kmbr.io");
+        reg.set_mounted(base.join("pools/family"), MountedPool { name: "family".into(), pool_id: pool_a, dir: mnt_family.clone() });
+        reg.set_mounted(base.join("pools/kmbr.io"), MountedPool { name: "kmbr.io".into(), pool_id: pool_b, dir: mnt_kmbr.clone() });
         root.refresh();
-        c.pushed((GONE, kmbr_dir.id)).await;
         c.pushed((CHANGED, 1)).await;
 
-        let mut kmbr2 = c.call(LOOKUP, &[&n(1)[..], &string("kmbr.io")].concat()).await.ok().unwrap();
-        let kmbr_link = attr_from(&mut kmbr2);
-        assert!(kmbr_link.link && kmbr_link.id != kmbr_dir.id);
+        let mut kmbr = c.call(LOOKUP, &[&n(1)[..], &string("kmbr.io")].concat()).await.ok().unwrap();
+        let kmbr_link = attr_from(&mut kmbr);
+        assert!(kmbr_link.link);
         let mut link = c.call(READLINK, &n(kmbr_link.id)).await.ok().unwrap();
         attr_from(&mut link);
-        assert_eq!(link.str().as_deref(), mnt.to_str());
+        assert_eq!(link.str().as_deref(), mnt_kmbr.to_str());
 
         let mut list = c.call(LIST, &[n(1), n(0)].concat()).await.ok().unwrap();
         assert_eq!(list.u8(), Some(0));
@@ -1736,6 +1721,13 @@ mod tests {
         }
         names.sort();
         assert_eq!(names, ["family", "kmbr.io"]);
+
+        // Unmounting pushes GONE for the symlink and CHANGED for root.
+        reg.clear_mounted(&base.join("pools/kmbr.io"));
+        root.refresh();
+        c.pushed((GONE, kmbr_link.id)).await;
+        c.pushed((CHANGED, 1)).await;
+        assert_eq!(c.call(LOOKUP, &[&n(1)[..], &string("kmbr.io")].concat()).await.err(), Some(Errno::NOENT.raw_os_error() as u32));
 
         tx.send(true).ok();
         std::fs::remove_dir_all(home).ok();

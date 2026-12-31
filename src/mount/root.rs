@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Shared read-only root volume listing mounted pools and saved trusted domains.
-//! Reads only local state (mounted pool registry, pool metadata and `domains.json`).
-//! Never performs DNS lookups, network traffic, enrollment or approval prompts.
+//! Shared read-only root volume listing mounted pools.
+//! Reads only the supervisor's live mounted-pool registry.
+//! Never performs network traffic, enrollment or approval prompts.
 use std::{
     collections::{BTreeMap, HashMap},
     fs::{self, File},
@@ -19,18 +19,15 @@ use nfs3_server::nfs3_types::nfs3::nfsstat3::{self, *};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::{config, discovery, index::ROOT, layout};
+use crate::{config, index::ROOT, layout};
 
 const CONFIG_FILE: &str = "root.json";
 const RUNTIME_FILE: &str = "root-mount.json";
-const DOMAINS_FILE: &str = "domains.json";
 const MAX_CONFIG_BYTES: u64 = 16 * 1024;
-const MAX_DOMAINS_BYTES: u64 = 128 * 1024;
-const MAX_DOMAINS: usize = 256;
+const MAX_RUNTIME_BYTES: u64 = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RootKind {
-    File,
     Dir,
     Link,
 }
@@ -153,7 +150,7 @@ pub fn enable_default_if_unconfigured(base: &Path) -> Result<bool> {
 pub fn load_runtime(base: &Path) -> Option<RootRuntime> {
     let path = base.join(RUNTIME_FILE);
     let info = path.symlink_metadata().ok()?;
-    if !info.is_file() || info.len() > MAX_DOMAINS_BYTES {
+    if !info.is_file() || info.len() > MAX_RUNTIME_BYTES {
         return None;
     }
     serde_json::from_slice(&fs::read(path).ok()?).ok()
@@ -216,93 +213,8 @@ pub fn validate_path(base: &Path, user: &Path, path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-#[derive(Deserialize)]
-struct SavedDomain {
-    pool: EndpointId,
-    admin: EndpointId,
-}
-
-/// Local-only, bounded read of `domains.json`. Invalid files yield an empty map
-/// rather than breaking the filesystem root.
-fn read_domains(base: &Path) -> BTreeMap<String, EndpointId> {
-    let path = base.join(DOMAINS_FILE);
-    let Ok(info) = path.symlink_metadata() else { return BTreeMap::new() };
-    if !info.is_file() || info.len() > MAX_DOMAINS_BYTES {
-        return BTreeMap::new();
-    }
-    let Ok(bytes) = fs::read(path) else { return BTreeMap::new() };
-    let Ok(map) = serde_json::from_slice::<BTreeMap<String, SavedDomain>>(&bytes) else {
-        return BTreeMap::new();
-    };
-    if map.len() > MAX_DOMAINS {
-        return BTreeMap::new();
-    }
-    let mut out = BTreeMap::new();
-    for (name, ids) in map {
-        if discovery::owner(&name).is_ok()
-            && layout::validate(&name).is_ok()
-            && name == name.trim_end_matches('.').to_ascii_lowercase()
-            && ids.admin != ids.pool
-        {
-            out.insert(name, ids.pool);
-        }
-    }
-    out
-}
-
-fn read_local_pools(base: &Path) -> Vec<(EndpointId, String)> {
-    let Ok(homes) = layout::private_homes(base) else { return Vec::new() };
-    homes
-        .into_iter()
-        .filter_map(|home| {
-            let meta = config::metadata(&home).ok()?;
-            Some((meta.pool, meta.name))
-        })
-        .collect()
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-enum TargetSpec {
-    Link(PathBuf),
-    Notice { file_name: String, body: String },
-}
-
-fn not_joined_body(domain: &str) -> String {
-    format!(
-        "{domain} is a saved trusted domain on this device, but this pool is not joined yet.\n\
-         \n\
-         No network request or approval prompt was triggered by opening this folder.\n\
-         \n\
-         To join explicitly:\n\
-         - Mac app: Personal Identity -> Join by Domain\n\
-         - Automatic enrollment: puddle enroll {domain}\n\
-         - Request one-device approval: puddle enroll --request {domain}\n\
-         - Request while admin is offline: puddle enroll --request {domain} --via-storage STORAGE_ADDRESS\n"
-    )
-}
-
-fn not_mounted_body(domain: &str, local_name: &str) -> String {
-    format!(
-        "{domain} is on this device as {local_name:?}, but it is not mounted right now.\n\
-         \n\
-         No network request was made by opening this folder.\n\
-         Storage devices do not mount pools. If this pool was unmounted, run:\n\
-         - puddle --pool {local_name:?} set --mount on\n\
-         Or inspect its status with:\n\
-         - puddle --pool {local_name:?} status\n"
-    )
-}
-
-fn conflict_body(domain: &str) -> String {
-    format!(
-        "{domain} matches multiple local copies of this pool on this device.\n\
-         \n\
-         Check `puddle pools` and `puddle domain list` to resolve the ambiguity.\n"
-    )
-}
-
-fn build_entries(base: &Path, mounted: &[MountedPool]) -> (BTreeMap<String, TargetSpec>, Vec<RootEntryInfo>) {
-    let mut specs = BTreeMap::<String, TargetSpec>::new();
+fn build_entries(mounted: &[MountedPool]) -> (BTreeMap<String, PathBuf>, Vec<RootEntryInfo>) {
+    let mut specs = BTreeMap::<String, PathBuf>::new();
     let mut info = BTreeMap::<String, RootEntryInfo>::new();
     // Case-insensitive collision guard for macOS Finder / APFS conventions.
     let mut claimed_lower = HashMap::<String, EndpointId>::new();
@@ -316,7 +228,7 @@ fn build_entries(base: &Path, mounted: &[MountedPool]) -> (BTreeMap<String, Targ
             continue;
         }
         claimed_lower.insert(lower, pool.pool_id);
-        specs.insert(pool.name.clone(), TargetSpec::Link(pool.dir.clone()));
+        specs.insert(pool.name.clone(), pool.dir.clone());
         info.insert(
             pool.name.clone(),
             RootEntryInfo {
@@ -328,114 +240,18 @@ fn build_entries(base: &Path, mounted: &[MountedPool]) -> (BTreeMap<String, Targ
         );
     }
 
-    let local_pools = read_local_pools(base);
-    for (domain, pool_id) in read_domains(base) {
-        let lower = domain.to_ascii_lowercase();
-        if let Some(&existing_pool) = claimed_lower.get(&lower) {
-            // Either the pool is already exposed directly under this domain name,
-            // or another local pool already owns this name.
-            let _ = existing_pool;
-            continue;
-        }
-        let matching_mounted: Vec<_> = mounted.iter().filter(|p| p.pool_id == pool_id).collect();
-        match matching_mounted.as_slice() {
-            [only] => {
-                claimed_lower.insert(lower, pool_id);
-                specs.insert(domain.clone(), TargetSpec::Link(only.dir.clone()));
-                info.insert(
-                    domain.clone(),
-                    RootEntryInfo {
-                        name: domain,
-                        kind: "domain".into(),
-                        target: Some(only.dir.clone()),
-                        pool: Some(only.name.clone()),
-                    },
-                );
-            }
-            many if many.len() > 1 => {
-                claimed_lower.insert(lower, pool_id);
-                specs.insert(
-                    domain.clone(),
-                    TargetSpec::Notice { file_name: "Multiple copies.txt".into(), body: conflict_body(&domain) },
-                );
-                info.insert(
-                    domain.clone(),
-                    RootEntryInfo { name: domain, kind: "conflict".into(), target: None, pool: None },
-                );
-            }
-            _ => {
-                let matching_local: Vec<_> = local_pools.iter().filter(|(id, _)| *id == pool_id).collect();
-                claimed_lower.insert(lower, pool_id);
-                match matching_local.as_slice() {
-                    [(_, local_name)] => {
-                        specs.insert(
-                            domain.clone(),
-                            TargetSpec::Notice {
-                                file_name: "Not mounted.txt".into(),
-                                body: not_mounted_body(&domain, local_name),
-                            },
-                        );
-                        info.insert(
-                            domain.clone(),
-                            RootEntryInfo {
-                                name: domain,
-                                kind: "not_mounted".into(),
-                                target: None,
-                                pool: Some(local_name.clone()),
-                            },
-                        );
-                    }
-                    many if many.len() > 1 => {
-                        specs.insert(
-                            domain.clone(),
-                            TargetSpec::Notice { file_name: "Multiple copies.txt".into(), body: conflict_body(&domain) },
-                        );
-                        info.insert(
-                            domain.clone(),
-                            RootEntryInfo { name: domain, kind: "conflict".into(), target: None, pool: None },
-                        );
-                    }
-                    _ => {
-                        specs.insert(
-                            domain.clone(),
-                            TargetSpec::Notice { file_name: "Join this pool.txt".into(), body: not_joined_body(&domain) },
-                        );
-                        info.insert(
-                            domain.clone(),
-                            RootEntryInfo { name: domain, kind: "not_joined".into(), target: None, pool: None },
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     (specs, info.into_values().collect())
-}
-
-/// Local preview of entries when the supervisor is not currently running.
-pub fn offline_entries(base: &Path) -> Vec<RootEntryInfo> {
-    build_entries(base, &[]).1
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-enum NodeKey {
-    Link(PathBuf),
-    NoticeDir(String, String),
-    NoticeFile(String, String),
 }
 
 enum RootNode {
     Root,
     Link { target: PathBuf, secs: i64 },
-    NoticeDir { file_id: u64, file_name: String, secs: i64 },
-    NoticeFile { parent: u64, body: Bytes, secs: i64 },
 }
 
 struct TreeState {
     next_id: u64,
     root_secs: i64,
-    by_key: HashMap<(String, NodeKey), u64>,
+    by_key: HashMap<(String, PathBuf), u64>,
     nodes: HashMap<u64, RootNode>,
     children: BTreeMap<String, u64>,
     entries: Vec<RootEntryInfo>,
@@ -458,8 +274,8 @@ impl TreeState {
         }
     }
 
-    fn alloc(&mut self, name: &str, key: NodeKey) -> u64 {
-        let map_key = (name.to_owned(), key);
+    fn alloc(&mut self, name: &str, target: PathBuf) -> u64 {
+        let map_key = (name.to_owned(), target);
         if let Some(&id) = self.by_key.get(&map_key) {
             return id;
         }
@@ -474,26 +290,14 @@ fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-fn specs_digest(specs: &BTreeMap<String, TargetSpec>) -> blake3::Hash {
+fn specs_digest(specs: &BTreeMap<String, PathBuf>) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
-    for (name, spec) in specs {
+    for (name, target) in specs {
         h.update(&(name.len() as u64).to_be_bytes());
         h.update(name.as_bytes());
-        match spec {
-            TargetSpec::Link(p) => {
-                h.update(&[1]);
-                let b = p.as_os_str().as_bytes();
-                h.update(&(b.len() as u64).to_be_bytes());
-                h.update(b);
-            }
-            TargetSpec::Notice { file_name, body } => {
-                h.update(&[2]);
-                h.update(&(file_name.len() as u64).to_be_bytes());
-                h.update(file_name.as_bytes());
-                h.update(&(body.len() as u64).to_be_bytes());
-                h.update(body.as_bytes());
-            }
-        }
+        let b = target.as_os_str().as_bytes();
+        h.update(&(b.len() as u64).to_be_bytes());
+        h.update(b);
     }
     h.finalize()
 }
@@ -532,7 +336,7 @@ impl RootFs {
 
     pub fn refresh(&self) -> Vec<RootEntryInfo> {
         let mounted = self.registry.snapshot();
-        let (specs, entries) = build_entries(&self.base, &mounted);
+        let (specs, entries) = build_entries(&mounted);
         let digest = specs_digest(&specs);
         let mut state = self.state.lock().unwrap();
         if state.digest == digest {
@@ -542,35 +346,14 @@ impl RootFs {
         let mut nodes = HashMap::new();
         nodes.insert(ROOT, RootNode::Root);
         let mut children = BTreeMap::new();
-        for (name, spec) in specs {
-            match spec {
-                TargetSpec::Link(target) => {
-                    let id = state.alloc(&name, NodeKey::Link(target.clone()));
-                    let secs = match state.nodes.get(&id) {
-                        Some(RootNode::Link { secs, .. }) => *secs,
-                        _ => now,
-                    };
-                    nodes.insert(id, RootNode::Link { target, secs });
-                    children.insert(name, id);
-                }
-                TargetSpec::Notice { file_name, body } => {
-                    let dir_id = state.alloc(&name, NodeKey::NoticeDir(file_name.clone(), body.clone()));
-                    let file_id = state.alloc(&name, NodeKey::NoticeFile(file_name.clone(), body.clone()));
-                    let secs = match state.nodes.get(&dir_id) {
-                        Some(RootNode::NoticeDir { secs, .. }) => *secs,
-                        _ => now,
-                    };
-                    nodes.insert(
-                        dir_id,
-                        RootNode::NoticeDir { file_id, file_name, secs },
-                    );
-                    nodes.insert(
-                        file_id,
-                        RootNode::NoticeFile { parent: dir_id, body: Bytes::from(body), secs },
-                    );
-                    children.insert(name, dir_id);
-                }
-            }
+        for (name, target) in specs {
+            let id = state.alloc(&name, target.clone());
+            let secs = match state.nodes.get(&id) {
+                Some(RootNode::Link { secs, .. }) => *secs,
+                _ => now,
+            };
+            nodes.insert(id, RootNode::Link { target, secs });
+            children.insert(name, id);
         }
         // Keep key cache bounded to currently live entries so deleted entries never
         // recycle an old ID if recreated later, while preventing unbounded growth.
@@ -590,24 +373,17 @@ impl RootFs {
 
     fn attr_of(&self, state: &TreeState, id: u64, node: &RootNode) -> RootAttr {
         match node {
-            RootNode::Root => {
-                let subdirs = state
-                    .children
-                    .values()
-                    .filter(|cid| matches!(state.nodes.get(cid), Some(RootNode::NoticeDir { .. })))
-                    .count() as u32;
-                RootAttr {
-                    id: ROOT,
-                    parent: ROOT,
-                    kind: RootKind::Dir,
-                    mode: 0o555,
-                    uid: self.uid,
-                    gid: self.gid,
-                    size: 0,
-                    nlink: 2 + subdirs,
-                    secs: state.root_secs,
-                }
-            }
+            RootNode::Root => RootAttr {
+                id: ROOT,
+                parent: ROOT,
+                kind: RootKind::Dir,
+                mode: 0o555,
+                uid: self.uid,
+                gid: self.gid,
+                size: 0,
+                nlink: 2,
+                secs: state.root_secs,
+            },
             RootNode::Link { target, secs, .. } => RootAttr {
                 id,
                 parent: ROOT,
@@ -616,28 +392,6 @@ impl RootFs {
                 uid: self.uid,
                 gid: self.gid,
                 size: target.as_os_str().as_bytes().len() as u64,
-                nlink: 1,
-                secs: *secs,
-            },
-            RootNode::NoticeDir { secs, .. } => RootAttr {
-                id,
-                parent: ROOT,
-                kind: RootKind::Dir,
-                mode: 0o555,
-                uid: self.uid,
-                gid: self.gid,
-                size: 0,
-                nlink: 2,
-                secs: *secs,
-            },
-            RootNode::NoticeFile { parent, body, secs, .. } => RootAttr {
-                id,
-                parent: *parent,
-                kind: RootKind::File,
-                mode: 0o444,
-                uid: self.uid,
-                gid: self.gid,
-                size: body.len() as u64,
                 nlink: 1,
                 secs: *secs,
             },
@@ -658,14 +412,7 @@ impl RootFs {
                 let nfc = layout::nfc(name);
                 state.children.get(name).or_else(|| state.children.get(&nfc)).copied().ok_or(NFS3ERR_NOENT)?
             }
-            RootNode::NoticeDir { file_id, file_name, .. } => {
-                if name == file_name || layout::nfc(name) == *file_name {
-                    *file_id
-                } else {
-                    return Err(NFS3ERR_NOENT);
-                }
-            }
-            RootNode::Link { .. } | RootNode::NoticeFile { .. } => return Err(NFS3ERR_NOTDIR),
+            RootNode::Link { .. } => return Err(NFS3ERR_NOTDIR),
         };
         let node = state.nodes.get(&child_id).ok_or(NFS3ERR_NOENT)?;
         Ok(self.attr_of(&state, child_id, node))
@@ -683,12 +430,7 @@ impl RootFs {
                     }
                 }
             }
-            RootNode::NoticeDir { file_id, file_name, .. } => {
-                if let Some(node) = state.nodes.get(file_id) {
-                    out.push((*file_id, file_name.clone(), self.attr_of(&state, *file_id, node)));
-                }
-            }
-            RootNode::Link { .. } | RootNode::NoticeFile { .. } => return Err(NFS3ERR_NOTDIR),
+            RootNode::Link { .. } => return Err(NFS3ERR_NOTDIR),
         }
         out.sort_unstable_by_key(|(id, ..)| *id);
         Ok(out)
@@ -697,22 +439,15 @@ impl RootFs {
     pub fn open(&self, id: u64) -> Result<(), nfsstat3> {
         let state = self.state.lock().unwrap();
         match state.nodes.get(&id).ok_or(NFS3ERR_STALE)? {
-            RootNode::Root | RootNode::NoticeDir { .. } => Err(NFS3ERR_ISDIR),
+            RootNode::Root => Err(NFS3ERR_ISDIR),
             RootNode::Link { .. } => Err(NFS3ERR_INVAL),
-            RootNode::NoticeFile { .. } => Ok(()),
         }
     }
 
-    pub fn read(&self, id: u64, offset: u64, len: u32) -> Result<(RootAttr, Bytes), nfsstat3> {
+    pub fn read(&self, id: u64, _offset: u64, _len: u32) -> Result<(RootAttr, Bytes), nfsstat3> {
         let state = self.state.lock().unwrap();
-        let node = state.nodes.get(&id).ok_or(NFS3ERR_STALE)?;
-        match node {
-            RootNode::NoticeFile { body, .. } => {
-                let start = (offset as usize).min(body.len());
-                let end = start.saturating_add(len as usize).min(body.len());
-                Ok((self.attr_of(&state, id, node), body.slice(start..end)))
-            }
-            RootNode::Root | RootNode::NoticeDir { .. } => Err(NFS3ERR_ISDIR),
+        match state.nodes.get(&id).ok_or(NFS3ERR_STALE)? {
+            RootNode::Root => Err(NFS3ERR_ISDIR),
             RootNode::Link { .. } => Err(NFS3ERR_INVAL),
         }
     }
@@ -797,75 +532,77 @@ mod tests {
     }
 
     #[test]
-    fn root_tree_shows_pools_domains_and_transitions_cleanly_without_network() -> Result<()> {
+    fn root_tree_lists_mounted_pools_only_and_handles_duplicate_names() -> Result<()> {
         let dir = temp_dir("tree");
         let base = dir.join("home");
         fs::create_dir_all(&base)?;
         let pool_a = SecretKey::generate().public();
         let pool_b = SecretKey::generate().public();
-        let admin = SecretKey::generate().public();
-        let domains = serde_json::json!({
-            "kmbr.io": { "pool": pool_a, "admin": admin },
-            "photos.example.org": { "pool": pool_b, "admin": admin },
-        });
-        fs::write(base.join(DOMAINS_FILE), serde_json::to_vec(&domains)?)?;
+        let pool_c = SecretKey::generate().public();
+        // A stray file on disk must never create root entries.
+        fs::write(base.join("domains.json"), b"{\"ignored.example\":{\"pool\":\"11\",\"admin\":\"22\"}}")?;
 
         let reg = RootRegistry::new();
         let root = RootFs::new(base.clone(), 501, 20, reg.clone());
         let mut rx = root.changes();
 
-        // Unknown names return ENOENT immediately.
-        assert_eq!(root.lookup(ROOT, "stranger.example"), Err(NFS3ERR_NOENT));
+        // Empty when nothing is mounted; unknown names return ENOENT immediately.
+        assert!(root.list(ROOT).unwrap().is_empty());
+        assert_eq!(root.lookup(ROOT, "ignored.example"), Err(NFS3ERR_NOENT));
+        assert_eq!(root.lookup(ROOT, "family"), Err(NFS3ERR_NOENT));
 
-        // Unjoined trusted domain appears as a read-only folder with Join this pool.txt.
-        let kmbr_dir = root.lookup(ROOT, "kmbr.io").unwrap();
-        assert!(kmbr_dir.id >= 16);
-        assert_eq!(kmbr_dir.kind, RootKind::Dir);
-        assert_eq!(kmbr_dir.mode, 0o555);
-        let notice = root.lookup(kmbr_dir.id, "Join this pool.txt").unwrap();
-        assert_eq!(notice.kind, RootKind::File);
-        assert_eq!(notice.mode, 0o444);
-        assert!(root.open(notice.id).is_ok());
-        let (_, body) = root.read(notice.id, 0, 4096).unwrap();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains("puddle enroll kmbr.io") && text.contains("No network request"));
-
-        // Mounting pool_a under local name "family" exposes both "family" and "kmbr.io" as symlinks,
-        // and allocates a fresh inode for "kmbr.io" so its type never mutates in place.
-        let mount_path = dir.join("mnt/family");
+        // Mount pools including a pool whose name looks like a domain ("kmbr.io").
+        let mnt_family = dir.join("mnt/family");
+        let mnt_kmbr = dir.join("mnt/kmbr.io");
         reg.set_mounted(
             base.join("pools/family"),
-            MountedPool { name: "family".into(), pool_id: pool_a, dir: mount_path.clone() },
+            MountedPool { name: "family".into(), pool_id: pool_a, dir: mnt_family.clone() },
         );
-        root.refresh();
+        reg.set_mounted(
+            base.join("pools/kmbr.io"),
+            MountedPool { name: "kmbr.io".into(), pool_id: pool_b, dir: mnt_kmbr.clone() },
+        );
+        let entries = root.refresh();
         assert!(rx.has_changed().unwrap());
         rx.borrow_and_update();
-
-        // Old notice directory inode is now stale.
-        assert_eq!(root.getattr(kmbr_dir.id), Err(NFS3ERR_STALE));
-        let kmbr_link = root.lookup(ROOT, "kmbr.io").unwrap();
-        assert_eq!(kmbr_link.kind, RootKind::Link);
-        assert_ne!(kmbr_link.id, kmbr_dir.id);
-        let (_, target) = root.readlink(kmbr_link.id).unwrap();
-        assert_eq!(PathBuf::from(String::from_utf8(target).unwrap()), mount_path);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.kind == "pool"));
 
         let family_link = root.lookup(ROOT, "family").unwrap();
+        assert!(family_link.id >= 16);
         assert_eq!(family_link.kind, RootKind::Link);
-        assert_eq!(root.readlink(family_link.id).unwrap().1, mount_path.as_os_str().as_bytes());
+        assert_eq!(root.readlink(family_link.id).unwrap().1, mnt_family.as_os_str().as_bytes());
+
+        let kmbr_link = root.lookup(ROOT, "kmbr.io").unwrap();
+        assert_eq!(kmbr_link.kind, RootKind::Link);
+        assert_eq!(root.readlink(kmbr_link.id).unwrap().1, mnt_kmbr.as_os_str().as_bytes());
 
         // Stable refresh keeps the same inode IDs and does not emit spurious change notifications.
         root.refresh();
         assert!(!rx.has_changed().unwrap());
+        assert_eq!(root.lookup(ROOT, "family").unwrap().id, family_link.id);
         assert_eq!(root.lookup(ROOT, "kmbr.io").unwrap().id, kmbr_link.id);
 
-        // Unmounting pool_a transitions kmbr.io back to a fresh notice dir and removes family.
+        // Case-insensitive duplicate pool names keep only the first mounted entry.
+        reg.set_mounted(
+            base.join("pools/z-upper"),
+            MountedPool { name: "Family".into(), pool_id: pool_c, dir: dir.join("mnt/Family") },
+        );
+        let deduped = root.refresh();
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(root.lookup(ROOT, "Family"), Err(NFS3ERR_NOENT));
+        assert_eq!(root.lookup(ROOT, "family").unwrap().id, family_link.id);
+
+        // Unmounting removes the symlink and leaves its old inode stale.
         reg.clear_mounted(&base.join("pools/family"));
         root.refresh();
         assert!(rx.has_changed().unwrap());
+        assert_eq!(root.getattr(family_link.id), Err(NFS3ERR_STALE));
         assert_eq!(root.lookup(ROOT, "family"), Err(NFS3ERR_NOENT));
-        let kmbr_again = root.lookup(ROOT, "kmbr.io").unwrap();
-        assert_eq!(kmbr_again.kind, RootKind::Dir);
-        assert_ne!(kmbr_again.id, kmbr_link.id);
+        // Now the previously shadowed "Family" pool appears with a fresh inode.
+        let upper_link = root.lookup(ROOT, "Family").unwrap();
+        assert_eq!(upper_link.kind, RootKind::Link);
+        assert_ne!(upper_link.id, family_link.id);
 
         fs::remove_dir_all(&dir)?;
         Ok(())

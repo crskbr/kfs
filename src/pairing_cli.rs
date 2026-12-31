@@ -39,8 +39,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use crate::domains;
-
 const LOCK_FILE: &str = "pairing.lock";
 const COUNT_FILE: &str = "pair-counters.json";
 const KEY_FILE: &str = "pair-keys.json";
@@ -514,18 +512,6 @@ fn names_collide(a: &str, b: &str) -> bool {
     na == nb || (cfg!(target_os = "macos") && na.eq_ignore_ascii_case(&nb))
 }
 
-fn check_offered_name(base: &Path, name: &str, pool: EndpointId, admins: &[EndpointId]) -> Result<()> {
-    if admins.is_empty() { return domains::check_local_name(base, name, pool, None); }
-    let mut last = None;
-    for &admin in admins {
-        match domains::check_local_name(base, name, pool, Some(admin)) {
-            Ok(()) => return Ok(()),
-            Err(err) => last = Some(err),
-        }
-    }
-    Err(last.context("no offered admin matches the saved domain")?)
-}
-
 fn base_is_occupied(base: &Path) -> Result<bool> {
     Ok(base.join("config.json").try_exists()?
         || base.join("members.bin").try_exists()?
@@ -546,13 +532,11 @@ fn plan_offer_home(
     planned_names: &mut Vec<String>,
     pool_id: EndpointId,
     pool_name: &str,
-    admins: &[EndpointId],
     personal_device: Option<&str>,
 ) -> Result<(PathBuf, Option<Config>)> {
     ensure!(!base.join("pools").symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
         "pools directory is a symbolic link");
     layout::validate(pool_name)?;
-    check_offered_name(base, pool_name, pool_id, admins)?;
     for (_, existing_id, existing_name) in existing {
         if *existing_id == pool_id {
             bail!("pool {pool_name:?} is already joined on this device");
@@ -942,12 +926,10 @@ fn plan_personal_offer(
     let mut all_configs = Vec::with_capacity(offer.pools.len());
 
     for pool in &offer.pools {
-        let admin_ids: Vec<EndpointId> = pool.admins.iter().map(|a| a.addr.id).collect();
         let planned = (|| -> Result<(PathBuf, Option<Config>)> {
             layout::validate(&pool.name)?;
             ensure!(!planned_names.iter().any(|name| names_collide(name, &pool.name)),
                 "duplicate pool name in pairing offer");
-            check_offered_name(base, &pool.name, pool.id, &admin_ids)?;
             let stage = stage_home(base, pool.id)?;
             let previous = pending_home_cfg(&stage)?;
             for (home, id, name) in &existing {
@@ -970,11 +952,7 @@ fn plan_personal_offer(
         match planned {
             Ok((home, resumed)) => {
                 let mut cfg = resumed.unwrap_or_else(|| Config::new(pool.id, pool.name.clone(), device_name.to_owned()));
-                let saved_admin = if domains::canonical(&pool.name).is_ok() {
-                    domains::binding(base, &pool.name, Some(pool.id), None)?.map(|binding| binding.admin)
-                } else { None };
-                cfg.peers = pool.admins.iter().filter(|a| saved_admin.is_none_or(|id| a.addr.id == id))
-                    .map(|a| a.addr.clone()).collect();
+                cfg.peers = pool.admins.iter().map(|a| a.addr.clone()).collect();
                 all_configs.push(cfg.clone());
                 accepted.push((home, cfg));
             }
@@ -1000,7 +978,7 @@ fn apply_storage_offer(base: &Path, pools: Vec<StoragePool>, device_name: &str) 
     for pool in pools {
         let home = match plan_offer_home(
             base, &existing, &mut used_base, &mut planned_homes, &mut planned_names,
-            pool.id, &pool.name, &[], None,
+            pool.id, &pool.name, None,
         ) {
             Ok((home, _)) => home,
             Err(err) => {
