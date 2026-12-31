@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Small untrusted mailbox boundary for passkey orders. The local pool daemon
 //! performs every authorization check; this client only carries JSON.
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,6 @@ pub enum Status { Done, Refused, Failed }
 
 #[allow(async_fn_in_trait)]
 pub trait OrderMailbox {
-    async fn waiting(&self) -> Result<Vec<WaitingOrder>>;
     async fn report(&self, id: &str, status: Status, message: &str) -> Result<()>;
 }
 
@@ -39,8 +38,9 @@ pub trait OrderExecutor {
     async fn execute(&self, order: Order, assertion: Assertion) -> Result<String>;
 }
 
-pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &E) -> Result<()> {
-    let orders = mailbox.waiting().await?;
+pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &E,
+    orders: Vec<WaitingOrder>) -> Result<()>
+{
     ensure!(orders.len() <= 8, "too many waiting orders");
     for waiting in orders {
         ensure!(waiting.id.len() == 32 && waiting.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
@@ -79,16 +79,20 @@ pub struct HttpMailbox<'a> {
     pub token: &'a str,
 }
 
-impl OrderMailbox for HttpMailbox<'_> {
-    async fn waiting(&self) -> Result<Vec<WaitingOrder>> {
-        let resp = self.client.get(format!("{}/v1/actions", self.base_url))
+impl HttpMailbox<'_> {
+    /// Asks the service to answer once there is an order, or with none after `wait`.
+    pub async fn waiting(&self, wait: Duration) -> Result<Vec<WaitingOrder>> {
+        let resp = self.client.get(format!("{}/v1/actions?wait={}", self.base_url, wait.as_secs()))
+            .timeout(wait + super::REQUEST_TIMEOUT)
             .bearer_auth(self.token).send().await
             .map_err(|e| anyhow::anyhow!("order request failed: {}", e.without_url()))?;
         ensure!(resp.status().is_success(), "service refused order poll");
         let bytes = read_bounded(resp, MAX_ORDERS_BYTES).await?;
         serde_json::from_slice(&bytes).context("service returned invalid order JSON")
     }
+}
 
+impl OrderMailbox for HttpMailbox<'_> {
     async fn report(&self, id: &str, status: Status, message: &str) -> Result<()> {
         let resp = self.client.post(format!("{}/v1/actions/{id}/result", self.base_url))
             .bearer_auth(self.token)
@@ -107,7 +111,6 @@ mod tests {
 
     struct Hostile { orders: Vec<WaitingOrder>, results: Mutex<Vec<(String, Status, String)>> }
     impl OrderMailbox for Hostile {
-        async fn waiting(&self) -> Result<Vec<WaitingOrder>> { Ok(self.orders.clone()) }
         async fn report(&self, id: &str, status: Status, message: &str) -> Result<()> {
             self.results.lock().unwrap().push((id.into(), status, message.into())); Ok(())
         }
@@ -131,7 +134,7 @@ mod tests {
                 authenticator_data: "x".into(), signature: "x".into() },
             text: Some("Remove every device".into()) }], results: Mutex::new(Vec::new()) };
         let recorder = Recorder(Mutex::new(Vec::new()));
-        process(&server, &recorder).await.unwrap();
+        process(&server, &recorder, server.orders.clone()).await.unwrap();
         assert_eq!(recorder.0.lock().unwrap().as_slice(), &[order]);
         assert_eq!(server.results.lock().unwrap()[0].2, "Done", "local text stays on this device");
     }
@@ -185,7 +188,7 @@ mod tests {
                 text: Some("Remove this pool".into()) },
         ], results: Mutex::new(Vec::new()) };
         let executor = Verified { home: home.clone(), pool, me, seen: Mutex::new(Vec::new()) };
-        process(&server, &executor).await.unwrap();
+        process(&server, &executor, server.orders.clone()).await.unwrap();
         assert_eq!(executor.seen.lock().unwrap().as_slice(), &[order.action]);
         let results = server.results.lock().unwrap();
         assert_eq!(results[0].1, Status::Refused);

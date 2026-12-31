@@ -370,6 +370,8 @@ one before it by the same author.
   Each linked device reports its own public key in the pool, and the key of the
   person it was enrolled for, because an order has to name them. Both are
   hints: the executor checks its member log, never the report.
+  A linked admin device that trusts a passkey keeps one request for orders open,
+  so an approval takes effect within seconds rather than at the next report.
   An order binds the organization, derived pool ID, one executor, exact target
   keys and values, random ID, issue time and expiry. The challenge is BLAKE3
   `derive_key` over the canonical encoding in `tests/order_vectors.json`.

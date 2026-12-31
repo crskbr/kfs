@@ -52,6 +52,12 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const CHANGE_INTERVAL: Duration = Duration::from_secs(10);
 /// Pools take a moment to open. Until then "no pools" would be wrong, so nothing is sent.
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
+/// How long the service may hold a request for orders open.
+#[cfg(feature = "cli")]
+const ORDER_WAIT: Duration = Duration::from_secs(25);
+/// Between requests for orders, for a service that answers at once or repeats itself.
+#[cfg(feature = "cli")]
+const ORDER_INTERVAL: Duration = Duration::from_secs(5);
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -839,6 +845,71 @@ pub async fn run_reporter(base: PathBuf, registry: Arc<PoolRegistry>, stop: watc
     run_reporter_with(base, registry, stop, ReporterConfig::default()).await;
 }
 
+/// The usable link, or none when this device is not linked.
+fn active_link(base: &Path) -> Option<(String, String, Zeroizing<String>)> {
+    match load(base) {
+        Ok(Some(mut link)) if link.is_active() => match validate_service_url(&link.url) {
+            Ok(url) => link.token.take().map(|t| (url, link.machine_id.clone(), Zeroizing::new(t))),
+            Err(e) => {
+                tracing::debug!("ignoring invalid service URL in service.json: {e:#}");
+                None
+            }
+        },
+        Ok(_) => None,
+        Err(e) => {
+            tracing::debug!("reading service.json: {e:#}");
+            None
+        }
+    }
+}
+
+/// Runs in the supervisor beside `run_reporter`. While this device is linked and trusts a passkey
+/// for a pool it administers, it keeps a request for orders open, so one arrives within seconds.
+#[cfg(feature = "cli")]
+pub async fn run_orders(base: PathBuf, registry: Arc<PoolRegistry>, stop: watch::Receiver<bool>) {
+    run_orders_with(base, registry, stop, ORDER_INTERVAL).await;
+}
+
+#[cfg(feature = "cli")]
+async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: watch::Receiver<bool>, interval: Duration) {
+    let Ok(client) = build_client() else { return };
+    let mut failures = 0u32;
+    while !*stop.borrow() {
+        let homes = registry.order_homes();
+        let link = if homes.is_empty() { None } else { active_link(&base) };
+        let mut pause = RELOAD_INTERVAL.min(interval);
+        if let Some(link) = link {
+            let begun = Instant::now();
+            let mailbox = orders_client::HttpMailbox { client: &client, base_url: &link.0, token: &link.2 };
+            let answer = tokio::select! {
+                r = mailbox.waiting(ORDER_WAIT) => r,
+                _ = stop.wait_for(|s| *s) => return,
+            };
+            let done = match answer {
+                // `puddle down` may have run while the request was open.
+                Ok(_) if active_link(&base).as_ref() != Some(&link) => Ok(()),
+                Ok(orders) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders).await,
+                Err(e) => Err(e),
+            };
+            pause = match done {
+                Ok(()) => {
+                    failures = 0;
+                    interval.saturating_sub(begun.elapsed())
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    tracing::debug!("service order poll failed: {e:#}");
+                    backoff_delay(failures, interval, BACKOFF_MAX, rand::random::<f64>())
+                }
+            };
+        }
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return,
+            _ = tokio::time::sleep(pause) => {}
+        }
+    }
+}
+
 async fn run_reporter_with(
     base: PathBuf,
     registry: Arc<PoolRegistry>,
@@ -867,24 +938,7 @@ async fn run_reporter_with(
             break;
         }
 
-        let current = match load(&base) {
-            Ok(Some(mut link)) if link.is_active() => {
-                match validate_service_url(&link.url) {
-                    Ok(valid_url) => link.token.take().map(|t| (valid_url, link.machine_id.clone(), Zeroizing::new(t))),
-                    Err(e) => {
-                        tracing::debug!("ignoring invalid service URL in service.json: {e:#}");
-                        None
-                    }
-                }
-            }
-            Ok(_) => None,
-            Err(e) => {
-                tracing::debug!("reading service.json: {e:#}");
-                None
-            }
-        };
-
-        let Some((url, machine_id, token)) = current else {
+        let Some((url, machine_id, token)) = active_link(&base) else {
             active_key = None;
             last_sent = None;
             last_sent_at = None;
@@ -939,16 +993,6 @@ async fn run_reporter_with(
                         match record_report(&base, &url, &machine_id, &token, now_ms()) {
                             Ok(_) => last_saved_at = Some(Instant::now()),
                             Err(e) => tracing::debug!("updating service.json after report: {e:#}"),
-                        }
-                    }
-                    #[cfg(feature = "cli")]
-                    {
-                        let homes = registry.order_homes();
-                        if !homes.is_empty() {
-                            let mailbox = orders_client::HttpMailbox { client: &client, base_url: &url, token: &token };
-                            if let Err(e) = orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }).await {
-                                tracing::debug!("service order poll failed: {e:#}");
-                            }
                         }
                     }
                 }
@@ -1640,6 +1684,55 @@ mod tests {
         assert!((2..=4).contains(&got.len()), "sent {} reports", got.len());
         assert_eq!(got.last().unwrap().pools[0].size, snap.size, "the last change was not reported");
 
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn orders_are_asked_for_only_with_a_trusted_passkey_and_dropped_after_unlinking() {
+        let base = scratch("orders-poll");
+        let home = base.join("pool-a");
+        std::fs::create_dir_all(&home).unwrap();
+        let pool = iroh::SecretKey::generate().public();
+        let me = iroh::SecretKey::generate().public();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order = serde_json::json!([{"id": "03".repeat(16), "order": {"version": 1, "org_id": "01".repeat(16),
+            "pool_id": service_pool_id(&pool), "executor": me, "action": {"kind": "remove_device", "device": me},
+            "id": "09".repeat(32), "issued_ms": 1, "expires_ms": 2}, "assertion": {"credential_id": "x",
+            "client_data_json": "x", "authenticator_data": "x", "signature": "x"}}]);
+        let (seen_srv, order_srv, base_srv) = (seen.clone(), order.clone(), base.clone());
+        let (url, srv) = start_server(move |req| {
+            let (seen, order, base) = (seen_srv.clone(), order_srv.clone(), base_srv.clone());
+            async move {
+                let polls = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(req.path.clone());
+                    seen.iter().filter(|p| p.starts_with("/v1/actions?")).count()
+                };
+                if req.path.ends_with("/result") { return TestReply::status(204, "No Content") }
+                // The device is unlinked while the third request is open.
+                if polls == 3 { unlink(&base).unwrap(); }
+                if polls >= 2 { TestReply::json(200, "OK", &order) } else { TestReply::json(200, "OK", &serde_json::json!([])) }
+            }
+        }).await;
+        save_linked(&base, url, "55".repeat(16), "tok".into()).unwrap();
+        let registry = PoolRegistry::new();
+        registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
+            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(seen.lock().unwrap().is_empty(), "asked for orders without a trusted passkey");
+
+        std::fs::write(home.join("orders-passkeys.json"), "{}").unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let paths = seen.lock().unwrap().clone();
+        let result = format!("/v1/actions/{}/result", "03".repeat(16));
+        assert_eq!(paths, ["/v1/actions?wait=25", "/v1/actions?wait=25", &result, "/v1/actions?wait=25"],
+            "the order that came after unlinking must not be answered");
         let _ = stop_tx.send(true);
         task.await.unwrap();
         srv.abort();
