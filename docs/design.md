@@ -259,17 +259,20 @@ one before it by the same author.
   public key on that admin device. A signed operation records the role and current
   key ID. Only the last permission in that author's valid chain counts. Disabling
   it ends future enrollment through that admin. The issuer keeps its enabled
-  permissions locally in a checksummed `enrollments-v2.bin` file: the current
-  grant hash, the epoch (number and key ID) and revocations seen when a human
-  last approved the person, and the hashes of any renewed grants. After a pool
-  key change, each issuing admin automatically signs its own enabled permissions
-  again under the new key while it is a keyed admin holding that key, no rotation
-  or pending removal remains, and the member log is not near its cap. Renewal
-  preserves the human approval epoch and never counts as a human approval. If
-  the log drops the end of a chain, an old permission cannot become usable again
-  without a matching local entry. A missing, damaged or unknown-format local
-  file fails closed: nothing is renewed and nothing is enrolled. Disable and
-  re-enable the permission to recreate it.
+  `user -> grant hash` map locally in a checksummed `enrollments-v2.bin` file.
+  After a pool key change, each issuing admin automatically signs its own enabled
+  permissions again under the new key while it is a keyed admin holding that key,
+  no rotation or pending removal remains, and the member log is not near its cap.
+  Immediately before each automatic renewal's `Enrollment`, the issuer writes a
+  signed `RenewEnrollment` marker naming the previous grant hash. Replay gives
+  every grant an origin epoch: an ordinary `Enrollment` starts a fresh origin at
+  its own epoch, while a marked `Enrollment` inherits the origin of that author's
+  current head permission for the same user. An invalid, dangling or mismatched
+  marker fails closed without affecting other operations or people. If the log
+  drops the end of a chain, an old permission cannot become usable again without
+  a matching local entry. A missing, damaged or unknown-format local file fails
+  closed: nothing is renewed and nothing is enrolled, though revoking a person
+  never depends on reading it. Disable and re-enable the permission to recreate it.
 - **Proof.** A new device connects as itself and presents a signed request bound to
   the pool, issuer, device signing and sealing keys and device name. The issuer
   returns the current permission hash. The client saves its device keys for a
@@ -291,27 +294,22 @@ one before it by the same author.
   devices. Publish the batch together locally. Rotation expires every outstanding
   invite. Other people's enabled permissions renew automatically on their issuing
   admins. A signed revocation immediately after the rotation names the personal
-  ID. Its cutoff covers admissions under any lower epoch number and under an
-  equal epoch number with a different key than the revoker's own rotation.
-  If another issuer admitted a device under such an epoch while disconnected,
-  updated peers withhold further keys when the revoker was a keyed admin with
-  removal authority over that device, and an eligible online admin removes it
-  and rotates again. An issuer never renews a person named in a keyed admin's
-  revocation if its human approval did not know of that revocation: approval
-  epoch below the revocation's, equal number under a different key, or a
-  revocation absent when approved. If that revocation arrives after the issuer
-  already renewed, the issuer stages the withdrawal on disk, withdraws the
-  permission, removes the devices it admitted through renewed grants via the
-  ordinary removal path (changing the key), and drops the local record. This
-  covers longer competing branches once the issuer returns. If a partitioned
-  issuer renewed on a longer competing branch, admitted devices under a higher
-  epoch number than the revocation, and never returns, other peers cannot tell
-  those admissions from a later re-approval; remove them manually after sync.
-  A deliberate human approval made under the revocation's own epoch or a later
-  one on the same branch records the seen revocations locally and keeps renewing
-  across future key changes. The cutoff cannot cover a device with missing
-  attribution or an admin outside the revoker's authority. Check the member list
-  after partitions heal.
+  ID. Replay compares each admitted device's origin epoch (inherited from the
+  grant that admitted it) against the revoker's rotation: any lower epoch number
+  or equal epoch number under a different key is covered. Because automatic
+  renewals preserve the original human-approved origin epoch in the signed log,
+  updated peers withhold further keys from and remove devices admitted through
+  renewals on any competing branch length when the revoker was a keyed admin with
+  removal authority over that device, even if the issuing admin is removed or
+  never returns. A permission whose origin is covered by a keyed admin's
+  revocation cannot enroll devices and is never renewed. A deliberate human
+  approval made under the revocation's own epoch or a later one starts a fresh
+  origin and keeps renewing across future key changes; if a competing equal-number
+  revocation exists on the current epoch, the admin rotates first so the fresh
+  origin is strictly above it. What remains outside automatic cutoff is a
+  deliberate human approval made on a longer competing branch that had not seen
+  the revocation, a device with missing attribution, or an admin outside the
+  revoker's authority. Check the member list after partitions heal.
 - **Invites.** An invite has a role, an expiry and a number of uses, and any member can accept
   it. Two members out of contact can both accept a single-use invite. Both devices then show
   in the list, and an admin can remove one. Changing the pool key ends every earlier invite.
@@ -631,17 +629,18 @@ generated on this device carry that name in the existing ticket field.
   enrollment. Older local daemons reject the new mount path request. Restart kfs
   after updating to use the shortcut. No peer message or pool format changes here.
 
-- Personal enrollment uses an additional join request and a trailing member operation.
-  Peers that preserve unknown operations ignore the permission. They understand the
-  resulting ordinary admin add and key grant. Older servers cannot answer enrollment
-  requests, and builds predating unknown operations reject the updated log. Upgrade
-  those devices before enabling enrollment. Existing pools create no permissions
-  automatically. Automatic renewal uses the existing `Enrollment` operation with no
-  wire format change; older admins do not renew automatically. On upgrade, legacy
-  `enrollments.bin` is read and removed once `enrollments-v2.bin` is written. Legacy
-  entries without approval metadata renew only when no `RevokeEnrollment` for that
-  person exists in the log. Downgrading to an older kfs sees no `enrollments.bin`
-  and fails closed.
+- Personal enrollment uses an additional join request and trailing member
+  operations (`Enrollment`, `EnrolledDevice`, `RenewEnrollment`). Peers that
+  preserve unknown operations keep and forward `RenewEnrollment` unchanged
+  without acting on it, leaving `prev`-chain rules unaffected. They understand
+  the resulting ordinary admin add and key grant. Older servers cannot answer
+  enrollment requests, older admins do not renew automatically, and builds
+  predating unknown operations reject the updated log. Upgrade those devices
+  before enabling enrollment. Existing pools create no permissions automatically.
+  On first settled run with only legacy `enrollments.bin`, only permissions
+  usable right now under the current key are migrated to `enrollments-v2.bin`
+  and already-expired entries are dropped; `enrollments.bin` is then deleted so
+  downgrading to an older kfs sees no `enrollments.bin` and fails closed.
 
 - Storage forwarding appends three join requests. Older storage peers cannot
   take deposits and older admins cannot receive them. Direct approval still
@@ -666,12 +665,13 @@ generated on this device carry that name in the existing ticket field.
   Role replacement and device reset use existing permission, removal and
   rotation operations. Builds predating unknown kinds reject the updated log.
 
-- Peers that preserve unknown operations forward the personal revocation marker.
-  They enforce ordinary removals and rotations but can grant a new key to a late
-  enrollment until an updated admin completes its removal. Builds from before the
-  equal-number competing-epoch rule only withhold keys from admissions with a
-  lower epoch number. Older daemons reject the local revoke command. No new
-  network request is required.
+- Peers that preserve unknown operations forward the personal revocation and
+  renewal markers. They enforce ordinary removals and rotations, but builds from
+  before `RenewEnrollment` and the equal-number competing-epoch rule only withhold
+  keys from admissions with a lower epoch number and can grant keys to a device
+  admitted through a renewal on an equal- or higher-number competing branch until
+  an updated admin removes it. Older daemons reject the local revoke command. No
+  new network request is required.
 
 - Version 2 has its own protocol names and invite prefix, so versions 1 and 2 ignore each
   other instead of misreading each other.

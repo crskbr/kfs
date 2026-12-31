@@ -366,14 +366,16 @@ the same identity back in. If you suspect theft, use a new identity.
 
 Check `kfs members` for older or invited devices and remove those separately.
 Check again when offline admins reconnect. Updated peers withhold new keys from
-late enrollments made under older keys or competing equal-number keys when the
-revoking admin has authority over the device. An authorized updated admin must
-be online to finish removal. When a partitioned issuer returns after renewing
-on a longer competing branch, it withdraws the permission and removes the
-devices it admitted through that renewal. If that issuer never returns, remove
-those devices manually. Older peers may still share keys until they see that
-removal. Devices can keep files they already had. Forgetting a local identity
-with `kfs identity forget USER_ID` leaves devices, permissions and backups intact.
+late enrollments whose original human approval predated the revocation (lower
+epoch or competing equal-number epoch), including devices admitted through
+automatic renewals on longer competing branches even if the issuer never
+returns, when the revoking admin has authority over the device. An authorized
+updated admin must be online to finish removal. A deliberate human approval made
+on a longer branch that had not seen the revocation is not caught automatically;
+remove those devices manually after sync. Older peers may still share keys until
+they see a removal. Devices can keep files they already had. Forgetting a local
+identity with `kfs identity forget USER_ID` leaves devices, permissions and
+backups intact.
 
 ## Find a pool by domain
 

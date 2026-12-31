@@ -1155,31 +1155,6 @@ impl Core {
         Ok(out)
     }
 
-    fn reconcile_withdrawals(&self) -> Result<()> {
-        let writer = self.member_writer.lock().unwrap();
-        let me = self.ep.id();
-        let view = self.members.read().unwrap().view.clone();
-        enrollments::stage_withdrawals(&self.set.home, &view, me)?;
-        self.change_members_locked(&writer, false, |log, ring| {
-            enrollments::apply_withdrawals(&self.set.home, log, &self.key, ring, now_ms())
-        })?;
-        let view = self.members.read().unwrap().view.clone();
-        enrollments::finish_staged_withdrawals(&self.set.home, &view, me)?;
-        Ok(())
-    }
-
-    fn revoke_enrollment_local(&self, user: EndpointId) -> Result<usize> {
-        let writer = self.member_writer.lock().unwrap();
-        let count = self.change_members_locked(&writer, true, |log, ring| {
-            enrollments::human_revoke_enrollment(&self.set.home, log, &self.key, ring, user, now_ms())
-        })?;
-        let view = self.members.read().unwrap().view.clone();
-        if let Err(e) = enrollments::finish_staged_withdrawals(&self.set.home, &view, self.ep.id()) {
-            tracing::warn!("cleaning up revoked enrollment record: {e:#}");
-        }
-        Ok(count)
-    }
-
     fn renew_enrollments(&self) -> Result<()> {
         let writer = self.member_writer.lock().unwrap();
         self.change_members_locked(&writer, false, |log, ring| {
@@ -1255,21 +1230,14 @@ impl Core {
             if self.leaving.load(Ordering::Relaxed) || !self.role().is_some_and(Role::trusted) {
                 continue;
             }
-            let (revoke, withdraw, rotate, lacking, renew) = {
+            let (revoke, rotate, lacking, renew) = {
                 let m = self.members.read().unwrap();
                 let me = self.ep.id();
                 let revoke = !m.view.revocation_targets(me).is_empty();
-                let withdraw = match enrollments::has_pending_withdrawal(&self.set.home, &m.view, me, &m.ring) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        tracing::warn!("reading enrollment permissions: {e:#}");
-                        false
-                    }
-                };
                 let rotate = m.view.needs_rotation() && m.view.may_rotate(&me);
                 let lacking = m.view.without_key(now_ms());
-                let renew = if !revoke && !withdraw && !rotate {
-                    match enrollments::has_pending_renewal(&self.set.home, &m.log, me, &m.ring) {
+                let renew = if !revoke && !rotate && lacking.is_empty() {
+                    match enrollments::has_pending_renewal(&self.set.home, &m.log, &m.view, me, &m.ring) {
                         Ok(r) => r,
                         Err(e) => {
                             tracing::warn!("reading enrollment permissions: {e:#}");
@@ -1279,12 +1247,10 @@ impl Core {
                 } else {
                     false
                 };
-                (revoke, withdraw, rotate, lacking, renew)
+                (revoke, rotate, lacking, renew)
             };
             let result = if revoke {
                 self.change_members(|log, ring| log.finish_revocations(&self.key, ring, now_ms()))
-            } else if withdraw {
-                self.reconcile_withdrawals()
             } else if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
             } else if !lacking.is_empty() && self.pool_key().is_some() && !self.needs_rotation() {

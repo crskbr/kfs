@@ -120,6 +120,10 @@ pub enum Body {
     UserName { user: EndpointId, previous: Option<OpHash>, key: KeyId, sealed: Vec<u8> },
     /// One device requested access. The issuing admin approved its preceding Add.
     ApprovedDevice { user: EndpointId, device: Device, epoch: KeyId, proof: Vec<u8> },
+    /// Immediately precedes an automatic renewal's `Enrollment` by the same admin.
+    /// Names the previous grant hash so every updated peer can trace the permission
+    /// back to its human-approved origin epoch.
+    RenewEnrollment { user: EndpointId, previous: OpHash },
     /// From a newer kfs. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
@@ -127,7 +131,7 @@ pub enum Body {
 }
 
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 12;
+const KINDS: u32 = 13;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -180,13 +184,22 @@ pub struct Member {
     by: EndpointId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RevocationRec {
-    pub hash: OpHash,
-    pub user: EndpointId,
-    pub by: EndpointId,
-    pub number: u32,
-    pub key: KeyId,
+#[derive(Debug, Clone, Copy)]
+struct EnrollmentRec {
+    epoch: KeyId,
+    grant: OpHash,
+    role: Role,
+    /// Key ID of the human-approved epoch that started this permission chain,
+    /// or `None` if an invalid/mismatched `RenewEnrollment` marker preceded it.
+    origin: Option<KeyId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RevocationRec {
+    user: EndpointId,
+    by: EndpointId,
+    number: u32,
+    key: KeyId,
 }
 
 #[derive(Debug, Clone)]
@@ -198,12 +211,11 @@ pub struct View {
     pub removed: BTreeSet<EndpointId>,
     nodes: BTreeMap<EndpointId, Node>,
     pub(crate) enrolled: BTreeMap<EndpointId, (EndpointId, EndpointId)>,
-    pub(crate) enrolled_grants: BTreeMap<EndpointId, OpHash>,
-    pub(crate) revocations: Vec<RevocationRec>,
+    revocations: Vec<RevocationRec>,
     epoch_numbers: BTreeMap<KeyId, u32>,
     pending_removals: BTreeSet<EndpointId>,
     names: BTreeMap<EndpointId, UserName>,
-    enrollments: BTreeMap<(EndpointId, EndpointId), (KeyId, OpHash, Role)>,
+    enrollments: BTreeMap<(EndpointId, EndpointId), EnrollmentRec>,
     invites: BTreeMap<EndpointId, InviteRec>,
     invite_uses: BTreeMap<EndpointId, u32>,
     /// The invite each device used, and when it says it did.
@@ -343,7 +355,11 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
         Body::UserName { sealed, .. } => ensure!(sealed.is_empty() || (41..=40 + MAX_NAME).contains(&sealed.len()), "bad label size"),
         Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
         Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
-        Body::Remove { .. } | Body::Grant { .. } | Body::RevokeEnrollment { .. } | Body::Unknown => {}
+        Body::Remove { .. }
+        | Body::Grant { .. }
+        | Body::RevokeEnrollment { .. }
+        | Body::RenewEnrollment { .. }
+        | Body::Unknown => {}
     }
     Ok(())
 }
@@ -622,6 +638,20 @@ impl Log {
         self.push(me, Body::Enrollment { user, role, epoch }, now).map(drop)
     }
 
+    pub(crate) fn renew_enrollment(&mut self, me: &SecretKey, user: EndpointId, expected: OpHash, now: u64) -> Result<OpHash> {
+        let view = self.view();
+        let by = me.public();
+        let (_, current) = view.epoch().context(NO_KEY_YET)?;
+        ensure!(view.revocation_targets(by).is_empty(), "finish revocations first");
+        let (grant, role) = view.renewable_enrollment(by, user).context("permission cannot be renewed")?;
+        ensure!(grant == expected, "permission changed");
+        self.push(me, Body::RenewEnrollment { user, previous: grant }, now)?;
+        let op = self.push(me, Body::Enrollment { user, role: Some(role), epoch: current }, now)?;
+        let hash = hash_of(&op);
+        ensure!(self.view().enrollment(by, user) == Some((hash, role)), "renewed permission not recorded");
+        Ok(hash)
+    }
+
     /// Admin only. Returns the invite's secret seed, which is shown to the invitee.
     pub fn invite(&mut self, me: &SecretKey, role: Role, uses: u32, expires: u64, now: u64) -> Result<[u8; 32]> {
         let view = self.view();
@@ -652,13 +682,9 @@ impl Log {
         let view = self.view();
         ensure!(view.role(&by) == Some(Role::Admin), "only an admin can revoke enrollment");
         let targets: Vec<_> = view.enrolled.iter().filter_map(|(&id, &(owner, _))| (owner == user).then_some(id)).collect();
-        let has_permission = view.enrollments.iter().any(|(&(issuer, id), &(epoch_key, _, _))| {
-            id == user && (
-                view.enrollment(issuer, user).is_some()
-                || (view.may_rotate(&issuer) && view.epoch_numbers.get(&epoch_key).is_some_and(|&n| {
-                    !view.revocations.iter().any(|r| r.user == user && (n < r.number || (n == r.number && epoch_key != r.key)))
-                }))
-            )
+        let has_permission = view.enrollments.iter().any(|(&(issuer, id), rec)| {
+            id == user && (view.enrollment(issuer, user).is_some()
+                || (view.may_rotate(&issuer) && view.origin_usable(user, rec.origin)))
         });
         ensure!(!targets.is_empty() || has_permission, "no active permission or enrolled devices for this identity");
         ensure!(!targets.contains(&by), "cannot revoke this device itself; use another admin");
@@ -668,7 +694,7 @@ impl Log {
         Ok(targets.len())
     }
 
-    pub(crate) fn remove_batch(&mut self, me: &SecretKey, targets: &[EndpointId], ring: &Ring, now: u64) -> Result<()> {
+    fn remove_batch(&mut self, me: &SecretKey, targets: &[EndpointId], ring: &Ring, now: u64) -> Result<()> {
         let view = self.view();
         ensure!(view.may_rotate(&me.public()) && view.epoch().is_some_and(|(_, key)| ring.contains_key(&key)), NO_KEY_YET);
         for &device in targets {
@@ -863,10 +889,9 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     // target -> (author, cut), from admins already read
     let mut candidates: BTreeMap<EndpointId, Vec<(EndpointId, Cut)>> = BTreeMap::new();
     let mut removed = BTreeSet::new();
-    let mut enrollments = BTreeMap::new();
+    let mut enrollments: BTreeMap<(EndpointId, EndpointId), EnrollmentRec> = BTreeMap::new();
     let mut enrolled = BTreeMap::new();
-    let mut enrolled_grants = BTreeMap::new();
-    let mut admission_keys = BTreeMap::new();
+    let mut admission_origins: BTreeMap<EndpointId, Option<KeyId>> = BTreeMap::new();
     let mut revocations = Vec::new();
     let mut labels = BTreeMap::new();
     let mut invites: BTreeMap<EndpointId, InviteRec> = BTreeMap::new();
@@ -896,6 +921,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         let mut admission = None;
         let mut last_epoch = None;
+        let mut last_renewal: Option<(OpHash, EndpointId, OpHash)> = None;
         for s in &list {
             if s.op.n > cut {
                 break;
@@ -911,7 +937,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         && hash == s.op.prev && added == device && role.trusted()
                     {
                         enrolled.insert(device.id, (*user, x));
-                        admission_keys.insert(device.id, *epoch);
+                        admission_origins.insert(device.id, Some(*epoch));
                     }
                 }
                 Body::EnrolledDevice { device, user, grant, .. } => {
@@ -919,12 +945,11 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     // Later disables and key rotations leave its provenance intact.
                     if let Some((hash, added, role)) = admission
                         && hash == s.op.prev && added == device
-                        && let Some((epoch, permission, allowed)) = enrollments.get(&(x, *user))
-                        && permission == grant && *allowed == role
+                        && let Some(rec) = enrollments.get(&(x, *user))
+                        && rec.grant == *grant && rec.role == role
                     {
                         enrolled.insert(device.id, (*user, x));
-                        enrolled_grants.insert(device.id, *grant);
-                        admission_keys.insert(device.id, *epoch);
+                        admission_origins.insert(device.id, rec.origin);
                     }
                 }
                 Body::UserName { user, previous, key, sealed } => {
@@ -936,8 +961,11 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     if let Some((ehash, number, key)) = last_epoch
                         && ehash == s.op.prev
                     {
-                        revocations.push(RevocationRec { hash: s.hash, user: *user, by: x, number, key });
+                        revocations.push(RevocationRec { user: *user, by: x, number, key });
                     }
+                }
+                Body::RenewEnrollment { user, previous } => {
+                    last_renewal = Some((s.hash, *user, *previous));
                 }
                 Body::Invite { id, role, expires, uses, epoch } => {
                     // A reused invite id is ambiguous, so only the first one counts.
@@ -975,7 +1003,26 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                 Body::KeepHistory { number, keep } => keeps.push((x, (*number, s.hash, *keep))),
                 Body::Enrollment { user, role, epoch } => {
                     match role {
-                        Some(role) => { enrollments.insert((x, *user), (*epoch, s.hash, *role)); }
+                        Some(role) => {
+                            let origin = if let Some((marker, m_user, m_prev)) = last_renewal
+                                && marker == s.op.prev
+                            {
+                                if m_user == *user
+                                    && let Some(prev) = enrollments.get(&(x, *user))
+                                    && prev.grant == m_prev
+                                {
+                                    prev.origin
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some(*epoch)
+                            };
+                            enrollments.insert(
+                                (x, *user),
+                                EnrollmentRec { epoch: *epoch, grant: s.hash, role: *role, origin },
+                            );
+                        }
                         None => { enrollments.remove(&(x, *user)); }
                     }
                 }
@@ -1027,7 +1074,6 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     }
 
     enrolled.retain(|id, _| !removed.contains(id));
-    enrolled_grants.retain(|id, _| !removed.contains(id));
     let members = nodes
         .iter()
         .filter(|(id, _)| !removed.contains(*id))
@@ -1050,20 +1096,25 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
 
     // An offline issuer can race the rotation. Only honor a keyed admin's
-    // cutoff, within that admin's normal removal authority. Cover both lower
-    // epoch numbers and competing equal-number epochs under a different key.
-    // Never use wall time.
+    // cutoff, within that admin's normal removal authority. Compare each
+    // admission's origin epoch against both lower epoch numbers and competing
+    // equal-number epochs under a different key. Never use wall time.
     let mut epoch_numbers: BTreeMap<KeyId, u32> = BTreeMap::new();
     for e in &epochs {
         epoch_numbers.entry(e.key).and_modify(|n| *n = (*n).min(e.number)).or_insert(e.number);
     }
     let mut pending_removals = BTreeSet::new();
     for (&id, &(user, _)) in &enrolled {
-        let adm_key = admission_keys[&id];
+        let origin = admission_origins[&id];
         if revocations.iter().any(|r| {
             r.user == user && r.by != id
                 && (nodes[&id].role != Role::Admin || is_proper_ancestor(&nodes, &r.by, &id))
-                && epoch_numbers.get(&adm_key).is_some_and(|&n| n < r.number || (n == r.number && adm_key != r.key))
+                && match origin {
+                    None => true,
+                    Some(orig_key) => epoch_numbers
+                        .get(&orig_key)
+                        .is_none_or(|&n| n < r.number || (n == r.number && orig_key != r.key)),
+                }
         }) {
             pending_removals.insert(id);
         }
@@ -1085,7 +1136,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         level = next;
     }
-    View { pool, members, removed, nodes, enrolled, enrolled_grants, revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
+    View { pool, members, removed, nodes, enrolled, revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -1124,13 +1175,21 @@ impl View {
         }).collect()
     }
 
+    fn origin_usable(&self, user: EndpointId, origin: Option<KeyId>) -> bool {
+        let Some(orig_key) = origin else { return false };
+        let Some(&n) = self.epoch_numbers.get(&orig_key) else { return false };
+        !self.revocations.iter().any(|r| {
+            r.user == user && (n < r.number || (n == r.number && orig_key != r.key))
+        })
+    }
+
     /// Only the issuing admin knows if its local permission guard is intact.
     pub(crate) fn issuer_counts(&self) -> BTreeMap<EndpointId, usize> {
         let mut counts = BTreeMap::new();
         let Some((_, current)) = self.epoch() else { return counts };
         if !self.needs_rotation() {
-            for (&(by, user), &(epoch, _, _)) in &self.enrollments {
-                if epoch == current && self.may_rotate(&by) {
+            for (&(by, user), rec) in &self.enrollments {
+                if rec.epoch == current && self.may_rotate(&by) && self.origin_usable(user, rec.origin) {
                     *counts.entry(user).or_default() += 1;
                 }
             }
@@ -1138,38 +1197,36 @@ impl View {
         counts
     }
 
-    pub(crate) fn head_enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(KeyId, OpHash, Role)> {
-        self.enrollments.get(&(admin, user)).copied()
-    }
-
-    pub(crate) fn epoch_number(&self, key: &KeyId) -> Option<u32> {
-        self.epoch_numbers.get(key).copied()
-    }
-
-    pub(crate) fn user_revocations(&self, user: EndpointId) -> impl Iterator<Item = &RevocationRec> {
-        self.revocations.iter().filter(move |r| r.user == user)
-    }
-
     pub(crate) fn has_competing_revocation(&self, user: EndpointId) -> bool {
         let Some((cur_num, cur_key)) = self.epoch() else { return false };
         self.revocations.iter().any(|r| r.user == user && (cur_num < r.number || (cur_num == r.number && cur_key != r.key)))
     }
 
-    pub(crate) fn devices_by_grants(&self, admin: EndpointId, user: EndpointId, grants: &BTreeSet<OpHash>) -> Vec<EndpointId> {
-        self.enrolled.iter().filter_map(|(&id, &(owner, issuer))| {
-            (owner == user
-                && issuer == admin
-                && id != admin
-                && self.enrolled_grants.get(&id).is_some_and(|g| grants.contains(g))
-                && self.may_remove(&admin, &id))
-            .then_some(id)
-        }).collect()
+    pub(crate) fn renewable_enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(OpHash, Role)> {
+        let rec = self.enrollments.get(&(admin, user))?;
+        let (_, current) = self.epoch()?;
+        (self.may_rotate(&admin)
+            && !self.needs_rotation()
+            && rec.epoch != current
+            && self.origin_usable(user, rec.origin))
+        .then_some((rec.grant, rec.role))
+    }
+
+    pub(crate) fn has_renewable_enrollment(&self, admin: EndpointId) -> bool {
+        let Some((_, current)) = self.epoch() else { return false };
+        if !self.may_rotate(&admin) || self.needs_rotation() {
+            return false;
+        }
+        self.enrollments.iter().any(|(&(by, user), rec)| {
+            by == admin && rec.epoch != current && self.origin_usable(user, rec.origin)
+        })
     }
 
     pub(crate) fn enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(OpHash, Role)> {
-        let &(epoch, grant, role) = self.enrollments.get(&(admin, user))?;
+        let rec = self.enrollments.get(&(admin, user))?;
         (self.role(&admin) == Some(Role::Admin) && self.keyed.contains(&admin)
-            && self.epoch()?.1 == epoch && !self.needs_rotation()).then_some((grant, role))
+            && self.epoch()?.1 == rec.epoch && !self.needs_rotation()
+            && self.origin_usable(user, rec.origin)).then_some((rec.grant, rec.role))
     }
 
     pub(crate) fn enrollment_list(&self, admin: EndpointId, enabled: &BTreeMap<EndpointId, OpHash>) -> BTreeMap<EndpointId, Role> {
@@ -1177,8 +1234,13 @@ impl View {
         if self.role(&admin) != Some(Role::Admin) || !self.keyed.contains(&admin) || self.needs_rotation() {
             return BTreeMap::new();
         }
-        self.enrollments.iter().filter_map(|(&(by, user), &(epoch, grant, role))|
-            (by == admin && epoch == current && enabled.get(&user) == Some(&grant)).then_some((user, role))).collect()
+        self.enrollments.iter().filter_map(|(&(by, user), rec)| {
+            (by == admin
+                && rec.epoch == current
+                && enabled.get(&user) == Some(&rec.grant)
+                && self.origin_usable(user, rec.origin))
+            .then_some((user, rec.role))
+        }).collect()
     }
 
     /// How long old versions are kept, if an admin has set it.
@@ -2138,7 +2200,7 @@ mod tests {
     #[test]
     fn operations_from_a_newer_kfs_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
-        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::ApprovedDevice { user: who("user").device.id, device: who("d").device, epoch: [0; 16], proof: vec![] } };
+        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::RenewEnrollment { user: who("user").device.id, previous: [0; 32] } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();
@@ -2539,6 +2601,137 @@ mod tests {
             assert_eq!(replay.view().pending_removals, after.pending_removals);
         }
         assert!(saw_rev_wins && saw_other_wins, "must test both winning orders: rev={saw_rev_wins} other={saw_other_wins}");
+    }
+
+    #[test]
+    fn forged_and_dangling_renewal_markers_fail_closed_without_affecting_others() {
+        let (_, admin_a, mut log, _) = pool();
+        let admin_b = join(&mut log, &admin_a.key, Role::Admin, "admin_b");
+        give_key(&mut log, &admin_a, &admin_b);
+        let alice = who("alice");
+        let bob = who("bob");
+        let ring = ring_of(&log, &admin_a);
+
+        log.set_enrollment(&admin_a.key, alice.device.id, Some(Role::Editor), NOW).unwrap();
+        log.set_enrollment(&admin_a.key, bob.device.id, Some(Role::Reader), NOW).unwrap();
+        let (g_alice1, _) = log.view().enrollment(admin_a.device.id, alice.device.id).unwrap();
+        let (g_bob1, _) = log.view().enrollment(admin_a.device.id, bob.device.id).unwrap();
+
+        // 1. Forged marker from another author (admin_b) naming admin_a's grant cannot affect admin_a,
+        // and admin_b's own following Enrollment fails closed (origin = None).
+        log.rotate(&admin_a.key, &ring, NOW).unwrap();
+        let k2 = log.view().epoch().unwrap().1;
+        raw(&mut log, &admin_b.key, Body::RenewEnrollment { user: alice.device.id, previous: g_alice1 });
+        raw(&mut log, &admin_b.key, Body::Enrollment { user: alice.device.id, role: Some(Role::Editor), epoch: k2 });
+        assert!(log.view().enrollment(admin_b.device.id, alice.device.id).is_none());
+        // Admin A's legitimate renewal of Alice still succeeds!
+        let g_alice2 = log.renew_enrollment(&admin_a.key, alice.device.id, g_alice1, NOW).unwrap();
+        assert_eq!(log.view().enrollment(admin_a.device.id, alice.device.id), Some((g_alice2, Role::Editor)));
+
+        // 2. Dangling marker followed by unrelated ops (Add, Epoch, RevokeEnrollment) does not affect them.
+        let carol = who("carol");
+        log.set_enrollment(&admin_a.key, carol.device.id, Some(Role::Reader), NOW).unwrap();
+        let (g_carol, _) = log.view().enrollment(admin_a.device.id, carol.device.id).unwrap();
+        raw(&mut log, &admin_a.key, Body::RenewEnrollment { user: carol.device.id, previous: g_carol });
+        let extra = who("extra");
+        log.add(&admin_a.key, extra.device.clone(), Role::Reader, NOW).unwrap();
+        assert_eq!(log.view().role(&extra.device.id), Some(Role::Reader));
+        let ring = ring_of(&log, &admin_a);
+        assert_eq!(log.revoke_enrollment(&admin_a.key, carol.device.id, &ring, NOW).unwrap(), 0);
+        assert!(log.view().enrollment(admin_a.device.id, carol.device.id).is_none());
+
+        // 3. Forged marker for ANOTHER user (Bob) right before Enrollment for Alice fails closed on Alice
+        // without harming Bob!
+        let k3 = log.view().epoch().unwrap().1;
+        raw(&mut log, &admin_a.key, Body::RenewEnrollment { user: bob.device.id, previous: g_bob1 });
+        raw(&mut log, &admin_a.key, Body::Enrollment { user: alice.device.id, role: Some(Role::Editor), epoch: k3 });
+        assert!(log.view().enrollment(admin_a.device.id, alice.device.id).is_none(), "mismatched user marker must fail closed");
+        // Bob's legitimate renewal still works!
+        let g_bob2 = log.renew_enrollment(&admin_a.key, bob.device.id, g_bob1, NOW).unwrap();
+        assert_eq!(log.view().enrollment(admin_a.device.id, bob.device.id), Some((g_bob2, Role::Reader)));
+
+        // 4. Forged marker naming an OLD grant (g_bob1 instead of current head g_bob2) fails closed,
+        // and any device forcibly attributed under that tainted grant is caught on revocation.
+        let ring = ring_of(&log, &admin_a);
+        log.rotate(&admin_a.key, &ring, NOW).unwrap();
+        let k4 = log.view().epoch().unwrap().1;
+        raw(&mut log, &admin_a.key, Body::RenewEnrollment { user: bob.device.id, previous: g_bob1 });
+        let bad_op = raw(&mut log, &admin_a.key, Body::Enrollment { user: bob.device.id, role: Some(Role::Reader), epoch: k4 });
+        let bad_grant = hash_of(&bad_op);
+        assert!(log.view().enrollment(admin_a.device.id, bob.device.id).is_none(), "stale grant marker must fail closed");
+        let bad_dev = who("bad_dev");
+        let msg = enrollment_message(log.pool, admin_a.device.id, &bad_dev.device, Some(bad_grant)).unwrap();
+        let proof = bob.key.sign(&msg).to_bytes().to_vec();
+        raw(&mut log, &admin_a.key, Body::Add { device: bad_dev.device.clone(), role: Role::Reader });
+        raw(&mut log, &admin_a.key, Body::EnrolledDevice { device: bad_dev.device.clone(), user: bob.device.id, grant: bad_grant, proof });
+        assert_eq!(log.view().enrolled.get(&bad_dev.device.id), Some(&(bob.device.id, admin_a.device.id)));
+        // Even if a revocation happens on an earlier/competing branch, a tainted origin fails closed to pending_removals.
+        let mut offline_rev = log.clone();
+        let rb = ring_of(&offline_rev, &admin_b);
+        offline_rev.revoke_enrollment(&admin_b.key, bob.device.id, &rb, NOW).unwrap();
+        assert!(offline_rev.view().removed.contains(&bad_dev.device.id));
+
+        // 5. Forged marker after disable fails closed.
+        log.set_enrollment(&admin_a.key, bob.device.id, None, NOW).unwrap();
+        raw(&mut log, &admin_a.key, Body::RenewEnrollment { user: bob.device.id, previous: bad_grant });
+        raw(&mut log, &admin_a.key, Body::Enrollment { user: bob.device.id, role: Some(Role::Reader), epoch: k4 });
+        assert!(log.view().enrollment(admin_a.device.id, bob.device.id).is_none());
+    }
+
+    #[test]
+    fn older_kfs_keeps_and_forwards_renew_enrollment_without_breaking_prev_chains() {
+        // Simulate 7322265 (KINDS = 12): verify decodes kind 12 (RenewEnrollment) as Unknown,
+        // preserves its bytes and hash in the log, keeps prev-chain rules intact, and forwards it.
+        const OLD_KINDS: u32 = 12;
+        let (root, admin_a, mut log, _) = pool();
+        let alice = who("alice");
+        let bob = who("bob");
+        log.set_enrollment(&admin_a.key, alice.device.id, Some(Role::Editor), NOW).unwrap();
+        log.set_enrollment(&admin_a.key, bob.device.id, Some(Role::Reader), NOW).unwrap();
+        let (g_alice, _) = log.view().enrollment(admin_a.device.id, alice.device.id).unwrap();
+        let ring = ring_of(&log, &admin_a);
+        log.rotate(&admin_a.key, &ring, NOW).unwrap();
+        let g_alice2 = log.renew_enrollment(&admin_a.key, alice.device.id, g_alice, NOW).unwrap();
+        let dev = enroll_person(&mut log, &admin_a, &alice, "phone");
+        let ring = ring_of(&log, &admin_a);
+        assert_eq!(log.revoke_enrollment(&admin_a.key, bob.device.id, &ring, NOW).unwrap(), 0);
+        // Cut admin_a after all of the above so history() must walk backwards through RenewEnrollment!
+        let (upto, last) = log.last(&admin_a.device.id);
+        raw(&mut log, &root, Body::Remove { device: admin_a.device.id, upto, last });
+
+        // Decode every op as an older kfs (OLD_KINDS = 12) would: kind >= OLD_KINDS becomes Body::Unknown.
+        let mut old_ops = BTreeMap::new();
+        let mut saw_unknown_renewal = false;
+        for signed in log.ops() {
+            let (head, kind) = read_head(&signed.body).unwrap();
+            let op = if kind < OLD_KINDS {
+                read_known(&log.pool, &signed.body, kind).unwrap()
+            } else {
+                saw_unknown_renewal = true;
+                assert_eq!(kind, OLD_KINDS);
+                head
+            };
+            let sig: [u8; 64] = signed.sig.as_slice().try_into().unwrap();
+            op.author.verify(&sig_message(&log.pool, &signed.body), &Signature::from_bytes(&sig)).unwrap();
+            let hash = hash_of(&signed);
+            old_ops.insert(hash, Stored { hash, signed, op });
+        }
+        assert!(saw_unknown_renewal);
+
+        // Older kfs evaluates the same membership, enrolled device, and RevokeEnrollment directly after Epoch,
+        // even across an admin removal cut that walks prev-pointers through RenewEnrollment!
+        let old_view = evaluate(log.pool, &old_ops);
+        let new_view = log.view();
+        assert_eq!(summary(&old_view), summary(&new_view));
+        assert_eq!(old_view.enrolled, new_view.enrolled);
+        assert!(old_view.enrolled.contains_key(&dev.device.id));
+        assert!(old_view.revocations.iter().any(|r| r.user == bob.device.id));
+
+        // Forwarding the older kfs's preserved SignedOps back to a newer kfs restores full RenewEnrollment lineage!
+        let mut forwarded = Log::new(log.pool);
+        forwarded.merge(old_ops.into_values().map(|s| s.signed).collect());
+        assert_eq!(forwarded.encode(), log.encode());
+        assert_eq!(forwarded.view().enrollments.get(&(admin_a.device.id, alice.device.id)).map(|r| r.grant), Some(g_alice2));
     }
 
     #[test]

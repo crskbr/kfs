@@ -213,13 +213,15 @@ impl Core {
             Request::Enrollments => {
                 ensure!(self.role() == Some(Role::Admin), "only an admin can list enrollment permissions");
                 let m = self.members.read().unwrap();
-                let enabled = self.enabled_grants(&m.view)?;
+                let enabled = self.enabled_grants()?;
                 let list: Vec<_> = m.view.enrollment_list(self.ep.id(), &enabled).into_iter()
                     .map(|(user, role)| json!({"id": user.to_string(), "role": role})).collect();
                 return Ok(json!(list));
             }
             Request::RevokeEnrollment { user } => {
-                let count = self.revoke_enrollment_local(user)?;
+                let count = self.change_members(|log, ring| {
+                    log.revoke_enrollment(&self.key, user, ring, now_ms())
+                })?;
                 return Ok(json!(format!("Revoked {user}. Removed {count} enrolled device(s). Outstanding invites expired. Other people's permissions renew automatically. Check for older or invited devices separately and recheck after offline admins sync.")));
             }
             Request::Users => {
@@ -227,7 +229,7 @@ impl Core {
                 let admin = self.ep.id();
                 ensure!(m.view.role(&admin) == Some(Role::Admin), "only an admin can list users");
                 let names = m.view.user_names(&m.ring);
-                let permissions = m.view.enrollment_list(admin, &self.enabled_grants(&m.view)?);
+                let permissions = m.view.enrollment_list(admin, &self.enabled_grants()?);
                 let issuers = m.view.issuer_counts();
                 let mut devices = BTreeMap::new();
                 for &(id, _) in m.view.enrolled.values() {
