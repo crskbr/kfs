@@ -47,11 +47,11 @@ let pixels = drawn.bitmapData!
 var shape = [Bool](repeating: false, count: w * h)
 var lines = [Bool](repeating: false, count: w * h)
 for i in 0..<(w * h) {
-    // Colors are premultiplied, so dark ink is opaque and has little color.
+    // The plum body is dark but has a strong red channel. Only ink is dark in all three.
     let alpha = Int(pixels[i * 4 + 3])
-    let light = (30 * Int(pixels[i * 4]) + 59 * Int(pixels[i * 4 + 1]) + 11 * Int(pixels[i * 4 + 2])) / 100
+    let brightest = max(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2])
     shape[i] = alpha > 128
-    lines[i] = alpha - light > 128
+    lines[i] = alpha - Int(brightest) > 160
 }
 
 // Grows (or shrinks) a mask by a square of `r` pixels each way.
