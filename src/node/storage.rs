@@ -136,7 +136,7 @@ fn offline_wait() -> Duration {
 enum Place {
     Take,
     Leave,
-    /// Too few copies, and the devices that come first have not made theirs yet.
+    /// Another device comes first and has not made its copy yet.
     Owed,
 }
 
@@ -489,7 +489,7 @@ impl State {
         }
         let live = self.storage_holders(hash, storage);
         if live >= target {
-            return if allow_move && live == target && self.makes_room(hash, size, me, storage, stalled) { Place::Take } else { Place::Leave };
+            return if allow_move && live == target { self.move_place(hash, size, me, storage, stalled) } else { Place::Leave };
         }
         // Wait for an offline box only while another online box holds the blob.
         // A restart starts its own monotonic grace period for previously known peers.
@@ -513,10 +513,10 @@ impl State {
         if ahead < target { Place::Take } else if live < target { Place::Owed } else { Place::Leave }
     }
 
-    /// Whether a copy here lets a nearly full device drop its own. Only the last holder in the
+    /// Take a blob that has its copies if that lets a nearly full device drop its own. Only the last holder in the
     /// fixed order may drop one, so any other move would use up space here for nothing. Moves
     /// only go to an earlier device in that order, so they come to an end.
-    fn makes_room(&self, hash: &Hash, size: u64, me: EndpointId, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>) -> bool {
+    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>) -> Place {
         let boxes = || self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
             p.online() && storage.contains(&id) && p.ann.capacity.is_some() && !self.pending.contains_key(&id)
@@ -524,10 +524,11 @@ impl State {
         let last = self.copies(boxes(), hash).reduce(|a, b| {
             if fixed_ahead(hash, a.ann.addr.id, b.ann.addr.id) { b } else { a }
         });
-        last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded())
-            // One device takes it, the first that has the room.
-            && !boxes().any(|p| !p.complete.contains(hash) && !stalled.contains(&p.ann.addr.id)
-                && p.ann.free >= size.saturating_mul(3) && fixed_ahead(hash, p.ann.addr.id, me))
+        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded()) { return Place::Leave }
+        // One device takes it, the first that has the room. The others wait for it only so long.
+        let first = boxes().any(|p| !p.complete.contains(hash) && !stalled.contains(&p.ann.addr.id)
+            && p.ann.free >= size.saturating_mul(3) && fixed_ahead(hash, p.ann.addr.id, me));
+        if first { Place::Owed } else { Place::Take }
     }
 
     fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
@@ -2849,6 +2850,26 @@ mod tests {
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         Ok(())
+    }
+
+    #[test]
+    fn a_device_that_fails_to_take_a_file_over_is_passed_over() {
+        let mut ids: Vec<_> = (0..4).map(|_| SecretKey::generate().public()).collect();
+        let storage: HashSet<_> = ids.iter().copied().collect();
+        let h = Hash::new("moving");
+        ids.sort_by(|&a, &b| if fixed_ahead(&h, a, b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+        let (fails, me) = (ids[1], ids[2]);
+        let mut st = State::default();
+        for (id, has) in [(ids[0], true), (fails, false), (ids[3], true)] {
+            let mut p = holder(h, false);
+            p.ann.addr.id = id;
+            p.ann.capacity = Some(1000);
+            if !has { (p.complete, p.ann.free) = (Default::default(), 500) }
+            st.peers.insert(id, p);
+        }
+        let place = |stalled| st.storage_place(&h, 10, me, 1000, &storage, &stalled, 2, Instant::now(), true);
+        assert_eq!(place(HashSet::new()), Place::Owed, "the first one gets its chance, and is timed");
+        assert_eq!(place(HashSet::from([fails])), Place::Take);
     }
 
     #[test]
