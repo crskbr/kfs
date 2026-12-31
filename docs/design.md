@@ -272,7 +272,8 @@ one before it by the same author.
   drops the end of a chain, an old permission cannot become usable again without
   a matching local entry. A missing, damaged or unknown-format local file fails
   closed: nothing is renewed and nothing is enrolled, though revoking a person
-  never depends on reading it. Disable and re-enable the permission to recreate it.
+  never depends on reading it. If it is missing, enable the permission again. If it is
+  damaged, delete it first, then enable each permission again.
 - **Proof.** A new device connects as itself and presents a signed request bound to
   the pool, issuer, device signing and sealing keys and device name. The issuer
   returns the current permission hash. The client saves its device keys for a
