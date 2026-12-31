@@ -16,6 +16,8 @@ mod members;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod mount;
 mod node;
+#[cfg(feature = "pairing")]
+pub mod pair;
 mod report;
 #[cfg(feature = "service")]
 pub mod service;
@@ -44,6 +46,7 @@ pub use swarm::TransferSample;
 pub mod cli {
     pub use crate::report::{ago, human};
     pub use crate::enroll::join_all;
+    pub mod leave { pub use crate::leave::{clear_pairing_stage, pairing_stage, try_lock, OWN_FILES, OWN_DIRS}; }
     pub mod supervisor { pub use crate::supervisor::{last_error, mounting, run, running}; }
     pub fn pool_metadata(home: &std::path::Path) -> anyhow::Result<(iroh::EndpointId, String)> {
         let meta = crate::config::metadata(home)?;
@@ -58,7 +61,7 @@ pub mod cli {
             validate_path,
         };
     }
-    pub mod config { pub use crate::config::{Config, Ticket, write_durable}; }
+    pub mod config { pub use crate::config::{Config, Invite, Ticket, write_durable}; }
     pub mod crypto { pub use crate::crypto::recovery_decode; }
     pub mod index { pub use crate::index::Keep; }
     pub mod layout { pub use crate::layout::{new_home, nfc, private_home, private_homes, shared_root, validate}; }
@@ -70,6 +73,8 @@ pub mod cli {
             request_approval,
         };
         pub mod control { pub use crate::node::control::{Request, request}; }
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        pub use crate::node::{EnrollPairedError, enroll_paired};
     }
     pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update}; }
     #[cfg(feature = "service")]

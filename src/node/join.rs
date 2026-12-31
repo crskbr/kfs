@@ -113,6 +113,9 @@ const MAX_PENDING: usize = 64;
 const REQUEST_LIFETIME: u64 = 24 * 60 * 60 * 1000;
 /// A decline outlives a storage copy dated up to this far ahead of the admin.
 const DECLINE_MARGIN: u64 = 10 * 60 * 1000;
+const ENROLLMENT_NOT_ENABLED: &str = "enrollment is not enabled here for this identity";
+const ENROLLMENT_DISABLED: &str = "enrollment disabled";
+const ENROLLMENT_CHANGED: &str = "enrollment permission changed";
 
 #[derive(Default)]
 pub(super) struct ApprovalRate(std::collections::VecDeque<Instant>);
@@ -274,17 +277,17 @@ impl Core {
                 check_enrollment(self.pool, admin, user, &device, grant, &proof)?;
                 let current = {
                     let m = self.members.read().unwrap();
-                    let (current, _) = m.view.enrollment(admin, user).context("enrollment is not enabled here for this identity")?;
-                    ensure!(self.enabled_grants()?.get(&user) == Some(&current), "enrollment disabled");
+                    let (current, _) = m.view.enrollment(admin, user).context(ENROLLMENT_NOT_ENABLED)?;
+                    ensure!(self.enabled_grants()?.get(&user) == Some(&current), "{ENROLLMENT_DISABLED}");
                     current
                 };
                 let Some(grant) = grant else { return Ok(current.to_vec()) };
-                ensure!(current == grant, "enrollment permission changed");
+                ensure!(current == grant, "{ENROLLMENT_CHANGED}");
                 self.change_members(|log, ring| {
                     let view = log.view();
-                    let (current, role) = view.enrollment(admin, user).context("enrollment disabled")?;
+                    let (current, role) = view.enrollment(admin, user).context(ENROLLMENT_DISABLED)?;
                     ensure!(current == grant && !view.removed.contains(&from)
-                        && self.enabled_grants()?.get(&user) == Some(&grant), "enrollment permission changed");
+                        && self.enabled_grants()?.get(&user) == Some(&grant), "{ENROLLMENT_CHANGED}");
                     log.add_enrolled(&self.key, device, role, user, grant, proof, now_ms())?;
                     log.grant(&self.key, from, ring, now_ms())
                 })?;
@@ -737,12 +740,7 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
         } else {
             first
         };
-        let log = Log::decode(cfg.pool, &bytes)?;
-        let view = log.view();
-        let me = view.members.get(&device.id).context("device was not admitted")?;
-        ensure!(me.device == device && me.role.trusted(), "wrong device or role in enrollment");
-        let ring = view.unlock(&device.id, &cfg.seal());
-        ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "current pool key unavailable");
+        let (log, role) = verified_enrollment(&cfg, &bytes, None)?;
         cfg.init_locked(home, &log)?;
         if store.is_some() {
             std::fs::remove_file(staged)?;
@@ -752,8 +750,111 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
         } else {
             std::fs::remove_file(&pending).context("enrolled, but could not remove pending enrollment")?;
         }
-        Ok(me.role)
+        Ok(role)
     }.await;
+    ep.close().await;
+    result
+}
+
+/// The final trust check is shared by ordinary enrollment and code pairing.
+fn verified_enrollment(cfg: &Config, bytes: &[u8], issuer: Option<(EndpointId, EndpointId)>) -> Result<(Log, Role)> {
+    let log = Log::decode(cfg.pool, bytes)?;
+    let view = log.view();
+    let device = cfg.as_device();
+    let me = view.members.get(&device.id).context("device was not admitted")?;
+    ensure!(me.device == device && me.role.trusted(), "wrong device or role in enrollment");
+    if let Some((user, admin)) = issuer {
+        ensure!(view.enrolled.get(&device.id) == Some(&(user, admin)),
+            "the joined device is not attributed to the offered identity and admin");
+    }
+    let ring = view.unlock(&device.id, &cfg.seal());
+    ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "current pool key unavailable");
+    Ok((log, me.role))
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrollPairedError {
+    PermissionChanged,
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+impl std::fmt::Display for EnrollPairedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PermissionChanged => f.write_str("enrollment permission changed; ask an admin to allow it again, then use `kfs up --code`"),
+        }
+    }
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+impl std::error::Error for EnrollPairedError {}
+
+/// Wire refusal text from a remote admin indicating the offered grant is no longer valid
+/// or this device was removed from the pool.
+#[cfg(all(feature = "service", feature = "pairing"))]
+fn permission_changed_reply(message: &str) -> bool {
+    message == REMOVED
+        || matches!(message, ENROLLMENT_CHANGED | ENROLLMENT_DISABLED | ENROLLMENT_NOT_ENABLED
+            | "permission changed" | "enrollment revoked")
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+async fn enroll_paired_attempts<F, Fut>(
+    cfg: &Config,
+    proofs: &[crate::pair::Enrollment],
+    mut send: F,
+) -> Result<(Log, Role)>
+where
+    F: FnMut(EndpointAddr, Request) -> Fut,
+    Fut: std::future::Future<Output = Result<std::result::Result<Vec<u8>, String>>>,
+{
+    let mut last = anyhow::anyhow!("no issuing admin is online; retry with `kfs up --retry`");
+    let mut changed = 0;
+    for proof in proofs {
+        let request = Request::Enroll { user: proof.user, device: proof.device.clone(),
+            grant: Some(proof.admin.permission), proof: proof.proof.to_vec() };
+        match send(proof.admin.addr.clone(), request).await {
+            Ok(Ok(bytes)) => match verified_enrollment(cfg, &bytes, Some((proof.user, proof.admin.addr.id))) {
+                Ok(admitted) => return Ok(admitted),
+                Err(e) => last = e,
+            },
+            Ok(Err(message)) => {
+                if permission_changed_reply(&message) {
+                    changed += 1;
+                }
+                last = anyhow::anyhow!("issuing admin refused the enrollment");
+            }
+            Err(e) => last = e,
+        }
+    }
+    if changed == proofs.len() {
+        return Err(anyhow::Error::new(EnrollPairedError::PermissionChanged));
+    }
+    Err(last)
+}
+
+/// Contact the offered issuing admins for a paired enrollment without creating
+/// any pool home on disk. Returns the verified member log and admitted role once
+/// an admin admits this device, or `EnrollPairedError::PermissionChanged` only
+/// when every offered admin gave a final refusal.
+#[cfg(all(feature = "service", feature = "pairing"))]
+pub async fn enroll_paired(cfg: &Config, proofs: &[crate::pair::Enrollment],
+    relay: RelayMode, discovery: Discovery) -> Result<(Log, Role)> {
+    ensure!(!proofs.is_empty() && proofs.len() <= 4, "invalid paired enrollment");
+    for proof in proofs {
+        ensure!(proof.pool == cfg.pool && proof.device == cfg.as_device()
+            && proof.admin.addr.id != cfg.key().public(), "invalid paired enrollment");
+        check_enrollment(cfg.pool, proof.admin.addr.id, proof.user, &proof.device,
+            Some(proof.admin.permission), &proof.proof)?;
+    }
+    let ep = endpoint(&cfg.key(), &MemoryLookup::new(), relay, discovery)?.bind().await
+        .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+    let result = enroll_paired_attempts(cfg, proofs, |addr, request| {
+        let ep = ep.clone();
+        let pool = cfg.pool;
+        async move { ask(&ep, &pool, addr, &request).await }
+    }).await;
     ep.close().await;
     result
 }
@@ -761,6 +862,64 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
 #[cfg(test)]
 mod enrollment_tests {
     use super::*;
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[test]
+    fn only_exact_admin_refusals_end_paired_enrollment() {
+        for text in [REMOVED, ENROLLMENT_CHANGED, ENROLLMENT_DISABLED,
+            ENROLLMENT_NOT_ENABLED, "permission changed", "enrollment revoked"] {
+            assert!(permission_changed_reply(text), "{text}");
+            assert!(!permission_changed_reply(&format!("remote prefix: {text}")));
+        }
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    fn dummy_enrollment(cfg: &Config) -> crate::pair::Enrollment {
+        crate::pair::Enrollment {
+            pool: cfg.pool,
+            user: SecretKey::generate().public(),
+            device: cfg.as_device(),
+            admin: crate::pair::Admin {
+                addr: EndpointAddr::from(SecretKey::generate().public()),
+                permission: [7u8; 32],
+            },
+            proof: [0u8; 64],
+        }
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[tokio::test]
+    async fn enroll_paired_treats_removed_and_each_final_refusal_as_final() {
+        let cfg = Config::new(SecretKey::generate().public(), "family".into(), "phone".into());
+        let proof = dummy_enrollment(&cfg);
+        for text in [REMOVED, ENROLLMENT_CHANGED, ENROLLMENT_DISABLED,
+            ENROLLMENT_NOT_ENABLED, "permission changed", "enrollment revoked"] {
+            let reply = text.to_owned();
+            let err = enroll_paired_attempts(&cfg, std::slice::from_ref(&proof), |_, _| {
+                let reply = reply.clone();
+                async move { Ok(Err(reply)) }
+            }).await.err().expect("refusal must error");
+            assert_eq!(err.downcast_ref::<EnrollPairedError>(), Some(&EnrollPairedError::PermissionChanged), "{text}: {err:#}");
+        }
+        let err = enroll_paired_attempts(&cfg, std::slice::from_ref(&proof), |_, _| async {
+            Ok(Err("temporarily busy".into()))
+        }).await.err().expect("busy must error");
+        assert_eq!(err.downcast_ref::<EnrollPairedError>(), None, "{err:#}");
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[tokio::test]
+    async fn one_final_refusal_and_one_unreachable_admin_stays_pending() {
+        let cfg = Config::new(SecretKey::generate().public(), "family".into(), "phone".into());
+        let p1 = dummy_enrollment(&cfg);
+        let p2 = dummy_enrollment(&cfg);
+        let admin1 = p1.admin.addr.id;
+        let err = enroll_paired_attempts(&cfg, &[p1, p2], |addr, _| async move {
+            if addr.id == admin1 { Ok(Err(REMOVED.into())) }
+            else { Err(anyhow::anyhow!("admin unreachable")) }
+        }).await.err().expect("must stay pending with an error");
+        assert_eq!(err.downcast_ref::<EnrollPairedError>(), None, "must stay pending: {err:#}");
+    }
 
     #[test]
     fn approval_rate_recovers_after_one_minute() {

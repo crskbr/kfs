@@ -25,7 +25,8 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback
+import base64, errno, hashlib, json, os, pathlib, pty, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
@@ -296,6 +297,275 @@ class Pool:
 
 
 # ---- sharing and editing ----
+
+def pairing(t):
+    """Code pairing through a small account-scoped mailbox on loopback."""
+    if "approve" not in subprocess.run([BIN, "--help"], capture_output=True, text=True).stdout or (
+        "--code" not in subprocess.run([BIN, "up", "--help"], capture_output=True, text=True).stdout
+    ):
+        raise Skip("binary was not built with both service and pairing features")
+
+    lock, boxes = threading.Lock(), {}
+    phase = {"hold_proofs": False}
+    token_ids = {"admin-token": "admin-machine", "new-token": "new-machine",
+                 "storage-token": "storage-machine", "revoked-token": "revoked-machine",
+                 "restart-token": "restart-machine", "crash-token": "crash-machine",
+                 "offline-token": "offline-machine", "waiting-token": "waiting-machine",
+                 "orphan-token": "orphan-machine"}
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def answer(self, status, obj=None):
+            raw = b"" if obj is None else json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def route(self):
+            machine = token_ids.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+            if machine is None:
+                return self.answer(401, {"error": "link revoked"})
+            path = self.path.split("?")[0]
+            parts = path.strip("/").split("/")
+            if parts[:2] != ["v1", "mailbox"]:
+                return self.answer(404)
+            body = None
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 30000: return self.answer(413)
+                try: body = json.loads(self.rfile.read(length))
+                except ValueError: return self.answer(400)
+            with lock:
+                if len(parts) == 2:
+                    if self.command == "GET":
+                        return self.answer(200, [{"request_id": rid, "opened": b["opened"],
+                            "expires": b["expires"], "version": b["version"]} for rid, b in boxes.items()])
+                    if self.command == "POST":
+                        rid = body["request_id"]
+                        if len(boxes) >= 4 or len(rid) != 32: return self.answer(400)
+                        boxes[rid] = {"opener": machine, "opened": int(time.time() * 1000),
+                                      "expires": int(time.time() * 1000) + 86400000,
+                                      "version": body["version"], "messages": []}
+                        return self.answer(201, {})
+                if len(parts) >= 3 and (box := boxes.get(parts[2])):
+                    if len(parts) == 3 and self.command == "DELETE":
+                        if machine != box["opener"]: return self.answer(403)
+                        del boxes[parts[2]]
+                        return self.answer(204)
+                    if len(parts) == 4 and parts[3] == "messages":
+                        if self.command == "GET":
+                            after = int(self.path.split("after=")[1].split("&")[0])
+                            return self.answer(200, [m for m in box["messages"] if m["seq"] > after
+                                and not (phase["hold_proofs"] and base64.b64decode(m["body"])[0] == 5)])
+                        if self.command == "POST":
+                            try: raw = base64.b64decode(body["body"], validate=True)
+                            except ValueError: return self.answer(400)
+                            if len(raw) > 16384 or len(box["messages"]) >= 64: return self.answer(400)
+                            seq = len(box["messages"]) + 1
+                            box["messages"].append({"seq": seq, "side": "new" if machine == box["opener"] else "approver",
+                                "machine_id": machine, "body": body["body"]})
+                            return self.answer(200, {"seq": seq})
+            return self.answer(404)
+        do_GET = do_POST = do_DELETE = route
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    def linked(node, token):
+        node.home.mkdir(parents=True, exist_ok=True)
+        p = node.home / "service.json"
+        p.write_text(json.dumps({"url": url, "machine_id": token_ids[token], "token": token}))
+        p.chmod(0o600)
+    def stage(node):
+        return next((node.home / "pairing").iterdir())
+    def open_new(node, storage=False):
+        master, slave = pty.openpty()
+        node.proc = subprocess.Popen([BIN, "--home", str(node.home), "up", "--code",
+            "--relay", "none", "--no-discovery",
+            *(["--storage"] if storage else [])], stdout=slave, stderr=slave, env=node.env())
+        os.close(slave)
+        data = b""
+        end = time.time() + 15
+        while time.time() < end:
+            if select.select([master], [], [], .2)[0]:
+                data += os.read(master, 4096)
+                if m := re.search(rb"Code on this device: ([0-9A-Z]{6})", data):
+                    return master, m.group(1).decode()
+        raise AssertionError(f"pairing code was not shown: {data!r}")
+    try:
+        admin, new, storage = t.node("admin"), t.node("new"), t.node("storage")
+        admin.create().start().wait_role("admin")
+        person = json.loads(admin.cli("identity", "create", "--json", "Chris"))["id"]
+        admin.cli("enrollment", "allow", person, "--role", "editor")
+        admin.cli("create", "stopped")
+        for node, token in [(admin, "admin-token"), (new, "new-token"), (storage, "storage-token")]:
+            linked(node, token)
+        master, code = open_new(new)
+        try:
+            assert stat.S_IMODE(os.stat(new.home / "pairing.lock").st_mode) == 0o600
+            wrong = "000000" if code != "000000" else "111111"
+            new_error = admin.refusal("approve", input=wrong + "\n", contains="wrong or expired code")
+            assert code not in new_error
+            admin.refusal("approve", "--pool", "unknown", input=code + "\n", contains="no pool named")
+            result = admin.cli("approve", input=code + "\nyes\n")
+            assert "Enrollment proofs sent" in result and "stopped" in result
+            assert "offer as editor" in result
+            assert new.proc.wait(120) == 0
+            assert (new.home / "config.json").exists()
+            assert not (new.home / "pairing").exists()
+            new.start().wait_role("editor")
+            t.ok("personal pairing joins through a signed permission; a wrong code is refused")
+        finally: os.close(master)
+        master, code = open_new(storage, True)
+        try:
+            result = admin.cli("approve", "--storage", input=code + "\nyes\n")
+            assert "Storage invite sent" in result
+            assert storage.proc.wait(120) == 0
+            assert (storage.home / "config.json").exists()
+            storage.start().wait_role("storage")
+            t.ok("storage pairing uses an admin's single-use invite")
+        finally: os.close(master)
+        revoked = t.node("revoked")
+        linked(revoked, "revoked-token")
+        phase["hold_proofs"] = True
+        master, code = open_new(revoked)
+        try:
+            admin.cli("approve", input=code + "\nyes\n")
+            admin.cli("enrollment", "disable", person, "--pool", POOL)
+            phase["hold_proofs"] = False
+            assert revoked.proc.wait(120) != 0
+            assert not (revoked.home / "config.json").exists()
+            assert not (revoked.home / "pairing").exists()
+            t.ok("revoking permission before enrollment fails non-zero and leaves no secret files")
+        finally: os.close(master)
+        admin.cli("enrollment", "allow", person, "--role", "editor", "--pool", POOL)
+
+        crashed = t.node("crashed")
+        linked(crashed, "crash-token")
+        phase["hold_proofs"] = True
+        master, code = open_new(crashed)
+        try:
+            admin.cli("approve", input=code + "\nyes\n")
+            key_file = until("device keys saved before proofs",
+                lambda: (p if (p := stage(crashed) / "pair-keys.json").exists() else None)
+                if (crashed.home / "pairing").exists() else None)
+            assert stat.S_IMODE(os.stat(key_file).st_mode) == 0o600
+            saved_key = json.loads(key_file.read_text())["node_key"]
+            crashed.proc.kill()
+            crashed.proc.wait(30)
+            assert key_file.exists() and not (crashed.home / "config.json").exists()
+            phase["hold_proofs"] = False
+            os.close(master)
+            master, code2 = open_new(crashed)
+            admin.cli("approve", input=code2 + "\nyes\n")
+            assert crashed.proc.wait(120) == 0
+            assert (crashed.home / "config.json").exists()
+            assert json.loads((crashed.home / "config.json").read_text())["node_key"] == saved_key
+            assert not key_file.exists() and not (crashed.home / "pairing").exists()
+            crashed.start().wait_role("editor")
+            t.ok("a crash after saving device records recovers with the same device key")
+        finally:
+            phase["hold_proofs"] = False
+            os.close(master)
+
+        offline = t.node("offline")
+        linked(offline, "offline-token")
+        phase["hold_proofs"] = True
+        master, code = open_new(offline)
+        try:
+            admin.cli("approve", input=code + "\nyes\n")
+            admin.proc.send_signal(signal.SIGSTOP)
+            try:
+                phase["hold_proofs"] = False
+                assert offline.proc.wait(120) != 0
+                pending_file = stage(offline) / "pair-pending.json"
+                assert pending_file.exists() and stat.S_IMODE(os.stat(pending_file).st_mode) == 0o600
+                assert not (offline.home / "config.json").exists()
+                assert not (stage(offline) / "pair-keys.json").exists()
+                staged = pending_file.read_bytes()
+            finally:
+                admin.proc.send_signal(signal.SIGCONT)
+            status_text = offline.cli("up", "--status")
+            assert f"Pending pairings: {POOL}" in status_text, status_text
+            status_json = json.loads(offline.cli("up", "--status", "--json"))
+            assert status_json["pending_pairings"] == [POOL], status_json
+            offline.cli("up", "--retry", "--relay", "none", "--no-discovery")
+            assert (offline.home / "config.json").exists()
+            assert not (offline.home / "pairing").exists()
+            offline.start().wait_role("editor")
+            t.ok("an offline issuing admin saves pair-pending.json (0600) and `up --retry` completes enrollment")
+            # What a crash between joining and clearing the staged keys leaves behind.
+            pending_file.parent.mkdir(parents=True, mode=0o700)
+            pending_file.write_bytes(staged)
+            pending_file.chmod(0o600)
+            offline.cli("leave", "--force")
+            assert not (offline.home / "pairing").exists()
+            offline.refusal("up", "--retry", "--relay", "none", "--no-discovery", contains="no paired enrollment is pending")
+            t.ok("leaving a pool deletes its staged device key, so a retry cannot bring it back")
+        finally:
+            phase["hold_proofs"] = False
+            os.close(master)
+
+        waiting = t.node("waiting")
+        linked(waiting, "waiting-token")
+        master, _ = open_new(waiting)
+        try:
+            waiting.refusal("up", "--code", "--relay", "none", "--no-discovery", contains="already running")
+            waiting.refusal("up", "--cancel", contains="already running")
+            assert (waiting.home / "pair-counters.json").exists()
+            t0 = time.time()
+            st = json.loads(waiting.cli("up", "--status", "--json"))
+            assert st["linked"] is True and time.time() - t0 < 5, (st, time.time() - t0)
+            t0 = time.time()
+            down_out = waiting.cli("down")
+            assert "Unlinked" in down_out and time.time() - t0 < 5, (down_out, time.time() - t0)
+            assert json.loads(waiting.cli("up", "--status", "--json"))["linked"] is False
+            assert not (waiting.home / "pair-counters.json").exists()
+            assert waiting.proc.wait(30) != 0
+            assert not (waiting.home / "pair-counters.json").exists()
+            t.ok("kfs up --status and kfs down return promptly while kfs up --code waits")
+        finally: os.close(master)
+
+        orphan = t.node("orphan")
+        linked(orphan, "orphan-token")
+        phase["hold_proofs"] = True
+        master, code = open_new(orphan)
+        try:
+            admin.cli("approve", "--pool", POOL, input=code + "\nyes\n")
+            until("orphan staged keys", lambda: (orphan.home / "pairing").exists()
+                  and any((p / "pair-keys.json").is_file() for p in (orphan.home / "pairing").iterdir()))
+            orphan.proc.kill()
+            orphan.proc.wait(30)
+            orphan.cli("down")
+            assert orphan.cli("up", "--cancel").strip() == "Pending pairing cancelled."
+            assert not (orphan.home / "pairing").exists()
+            assert not (orphan.home / "config.json").exists()
+            t.ok("up --cancel clears staging after a crash and unlink, without joining")
+        finally:
+            phase["hold_proofs"] = False
+            os.close(master)
+
+        restart = t.node("restart")
+        linked(restart, "restart-token")
+        master, code = open_new(restart)
+        try:
+            admin.refusal("approve", input=("000000" if code != "000000" else "111111") + "\n",
+                          contains="wrong or expired code")
+            restart.proc.kill()
+            restart.proc.wait(30)
+            assert (restart.home / "pair-counters.json").exists()
+            os.close(master)
+            master, fresh = open_new(restart)
+            assert fresh != code
+            state = json.loads((restart.home / "pair-counters.json").read_text())
+            assert len(state["state"]["seen"]) == 1
+            restart.stop()
+            t.ok("a crash preserves the failed attempt and shows a fresh code")
+        finally: os.close(master)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 def mixed_versions(t):
     """The previous binary can host or join, edit both ways, then upgrade in place."""
@@ -3486,7 +3756,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

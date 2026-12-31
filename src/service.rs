@@ -17,8 +17,12 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use url::{Host, Url};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{config::write_durable, members::Role, node::now_ms};
+
+#[cfg(feature = "pairing")]
+pub mod mailbox;
 
 /// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
 /// same opaque ID without sending the raw pool public key.
@@ -147,10 +151,22 @@ fn file_path(base: &Path) -> PathBuf {
 }
 
 fn lock_home(base: &Path) -> Result<File> {
-    std::fs::create_dir_all(base)?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
     let dir = File::open(base)?;
     dir.lock()?;
     Ok(dir)
+}
+
+fn clear_pairing_counters_unlocked(base: &Path, dir: &File) -> Result<()> {
+    match std::fs::remove_file(base.join("pair-counters.json")) {
+        Ok(()) => {
+            dir.sync_all()?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).context("removing pair-counters.json"),
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -177,6 +193,12 @@ impl fmt::Debug for StoredLink {
     }
 }
 
+impl Drop for StoredLink {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 impl StoredLink {
     pub fn is_active(&self) -> bool {
         !self.ended && self.token.as_deref().is_some_and(|t| !t.is_empty())
@@ -200,8 +222,9 @@ pub struct LinkStatus {
 fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
     match std::fs::read(file_path(base)) {
         Ok(raw) => {
+            let raw = zeroize::Zeroizing::new(raw);
             let link: StoredLink = serde_json::from_slice(&raw)
-                .context("service.json is damaged; run `kfs down` to clear it")?;
+                .map_err(|_| anyhow!("service.json is damaged; run `kfs down` to clear it"))?;
             Ok(Some(link))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -217,6 +240,23 @@ pub fn load(base: &Path) -> Result<Option<StoredLink>> {
     load_unlocked(base)
 }
 
+/// Save a request only while the link that opened it is still current.
+pub fn save_pairing_counters_if_link(base: &Path, expected: &StoredLink, bytes: &[u8]) -> Result<()> {
+    let _lock = lock_home(base)?;
+    let current = load_unlocked(base)?.context("service link was removed; pairing stopped")?;
+    anyhow::ensure!(current.is_active() && current.url == expected.url
+        && current.machine_id == expected.machine_id && current.token == expected.token,
+        "service link changed; pairing stopped");
+    write_durable(&base.join("pair-counters.json"), bytes)
+}
+
+pub fn pairing_link_is_current(base: &Path, expected: &StoredLink) -> Result<bool> {
+    let _lock = lock_home(base)?;
+    Ok(load_unlocked(base)?.is_some_and(|current| current.is_active()
+        && current.url == expected.url && current.machine_id == expected.machine_id
+        && current.token == expected.token))
+}
+
 pub fn status(base: &Path) -> Result<LinkStatus> {
     match load(base)? {
         None => Ok(LinkStatus {
@@ -229,15 +269,15 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
         Some(s) => Ok(LinkStatus {
             linked: s.is_active(),
             ended: s.ended,
-            url: Some(s.url),
-            machine_id: Some(s.machine_id),
+            url: Some(s.url.clone()),
+            machine_id: Some(s.machine_id.clone()),
             last_report: s.last_report,
         }),
     }
 }
 
 fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> Result<()> {
-    let _lock = lock_home(base)?;
+    let dir = lock_home(base)?;
     let link = StoredLink {
         url,
         machine_id,
@@ -245,8 +285,9 @@ fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> R
         last_report: None,
         ended: false,
     };
-    let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&link)?);
-    write_durable(&file_path(base), &bytes)
+    let bytes = Zeroizing::new(serde_json::to_vec_pretty(&link)?);
+    write_durable(&file_path(base), &bytes)?;
+    clear_pairing_counters_unlocked(base, &dir)
 }
 
 /// Remove `service.json` under lock. Works offline and touches no pool.
@@ -256,14 +297,16 @@ pub fn unlink(base: &Path) -> Result<bool> {
         return Ok(false);
     }
     let dir = lock_home(base)?;
-    match std::fs::remove_file(file_path(base)) {
+    let removed = match std::fs::remove_file(file_path(base)) {
         Ok(()) => {
             dir.sync_all()?;
-            Ok(true)
+            true
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).context("removing service.json"),
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).context("removing service.json"),
+    };
+    clear_pairing_counters_unlocked(base, &dir)?;
+    Ok(removed)
 }
 
 /// Update `last_report` only if `service.json` still holds the same active link.
@@ -295,6 +338,7 @@ fn record_ended(base: &Path, url: &str, machine_id: &str, token: &str) -> Result
     if link.url != url || link.machine_id != machine_id || link.token.as_deref() != Some(token) {
         return Ok(false);
     }
+    link.token.zeroize();
     link.token = None;
     link.ended = true;
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&link)?);
@@ -363,6 +407,12 @@ struct LinkStartResponse {
     url: String,
 }
 
+impl Drop for LinkStartResponse {
+    fn drop(&mut self) {
+        self.poll_secret.zeroize();
+    }
+}
+
 #[derive(Serialize)]
 struct LinkPollRequest<'a> {
     poll_secret: &'a str,
@@ -375,6 +425,12 @@ struct LinkPollResponse {
     machine_id: Option<String>,
     #[serde(default)]
     token: Option<String>,
+}
+
+impl Drop for LinkPollResponse {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -418,8 +474,8 @@ async fn link_machine_with(
         && existing.is_active()
     {
         return Ok(LinkOutcome::AlreadyLinked {
-            url: existing.url,
-            machine_id: existing.machine_id,
+            url: existing.url.clone(),
+            machine_id: existing.machine_id.clone(),
         });
     }
 
@@ -445,7 +501,7 @@ async fn link_machine_with(
     if status.is_redirection() {
         bail!("service returned a redirect, which is refused");
     }
-    let body = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+    let body = Zeroizing::new(read_bounded(resp, MAX_RESPONSE_BYTES).await?);
     if !status.is_success() {
         bail!("{}", format_service_error(status, &body));
     }
@@ -513,7 +569,7 @@ async fn link_machine_with(
             continue;
         }
         let body = match read_bounded(resp, MAX_RESPONSE_BYTES).await {
-            Ok(body) => body,
+            Ok(body) => Zeroizing::new(body),
             // The connection broke mid-reply. The same secret gets a fresh token.
             Err(e) if e.is::<reqwest::Error>() => {
                 tracing::debug!("link poll reply was cut off, retrying: {e:#}");
@@ -534,12 +590,12 @@ async fn link_machine_with(
                     polled.machine_id.as_deref().unwrap_or(""),
                     MAX_MACHINE_ID_LEN,
                 )?;
-                let token = validate_field(
+                let mut token = Zeroizing::new(validate_field(
                     "token",
                     polled.token.as_deref().unwrap_or(""),
                     MAX_TOKEN_LEN,
-                )?;
-                save_linked(base, base_url.clone(), machine_id.clone(), token)?;
+                )?);
+                save_linked(base, base_url.clone(), machine_id.clone(), std::mem::take(&mut *token))?;
                 return Ok(LinkOutcome::Linked { url: base_url, machine_id });
             }
             other => {
@@ -774,7 +830,7 @@ async fn run_reporter_with(
     };
 
     let started = Instant::now();
-    let mut active_key: Option<(String, String, String)> = None;
+    let mut active_key: Option<(String, String, Zeroizing<String>)> = None;
     // Saved for `kfs up --status`, at most once per report interval to spare the disk.
     let mut last_saved_at: Option<Instant> = None;
     let mut last_sent: Option<ReportRequest> = None;
@@ -788,9 +844,9 @@ async fn run_reporter_with(
         }
 
         let current = match load(&base) {
-            Ok(Some(link)) if link.is_active() => {
+            Ok(Some(mut link)) if link.is_active() => {
                 match validate_service_url(&link.url) {
-                    Ok(valid_url) => link.token.map(|t| (valid_url, link.machine_id, t)),
+                    Ok(valid_url) => link.token.take().map(|t| (valid_url, link.machine_id.clone(), Zeroizing::new(t))),
                     Err(e) => {
                         tracing::debug!("ignoring invalid service URL in service.json: {e:#}");
                         None
@@ -1742,5 +1798,42 @@ mod tests {
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn unlink_and_relink_clear_pairing_counters() {
+        let dir = scratch("clear-counters");
+        let counters = dir.join("pair-counters.json");
+        save_linked(&dir, "http://127.0.0.1:9".into(), "m-old".into(), "tok-old".into()).unwrap();
+        write_durable(&counters, b"{\"old\":true}").unwrap();
+        assert!(unlink(&dir).unwrap());
+        assert!(!counters.exists(), "kfs down (unlink) must clear pair-counters.json");
+
+        // Now relink through the real link flow with counters already present.
+        write_durable(&counters, b"{\"stale\":true}").unwrap();
+        let (url, server) = start_server(|req| async move {
+            match req.path.as_str() {
+                "/v1/link/start" => TestReply::json(200, "OK", &serde_json::json!({
+                    "poll_secret": "sec-relink",
+                    "link_code": "ABCD-1234",
+                    "url": "https://service.example/link/ABCD-1234"
+                })),
+                "/v1/link/poll" => TestReply::json(200, "OK", &serde_json::json!({
+                    "status": "linked",
+                    "machine_id": "m-new",
+                    "token": "tok-new"
+                })),
+                _ => TestReply::status(404, "Not Found"),
+            }
+        }).await;
+        let (_tx, stop) = watch::channel(false);
+        let outcome = link_machine_with(
+            &dir, &url, "laptop", stop, Duration::from_millis(5), |_| {}, |_| {},
+        ).await.unwrap();
+        assert!(matches!(outcome, LinkOutcome::Linked { .. }), "{outcome:?}");
+        assert!(!counters.exists(), "relink must clear pair-counters.json");
+
+        server.abort();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

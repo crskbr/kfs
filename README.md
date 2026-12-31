@@ -858,6 +858,23 @@ names, paths, contents, member lists, addresses, keys, invites or recovery codes
 printing the token. `kfs down` removes `service.json` offline and stops reporting without
 touching any pool.
 
+### Add a device with a code
+
+Only in builds with both `service` and `pairing` (`cargo build --features service,pairing`).
+After linking a device with no pools, `kfs up` shows a six-character code. Use
+`kfs up --code` to show a code or resume an unfinished request. On a device that
+already has your personal identity, run `kfs approve` and enter the code at the
+prompt. It shows the new device and the pools before asking you to confirm. Use
+repeated `--pool NAME` options to choose pools. For storage, use
+`kfs up --code --storage` and `kfs approve --storage` on an admin device. For a
+saved domain, pairing only uses its saved admin. If an issuing admin is offline,
+run `kfs up --retry` later. If pairing stopped with saved keys but no proof, run
+`kfs up --code` to finish with those keys, or `kfs up --cancel` to drop them.
+Run `kfs start` to mount joined personal pools or connect a storage device.
+`kfs up --status` lists unfinished pairings. `kfs up --cancel` discards them,
+even when offline. If proofs were already saved, it prints each device ID
+because an admin may already have admitted it and may need to remove it.
+
 ## How it works
 
 | Part | Approach |

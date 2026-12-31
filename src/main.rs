@@ -2,6 +2,8 @@
 use kfs::discovery;
 mod discovery_cli;
 mod domains;
+#[cfg(all(feature = "service", feature = "pairing"))]
+mod pairing_cli;
 
 use std::path::{Path, PathBuf};
 
@@ -109,9 +111,30 @@ struct Cli {
     home: Option<PathBuf>,
     /// Select a named pool
     #[arg(long, global = true)]
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    pool: Vec<String>,
+    /// Select a named pool
+    #[arg(long, global = true)]
+    #[cfg(not(all(feature = "service", feature = "pairing")))]
     pool: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+impl Cli {
+    fn pool_empty(&self) -> bool {
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        { self.pool.is_empty() }
+        #[cfg(not(all(feature = "service", feature = "pairing")))]
+        { self.pool.is_none() }
+    }
+
+    fn selected_pool(&self) -> Option<&str> {
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        { self.pool.first().map(String::as_str) }
+        #[cfg(not(all(feature = "service", feature = "pairing")))]
+        { self.pool.as_deref() }
+    }
 }
 
 #[derive(Subcommand)]
@@ -196,7 +219,7 @@ enum Cmd {
     #[cfg(feature = "service")]
     Up {
         /// Base URL of the kfs service (https://, or http:// on loopback)
-        #[arg(long, required_unless_present = "status", conflicts_with = "status")]
+        #[arg(long, conflicts_with = "status")]
         service: Option<String>,
         /// Name for this device in the service [default: the computer's name]
         #[arg(long, conflicts_with = "status")]
@@ -207,6 +230,38 @@ enum Cmd {
         /// Print status as JSON
         #[arg(long, requires = "status")]
         json: bool,
+        /// Show a new pairing code on this linked device
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with_all = ["status", "service"])]
+        code: bool,
+        /// Pair this device as storage
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with = "status")]
+        storage: bool,
+        /// Retry a paired enrollment while an issuing admin is online
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with_all = ["status", "code", "storage", "service"])]
+        retry: bool,
+        /// Cancel any open pairing request and discard pending pairing keys
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with_all = ["status", "code", "storage", "retry", "service"])]
+        cancel: bool,
+        #[cfg(feature = "pairing")]
+        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
+        relay: RelayMode,
+        #[cfg(feature = "pairing")]
+        #[command(flatten)]
+        discovery: node::Discovery,
+    },
+    /// Approve a new device with the code shown on its screen
+    ///
+    /// Leave CODE out to enter it at a prompt, so it stays out of shell history.
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    Approve {
+        code: Option<String>,
+        /// Approve a storage device; this device must be an admin
+        #[arg(long)]
+        storage: bool,
     },
     /// Unlink this device from the kfs service and stop reporting
     #[cfg(feature = "service")]
@@ -646,6 +701,12 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
         .unwrap_or_else(|_| "error,kfs=info".into());
     let cli = Cli::parse();
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    if !matches!(cli.cmd, Cmd::Approve { .. }) {
+        ensure!(cli.pool.len() <= 1, "use --pool once for this command");
+    }
+    let pool_empty = cli.pool_empty();
+    let selected_pool = cli.selected_pool().map(str::to_owned);
     let tag_alias = matches!(&cli.cmd, Cmd::Tag { .. });
     let logs = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
     if matches!(cli.cmd, Cmd::Path { .. } | Cmd::Shell) {
@@ -663,10 +724,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let user = std::env::home_dir().context("no home directory")?;
-    let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
+    let base = cli.home.clone().unwrap_or_else(|| user.join(".kfs"));
     if let Cmd::Shell = cli.cmd {
         // Keep using this executable even when kfs is an alias or PATH changes.
-        ensure!(cli.pool.is_none(), "shell selects pools by domain, omit --pool");
+        ensure!(pool_empty, "shell selects pools by domain, omit --pool");
         let quote = |path: PathBuf| -> Result<String> {
             let path = path.to_str().context("shell integration requires UTF-8 paths")?;
             Ok(format!("'{}'", path.replace('\'', "'\\''")))
@@ -676,33 +737,50 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Cmd::Path { domain, enroll, relay, discovery } = cli.cmd {
-        ensure!(cli.pool.is_none(), "path selects the pool by domain, omit --pool");
+        ensure!(pool_empty, "path selects the pool by domain, omit --pool");
         return domain_path(&base, &domain, enroll, relay, discovery).await;
     }
     if let Cmd::Root { action, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "the shared root applies to the whole home, omit --pool");
+        ensure!(pool_empty, "the shared root applies to the whole home, omit --pool");
         return run_root(&base, &user, action.unwrap_or(RootAction::Status { json }), json).await;
     }
     if let Cmd::Domain { action } = cli.cmd {
-        ensure!(cli.pool.is_none(), "domain bindings apply to the whole home, omit --pool");
+        ensure!(pool_empty, "domain bindings apply to the whole home, omit --pool");
         return domains::run(&base, action);
     }
     if let Cmd::Resolve { domain, expect, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "resolve takes a domain, omit --pool");
+        ensure!(pool_empty, "resolve takes a domain, omit --pool");
         return discovery_cli::resolve(&base, &domain, expect, json).await;
     }
     if let Cmd::Identity { action, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "a personal identity applies to the whole home, omit --pool");
+        ensure!(pool_empty, "a personal identity applies to the whole home, omit --pool");
         return identity(&base, action.unwrap_or(IdentityAction::Show), json);
     }
     #[cfg(feature = "service")]
-    if let Cmd::Up { service, name, status, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "linking applies to the whole home, omit --pool");
-        return run_up(&base, service, name, status, json).await;
+    if let Cmd::Up { service, name, status, json,
+        #[cfg(feature = "pairing")] code,
+        #[cfg(feature = "pairing")] storage,
+        #[cfg(feature = "pairing")] retry,
+        #[cfg(feature = "pairing")] cancel,
+        #[cfg(feature = "pairing")] relay,
+        #[cfg(feature = "pairing")] discovery,
+    } = cli.cmd {
+        ensure!(pool_empty, "linking applies to the whole home, omit --pool");
+        return run_up(&base, service, name, status, json,
+            #[cfg(feature = "pairing")] code,
+            #[cfg(feature = "pairing")] storage,
+            #[cfg(feature = "pairing")] retry,
+            #[cfg(feature = "pairing")] cancel,
+            #[cfg(feature = "pairing")] relay,
+            #[cfg(feature = "pairing")] discovery).await;
+    }
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    if let Cmd::Approve { code, storage } = cli.cmd {
+        return pairing_cli::approve(&base, code, cli.pool.clone(), storage).await;
     }
     #[cfg(feature = "service")]
     if let Cmd::Down = cli.cmd {
-        ensure!(cli.pool.is_none(), "unlinking applies to the whole home, omit --pool");
+        ensure!(pool_empty, "unlinking applies to the whole home, omit --pool");
         if kfs::cli::service::unlink(&base)? {
             println!("Unlinked from the service. This device will stop reporting.");
         } else {
@@ -711,8 +789,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     // Without a selection, start and status cover every pool.
-    let all = cli.pool.is_none();
-    let home = if let Some(name) = &cli.pool {
+    let all = pool_empty;
+    let home = if let Some(name) = selected_pool.as_ref() {
         layout::validate(name)?;
         layout::private_home(&base, name)?
     } else {
@@ -728,6 +806,8 @@ async fn main() -> Result<()> {
         Cmd::InspectTicket | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
         #[cfg(feature = "service")]
         Cmd::Up { .. } | Cmd::Down => unreachable!(),
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        Cmd::Approve { .. } => unreachable!(),
         Cmd::Users { action } => {
             let home = if all { only_pool(&base)? } else { home };
             let command = match action {
@@ -839,7 +919,7 @@ async fn main() -> Result<()> {
                 domains::check_local_name(&base, &local, t.pool, t.peers.first().map(|p| p.id))?;
                 t.name = local;
             }
-            let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
+            let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let name = t.name.clone();
             let role = if request || withdraw {
                 ensure!(t.invite.is_none(), "use a public address from kfs address");
@@ -870,7 +950,7 @@ async fn main() -> Result<()> {
             println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Create { name, device, json } => {
-            let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device, None)?;
+            let (name, code) = kfs::create_pool(&home, selected_pool.as_deref(), &name, device, None)?;
             if json {
                 println!("{}", serde_json::json!({ "name": name, "recovery": code }));
                 return Ok(());
@@ -896,13 +976,13 @@ async fn main() -> Result<()> {
                 layout::validate(&t.name)?;
                 domains::check_local_name(&base, local, t.pool, None)?;
             }
-            let (name, role) = kfs::join_local(&home, cli.pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
+            let (name, role) = kfs::join_local(&home, selected_pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Recover { from, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
-            let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
+            let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
             let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
             cfg.peers = t.peers;
@@ -1174,7 +1254,7 @@ async fn main() -> Result<()> {
                 supervisor::run(base, options, args.join.as_deref(), args.root, stop, print_event).await?;
             } else {
                 if let Some(tickets) = &args.join {
-                    join_all(&home, cli.pool.as_deref(), tickets, print_event);
+                    join_all(&home, selected_pool.as_deref(), tickets, print_event);
                 }
                 start_pool(&home, options, stop, print_event, None).await?;
             }
@@ -1298,37 +1378,85 @@ fn print_event(event: Event<'_>) {
 }
 
 #[cfg(feature = "service")]
-async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool) -> Result<()> {
+fn format_up_status(
+    st: &kfs::cli::service::LinkStatus,
+    #[cfg(feature = "pairing")] pending: &[String],
+    json: bool,
+) -> Result<String> {
+    if json {
+        #[cfg(feature = "pairing")]
+        {
+            let mut val = serde_json::to_value(st)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("pending_pairings".into(), serde_json::json!(pending));
+            }
+            return Ok(serde_json::to_string_pretty(&val)?);
+        }
+        #[cfg(not(feature = "pairing"))]
+        {
+            return Ok(serde_json::to_string_pretty(st)?);
+        }
+    }
+    let mut lines = Vec::new();
+    if st.linked {
+        lines.push(format!("Linked to {}", st.url.as_deref().unwrap_or_default()));
+        lines.push(format!("Machine ID: {}", st.machine_id.as_deref().unwrap_or_default()));
+        match st.last_report {
+            Some(ms) => lines.push(format!("Last report: {}", ago(ms))),
+            None => lines.push("Last report: none yet".to_owned()),
+        }
+    } else if st.ended {
+        lines.push(format!("Link ended for {}", st.url.as_deref().unwrap_or_default()));
+        if let Some(id) = &st.machine_id {
+            lines.push(format!("Machine ID: {id}"));
+        }
+        if let Some(ms) = st.last_report {
+            lines.push(format!("Last report: {}", ago(ms)));
+        }
+        lines.push("Run `kfs up --service <URL>` to link again, or `kfs down` to clear it.".to_owned());
+    } else {
+        lines.push("Not linked to a service.".to_owned());
+    }
+    #[cfg(feature = "pairing")]
+    if !pending.is_empty() {
+        lines.push(format!(
+            "Pending pairings: {} (run `kfs up --retry` to finish or `kfs up --cancel` to discard)",
+            pending.join(", ")
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+#[cfg(feature = "service")]
+async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool,
+    #[cfg(feature = "pairing")] code: bool,
+    #[cfg(feature = "pairing")] storage: bool,
+    #[cfg(feature = "pairing")] retry: bool,
+    #[cfg(feature = "pairing")] cancel: bool,
+    #[cfg(feature = "pairing")] relay: RelayMode,
+    #[cfg(feature = "pairing")] discovery: node::Discovery) -> Result<()> {
     use kfs::cli::service;
     if show_status {
         let st = service::status(base)?;
-        if json {
-            println!("{}", serde_json::to_string_pretty(&st)?);
-            return Ok(());
-        }
-        if st.linked {
-            println!("Linked to {}", st.url.as_deref().unwrap_or_default());
-            println!("Machine ID: {}", st.machine_id.as_deref().unwrap_or_default());
-            match st.last_report {
-                Some(ms) => println!("Last report: {}", ago(ms)),
-                None => println!("Last report: none yet"),
-            }
-        } else if st.ended {
-            println!("Link ended for {}", st.url.as_deref().unwrap_or_default());
-            if let Some(id) = &st.machine_id {
-                println!("Machine ID: {id}");
-            }
-            if let Some(ms) = st.last_report {
-                println!("Last report: {}", ago(ms));
-            }
-            println!("Run `kfs up --service <URL>` to link again, or `kfs down` to clear it.");
-        } else {
-            println!("Not linked to a service.");
-        }
+        #[cfg(feature = "pairing")]
+        let pending = pairing_cli::pending_pairings(base);
+        println!("{}", format_up_status(
+            &st,
+            #[cfg(feature = "pairing")] &pending,
+            json,
+        )?);
         return Ok(());
     }
-    let url = service_url.context("give --service URL")?;
+    #[cfg(feature = "pairing")]
+    if cancel {
+        return pairing_cli::cancel(base).await;
+    }
     let device = device_name(name)?;
+    #[cfg(feature = "pairing")]
+    if code || retry {
+        return pairing_cli::new_device(base, device, storage, retry, relay, discovery, stop_signal(false)?).await;
+    }
+    let url = service_url.context("give --service URL")?;
     let stop = stop_signal(false)?;
     match service::link_machine(
         base,
@@ -1347,6 +1475,10 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
         }
         service::LinkOutcome::Linked { url, machine_id } => {
             println!("Linked to {url} as {machine_id}.");
+            #[cfg(feature = "pairing")]
+            if layout::private_homes(base)?.is_empty() {
+                return pairing_cli::new_device(base, device, storage, false, relay, discovery, stop_signal(false)?).await;
+            }
         }
         service::LinkOutcome::Cancelled => {
             println!("Linking cancelled.");
@@ -1769,6 +1901,53 @@ mod tests {
             assert!(parse("--no-discovery --dht").is_err());
             assert!(parse("--no-discovery --local-discovery").is_err());
         }
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[test]
+    fn up_inherits_enroll_relay_and_discovery_defaults() {
+        use super::{Cli, Cmd, Parser, RelayMode};
+        for command in ["up --code", "up --retry", "up --status", "up --cancel"] {
+            let cli = Cli::try_parse_from(format!("kfs {command}").split_whitespace()).unwrap();
+            let Cmd::Up { relay, discovery, .. } = cli.cmd else { unreachable!() };
+            assert!(matches!(relay, RelayMode::Default), "{command}");
+            assert_eq!((discovery.local_discovery, discovery.dht), (false, false), "{command}");
+        }
+        let cli = Cli::try_parse_from(["kfs", "up", "--code", "--relay", "none", "--no-discovery"]).unwrap();
+        let Cmd::Up { relay, discovery, code, .. } = cli.cmd else { unreachable!() };
+        assert!(code && matches!(relay, RelayMode::Disabled));
+        assert_eq!((discovery.local_discovery, discovery.dht), (false, false));
+
+        let cli = Cli::try_parse_from(["kfs", "up", "--retry", "--relay", "none", "--local-discovery", "--dht"]).unwrap();
+        let Cmd::Up { relay, discovery, retry, .. } = cli.cmd else { unreachable!() };
+        assert!(retry && matches!(relay, RelayMode::Disabled));
+        assert_eq!((discovery.local_discovery, discovery.dht), (true, true));
+
+        assert!(Cli::try_parse_from(["kfs", "up", "--code", "--service", "https://example.com"]).is_err());
+        assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--service", "https://example.com"]).is_err());
+        assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--code"]).is_err());
+        assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--retry"]).is_err());
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[test]
+    fn up_status_lists_pending_pairings_in_text_and_json() {
+        let st = kfs::cli::service::LinkStatus {
+            linked: true,
+            ended: false,
+            url: Some("https://service.example".into()),
+            machine_id: Some("machine-1".into()),
+            last_report: None,
+        };
+        let pending = vec![
+            "family".to_owned(),
+            "work (run `kfs up --code` or `kfs up --cancel`)".to_owned(),
+        ];
+        let text = super::format_up_status(&st, &pending, false).unwrap();
+        assert!(text.contains("Pending pairings: family, work (run `kfs up --code` or `kfs up --cancel`)"), "{text}");
+        let json_out = super::format_up_status(&st, &pending, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["pending_pairings"], serde_json::json!(pending));
     }
 
     #[test]

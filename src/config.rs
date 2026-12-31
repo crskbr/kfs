@@ -144,6 +144,19 @@ impl Ticket {
             .context("the invite is damaged or incomplete")?);
         postcard::from_bytes(&bytes).context("the invite is damaged or incomplete")
     }
+
+    #[cfg(feature = "pairing")]
+    pub(crate) fn decode_exact(s: &str) -> Result<Self> {
+        let body = s.strip_prefix(Self::PREFIX).context("not a kfs invite")?;
+        let upper = Zeroizing::new(body.to_ascii_uppercase());
+        let encoding = data_encoding::BASE32_NOPAD;
+        let len = encoding.decode_len(upper.len())?;
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        let written = encoding.decode_mut(upper.as_bytes(), &mut bytes).map_err(|error| error.error)?;
+        let (ticket, trailing) = postcard::take_from_bytes(&bytes[..written])?;
+        anyhow::ensure!(trailing.is_empty(), "the invite has extra data");
+        Ok(ticket)
+    }
 }
 
 /// Protocol name for one pool. The pool's id is public, so this reveals nothing secret.
@@ -152,14 +165,33 @@ pub fn alpn(pool: &EndpointId, proto: &str) -> Vec<u8> {
     format!("kfs/2/{proto}/{}", data_encoding::HEXLOWER.encode(&id[..16])).into_bytes()
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct KeyBytes([u8; 32]);
+
+impl std::ops::Deref for KeyBytes {
+    type Target = [u8; 32];
+    fn deref(&self) -> &[u8; 32] { &self.0 }
+}
+
+impl PartialEq<[u8; 32]> for KeyBytes {
+    fn eq(&self, other: &[u8; 32]) -> bool { self.0 == *other }
+}
+
+impl Drop for KeyBytes {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     pub pool: EndpointId,
     pub name: String,
     /// What this device is called in the member list.
     pub device: String,
-    node_key: [u8; 32],
-    seal_key: [u8; 32],
+    node_key: KeyBytes,
+    seal_key: KeyBytes,
     /// Members to look for at first.
     pub peers: Vec<EndpointAddr>,
     /// Present until this device has been let in.
@@ -178,8 +210,8 @@ impl Config {
             pool,
             name,
             device,
-            node_key: SecretKey::generate().to_bytes(),
-            seal_key: SealKey::generate().to_bytes(),
+            node_key: KeyBytes(SecretKey::generate().to_bytes()),
+            seal_key: KeyBytes(SealKey::generate().to_bytes()),
             peers: vec![],
             joining: None,
             external: None,
@@ -197,11 +229,11 @@ impl Config {
     pub(crate) fn external_keys(&self) -> bool { self.external.is_some() }
 
     pub fn key(&self) -> SecretKey {
-        SecretKey::from_bytes(&self.node_key)
+        SecretKey::from_bytes(&self.node_key.0)
     }
 
     pub fn seal(&self) -> SealKey {
-        SealKey::from_bytes(&self.seal_key)
+        SealKey::from_bytes(&self.seal_key.0)
     }
 
     pub fn as_device(&self) -> Device {
@@ -230,8 +262,8 @@ impl Config {
 
     fn record(&self) -> Zeroizing<Vec<u8>> {
         let mut record = Zeroizing::new(Vec::with_capacity(if self.joining.is_some() { 96 } else { 64 }));
-        record.extend_from_slice(&self.node_key);
-        record.extend_from_slice(&self.seal_key);
+        record.extend_from_slice(&self.node_key.0);
+        record.extend_from_slice(&self.seal_key.0);
         if let Some(invite) = &self.joining {
             record.extend_from_slice(&invite.seed);
         }
@@ -312,8 +344,8 @@ impl Config {
         }
         Ok(Self {
             pool: meta.pool, name, device, peers,
-            node_key: *node_key,
-            seal_key: *seal_key,
+            node_key: KeyBytes(*node_key),
+            seal_key: KeyBytes(*seal_key),
             joining,
             external: Some(ExternalKeys { id, store }),
         })
@@ -396,10 +428,11 @@ pub(crate) fn delete_external_config(home: &Path, store: Option<&dyn KeyStore>) 
 
 // A sync inside a new directory does not persist its name in its parent.
 pub(crate) fn create_home(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     if !dir.try_exists()? {
         let parent = dir.parent().context("no parent for the pool home")?;
         create_home(parent)?;
-        fs::create_dir(dir)?;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
         File::open(parent)?.sync_all()?;
     }
     Ok(())
@@ -739,7 +772,7 @@ mod tests {
         assert_eq!(saved.key().public(), id);
         assert!(!home.join("enrolling").exists());
         assert_eq!(store.entries.lock().unwrap().len(), 1);
-        assert!(!contains_secret(&home, &saved.node_key)?);
+        assert!(!contains_secret(&home, &*saved.node_key)?);
         server.stop(std::time::Instant::now()).await;
         Ok(())
     }
@@ -825,7 +858,7 @@ mod tests {
         assert_eq!(saved.key().public(), id);
         assert!(!home.join("enrolling").exists());
         assert_eq!(store.entries.lock().unwrap().len(), 1);
-        assert!(!contains_secret(&home, &saved.node_key)?);
+        assert!(!contains_secret(&home, &*saved.node_key)?);
         storage.stop(std::time::Instant::now()).await;
         Ok(())
     }
@@ -870,7 +903,7 @@ mod tests {
         assert!(saved.node_key == staged.node_key);
         assert_eq!(store.entries.lock().unwrap().len(), 1);
         assert!(!home.join("enrolling").exists());
-        assert!(!contains_secret(&home, &saved.node_key)?);
+        assert!(!contains_secret(&home, &*saved.node_key)?);
         server.stop(std::time::Instant::now()).await;
         Ok(())
     }
