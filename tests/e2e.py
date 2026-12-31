@@ -1085,7 +1085,7 @@ def growing_storage(t):
         assert dest.read_bytes() == data[name], name
 
     # Trying the dead box first takes a few seconds for each file.
-    with concurrent.futures.ThreadPoolExecutor(9) as pool:
+    with ThreadPoolExecutor(9) as pool:
         list(pool.map(read_back, data))
     t.ok("with one box dead and the writer offline, every file still reads back")
 
