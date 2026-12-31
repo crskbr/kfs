@@ -139,7 +139,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
     /// After a pool was left, or an earlier attempt was interrupted.
     func matchFiles() async {
         guard let base = try? await owner.filesBase() else { return }
-        do { try await FilesApp.shared.match(base) } catch { notice = "The Files app couldn’t be updated. KFS tries again when you next open it." }
+        do { try await FilesApp.shared.match(base) } catch { notice = "The Files app couldn’t be updated. Puddle tries again when you next open it." }
         await FilesApp.shared.changed(base)
     }
 
@@ -225,7 +225,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 
     func transferring(total: Int = 1, _ work: (TransferControl) async throws -> Void) async {
         guard transfer == nil, ready else {
-            notice = "KFS wasn’t ready. Nothing was changed. Please try again."
+            notice = "Puddle wasn’t ready. Nothing was changed. Please try again."
             return
         }
         let control = TransferControl(total: total)
@@ -242,7 +242,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 }
 
 @main
-struct KFSApp: App {
+struct PuddleApp: App {
     @State private var model: Model
     @Environment(\.scenePhase) private var phase
 

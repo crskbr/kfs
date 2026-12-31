@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: MPL-2.0 -->
 <plist version="1.0">
 <dict>
-    <key>KFSIdentityGroup</key>
-    <string>$(DEVELOPMENT_TEAM).io.kmbr.kfs.identity</string>
+    <key>PuddleIdentityGroup</key>
+    <string>$(DEVELOPMENT_TEAM).io.kmbr.puddle.identity</string>
     <key>UIFileSharingEnabled</key>
     <true/>
     <key>UIBackgroundModes</key>
@@ -12,8 +12,8 @@
     </array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
-        <string>io.kmbr.kfs.ios.refresh</string>
-        <string>io.kmbr.kfs.ios.sync</string>
+        <string>io.kmbr.puddle.ios.refresh</string>
+        <string>io.kmbr.puddle.ios.sync</string>
     </array>
     <key>UIApplicationSceneManifest</key>
     <dict>

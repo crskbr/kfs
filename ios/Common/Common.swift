@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import Foundation
 
-let appGroup = "group.io.kmbr.kfs"
-let keyService = "io.kmbr.kfs.ios"
+let appGroup = "group.io.kmbr.puddle"
+let keyService = "io.kmbr.puddle.ios"
 
 /// Tests in the simulator stay on this machine.
 #if targetEnvironment(simulator)
@@ -14,7 +14,7 @@ let relays = "default"
 /// The app and the Files extension take turns with a pool. The app goes first: it asks,
 /// and the extension stops what it is doing.
 enum Turn {
-    private static var name: CFString { "io.kmbr.kfs.ios.turn" as CFString }
+    private static var name: CFString { "io.kmbr.puddle.ios.turn" as CFString }
 
     static func ask() {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),

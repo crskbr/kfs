@@ -8,7 +8,7 @@
         <key>NSExtensionPrincipalClass</key>
         <string>$(PRODUCT_MODULE_NAME).FilesExtension</string>
         <key>NSExtensionFileProviderDocumentGroup</key>
-        <string>group.io.kmbr.kfs</string>
+        <string>group.io.kmbr.puddle</string>
         <key>NSExtensionFileProviderSupportsEnumeration</key>
         <true/>
         <key>NSExtensionFileProviderDownloadPipelineDepth</key>

@@ -17,9 +17,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "1A52F9592A2B5288095F8C02"
-               BuildableName = "KFS.app"
-               BlueprintName = "KFS"
-               ReferencedContainer = "container:KFS.xcodeproj">
+               BuildableName = "Puddle.app"
+               BlueprintName = "Puddle"
+               ReferencedContainer = "container:Puddle.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -34,9 +34,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "1A52F9592A2B5288095F8C02"
-            BuildableName = "KFS.app"
-            BlueprintName = "KFS"
-            ReferencedContainer = "container:KFS.xcodeproj">
+            BuildableName = "Puddle.app"
+            BlueprintName = "Puddle"
+            ReferencedContainer = "container:Puddle.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
       <Testables>
@@ -46,9 +46,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "E7FE9BB78881E870B4FA580B"
-               BuildableName = "KFSTests.xctest"
-               BlueprintName = "KFSTests"
-               ReferencedContainer = "container:KFS.xcodeproj">
+               BuildableName = "PuddleTests.xctest"
+               BlueprintName = "PuddleTests"
+               ReferencedContainer = "container:Puddle.xcodeproj">
             </BuildableReference>
          </TestableReference>
          <TestableReference
@@ -57,9 +57,9 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "1C657057F251DF91C095CE5D"
-               BuildableName = "KFSUITests.xctest"
-               BlueprintName = "KFSUITests"
-               ReferencedContainer = "container:KFS.xcodeproj">
+               BuildableName = "PuddleUITests.xctest"
+               BlueprintName = "PuddleUITests"
+               ReferencedContainer = "container:Puddle.xcodeproj">
             </BuildableReference>
          </TestableReference>
       </Testables>
@@ -81,9 +81,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "1A52F9592A2B5288095F8C02"
-            BuildableName = "KFS.app"
-            BlueprintName = "KFS"
-            ReferencedContainer = "container:KFS.xcodeproj">
+            BuildableName = "Puddle.app"
+            BlueprintName = "Puddle"
+            ReferencedContainer = "container:Puddle.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -98,9 +98,9 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "1A52F9592A2B5288095F8C02"
-            BuildableName = "KFS.app"
-            BlueprintName = "KFS"
-            ReferencedContainer = "container:KFS.xcodeproj">
+            BuildableName = "Puddle.app"
+            BlueprintName = "Puddle"
+            ReferencedContainer = "container:Puddle.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

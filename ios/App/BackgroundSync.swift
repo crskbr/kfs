@@ -6,9 +6,9 @@ import UIKit
 /// It never does after the user has closed the app in the app switcher.
 @MainActor enum BackgroundSync {
     /// About half a minute, a few times a day or more.
-    private static let refresh = "io.kmbr.kfs.ios.refresh"
+    private static let refresh = "io.kmbr.puddle.ios.refresh"
     /// Minutes, while nobody uses the device. For large files.
-    private static let long = "io.kmbr.kfs.ios.sync"
+    private static let long = "io.kmbr.puddle.ios.sync"
     private static let last = "lastBackgroundSync"
 
     /// Before the app has finished launching.

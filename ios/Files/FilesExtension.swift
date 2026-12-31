@@ -22,7 +22,7 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
     private static func clean(_ dir: URL) {
         let files = FileManager.default
         for url in (try? files.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
-        where url.lastPathComponent.hasPrefix("kfs-") || url.lastPathComponent.hasPrefix(".kfs-") {
+        where url.lastPathComponent.hasPrefix("puddle-") || url.lastPathComponent.hasPrefix(".puddle-") {
             try? files.removeItem(at: url)
         }
     }
@@ -49,7 +49,7 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
         Pools.work.async { [pool, manager] in
             do {
                 guard let manager else { throw NSFileProviderError(.providerNotFound) }
-                let file = try manager.temporaryDirectoryURL().appending(component: "kfs-\(UUID().uuidString)")
+                let file = try manager.temporaryDirectoryURL().appending(component: "puddle-\(UUID().uuidString)")
                 let item = try pool.fetch(identifier, to: file, transfer: transfer, progress: progress)
                 done.value(file, item, nil)
             } catch {
@@ -256,9 +256,9 @@ private final class Updates: NSObject, NSFileProviderEnumerator {
 
 /// One pool, shared by all extension objects in this process.
 final class Pools: Sendable {
-    static let work = DispatchQueue(label: "io.kmbr.kfs.files", qos: .userInitiated, attributes: .concurrent)
+    static let work = DispatchQueue(label: "io.kmbr.puddle.files", qos: .userInitiated, attributes: .concurrent)
     /// One at a time, so that two new items cannot both take a free name.
-    static let edits = DispatchQueue(label: "io.kmbr.kfs.files.edits", qos: .userInitiated)
+    static let edits = DispatchQueue(label: "io.kmbr.puddle.files.edits", qos: .userInitiated)
     private static let all = Mutex<[String: Pools]>([:])
 
     private struct State {

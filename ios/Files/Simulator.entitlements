@@ -2,14 +2,14 @@
 <plist version="1.0">
 <dict>
     <key>application-identifier</key>
-    <string>XLMQR95K98.io.kmbr.kfs.ios.files</string>
+    <string>XLMQR95K98.io.kmbr.puddle.ios.files</string>
     <key>keychain-access-groups</key>
     <array>
-        <string>XLMQR95K98.io.kmbr.kfs.ios</string>
+        <string>XLMQR95K98.io.kmbr.puddle.ios</string>
     </array>
     <key>com.apple.security.application-groups</key>
     <array>
-        <string>group.io.kmbr.kfs</string>
+        <string>group.io.kmbr.puddle</string>
     </array>
 </dict>
 </plist>

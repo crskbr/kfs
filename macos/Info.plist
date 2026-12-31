@@ -2,27 +2,27 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleExecutable</key><string>KFSApp</string>
-    <key>CFBundleIdentifier</key><string>io.kmbr.kfs</string>
-    <key>CFBundleName</key><string>KFS</string>
+    <key>CFBundleExecutable</key><string>PuddleApp</string>
+    <key>CFBundleIdentifier</key><string>io.kmbr.puddle</string>
+    <key>CFBundleName</key><string>Puddle</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleIconFile</key><string>KFS</string>
+    <key>CFBundleIconFile</key><string>Puddle</string>
     <key>CFBundleShortVersionString</key><string>@VERSION@</string>
     <key>CFBundleVersion</key><string>@VERSION@</string>
-    <!-- The time of the commit it was built from. The app compares it with the one in KFSUpdates. -->
-    <key>KFSBuild</key><integer>@BUILD@</integer>
-    <key>KFSUpdates</key><string>https://github.com/crskbr/kfs/releases/download/latest/KFS.json</string>
+    <!-- The time of the commit it was built from. The app compares it with the one in PuddleUpdates. -->
+    <key>PuddleBuild</key><integer>@BUILD@</integer>
+    <key>PuddleUpdates</key><string>https://github.com/puddlefs/puddle/releases/download/latest/Puddle.json</string>
     <key>LSMinimumSystemVersion</key><string>27.0</string>
-    <key>NSCameraUsageDescription</key><string>KFS uses the camera to scan an invite's QR code when you join a pool.</string>
+    <key>NSCameraUsageDescription</key><string>Puddle uses the camera to scan an invite's QR code when you join a pool.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
-            <key>CFBundleURLName</key><string>io.kmbr.kfs.info</string>
-            <key>CFBundleURLSchemes</key><array><string>kfs</string></array>
+            <key>CFBundleURLName</key><string>io.kmbr.puddle.info</string>
+            <key>CFBundleURLSchemes</key><array><string>puddle</string></array>
         </dict>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>KFS connects directly to other devices in your pools on this network.</string>
+    <string>Puddle connects directly to other devices in your pools on this network.</string>
 </dict>
 </plist>

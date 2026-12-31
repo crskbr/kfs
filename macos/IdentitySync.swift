@@ -10,8 +10,8 @@ struct IdentitySync: Sendable {
     var items: any IdentityKeychain.Items = IdentityKeychain.SystemItems()
 
     static var app: Self {
-        Self(binary: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kfs"),
-             home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".kfs"),
+        Self(binary: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/puddle"),
+             home: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".puddle"),
              group: IdentityKeychain.sharedGroup)
     }
 

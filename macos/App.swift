@@ -34,14 +34,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 }
 
 @main
-struct KFSApp: App {
+struct PuddleApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var engine = Engine.shared
     @ObservedObject private var updater = Updater.shared
     @StateObject private var actions = PoolActions.shared
 
     var body: some Scene {
-        Window("KFS", id: "main") {
+        Window("Puddle", id: "main") {
             MainView().environmentObject(engine).environmentObject(updater).environmentObject(actions)
         }
         .defaultSize(width: 600, height: 520)
@@ -63,9 +63,9 @@ struct KFSApp: App {
             MenuContent().environmentObject(engine).environmentObject(updater).environmentObject(actions)
         } label: {
             if !updater.available, let mascot = NSImage(named: "MenuBarTemplate") {
-                Image(nsImage: mascot).accessibilityLabel("KFS")
+                Image(nsImage: mascot).accessibilityLabel("Puddle")
             } else {
-                Label("KFS", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below")
+                Label("Puddle", systemImage: updater.available ? "arrow.down.circle" : "externaldrive.connected.to.line.below")
             }
         }
     }
@@ -79,7 +79,7 @@ struct MenuContent: View {
 
     var body: some View {
         if let folder = engine.root?.folder {
-            Button("Open KFS in Finder") { NSWorkspace.shared.open(folder) }
+            Button("Open Puddle in Finder") { NSWorkspace.shared.open(folder) }
         }
         ForEach(engine.pools.filter { !$0.unmounted }) { pool in
             Button("Open \(pool.name)") {
@@ -91,14 +91,14 @@ struct MenuContent: View {
         Button("Join Pool…") { send(.join) }
         Button("Create Pool…") { send(.create) }
         Divider()
-        Button("Show KFS") {
+        Button("Show Puddle") {
             openWindow(id: "main")
             NSApp.activate()
         }
         SettingsLink { Text("Advanced Settings…") }
         if updater.supported && updater.available { UpdateButton() }
         Divider()
-        Button("Quit KFS") { NSApp.terminate(nil) }
+        Button("Quit Puddle") { NSApp.terminate(nil) }
     }
 
     private func send(_ mode: AddMode) {
@@ -118,21 +118,21 @@ struct AdvancedSettingsView: View {
         Form {
             Section("Finder") {
                 if let root = engine.root {
-                    Toggle("Shared KFS volume", isOn: Binding(get: { root.enabled }, set: { enabled in
+                    Toggle("Shared Puddle volume", isOn: Binding(get: { root.enabled }, set: { enabled in
                         Task {
                             do { try await engine.setSharedRoot(enabled) }
-                            catch { await Updater.alert("KFS could not update the shared volume", error.localizedDescription) }
+                            catch { await Updater.alert("Puddle could not update the shared volume", error.localizedDescription) }
                         }
                     }))
                     Text("Shows mounted pools and saved trusted domains together in Finder.")
                         .font(.callout).foregroundStyle(.secondary)
-                    Button("Add KFS to Finder Favorites") {
+                    Button("Add Puddle to Finder Favorites") {
                         guard let folder = root.folder else { return }
                         Task {
                             if !(await engine.finderFavorite.add(folder, manually: true)) {
                                 NSWorkspace.shared.open(folder)
-                                await Updater.alert("Couldn’t add KFS to Favorites",
-                                    "Drag the folder icon from the KFS window’s title bar to Favorites in Finder.")
+                                await Updater.alert("Couldn’t add Puddle to Favorites",
+                                    "Drag the folder icon from the Puddle window’s title bar to Favorites in Finder.")
                             }
                         }
                     }.disabled(root.folder == nil)
@@ -141,7 +141,7 @@ struct AdvancedSettingsView: View {
                 Button("Finder Menu Settings…") { FIFinderSyncController.showExtensionManagementInterface() }
             }
             Section("App") {
-                Toggle("Open KFS at login", isOn: $atLogin)
+                Toggle("Open Puddle at login", isOn: $atLogin)
                     .onChange(of: atLogin) { _, enabled in
                         do { try enabled ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
                         catch { NSAlert(error: error).runModal() }
@@ -157,7 +157,7 @@ struct AdvancedSettingsView: View {
             Section("Diagnostics") {
                 Button("Save Diagnostics…") {
                     let panel = NSSavePanel()
-                    panel.nameFieldStringValue = "KFS Diagnostics.txt"
+                    panel.nameFieldStringValue = "Puddle Diagnostics.txt"
                     panel.message = "Saves version information, pool roles, file counts and connection counts. Names, paths and logs are excluded."
                     panel.begin { response in
                         guard response == .OK, let url = panel.url else { return }

@@ -15,9 +15,9 @@ enum PoolAlert: String, Codable {
     var message: (String, String) {
         switch self {
         case .conflict: return ("Conflicting edits", "Both versions were kept. Look for conflict copies in Finder and compare them.")
-        case .disk: return ("Disk almost full", "Free up space on this Mac so KFS can keep saving files.")
+        case .disk: return ("Disk almost full", "Free up space on this Mac so Puddle can keep saving files.")
         case .single: return ("Files may have only one copy", "Bring another device online or add one to the pool.")
-        case .quiet: return ("Storage device offline", "Choose Devices from the pool’s menu in KFS, then check the device’s power and connection.")
+        case .quiet: return ("Storage device offline", "Choose Devices from the pool’s menu in Puddle, then check the device’s power and connection.")
         }
     }
 }
@@ -112,7 +112,7 @@ final class PoolNotifications: ObservableObject {
                 enabled = try await center.requestAuthorization(options: [.alert])
                 if !enabled {
                     await Updater.alert("Pool Notifications are off",
-                                        "Allow KFS in System Settings → Notifications, then turn on Pool Notifications again.")
+                                        "Allow Puddle in System Settings → Notifications, then turn on Pool Notifications again.")
                 }
             } catch { await Updater.alert("Could not turn on Pool Notifications", error.localizedDescription) }
         }
@@ -132,7 +132,7 @@ final class PoolNotifications: ObservableObject {
             } catch {
                 next.retry(kind, previous: history)
                 retryAfter = Date().addingTimeInterval(60)
-                NSLog("Could not post KFS notification: %@", error.localizedDescription)
+                NSLog("Could not post Puddle notification: %@", error.localizedDescription)
             }
             guard enabled else { return }
         }

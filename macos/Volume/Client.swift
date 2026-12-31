@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// One connection to kfs. Requests may be sent from any thread and each is answered exactly once.
+// One connection to puddle. Requests may be sent from any thread and each is answered exactly once.
 import Foundation
 
 final class Client {
@@ -16,9 +16,9 @@ final class Client {
     private var dead = false
     private var push: ((Push) -> Void)?
     // Writing on its own queue means `send` never blocks, so an answer can send the next request.
-    private let writing = DispatchQueue(label: "kfs.write")
-    private let failing = DispatchQueue(label: "kfs.fail")
-    private let pushing = DispatchQueue(label: "kfs.push")
+    private let writing = DispatchQueue(label: "puddle.write")
+    private let failing = DispatchQueue(label: "puddle.fail")
+    private let pushing = DispatchQueue(label: "puddle.push")
     private let timer: DispatchSourceTimer
 
     init(path: String, timeout: Double = 150) throws {

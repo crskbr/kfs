@@ -51,7 +51,7 @@ struct DomainStore: Sendable {
         guard !group.isEmpty, TrustedDomain.validID(user) else { throw Failure.invalid }
         var q: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword, kSecAttrAccessGroup: group,
-            kSecAttrService: "io.kmbr.kfs.domains.v1." + user, kSecAttrSynchronizable: true
+            kSecAttrService: "io.kmbr.puddle.domains.v1." + user, kSecAttrSynchronizable: true
         ]
         #if os(macOS)
         q[kSecUseDataProtectionKeychain] = true

@@ -8,11 +8,11 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		0DF74327089F39178231E37F /* KfsEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */; };
-		1184594FC490ABE342242257 /* kfs_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* kfs_engine.swift */; };
-		F11E50000000000000000007 /* KfsEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */; };
-		F11E50000000000000000008 /* kfs_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* kfs_engine.swift */; };
-		F11E50000000000000000009 /* KFSFiles.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000002 /* KFSFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		0DF74327089F39178231E37F /* PuddleEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */; };
+		1184594FC490ABE342242257 /* puddle_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* puddle_engine.swift */; };
+		F11E50000000000000000007 /* PuddleEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */; };
+		F11E50000000000000000008 /* puddle_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* puddle_engine.swift */; };
+		F11E50000000000000000009 /* PuddleFiles.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000002 /* PuddleFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -21,21 +21,21 @@
 			containerPortal = 60CAD3B7866E9663C626CBC3 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 1A52F9592A2B5288095F8C02;
-			remoteInfo = KFS;
+			remoteInfo = Puddle;
 		};
 		5977F9DA294D2E1669E468E7 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 60CAD3B7866E9663C626CBC3 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 1A52F9592A2B5288095F8C02;
-			remoteInfo = KFS;
+			remoteInfo = Puddle;
 		};
 		F11E5000000000000000000A /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 60CAD3B7866E9663C626CBC3 /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = F11E50000000000000000001;
-			remoteInfo = KFSFiles;
+			remoteInfo = PuddleFiles;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -46,7 +46,7 @@
 			dstPath = "";
 			dstSubfolderSpec = 13;
 			files = (
-				F11E50000000000000000009 /* KFSFiles.appex in Embed Foundation Extensions */,
+				F11E50000000000000000009 /* PuddleFiles.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -54,24 +54,24 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = KfsEngine.xcframework; path = build/KfsEngine.xcframework; sourceTree = "<group>"; };
-		22B1B5F8638A19C86342EA86 /* kfs_engine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = kfs_engine.swift; sourceTree = "<group>"; };
+		07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = PuddleEngine.xcframework; path = build/PuddleEngine.xcframework; sourceTree = "<group>"; };
+		22B1B5F8638A19C86342EA86 /* puddle_engine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = puddle_engine.swift; sourceTree = "<group>"; };
 		5E7C10000000000000000001 /* Version.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Version.xcconfig; sourceTree = "<group>"; };
-		92B71362294DC31A10874E93 /* KFSUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KFSUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		DAC91D95D35CFB585D1E48BB /* KFS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KFS.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		EBC2E58065A43C5BB3E46A13 /* KFSTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = KFSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
-		F11E50000000000000000002 /* KFSFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = KFSFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		92B71362294DC31A10874E93 /* PuddleUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PuddleUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		DAC91D95D35CFB585D1E48BB /* Puddle.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Puddle.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		EBC2E58065A43C5BB3E46A13 /* PuddleTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PuddleTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F11E50000000000000000002 /* PuddleFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PuddleFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
 		0A25CD916F0A778BCECE72F7 /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
-				KFS.entitlements,
+				Puddle.entitlements,
 				Info.plist,
 				Simulator.entitlements,
 			);
-			target = 1A52F9592A2B5288095F8C02 /* KFS */;
+			target = 1A52F9592A2B5288095F8C02 /* Puddle */;
 		};
 		F11E5000000000000000000E /* PBXFileSystemSynchronizedBuildFileExceptionSet */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
@@ -80,7 +80,7 @@
 				Info.plist,
 				Simulator.entitlements,
 			);
-			target = F11E50000000000000000001 /* KFSFiles */;
+			target = F11E50000000000000000001 /* PuddleFiles */;
 		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
@@ -153,7 +153,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				0DF74327089F39178231E37F /* KfsEngine.xcframework in Frameworks */,
+				0DF74327089F39178231E37F /* PuddleEngine.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -161,7 +161,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				F11E50000000000000000007 /* KfsEngine.xcframework in Frameworks */,
+				F11E50000000000000000007 /* PuddleEngine.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -187,10 +187,10 @@
 		AB6F0D3D4C3D41F87E0BBF03 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				DAC91D95D35CFB585D1E48BB /* KFS.app */,
-				F11E50000000000000000002 /* KFSFiles.appex */,
-				EBC2E58065A43C5BB3E46A13 /* KFSTests.xctest */,
-				92B71362294DC31A10874E93 /* KFSUITests.xctest */,
+				DAC91D95D35CFB585D1E48BB /* Puddle.app */,
+				F11E50000000000000000002 /* PuddleFiles.appex */,
+				EBC2E58065A43C5BB3E46A13 /* PuddleTests.xctest */,
+				92B71362294DC31A10874E93 /* PuddleUITests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -198,7 +198,7 @@
 		D2B19036F5BDCA5E168CDD3C /* build */ = {
 			isa = PBXGroup;
 			children = (
-				22B1B5F8638A19C86342EA86 /* kfs_engine.swift */,
+				22B1B5F8638A19C86342EA86 /* puddle_engine.swift */,
 			);
 			path = build;
 			sourceTree = "<group>";
@@ -206,7 +206,7 @@
 		F25AF0B4EB4DE3880835F896 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
-				07AF96C63A7A4113B7EB06C5 /* KfsEngine.xcframework */,
+				07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -214,9 +214,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		1A52F9592A2B5288095F8C02 /* KFS */ = {
+		1A52F9592A2B5288095F8C02 /* Puddle */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 2A0443094AEB039BC3DC8C86 /* Build configuration list for PBXNativeTarget "KFS" */;
+			buildConfigurationList = 2A0443094AEB039BC3DC8C86 /* Build configuration list for PBXNativeTarget "Puddle" */;
 			buildPhases = (
 				4CABFEC3CBD6B8DFF3146F67 /* Sources */,
 				85BA148987B4ED2651C36C75 /* Resources */,
@@ -233,16 +233,16 @@
 				F11E5000000000000000000D /* Common */,
 				30192906165703AE0F288002 /* Shared */,
 			);
-			name = KFS;
+			name = Puddle;
 			packageProductDependencies = (
 			);
-			productName = KFS;
-			productReference = DAC91D95D35CFB585D1E48BB /* KFS.app */;
+			productName = Puddle;
+			productReference = DAC91D95D35CFB585D1E48BB /* Puddle.app */;
 			productType = "com.apple.product-type.application";
 		};
-		1C657057F251DF91C095CE5D /* KFSUITests */ = {
+		1C657057F251DF91C095CE5D /* PuddleUITests */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = BE34ABBFF7B93E125043D649 /* Build configuration list for PBXNativeTarget "KFSUITests" */;
+			buildConfigurationList = BE34ABBFF7B93E125043D649 /* Build configuration list for PBXNativeTarget "PuddleUITests" */;
 			buildPhases = (
 				BB6AFF0A076A6ACF23FA1C93 /* Sources */,
 				7C1183DC71B21B0B9A73AC07 /* Resources */,
@@ -255,16 +255,16 @@
 			fileSystemSynchronizedGroups = (
 				B64337BBE93861E0A52A1EDF /* UITests */,
 			);
-			name = KFSUITests;
+			name = PuddleUITests;
 			packageProductDependencies = (
 			);
-			productName = KFSUITests;
-			productReference = 92B71362294DC31A10874E93 /* KFSUITests.xctest */;
+			productName = PuddleUITests;
+			productReference = 92B71362294DC31A10874E93 /* PuddleUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
-		E7FE9BB78881E870B4FA580B /* KFSTests */ = {
+		E7FE9BB78881E870B4FA580B /* PuddleTests */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 621A8FCB1B3678B7A15038BE /* Build configuration list for PBXNativeTarget "KFSTests" */;
+			buildConfigurationList = 621A8FCB1B3678B7A15038BE /* Build configuration list for PBXNativeTarget "PuddleTests" */;
 			buildPhases = (
 				1A9440923158516BD09B6262 /* Sources */,
 				7393E6DC52BFB59F52B83B7B /* Resources */,
@@ -277,16 +277,16 @@
 			fileSystemSynchronizedGroups = (
 				1A4D99BB0091FC483F88A719 /* Tests/Unit */,
 			);
-			name = KFSTests;
+			name = PuddleTests;
 			packageProductDependencies = (
 			);
-			productName = KFSTests;
-			productReference = EBC2E58065A43C5BB3E46A13 /* KFSTests.xctest */;
+			productName = PuddleTests;
+			productReference = EBC2E58065A43C5BB3E46A13 /* PuddleTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
-		F11E50000000000000000001 /* KFSFiles */ = {
+		F11E50000000000000000001 /* PuddleFiles */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = F11E5000000000000000000F /* Build configuration list for PBXNativeTarget "KFSFiles" */;
+			buildConfigurationList = F11E5000000000000000000F /* Build configuration list for PBXNativeTarget "PuddleFiles" */;
 			buildPhases = (
 				F11E50000000000000000003 /* Sources */,
 				F11E50000000000000000005 /* Resources */,
@@ -300,11 +300,11 @@
 				F11E5000000000000000000D /* Common */,
 				F11E5000000000000000000C /* Files */,
 			);
-			name = KFSFiles;
+			name = PuddleFiles;
 			packageProductDependencies = (
 			);
-			productName = KFSFiles;
-			productReference = F11E50000000000000000002 /* KFSFiles.appex */;
+			productName = PuddleFiles;
+			productReference = F11E50000000000000000002 /* PuddleFiles.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
@@ -335,7 +335,7 @@
 					};
 				};
 			};
-			buildConfigurationList = 9BA3A28161F619110099E021 /* Build configuration list for PBXProject "KFS" */;
+			buildConfigurationList = 9BA3A28161F619110099E021 /* Build configuration list for PBXProject "Puddle" */;
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
@@ -349,10 +349,10 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				1A52F9592A2B5288095F8C02 /* KFS */,
-				F11E50000000000000000001 /* KFSFiles */,
-				E7FE9BB78881E870B4FA580B /* KFSTests */,
-				1C657057F251DF91C095CE5D /* KFSUITests */,
+				1A52F9592A2B5288095F8C02 /* Puddle */,
+				F11E50000000000000000001 /* PuddleFiles */,
+				E7FE9BB78881E870B4FA580B /* PuddleTests */,
+				1C657057F251DF91C095CE5D /* PuddleUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -400,7 +400,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				1184594FC490ABE342242257 /* kfs_engine.swift in Sources */,
+				1184594FC490ABE342242257 /* puddle_engine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -415,7 +415,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				F11E50000000000000000008 /* kfs_engine.swift in Sources */,
+				F11E50000000000000000008 /* puddle_engine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -424,17 +424,17 @@
 /* Begin PBXTargetDependency section */
 		19F89CBBA9DFC94089F05DB5 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = 1A52F9592A2B5288095F8C02 /* KFS */;
+			target = 1A52F9592A2B5288095F8C02 /* Puddle */;
 			targetProxy = 5977F9DA294D2E1669E468E7 /* PBXContainerItemProxy */;
 		};
 		95B5081383DC76C5EBD808CE /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = 1A52F9592A2B5288095F8C02 /* KFS */;
+			target = 1A52F9592A2B5288095F8C02 /* Puddle */;
 			targetProxy = 0BC46B7CEA51DA7CDC399E43 /* PBXContainerItemProxy */;
 		};
 		F11E5000000000000000000B /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = F11E50000000000000000001 /* KFSFiles */;
+			target = F11E50000000000000000001 /* PuddleFiles */;
 			targetProxy = F11E5000000000000000000A /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
@@ -449,10 +449,10 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.uitests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				TEST_TARGET_NAME = KFS;
+				TEST_TARGET_NAME = Puddle;
 			};
 			name = Debug;
 		};
@@ -530,7 +530,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = App/KFS.entitlements;
+				CODE_SIGN_ENTITLEMENTS = App/Puddle.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -546,8 +546,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_ENTITLEMENTS)";
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -562,10 +562,10 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.tests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/KFS.app/KFS";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Puddle.app/Puddle";
 			};
 			name = Debug;
 		};
@@ -641,10 +641,10 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.uitests;
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.uitests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				TEST_TARGET_NAME = KFS;
+				TEST_TARGET_NAME = Puddle;
 			};
 			name = Release;
 		};
@@ -657,10 +657,10 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.tests;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/KFS.app/KFS";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Puddle.app/Puddle";
 			};
 			name = Release;
 		};
@@ -668,7 +668,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = App/KFS.entitlements;
+				CODE_SIGN_ENTITLEMENTS = App/Puddle.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				FRAMEWORK_SEARCH_PATHS = (
 					"$(inherited)",
@@ -684,8 +684,8 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios;
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_ENTITLEMENTS)";
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -702,14 +702,14 @@
 					"\"build\"",
 				);
 				INFOPLIST_FILE = Files/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = KFS;
+				INFOPLIST_KEY_CFBundleDisplayName = Puddle;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_FILES_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.files;
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_FILES_ENTITLEMENTS)";
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.files;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -727,14 +727,14 @@
 					"\"build\"",
 				);
 				INFOPLIST_FILE = Files/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = KFS;
+				INFOPLIST_KEY_CFBundleDisplayName = Puddle;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(KFS_SIM_FILES_ENTITLEMENTS)";
-				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.kfs.ios.files;
+				OTHER_LDFLAGS = "$(inherited) -lresolv -lsqlite3 -framework Network -framework SystemConfiguration $(PUDDLE_SIM_FILES_ENTITLEMENTS)";
+				PRODUCT_BUNDLE_IDENTIFIER = io.kmbr.puddle.ios.files;
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -744,7 +744,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		2A0443094AEB039BC3DC8C86 /* Build configuration list for PBXNativeTarget "KFS" */ = {
+		2A0443094AEB039BC3DC8C86 /* Build configuration list for PBXNativeTarget "Puddle" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				19EB98E62333BF8EB4B9030D /* Debug */,
@@ -753,7 +753,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		621A8FCB1B3678B7A15038BE /* Build configuration list for PBXNativeTarget "KFSTests" */ = {
+		621A8FCB1B3678B7A15038BE /* Build configuration list for PBXNativeTarget "PuddleTests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				3E13D863654D9AD3ABD03F43 /* Debug */,
@@ -762,7 +762,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		9BA3A28161F619110099E021 /* Build configuration list for PBXProject "KFS" */ = {
+		9BA3A28161F619110099E021 /* Build configuration list for PBXProject "Puddle" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				0EFE1B66F91852419CA41C45 /* Debug */,
@@ -771,7 +771,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		BE34ABBFF7B93E125043D649 /* Build configuration list for PBXNativeTarget "KFSUITests" */ = {
+		BE34ABBFF7B93E125043D649 /* Build configuration list for PBXNativeTarget "PuddleUITests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				056BDE93B1162687642719AE /* Debug */,
@@ -780,7 +780,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		F11E5000000000000000000F /* Build configuration list for PBXNativeTarget "KFSFiles" */ = {
+		F11E5000000000000000000F /* Build configuration list for PBXNativeTarget "PuddleFiles" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				F11E50000000000000000010 /* Debug */,

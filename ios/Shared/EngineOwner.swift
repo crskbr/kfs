@@ -35,8 +35,8 @@ extension DispatchQueue {
 /// and network enrollment run separately so stop can release open pools.
 final class EngineOwner: @unchecked Sendable {
     let imports = ImportQueue()
-    private let queue = DispatchQueue(label: "io.kmbr.kfs.engine", qos: .userInitiated)
-    private let enrollment = DispatchQueue(label: "io.kmbr.kfs.enrollment", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "io.kmbr.puddle.engine", qos: .userInitiated)
+    private let enrollment = DispatchQueue(label: "io.kmbr.puddle.enrollment", qos: .userInitiated)
     private let enabled = Mutex(false)
     private let patient = Mutex(false)
     private var engine: Engine?
@@ -219,7 +219,7 @@ final class EngineOwner: @unchecked Sendable {
     static func validatedStorage(_ raw: String?, withdraw: Bool = false) throws -> String? {
         guard let raw else { return nil }
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !withdraw, !value.isEmpty, value.hasPrefix("kfs2"), value.utf8.count <= 16384, !value.contains(where: \.isWhitespace) else {
+        guard !withdraw, !value.isEmpty, value.hasPrefix("puddle2"), value.utf8.count <= 16384, !value.contains(where: \.isWhitespace) else {
             throw EngineError.BadInvite
         }
         return value
@@ -277,7 +277,7 @@ final class EngineOwner: @unchecked Sendable {
         return try await Self.files.perform { try work(pool, storage) }
     }
 
-    static let files = DispatchQueue(label: "io.kmbr.kfs.files", qos: .userInitiated)
+    static let files = DispatchQueue(label: "io.kmbr.puddle.files", qos: .userInitiated)
 }
 
 final class TransferControl: Sendable {
@@ -287,7 +287,7 @@ final class TransferControl: Sendable {
         var cancelled = false
     }
     private let state = Mutex(State())
-    private let monitor = DispatchQueue(label: "io.kmbr.kfs.progress")
+    private let monitor = DispatchQueue(label: "io.kmbr.puddle.progress")
     let total: Int
 
     init(total: Int = 1) { self.total = total }

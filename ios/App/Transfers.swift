@@ -244,7 +244,7 @@ struct AddMenu: View {
                     Task {
                         let sample = URL.temporaryDirectory.appending(path: "Welcome.txt")
                         do {
-                            try Data("Welcome to KFS.".utf8).write(to: sample, options: .completeFileProtection)
+                            try Data("Welcome to Puddle.".utf8).write(to: sample, options: .completeFileProtection)
                             defer { try? FileManager.default.removeItem(at: sample) }
                             await model.add([.file(sample)], pool: row.id, folder: folder)
                         } catch { model.report(error) }
