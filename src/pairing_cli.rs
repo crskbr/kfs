@@ -1097,10 +1097,25 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
     println!("Only continue if the code came from a device in front of you.");
     let identity = if storage { None } else { Some(Identity::load(base)?) };
     let mut choices = Vec::new();
+    let mut homes = Vec::new();
     for home in kfs::pool_homes(base)? {
-        let view = request(&home, &Request::PairingView { user: identity.as_ref().map(Identity::id) }).await?;
-        let name = view["name"].as_str().context("invalid local pool name")?.to_owned();
+        let (_, name) = kfs::cli::pool_metadata(&home)?;
+        homes.push((home, name));
+    }
+    for name in &selected {
+        ensure!(homes.iter().any(|(_, n)| n == name), "no pool named {name:?} on this device");
+    }
+    for (home, name) in homes {
         if !selected.is_empty() && !selected.contains(&name) { continue; }
+        let view = match request(&home, &Request::PairingView { user: identity.as_ref().map(Identity::id) }).await {
+            Ok(view) => view,
+            // One stopped pool must not block the others.
+            Err(e) if selected.is_empty() => {
+                println!("{name:?}: skipped, {e:#}");
+                continue;
+            }
+            Err(e) => return Err(e.context(format!("pool {name:?}"))),
+        };
         let role: Role = serde_json::from_value(view["role"].clone())?;
         if storage && role != Role::Admin { continue; }
         if !storage && view["admins"].as_array().is_none_or(Vec::is_empty) {
