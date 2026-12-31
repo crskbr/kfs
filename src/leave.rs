@@ -79,6 +79,32 @@ fn lock_path(home: &Path) -> PathBuf {
     home.join("pool.lock")
 }
 
+/// Where a device's keys for `pool` wait until an admin lets it in after pairing with a code.
+pub fn pairing_stage(base: &Path, pool: iroh::EndpointId) -> Result<PathBuf> {
+    let root = base.join("pairing");
+    let stage = root.join(data_encoding::HEXLOWER.encode(pool.as_bytes()));
+    if root.is_symlink() || stage.is_symlink() {
+        bail!("pairing directory is a symbolic link");
+    }
+    Ok(stage)
+}
+
+/// Delete a staging directory, with any half-written key file a crash left in it.
+pub fn clear_pairing_stage(stage: &Path) -> Result<()> {
+    if stage.is_symlink() {
+        bail!("pairing directory is a symbolic link");
+    }
+    match std::fs::remove_dir_all(stage) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("removing pending pairing keys"),
+    }
+    let root = stage.parent().context("no parent directory")?;
+    File::open(root)?.sync_all()?;
+    let _ = std::fs::remove_dir(root); // Fails unless it is empty.
+    Ok(())
+}
+
 /// The lock a running pool holds for its whole life. None if another kfs holds it.
 pub fn try_lock(home: &Path) -> Result<Option<File>> {
     let file = File::options().create(true).truncate(false).write(true).open(lock_path(home))?;
@@ -151,6 +177,11 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
+    // A crash just after admission leaves the same device key staged. It must not outlive the
+    // pool, or a retry would bring back a key that has left.
+    if let Ok(pool) = config::leaving_metadata(home, store.as_deref()).map(|m| m.pool) {
+        clear_pairing_stage(&pairing_stage(base, pool)?)?;
+    }
     let (dest, renamed) = finish(home, &name, dest, store, false)?;
     let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
     // Empty once unmounted. Anything else in it makes this fail, which is fine.

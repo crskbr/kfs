@@ -254,6 +254,60 @@ async fn offline_cancel_removes_damaged_staging_and_counters() {
     assert!(!base.join(COUNT_FILE).exists());
 }
 
+#[tokio::test]
+async fn cancel_removes_keys_left_by_an_interrupted_write() {
+    let dir = TempDir::new("cancel-tmp");
+    let base = dir.path();
+    for files in [vec![".kfs-1.tmp"], vec![".kfs-1.tmp", KEY_FILE, PENDING_FILE]] {
+        let stage = stage_home(base, SecretKey::generate().public()).unwrap();
+        private_dir(&stage).unwrap();
+        for file in files { fs::write(stage.join(file), b"keys").unwrap(); }
+    }
+    cancel(base).await.unwrap();
+    assert!(!base.join("pairing").exists());
+}
+
+#[test]
+fn publishing_finishes_after_a_crash_at_any_step() {
+    // Each case is what a crash can leave in the pool home before config.json is in place.
+    for case in ["nothing", "directory", "lock", "unfinished log", "log", "older log", "unfinished config"] {
+        let dir = TempDir::new("publish-crash");
+        let base = dir.path();
+        // Another pool holds the base, so this one goes under pools/.
+        let other = Config::new(SecretKey::generate().public(), "other".into(), "new".into());
+        other.init(base, &Log::new(other.pool)).unwrap();
+        let (key, pool) = make_pool("family");
+        let cfg = Config::new(pool.id, "family".into(), "new".into());
+        let admin = Config::new(pool.id, "family".into(), "admin".into());
+        let (log, _) = Log::create(&key, admin.as_device(), 1).unwrap();
+        let home = base.join("pools/family");
+        if case != "nothing" { fs::create_dir_all(&home).unwrap(); }
+        if !matches!(case, "nothing" | "directory") { fs::write(home.join("pool.lock"), b"").unwrap(); }
+        if case.starts_with("unfinished") { fs::write(home.join(".kfs-1.tmp"), b"keys").unwrap(); }
+        if matches!(case, "log" | "unfinished config") { fs::write(home.join("members.bin"), log.encode()).unwrap(); }
+        if case == "older log" {
+            fs::write(home.join("members.bin"), Log::new(cfg.pool).encode()).unwrap();
+        }
+        publish_home(base, &cfg, &log).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+        assert_eq!(Config::load(&home).unwrap().as_device(), cfg.as_device(), "{case}");
+        assert!(!home.join(".kfs-1.tmp").exists(), "{case}");
+    }
+}
+
+#[test]
+fn publishing_leaves_another_pools_files_alone() {
+    let dir = TempDir::new("publish-other");
+    let base = dir.path();
+    let other = Config::new(SecretKey::generate().public(), "other".into(), "new".into());
+    other.init(base, &Log::new(other.pool)).unwrap();
+    let cfg = Config::new(SecretKey::generate().public(), "family".into(), "new".into());
+    let home = base.join("pools/family");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("note.txt"), b"mine").unwrap();
+    assert!(publish_home(base, &cfg, &Log::new(cfg.pool)).is_err());
+    assert_eq!(fs::read(home.join("note.txt")).unwrap(), b"mine");
+}
+
 #[test]
 fn joined_name_collision_leaves_staged_keys_outside_pool_home() {
     let dir = TempDir::new("stage-name-collision");

@@ -485,6 +485,7 @@ def pairing(t):
                 assert pending_file.exists() and stat.S_IMODE(os.stat(pending_file).st_mode) == 0o600
                 assert not (offline.home / "config.json").exists()
                 assert not (offline.home / "pair-keys.json").exists()
+                staged = pending_file.read_bytes()
             finally:
                 admin.proc.send_signal(signal.SIGCONT)
             offline.cli("up", "--retry", "--relay", "none", "--no-discovery")
@@ -493,6 +494,14 @@ def pairing(t):
             assert not (offline.home / "pair-keys.json").exists()
             offline.start().wait_role("editor")
             t.ok("an offline issuing admin saves pair-pending.json (0600) and `up --retry` completes enrollment")
+            # What a crash between joining and clearing the staged keys leaves behind.
+            pending_file.parent.mkdir(parents=True, mode=0o700)
+            pending_file.write_bytes(staged)
+            pending_file.chmod(0o600)
+            offline.cli("leave", "--force")
+            assert not (offline.home / "pairing").exists()
+            offline.refusal("up", "--retry", "--relay", "none", "--no-discovery", contains="no paired enrollment is pending")
+            t.ok("leaving a pool deletes its staged device key, so a retry cannot bring it back")
         finally:
             phase["hold_proofs"] = False
             os.close(master)

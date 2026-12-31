@@ -372,21 +372,16 @@ fn pending_home_cfg(home: &Path) -> Result<Option<Config>> {
 }
 
 fn stage_home(base: &Path, pool: EndpointId) -> Result<PathBuf> {
-    let root = base.join("pairing");
-    ensure!(!root.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
-        "pairing directory is a symbolic link");
-    let home = root.join(data_encoding::HEXLOWER.encode(pool.as_bytes()));
-    ensure!(!home.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
-        "pairing directory is a symbolic link");
-    Ok(home)
+    kfs::cli::leave::pairing_stage(base, pool)
 }
 
 fn clear_stage(stage: &Path) -> Result<()> {
-    remove_if_present(stage, KEY_FILE)?;
-    remove_if_present(stage, PENDING_FILE)?;
-    if stage.exists() { fs::remove_dir(stage)?; }
-    if let Some(root) = stage.parent() { let _ = fs::remove_dir(root); }
-    Ok(())
+    kfs::cli::leave::clear_pairing_stage(stage)
+}
+
+/// A file `write_durable` had not finished when kfs stopped.
+fn is_unfinished(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.starts_with(".kfs-") && n.ends_with(".tmp"))
 }
 
 fn final_pair_home(base: &Path, cfg: &Config) -> Result<PathBuf> {
@@ -403,12 +398,31 @@ fn final_pair_home(base: &Path, cfg: &Config) -> Result<PathBuf> {
         ensure!(home.is_dir(), "pool name is in use; pairing remains pending");
         for entry in fs::read_dir(&home)? {
             let entry = entry?;
-            ensure!(matches!(entry.file_name().to_str(), Some("pool.lock" | "members.bin")),
+            ensure!(matches!(entry.file_name().to_str(), Some("pool.lock" | "members.bin")) || is_unfinished(&entry.file_name()),
                 "pool name is in use; pairing remains pending");
             ensure!(entry.file_type()?.is_file(), "pool name is in use; pairing remains pending");
         }
     }
     Ok(home)
+}
+
+/// Create the pool home of an admitted device. A run that stopped partway may have left a
+/// member log and unfinished files, but no config, so nothing in it is in use.
+fn publish_home(base: &Path, cfg: &Config, log: &Log) -> Result<()> {
+    let home = final_pair_home(base, cfg)?;
+    let members = home.join("members.bin");
+    if members.try_exists()? {
+        // The pool may have changed since, so only its identity has to match.
+        ensure!(Log::decode(cfg.pool, &fs::read(&members)?).is_ok(),
+            "pool home contains another pool's member log; pairing remains pending");
+    }
+    if home != base && home.is_dir() {
+        for entry in fs::read_dir(&home)? {
+            let entry = entry?;
+            if is_unfinished(&entry.file_name()) { fs::remove_file(entry.path())?; }
+        }
+    }
+    cfg.init(&home, log).context("pool was admitted but its name is in use; pairing remains pending")
 }
 
 async fn enroll_and_publish(base: &Path, stage: &Path, cfg: Config, proofs: Vec<Enrollment>,
@@ -435,15 +449,7 @@ async fn enroll_and_publish(base: &Path, stage: &Path, cfg: Config, proofs: Vec<
         }
         Err(err) => return Err(err),
     };
-    let final_home = final_pair_home(base, &cfg)?;
-    let member_path = final_home.join("members.bin");
-    if member_path.try_exists()? {
-        ensure!(fs::read(&member_path)? == log.encode(),
-            "pool home contains a different member log; pairing remains pending");
-        cfg.save(&final_home).context("could not finish a previously admitted pool; pairing remains pending")?;
-    } else {
-        cfg.init(&final_home, &log).context("pool was admitted but its name is in use; pairing remains pending")?;
-    }
+    publish_home(base, &cfg, &log)?;
     clear_stage(stage)?;
     Ok(role)
 }
@@ -1001,7 +1007,8 @@ fn finish_pool_summary(pending: usize, failed: usize) -> Result<()> {
     }
 }
 
-fn pending_pair_homes(base: &Path) -> Result<Vec<PathBuf>> {
+/// Every staging directory, including one that holds only an unfinished file.
+fn stage_dirs(base: &Path) -> Result<Vec<PathBuf>> {
     let root = base.join("pairing");
     ensure!(!root.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
         "pairing directory is a symbolic link");
@@ -1018,14 +1025,17 @@ fn pending_pair_homes(base: &Path) -> Result<Vec<PathBuf>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn pending_pair_homes(base: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    for dir in dirs {
-        if dir.is_symlink() { continue; }
+    for dir in stage_dirs(base)? {
         if dir.join(PENDING_FILE).try_exists()? || dir.join(KEY_FILE).try_exists()? {
             out.push(dir);
         }
     }
-    out.sort();
     Ok(out)
 }
 
@@ -1049,7 +1059,7 @@ pub async fn cancel(base: &Path) -> Result<()> {
         }
     }
     clear_counters(base)?;
-    for home in pending_pair_homes(base)? {
+    for home in stage_dirs(base)? {
         clear_stage(&home)?;
     }
     println!("Pending pairing cancelled.");
