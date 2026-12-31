@@ -97,10 +97,11 @@ pub fn clear_pairing_stage(stage: &Path) -> Result<()> {
     }
     match std::fs::remove_dir_all(stage) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
         Err(e) => return Err(e).context("removing pending pairing keys"),
     }
     let root = stage.parent().context("no parent directory")?;
+    if !root.exists() { return Ok(()); }
     File::open(root)?.sync_all()?;
     let _ = std::fs::remove_dir(root); // Fails unless it is empty.
     Ok(())
@@ -108,7 +109,10 @@ pub fn clear_pairing_stage(stage: &Path) -> Result<()> {
 
 /// The lock a running pool holds for its whole life. None if another kfs holds it.
 pub fn try_lock(home: &Path) -> Result<Option<File>> {
-    let file = File::options().create(true).truncate(false).write(true).open(lock_path(home))?;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let path = lock_path(home);
+    let file = File::options().create(true).truncate(false).write(true).mode(0o600).open(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),

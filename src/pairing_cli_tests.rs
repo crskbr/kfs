@@ -361,6 +361,19 @@ fn private_pairing_dirs_tighten_permissions_and_refuse_parent_symlinks() {
     assert!(private_dir(&stage).is_err());
 }
 
+#[test]
+fn missing_stage_still_cleans_empty_root_and_pool_lock_is_private() {
+    let dir = TempDir::new("empty-root");
+    let base = dir.path();
+    fs::create_dir(base.join("pairing")).unwrap();
+    let stage = stage_home(base, SecretKey::generate().public()).unwrap();
+    clear_stage(&stage).unwrap();
+    assert!(!base.join("pairing").exists());
+    let cfg = Config::new(SecretKey::generate().public(), "family".into(), "phone".into());
+    cfg.init(base, &Log::new(cfg.pool)).unwrap();
+    assert_eq!(mode_of(&base.join("pool.lock")), 0o600);
+}
+
 #[tokio::test]
 async fn keys_only_pairing_explains_how_to_resume_or_cancel() {
     let dir = TempDir::new("keys-only");
