@@ -1067,9 +1067,7 @@ fn stage_dirs(base: &Path) -> Result<Vec<PathBuf>> {
         Ok(list) => {
             for entry in list {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    dirs.push(entry.path());
-                }
+                dirs.push(entry.path());
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1080,13 +1078,7 @@ fn stage_dirs(base: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn pending_pair_homes(base: &Path) -> Result<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for dir in stage_dirs(base)? {
-        if dir.join(PENDING_FILE).try_exists()? || dir.join(KEY_FILE).try_exists()? {
-            out.push(dir);
-        }
-    }
-    Ok(out)
+    stage_dirs(base)
 }
 
 pub fn pending_pairings(base: &Path) -> Vec<String> {
@@ -1141,6 +1133,7 @@ pub async fn cancel(base: &Path) -> Result<()> {
         }
     }
     clear_counters(base)?;
+    let mut first_error = None;
     for home in stage_dirs(base)? {
         if home.join(PENDING_FILE).exists() {
             if let Ok(Some((cfg, _))) = load_pair_pending(&home) {
@@ -1148,8 +1141,11 @@ pub async fn cancel(base: &Path) -> Result<()> {
                 remove_half_made_home(base, &cfg)?;
             }
         }
-        clear_stage(&home)?;
+        if let Err(err) = clear_stage(&home) {
+            if first_error.is_none() { first_error = Some(err); }
+        }
     }
+    if let Some(err) = first_error { return Err(err); }
     println!("Pending pairing cancelled.");
     Ok(())
 }
@@ -1165,7 +1161,7 @@ where
     let mut failed = 0usize;
     let mut keys_only = 0usize;
     for home in homes {
-        if !home.join(PENDING_FILE).try_exists()? {
+        if !home.join(PENDING_FILE).try_exists().unwrap_or(false) {
             eprintln!("Pairing has saved keys but no proof; run `kfs up --code` or `kfs up --cancel`.");
             failed += 1;
             keys_only += 1;

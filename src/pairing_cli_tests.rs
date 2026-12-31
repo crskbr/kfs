@@ -424,6 +424,27 @@ async fn damaged_pending_entry_does_not_block_another_pool() {
     assert!(bad_stage.join(PENDING_FILE).exists());
 }
 
+#[tokio::test]
+async fn symlink_loop_entry_is_reported_without_blocking_other_stages() {
+    let dir = TempDir::new("bad-stage");
+    let base = dir.path();
+    private_dir(&base.join("pairing")).unwrap();
+    let bad = base.join("pairing/bad");
+    std::os::unix::fs::symlink(&bad, &bad).unwrap();
+    let cfg = Config::new(SecretKey::generate().public(), "good".into(), "phone".into());
+    let good = stage_home(base, cfg.pool).unwrap();
+    private_dir(&good).unwrap();
+    write_durable(&good.join(PENDING_FILE), &serde_json::to_vec(&(&cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
+    assert!(pending_pairings(base).iter().any(|name| name.contains("bad")));
+    let _ = retry_pending_with(base, |home, cfg, _| {
+        let role = fake_join_success(home, &cfg);
+        Box::pin(async move { role })
+    }).await;
+    assert!(base.join("config.json").exists());
+    assert!(cancel(base).await.is_err());
+    assert!(!good.exists());
+}
+
 fn assert_no_secrets_in_mailbox(state: &Arc<Mutex<FakeHubState>>, needles: &[&[u8]]) {
     let st = state.lock().unwrap();
     for msg in &st.all_posts {
