@@ -1378,6 +1378,56 @@ fn print_event(event: Event<'_>) {
 }
 
 #[cfg(feature = "service")]
+fn format_up_status(
+    st: &kfs::cli::service::LinkStatus,
+    #[cfg(feature = "pairing")] pending: &[String],
+    json: bool,
+) -> Result<String> {
+    if json {
+        #[cfg(feature = "pairing")]
+        {
+            let mut val = serde_json::to_value(st)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("pending_pairings".into(), serde_json::json!(pending));
+            }
+            return Ok(serde_json::to_string_pretty(&val)?);
+        }
+        #[cfg(not(feature = "pairing"))]
+        {
+            return Ok(serde_json::to_string_pretty(st)?);
+        }
+    }
+    let mut lines = Vec::new();
+    if st.linked {
+        lines.push(format!("Linked to {}", st.url.as_deref().unwrap_or_default()));
+        lines.push(format!("Machine ID: {}", st.machine_id.as_deref().unwrap_or_default()));
+        match st.last_report {
+            Some(ms) => lines.push(format!("Last report: {}", ago(ms))),
+            None => lines.push("Last report: none yet".to_owned()),
+        }
+    } else if st.ended {
+        lines.push(format!("Link ended for {}", st.url.as_deref().unwrap_or_default()));
+        if let Some(id) = &st.machine_id {
+            lines.push(format!("Machine ID: {id}"));
+        }
+        if let Some(ms) = st.last_report {
+            lines.push(format!("Last report: {}", ago(ms)));
+        }
+        lines.push("Run `kfs up --service <URL>` to link again, or `kfs down` to clear it.".to_owned());
+    } else {
+        lines.push("Not linked to a service.".to_owned());
+    }
+    #[cfg(feature = "pairing")]
+    if !pending.is_empty() {
+        lines.push(format!(
+            "Pending pairings: {} (run `kfs up --retry` to finish or `kfs up --cancel` to discard)",
+            pending.join(", ")
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+#[cfg(feature = "service")]
 async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool,
     #[cfg(feature = "pairing")] code: bool,
     #[cfg(feature = "pairing")] storage: bool,
@@ -1390,46 +1440,11 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
         let st = service::status(base)?;
         #[cfg(feature = "pairing")]
         let pending = pairing_cli::pending_pairings(base);
-        if json {
-            #[cfg(feature = "pairing")]
-            {
-                let mut val = serde_json::to_value(&st)?;
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("pending_pairings".into(), serde_json::json!(pending));
-                }
-                println!("{}", serde_json::to_string_pretty(&val)?);
-                return Ok(());
-            }
-            #[cfg(not(feature = "pairing"))]
-            {
-                println!("{}", serde_json::to_string_pretty(&st)?);
-                return Ok(());
-            }
-        }
-        if st.linked {
-            println!("Linked to {}", st.url.as_deref().unwrap_or_default());
-            println!("Machine ID: {}", st.machine_id.as_deref().unwrap_or_default());
-            match st.last_report {
-                Some(ms) => println!("Last report: {}", ago(ms)),
-                None => println!("Last report: none yet"),
-            }
-        } else if st.ended {
-            println!("Link ended for {}", st.url.as_deref().unwrap_or_default());
-            if let Some(id) = &st.machine_id {
-                println!("Machine ID: {id}");
-            }
-            if let Some(ms) = st.last_report {
-                println!("Last report: {}", ago(ms));
-            }
-            println!("Run `kfs up --service <URL>` to link again, or `kfs down` to clear it.");
-        } else {
-            println!("Not linked to a service.");
-        }
-        #[cfg(feature = "pairing")]
-        if !pending.is_empty() {
-            println!("Pending pairings: {} (run `kfs up --retry` to finish or `kfs up --cancel` to discard)",
-                pending.join(", "));
-        }
+        println!("{}", format_up_status(
+            &st,
+            #[cfg(feature = "pairing")] &pending,
+            json,
+        )?);
         return Ok(());
     }
     #[cfg(feature = "pairing")]
@@ -1912,6 +1927,27 @@ mod tests {
         assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--service", "https://example.com"]).is_err());
         assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--code"]).is_err());
         assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--retry"]).is_err());
+    }
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[test]
+    fn up_status_lists_pending_pairings_in_text_and_json() {
+        let st = kfs::cli::service::LinkStatus {
+            linked: true,
+            ended: false,
+            url: Some("https://service.example".into()),
+            machine_id: Some("machine-1".into()),
+            last_report: None,
+        };
+        let pending = vec![
+            "family".to_owned(),
+            "work (run `kfs up --code` or `kfs up --cancel`)".to_owned(),
+        ];
+        let text = super::format_up_status(&st, &pending, false).unwrap();
+        assert!(text.contains("Pending pairings: family, work (run `kfs up --code` or `kfs up --cancel`)"), "{text}");
+        let json_out = super::format_up_status(&st, &pending, true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["pending_pairings"], serde_json::json!(pending));
     }
 
     #[test]

@@ -1799,4 +1799,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
+
+    #[tokio::test]
+    async fn unlink_and_relink_clear_pairing_counters() {
+        let dir = scratch("clear-counters");
+        let counters = dir.join("pair-counters.json");
+        save_linked(&dir, "http://127.0.0.1:9".into(), "m-old".into(), "tok-old".into()).unwrap();
+        write_durable(&counters, b"{\"old\":true}").unwrap();
+        assert!(unlink(&dir).unwrap());
+        assert!(!counters.exists(), "kfs down (unlink) must clear pair-counters.json");
+
+        // Now relink through the real link flow with counters already present.
+        write_durable(&counters, b"{\"stale\":true}").unwrap();
+        let (url, server) = start_server(|req| async move {
+            match req.path.as_str() {
+                "/v1/link/start" => TestReply::json(200, "OK", &serde_json::json!({
+                    "poll_secret": "sec-relink",
+                    "link_code": "ABCD-1234",
+                    "url": "https://service.example/link/ABCD-1234"
+                })),
+                "/v1/link/poll" => TestReply::json(200, "OK", &serde_json::json!({
+                    "status": "linked",
+                    "machine_id": "m-new",
+                    "token": "tok-new"
+                })),
+                _ => TestReply::status(404, "Not Found"),
+            }
+        }).await;
+        let (_tx, stop) = watch::channel(false);
+        let outcome = link_machine_with(
+            &dir, &url, "laptop", stop, Duration::from_millis(5), |_| {}, |_| {},
+        ).await.unwrap();
+        assert!(matches!(outcome, LinkOutcome::Linked { .. }), "{outcome:?}");
+        assert!(!counters.exists(), "relink must clear pair-counters.json");
+
+        server.abort();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

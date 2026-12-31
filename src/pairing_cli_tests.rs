@@ -58,6 +58,8 @@ struct FakeHubState {
     closed: Vec<[u8; 16]>,
     opened_ids: Vec<[u8; 16]>,
     all_posts: Vec<Vec<u8>>,
+    posted_ids: BTreeSet<[u8; 16]>,
+    poll_waits: Vec<Duration>,
     // Fault queues (popped from front per operation):
     open_faults: VecDeque<MailboxError>,
     list_faults: VecDeque<MailboxError>,
@@ -133,6 +135,7 @@ impl MailboxApi for FakeMailbox {
         if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
         if let Some(err) = st.post_faults.pop_front() { return Err(err); }
         st.all_posts.push(bytes.to_vec());
+        st.posted_ids.insert(id);
         if let Some(&k) = bytes.first() && st.drop_kinds.front() == Some(&k) {
             st.drop_kinds.pop_front();
             let b = st.boxes.get(&id).ok_or(MailboxError::Missing)?;
@@ -151,11 +154,12 @@ impl MailboxApi for FakeMailbox {
         Ok(seq)
     }
 
-    async fn messages(&self, id: [u8; 16], after: u64, _wait: Duration) -> MailboxResult<Vec<RawMessage>> {
+    async fn messages(&self, id: [u8; 16], after: u64, wait: Duration) -> MailboxResult<Vec<RawMessage>> {
         if self.state.lock().unwrap().stall_messages {
             std::future::pending::<()>().await;
         }
         let mut st = self.state.lock().unwrap();
+        st.poll_waits.push(wait);
         if let Some(err) = &st.permanent_fault { return Err(err.clone()); }
         if let Some(err) = st.msg_faults.pop_front() { return Err(err); }
         let reverse = st.reverse_rows;
@@ -1713,4 +1717,88 @@ fn symlinked_pools_directory_is_refused() {
         second.pool, &second.name, &[], None,
     ).err().expect("symlinked pools dir must be refused");
     assert!(format!("{err2:#}").contains("symbolic link"), "{err2:#}");
+}
+
+#[tokio::test]
+async fn cancel_is_refused_while_pairing_is_running() {
+    let dir = TempDir::new("cancel-while-running");
+    let base = dir.path();
+    let _lock = lock_pairing(base).unwrap();
+    let err = cancel(base).await.unwrap_err();
+    assert!(format!("{err:#}").contains("already running"), "{err:#}");
+}
+
+#[tokio::test]
+async fn approve_tries_at_most_four_open_requests() {
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    for i in 1u8..=6 {
+        new_mail.open([i; 16]).await.unwrap();
+    }
+    let timing = Timing { attempt_wait: Duration::from_millis(40), ..fast_timing() };
+    let err = match_open_requests(&app_mail, Flow::Personal, "234567", timing).await.err().expect("no match");
+    assert!(format!("{err:#}").contains("wrong or expired code"), "{err:#}");
+    assert_eq!(hub.lock().unwrap().posted_ids.len(), 4);
+}
+
+#[tokio::test]
+async fn inbox_caps_mailbox_poll_wait_at_twenty_seconds() {
+    let (mail, _, hub) = FakeMailbox::pair();
+    let id = [0x42; 16];
+    mail.open(id).await.unwrap();
+    mail.inject_raw(id, "approver", "other-machine", vec![1, 2, 3]);
+    let timing = Timing { poll_wait: Duration::from_secs(60), ..fast_timing() };
+    let msg = Inbox::default().next_message(&mail, id, "approver",
+        Duration::from_secs(60), timing, None, None).await.unwrap();
+    assert_eq!(msg, vec![1, 2, 3]);
+    let waits = hub.lock().unwrap().poll_waits.clone();
+    assert_eq!(waits, vec![Duration::from_secs(20)]);
+}
+
+#[test]
+fn pool_filter_matches_across_nfc_and_nfd() {
+    let nfc = "caf\u{00e9}".to_owned();
+    let nfd = "cafe\u{0301}".to_owned();
+    let homes = vec![
+        (PathBuf::from("/p/nfc"), nfc.clone()),
+        (PathBuf::from("/p/other"), "other".to_owned()),
+    ];
+    let matched = filter_selected_pools(homes, std::slice::from_ref(&nfd)).unwrap();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].1, nfc);
+
+    let homes_nfd = vec![(PathBuf::from("/p/nfd"), nfd.clone())];
+    let matched2 = filter_selected_pools(homes_nfd, std::slice::from_ref(&nfc)).unwrap();
+    assert_eq!(matched2.len(), 1);
+    assert_eq!(matched2[0].1, nfd);
+
+    let missing = filter_selected_pools(vec![(PathBuf::from("/p/a"), "a".into())], &["missing".into()]);
+    assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn past_service_expires_does_not_stop_a_match() {
+    let dir = TempDir::new("past-expires");
+    let base = dir.path().to_owned();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let timing = fast_timing();
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let base_new = base.clone();
+    let task = tokio::spawn(async move {
+        new_device_with(
+            &base_new, &new_mail, "phone".into(), false, timing, stop_rx,
+            |_| {},
+            |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() }),
+        ).await
+    });
+    code_rx.changed().await.unwrap();
+    let code = code_rx.borrow().clone();
+    let id = hub.lock().unwrap().opened_ids[0];
+    // Service reports an expiry timestamp in the past (wrong local clock scenario).
+    hub.lock().unwrap().boxes.get_mut(&id).unwrap().expires = 1;
+    let matched = match_open_requests(&app_mail, Flow::Personal, &code, timing).await.unwrap();
+    assert_eq!(matched.id, id);
+    stop_tx.send(true).unwrap();
+    let _ = task.await;
 }

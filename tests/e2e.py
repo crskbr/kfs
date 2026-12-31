@@ -486,6 +486,10 @@ def pairing(t):
                 staged = pending_file.read_bytes()
             finally:
                 admin.proc.send_signal(signal.SIGCONT)
+            status_text = offline.cli("up", "--status")
+            assert f"Pending pairings: {POOL}" in status_text, status_text
+            status_json = json.loads(offline.cli("up", "--status", "--json"))
+            assert status_json["pending_pairings"] == [POOL], status_json
             offline.cli("up", "--retry", "--relay", "none", "--no-discovery")
             assert (offline.home / "config.json").exists()
             assert not (offline.home / "pairing").exists()
@@ -508,6 +512,8 @@ def pairing(t):
         master, _ = open_new(waiting)
         try:
             waiting.refusal("up", "--code", "--relay", "none", "--no-discovery", contains="already running")
+            waiting.refusal("up", "--cancel", contains="already running")
+            assert (waiting.home / "pair-counters.json").exists()
             t0 = time.time()
             st = json.loads(waiting.cli("up", "--status", "--json"))
             assert st["linked"] is True and time.time() - t0 < 5, (st, time.time() - t0)
@@ -515,7 +521,8 @@ def pairing(t):
             down_out = waiting.cli("down")
             assert "Unlinked" in down_out and time.time() - t0 < 5, (down_out, time.time() - t0)
             assert json.loads(waiting.cli("up", "--status", "--json"))["linked"] is False
-            waiting.stop()
+            assert not (waiting.home / "pair-counters.json").exists()
+            assert waiting.proc.wait(30) != 0
             assert not (waiting.home / "pair-counters.json").exists()
             t.ok("kfs up --status and kfs down return promptly while kfs up --code waits")
         finally: os.close(master)

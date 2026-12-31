@@ -1486,6 +1486,14 @@ where
     Ok(tickets)
 }
 
+fn filter_selected_pools(homes: Vec<(PathBuf, String)>, selected: &[String]) -> Result<Vec<(PathBuf, String)>> {
+    let selected: Vec<_> = selected.iter().map(|name| layout::nfc(name)).collect();
+    for name in &selected {
+        ensure!(homes.iter().any(|(_, n)| layout::nfc(n) == *name), "no pool named {name:?} on this device");
+    }
+    Ok(homes.into_iter().filter(|(_, name)| selected.is_empty() || selected.contains(&layout::nfc(name))).collect())
+}
+
 pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<String>, storage: bool) -> Result<()> {
     let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
     let mail = Mailbox::new(&link)?;
@@ -1502,16 +1510,13 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
         let (_, name) = kfs::cli::pool_metadata(&home)?;
         homes.push((home, name));
     }
-    let selected: Vec<_> = selected.iter().map(|name| layout::nfc(name)).collect();
-    for name in &selected {
-        ensure!(homes.iter().any(|(_, n)| layout::nfc(n) == *name), "no pool named {name:?} on this device");
-    }
+    let selected_empty = selected.is_empty();
+    let homes = filter_selected_pools(homes, &selected)?;
     for (home, name) in homes {
-        if !selected.is_empty() && !selected.contains(&layout::nfc(&name)) { continue; }
         let view = match request(&home, &Request::PairingView { user: identity.as_ref().map(Identity::id) }).await {
             Ok(view) => view,
             // One stopped pool must not block the others.
-            Err(e) if selected.is_empty() => {
+            Err(e) if selected_empty => {
                 println!("{name:?}: skipped, {e:#}");
                 continue;
             }

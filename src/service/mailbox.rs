@@ -232,4 +232,44 @@ mod tests {
         ]"#;
         assert_eq!(parse_open_requests(ok).unwrap().len(), 2);
     }
+
+    #[test]
+    fn list_rejects_more_than_four_requests() {
+        let five = br#"[
+            {"request_id":"00000000000000000000000000000001","opened":1,"expires":2,"version":"2"},
+            {"request_id":"00000000000000000000000000000002","opened":1,"expires":2,"version":"2"},
+            {"request_id":"00000000000000000000000000000003","opened":1,"expires":2,"version":"2"},
+            {"request_id":"00000000000000000000000000000004","opened":1,"expires":2,"version":"2"},
+            {"request_id":"00000000000000000000000000000005","opened":1,"expires":2,"version":"2"}
+        ]"#;
+        let err = parse_open_requests(five).unwrap_err();
+        assert!(matches!(err, MailboxError::Other(ref msg) if msg.contains("too many")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn messages_caps_wait_query_at_twenty_five_seconds() {
+        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]").await.unwrap();
+            head
+        });
+        let link = StoredLink {
+            url: format!("http://{addr}"),
+            machine_id: "m1".into(),
+            token: Some("tok".into()),
+            last_report: None,
+            ended: false,
+        };
+        let mail = Mailbox::new(&link).unwrap();
+        let rows = mail.messages([0xab; 16], 0, Duration::from_secs(120)).await.unwrap();
+        assert!(rows.is_empty());
+        let req = server.await.unwrap();
+        assert!(req.contains("?after=0&wait=25 "), "expected wait=25 cap, got: {req}");
+    }
 }
