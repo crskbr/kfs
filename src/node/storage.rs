@@ -178,6 +178,11 @@ impl Stalls {
     }
 }
 
+/// Whether a storage device with this much free may take over a blob that has its copies.
+fn room_to_move(free: u64, size: u64) -> bool {
+    free >= size.saturating_mul(3)
+}
+
 /// A smaller exponential-race score ranks first. The capacity is stable between
 /// limit changes; free space is used only to skip a device that cannot take a blob.
 fn placement_score(hash: &Hash, id: &EndpointId, capacity: u64) -> f64 {
@@ -524,10 +529,10 @@ impl State {
         let last = self.copies(boxes(), hash).reduce(|a, b| {
             if fixed_ahead(hash, a.ann.addr.id, b.ann.addr.id) { b } else { a }
         });
-        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded()) { return Place::Leave }
+        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded(size)) { return Place::Leave }
         // One device takes it, the first that has the room. The others wait for it only so long.
         let first = boxes().any(|p| !p.complete.contains(hash) && !stalled.contains(&p.ann.addr.id)
-            && p.ann.free >= size.saturating_mul(3) && fixed_ahead(hash, p.ann.addr.id, me));
+            && room_to_move(p.ann.free, size) && fixed_ahead(hash, p.ann.addr.id, me));
         if first { Place::Owed } else { Place::Take }
     }
 
@@ -2426,8 +2431,6 @@ impl Core {
         let mut disk = self.disk_room(&st, &flight);
         let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
-        // Moving a blob that has enough copies only helps when another box is running out of room.
-        let crowded = target.is_some() && online.iter().any(|p| storage.contains(&p.ann.addr.id) && p.crowded());
         let held: HashMap<EndpointId, usize> = if target.is_some() {
             online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
         } else { HashMap::new() };
@@ -2472,7 +2475,7 @@ impl Core {
             let chosen = if let Some(target) = target {
                 let passed_over = if stalls.overdue(Instant::now(), hash) { &everyone } else { &stalled };
                 let place = st.storage_place(hash, size, me, capacity, &storage, passed_over, target as usize, self.started,
-                    crowded && free >= size.saturating_mul(3));
+                    room_to_move(free, size));
                 if place == Place::Owed { owed_blobs.insert(*hash); }
                 place == Place::Take
             } else {
@@ -2870,6 +2873,53 @@ mod tests {
         let place = |stalled| st.storage_place(&h, 10, me, 1000, &storage, &stalled, 2, Instant::now(), true);
         assert_eq!(place(HashSet::new()), Place::Owed, "the first one gets its chance, and is timed");
         assert_eq!(place(HashSet::from([fails])), Place::Take);
+    }
+
+    /// Three small boxes, each with room for six of eight equal blobs, and a computer that has
+    /// them all. Whatever is copied first, every blob must end up on two boxes.
+    #[test]
+    fn small_devices_always_reach_two_copies() {
+        const SIZE: u64 = 100;
+        const CAPACITY: u64 = 697;
+        let mut stuck = 0;
+        for seed in 0u64..500 {
+            let ids: Vec<_> = (0..3u64).map(|n| SecretKey::from_bytes(blake3::hash(&[seed, n].map(u64::to_le_bytes).concat()).as_bytes()).public()).collect();
+            let storage: HashSet<_> = ids.iter().copied().collect();
+            let blobs: Vec<_> = (0..8u64).map(|n| Hash::new([seed, n].map(u64::to_le_bytes).concat())).collect();
+            let mut has: Vec<HashSet<Hash>> = vec![HashSet::new(); 3];
+            let short = |has: &[HashSet<Hash>]| blobs.iter().any(|h| has.iter().filter(|b| b.contains(h)).count() < 2);
+            for round in 0..200u64 {
+                if !short(&has) { break }
+                // On even seeds they all act on the same view, which is one round old for the others.
+                let view = has.clone();
+                for turn in 0..3 {
+                    let i = ((seed / 2 + round + turn) % 3) as usize;
+                    let seen = if seed % 2 == 0 { view.clone() } else { has.clone() };
+                    let mut st = State::default();
+                    let mut computer = holder(blobs[0], false);
+                    computer.complete = blobs.iter().copied().collect();
+                    st.peers.insert(computer.ann.addr.id, computer);
+                    for j in (0..3).filter(|&j| j != i) {
+                        let mut p = holder(blobs[0], false);
+                        p.complete = seen[j].iter().copied().collect();
+                        (p.ann.addr.id, p.ann.capacity) = (ids[j], Some(CAPACITY));
+                        p.ann.free = CAPACITY - SIZE * seen[j].len() as u64;
+                        st.peers.insert(ids[j], p);
+                    }
+                    let free = CAPACITY - SIZE * has[i].len() as u64;
+                    let wants: Vec<_> = blobs.iter().filter(|&h| !has[i].contains(h) && st.storage_place(h, SIZE, ids[i], CAPACITY,
+                        &storage, &HashSet::new(), 2, Instant::now(), room_to_move(free, SIZE)) == Place::Take).collect();
+                    let Some(&&h) = wants.get(round as usize % wants.len().max(1)) else { continue };
+                    if free >= SIZE {
+                        has[i].insert(h);
+                    } else if let Some(&old) = blobs.iter().find(|&h| has[i].contains(h) && st.safe_storage_surplus(h, ids[i], &storage, 2)) {
+                        has[i].remove(&old);
+                    }
+                }
+            }
+            stuck += usize::from(short(&has));
+        }
+        assert_eq!(stuck, 0, "of 500 pools stayed short of copies");
     }
 
     #[test]

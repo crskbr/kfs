@@ -243,9 +243,9 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// A storage device with little room left.
-    pub fn crowded(&self) -> bool {
-        self.ann.capacity.is_some_and(|c| self.ann.free < c / 10)
+    /// A storage device with little room left, or none for one more blob of this size.
+    pub fn crowded(&self, size: u64) -> bool {
+        self.ann.capacity.is_some_and(|c| self.ann.free < size.max(c / 10))
     }
 
     pub fn online(&self) -> bool {
