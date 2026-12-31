@@ -295,6 +295,19 @@ fn publishing_finishes_after_a_crash_at_any_step() {
 }
 
 #[test]
+fn half_made_base_home_is_reused_only_by_its_pool() {
+    let dir = TempDir::new("base-recovery");
+    let base = dir.path();
+    let pool_key = SecretKey::generate();
+    let first = Config::new(pool_key.public(), "first".into(), "phone".into());
+    let (log, _) = Log::create(&pool_key, first.as_device(), 1).unwrap();
+    fs::write(base.join("members.bin"), log.encode()).unwrap();
+    assert_eq!(final_pair_home(base, &first).unwrap(), base);
+    let other = Config::new(SecretKey::generate().public(), "other".into(), "phone".into());
+    assert_eq!(final_pair_home(base, &other).unwrap(), base.join("pools/other"));
+}
+
+#[test]
 fn publishing_leaves_another_pools_files_alone() {
     let dir = TempDir::new("publish-other");
     let base = dir.path();

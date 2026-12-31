@@ -391,7 +391,16 @@ fn final_pair_home(base: &Path, cfg: &Config) -> Result<PathBuf> {
         }
     }
     let mut home = layout::new_home(base, &cfg.name, None)?;
-    if home == base && base_is_occupied(base)? { home = base.join("pools").join(&cfg.name); }
+    if home == base && base_is_occupied(base)? {
+        let member = base.join("members.bin");
+        let same_partial = !base.join("config.json").try_exists()?
+            && member.try_exists()?
+            && Log::decode(cfg.pool, &fs::read(&member)?).is_ok()
+            && !base.join("leaving").try_exists()?
+            && !base.join("pending-enrollment.json").try_exists()?
+            && !base.join("enrolling/config.json").try_exists()?;
+        if !same_partial { home = base.join("pools").join(&cfg.name); }
+    }
     ensure!(!home.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()),
         "pool name is a symbolic link; pairing remains pending");
     if home != base && home.exists() {
