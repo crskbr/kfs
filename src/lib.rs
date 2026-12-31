@@ -16,6 +16,8 @@ mod members;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod mount;
 mod node;
+#[cfg(feature = "pairing")]
+pub mod pair;
 mod report;
 #[cfg(feature = "service")]
 pub mod service;

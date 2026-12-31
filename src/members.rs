@@ -212,7 +212,7 @@ fn name_context(pool: EndpointId, user: EndpointId) -> Vec<u8> {
     [b"kfs-user-name-v1".as_slice(), pool.as_bytes(), user.as_bytes()].concat()
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_NAME && name.trim() == name
         && !name.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
