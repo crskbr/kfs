@@ -21,6 +21,10 @@ pub type Ring = BTreeMap<KeyId, Key>;
 const MAX_OPS: usize = if cfg!(test) { 2_000 } else { 20_000 };
 /// Half of what others accept, so a full log can still be passed on.
 const MAX_LOG_BYTES: usize = 32 << 20;
+/// Stop automatic enrollment renewal before the log nears its cap, where a
+/// `RevokeEnrollment` could be trimmed while its preceding `Epoch` survived.
+const RENEW_MAX_OPS: usize = MAX_OPS - MAX_OPS / 10;
+const RENEW_MAX_BYTES: usize = MAX_LOG_BYTES - MAX_LOG_BYTES / 10;
 const MAX_OP_BYTES: usize = 64 * 1024;
 const MAX_NAME: usize = 64;
 /// Times are milliseconds since the epoch.
@@ -176,6 +180,15 @@ pub struct Member {
     by: EndpointId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RevocationRec {
+    pub hash: OpHash,
+    pub user: EndpointId,
+    pub by: EndpointId,
+    pub number: u32,
+    pub key: KeyId,
+}
+
 #[derive(Debug, Clone)]
 pub struct View {
     pub pool: EndpointId,
@@ -185,6 +198,9 @@ pub struct View {
     pub removed: BTreeSet<EndpointId>,
     nodes: BTreeMap<EndpointId, Node>,
     pub(crate) enrolled: BTreeMap<EndpointId, (EndpointId, EndpointId)>,
+    pub(crate) enrolled_grants: BTreeMap<EndpointId, OpHash>,
+    pub(crate) revocations: Vec<RevocationRec>,
+    epoch_numbers: BTreeMap<KeyId, u32>,
     pending_removals: BTreeSet<EndpointId>,
     names: BTreeMap<EndpointId, UserName>,
     enrollments: BTreeMap<(EndpointId, EndpointId), (KeyId, OpHash, Role)>,
@@ -485,6 +501,11 @@ impl Log {
         self.ops.values().map(|s| s.signed.clone()).collect()
     }
 
+    pub(crate) fn near_cap(&self) -> bool {
+        let bytes: usize = self.ops.values().map(|s| s.signed.size()).sum();
+        self.ops.len() >= RENEW_MAX_OPS || bytes >= RENEW_MAX_BYTES
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         postcard::to_stdvec(&self.ops()).expect("member log serializes")
     }
@@ -631,8 +652,15 @@ impl Log {
         let view = self.view();
         ensure!(view.role(&by) == Some(Role::Admin), "only an admin can revoke enrollment");
         let targets: Vec<_> = view.enrolled.iter().filter_map(|(&id, &(owner, _))| (owner == user).then_some(id)).collect();
-        ensure!(!targets.is_empty() || view.enrollments.keys().any(|&(issuer, id)|
-            id == user && view.enrollment(issuer, user).is_some()), "no active permission or enrolled devices for this identity");
+        let has_permission = view.enrollments.iter().any(|(&(issuer, id), &(epoch_key, _, _))| {
+            id == user && (
+                view.enrollment(issuer, user).is_some()
+                || (view.may_rotate(&issuer) && view.epoch_numbers.get(&epoch_key).is_some_and(|&n| {
+                    !view.revocations.iter().any(|r| r.user == user && (n < r.number || (n == r.number && epoch_key != r.key)))
+                }))
+            )
+        });
+        ensure!(!targets.is_empty() || has_permission, "no active permission or enrolled devices for this identity");
         ensure!(!targets.contains(&by), "cannot revoke this device itself; use another admin");
         ensure!(targets.iter().all(|id| view.may_remove(&by, id)), "not allowed to remove every admin device for this identity");
         self.remove_batch(me, &targets, ring, now)?;
@@ -640,7 +668,7 @@ impl Log {
         Ok(targets.len())
     }
 
-    fn remove_batch(&mut self, me: &SecretKey, targets: &[EndpointId], ring: &Ring, now: u64) -> Result<()> {
+    pub(crate) fn remove_batch(&mut self, me: &SecretKey, targets: &[EndpointId], ring: &Ring, now: u64) -> Result<()> {
         let view = self.view();
         ensure!(view.may_rotate(&me.public()) && view.epoch().is_some_and(|(_, key)| ring.contains_key(&key)), NO_KEY_YET);
         for &device in targets {
@@ -837,6 +865,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut removed = BTreeSet::new();
     let mut enrollments = BTreeMap::new();
     let mut enrolled = BTreeMap::new();
+    let mut enrolled_grants = BTreeMap::new();
     let mut admission_keys = BTreeMap::new();
     let mut revocations = Vec::new();
     let mut labels = BTreeMap::new();
@@ -866,6 +895,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
             }
         }
         let mut admission = None;
+        let mut last_epoch = None;
         for s in &list {
             if s.op.n > cut {
                 break;
@@ -893,6 +923,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         && permission == grant && *allowed == role
                     {
                         enrolled.insert(device.id, (*user, x));
+                        enrolled_grants.insert(device.id, *grant);
                         admission_keys.insert(device.id, *epoch);
                     }
                 }
@@ -902,11 +933,10 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     }));
                 }
                 Body::RevokeEnrollment { user } => {
-                    if let Some(previous) = ops.get(&s.op.prev)
-                        && let Body::Epoch { number, .. } = previous.op.body
-                        && previous.op.author == x
+                    if let Some((ehash, number, key)) = last_epoch
+                        && ehash == s.op.prev
                     {
-                        revocations.push((*user, x, number));
+                        revocations.push(RevocationRec { hash: s.hash, user: *user, by: x, number, key });
                     }
                 }
                 Body::Invite { id, role, expires, uses, epoch } => {
@@ -928,14 +958,17 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         candidates.entry(*device).or_default().push((x, (*upto, *last)));
                     }
                 }
-                Body::Epoch { number, key, sealed, ring } => epochs.push(EpochRec {
-                    author: x,
-                    hash: s.hash,
-                    number: *number,
-                    key: *key,
-                    sealed: sealed.clone(),
-                    ring: ring.clone(),
-                }),
+                Body::Epoch { number, key, sealed, ring } => {
+                    last_epoch = Some((s.hash, *number, *key));
+                    epochs.push(EpochRec {
+                        author: x,
+                        hash: s.hash,
+                        number: *number,
+                        key: *key,
+                        sealed: sealed.clone(),
+                        ring: ring.clone(),
+                    });
+                }
                 Body::Grant { key, to, sealed } => {
                     grants.push(GrantRec { author: x, key: *key, to: *to, sealed: sealed.clone() })
                 }
@@ -994,6 +1027,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     }
 
     enrolled.retain(|id, _| !removed.contains(id));
+    enrolled_grants.retain(|id, _| !removed.contains(id));
     let members = nodes
         .iter()
         .filter(|(id, _)| !removed.contains(*id))
@@ -1007,6 +1041,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let keyed = keyed(pool, &epochs, &grants);
     epochs.retain(|e| keyed.contains(&e.author));
     grants.retain(|g| keyed.contains(&g.author));
+    revocations.retain(|r| keyed.contains(&r.by));
     // The highest number wins. Among equal numbers, the smallest hash wins.
     let keep = keeps
         .into_iter()
@@ -1015,14 +1050,21 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
 
     // An offline issuer can race the rotation. Only honor a keyed admin's
-    // cutoff, within that admin's normal removal authority. Never use wall time.
-    let numbers: BTreeMap<_, _> = epochs.iter().map(|e| (e.key, e.number)).collect();
+    // cutoff, within that admin's normal removal authority. Cover both lower
+    // epoch numbers and competing equal-number epochs under a different key.
+    // Never use wall time.
+    let mut epoch_numbers: BTreeMap<KeyId, u32> = BTreeMap::new();
+    for e in &epochs {
+        epoch_numbers.entry(e.key).and_modify(|n| *n = (*n).min(e.number)).or_insert(e.number);
+    }
     let mut pending_removals = BTreeSet::new();
     for (&id, &(user, _)) in &enrolled {
-        if revocations.iter().any(|&(owner, by, cutoff)| owner == user && by != id && keyed.contains(&by)
-            && (nodes[&id].role != Role::Admin || is_proper_ancestor(&nodes, &by, &id))
-            && numbers.get(&admission_keys[&id]).is_some_and(|&n| n < cutoff))
-        {
+        let adm_key = admission_keys[&id];
+        if revocations.iter().any(|r| {
+            r.user == user && r.by != id
+                && (nodes[&id].role != Role::Admin || is_proper_ancestor(&nodes, &r.by, &id))
+                && epoch_numbers.get(&adm_key).is_some_and(|&n| n < r.number || (n == r.number && adm_key != r.key))
+        }) {
             pending_removals.insert(id);
         }
     }
@@ -1043,7 +1085,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         level = next;
     }
-    View { pool, members, removed, nodes, enrolled, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
+    View { pool, members, removed, nodes, enrolled, enrolled_grants, revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -1094,6 +1136,34 @@ impl View {
             }
         }
         counts
+    }
+
+    pub(crate) fn head_enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(KeyId, OpHash, Role)> {
+        self.enrollments.get(&(admin, user)).copied()
+    }
+
+    pub(crate) fn epoch_number(&self, key: &KeyId) -> Option<u32> {
+        self.epoch_numbers.get(key).copied()
+    }
+
+    pub(crate) fn user_revocations(&self, user: EndpointId) -> impl Iterator<Item = &RevocationRec> {
+        self.revocations.iter().filter(move |r| r.user == user)
+    }
+
+    pub(crate) fn has_competing_revocation(&self, user: EndpointId) -> bool {
+        let Some((cur_num, cur_key)) = self.epoch() else { return false };
+        self.revocations.iter().any(|r| r.user == user && (cur_num < r.number || (cur_num == r.number && cur_key != r.key)))
+    }
+
+    pub(crate) fn devices_by_grants(&self, admin: EndpointId, user: EndpointId, grants: &BTreeSet<OpHash>) -> Vec<EndpointId> {
+        self.enrolled.iter().filter_map(|(&id, &(owner, issuer))| {
+            (owner == user
+                && issuer == admin
+                && id != admin
+                && self.enrolled_grants.get(&id).is_some_and(|g| grants.contains(g))
+                && self.may_remove(&admin, &id))
+            .then_some(id)
+        }).collect()
     }
 
     pub(crate) fn enrollment(&self, admin: EndpointId, user: EndpointId) -> Option<(OpHash, Role)> {
@@ -2390,6 +2460,85 @@ mod tests {
         for w in [&evil, &helper, &guest] {
             assert!(!ring_of(&log, w).contains_key(&key_id(&fresh)));
         }
+    }
+
+    #[test]
+    fn competing_equal_number_epochs_cover_late_admissions_in_both_winning_orders() {
+        let mut saw_rev_wins = false;
+        let mut saw_other_wins = false;
+        for _ in 0..64 {
+            if saw_rev_wins && saw_other_wins {
+                break;
+            }
+            let (_, admin_a, mut log, _) = pool();
+            let admin_b = join(&mut log, &admin_a.key, Role::Admin, "admin_b");
+            let admin_c = join(&mut log, &admin_a.key, Role::Admin, "admin_c");
+            give_key(&mut log, &admin_a, &admin_b);
+            give_key(&mut log, &admin_a, &admin_c);
+            let alice = who("alice");
+            log.set_enrollment(&admin_a.key, alice.device.id, Some(Role::Editor), NOW).unwrap();
+            let base = log.ops();
+
+            // Admin B revokes Alice -> creates epoch 2 under k_rev + RevokeEnrollment(alice).
+            let mut lb = Log::new(log.pool);
+            lb.merge(base.clone());
+            let ring_b = ring_of(&lb, &admin_b);
+            assert_eq!(lb.revoke_enrollment(&admin_b.key, alice.device.id, &ring_b, NOW).unwrap(), 0);
+            let (rev_num, rev_key) = lb.view().epoch().unwrap();
+            assert_eq!(rev_num, 2);
+
+            // Admin C (not having heard) creates competing epoch 2 under k_other.
+            let mut lc = Log::new(log.pool);
+            lc.merge(base.clone());
+            let ring_c = ring_of(&lc, &admin_c);
+            let k_other = lc.rotate(&admin_c.key, &ring_c, NOW).unwrap();
+            let other_key = key_id(&k_other);
+            assert_eq!(lc.view().epoch(), Some((2, other_key)));
+
+            // Admin A syncs with C (not B), renews Alice under k_other, and admits a device.
+            let mut la = lc.clone();
+            la.set_enrollment(&admin_a.key, alice.device.id, Some(Role::Editor), NOW).unwrap();
+            let late = enroll_person(&mut la, &admin_a, &alice, "late");
+            assert!(ring_of(&la, &late).contains_key(&other_key));
+
+            // Merge both sides.
+            let mut merged = la.clone();
+            merged.merge(lb.ops());
+            let winner = merged.view().epoch().unwrap().1;
+            if winner == rev_key {
+                saw_rev_wins = true;
+            } else if winner == other_key {
+                saw_other_wins = true;
+            } else {
+                panic!("unexpected winning epoch");
+            }
+
+            // Regardless of which equal-number epoch won, `late` must be covered by pending_removals.
+            let view = merged.view();
+            assert!(view.pending_removals.contains(&late.device.id), "winner == rev_key: {}", winner == rev_key);
+            assert!(view.withheld(&late.device.id, NOW));
+            assert_eq!(view.revocation_targets(admin_b.device.id), vec![late.device.id]);
+            assert_eq!(view.revocation_targets(admin_a.device.id), vec![late.device.id]);
+            let ring_m = ring_of(&merged, &admin_b);
+            assert!(merged.grant(&admin_b.key, late.device.id, &ring_m, NOW).is_err());
+
+            // finish_revocations removes `late` and rotates so `late` cannot unlock the new key.
+            merged.finish_revocations(&admin_b.key, &ring_m, NOW).unwrap();
+            let after = merged.view();
+            assert!(after.removed.contains(&late.device.id));
+            let (ep_n, ep_k) = after.epoch().unwrap();
+            assert_eq!(ep_n, 3);
+            assert!(!ring_of(&merged, &late).contains_key(&ep_k));
+
+            // Shuffled merge order yields identical view.
+            let mut ops = merged.ops();
+            ops.reverse();
+            let mut replay = Log::new(log.pool);
+            replay.merge(ops);
+            assert_eq!(summary(&replay.view()), summary(&after));
+            assert_eq!(replay.view().pending_removals, after.pending_removals);
+        }
+        assert!(saw_rev_wins && saw_other_wins, "must test both winning orders: rev={saw_rev_wins} other={saw_other_wins}");
     }
 
     #[test]

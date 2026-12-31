@@ -1251,7 +1251,7 @@ def enrollment(t):
     assert not (stranger.home / "config.json").exists()
     assert enrolled(a) == []
     t.ok("same name with a different key is refused")
-    guard = a.home / "enrollments.bin"
+    guard = a.home / "enrollments-v2.bin"
     guard.rename(a.dir / "saved-guard")
     assert not json.loads(a.cli("enrollment", "list", "--json"))
     assert users(a) == {user: {"id": user, "name": None, "role": None, "devices": 0, "issuers": 1}}
@@ -1339,32 +1339,42 @@ def enrollment(t):
     a.cli("enrollment", "disable", other_user)
     assert enrolled(a) == expected
     assert users(a)[other_user] == {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0}
+    unrelated = t.admit(a, t.node("unrelated"), "reader")
     a.cli("remove", "second")
-    assert not json.loads(a.cli("enrollment", "list", "--json"))
-    c.refusal(*args, contains="not enabled")
+    a.cli("remove", "unrelated")
     remaining = [r for r in expected if r["device"] != device]
     assert enrolled(a) == remaining
     until("second admin drops removed device", lambda: enrolled(stranger) == remaining)
-    after_rotation = {
-        user: {"id": user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
-        other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
-    }
-    assert users(a) == after_rotation
-    until("second admin keeps names after rotation", lambda: users(stranger) == after_rotation)
-    t.ok("rotating the pool key ends enrollment permissions and enrolled devices track active members")
-    invited.refusal("enrollment", "revoke", user, contains="only an admin")
-    stranger.refusal("enrollment", "revoke", other_user, contains="itself")
-    a.cli("enrollment", "allow", user, "--role", "reader")
+    until("both admins renew enabled permissions after unrelated removal", lambda: (
+        users(a) == {
+            user: {"id": user, "name": "Shared Label", "role": "admin", "devices": 1, "issuers": 2},
+            other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
+        }
+        and users(stranger) == {
+            user: {"id": user, "name": "Shared Label", "role": "editor", "devices": 1, "issuers": 2},
+            other_user: {"id": other_user, "name": "Shared Label", "role": None, "devices": 1, "issuers": 0},
+        }
+    ))
     fifth = t.node("fifth")
     fifth.cli("identity", "recover", input=backup.read_text())
     fifth.cli("enroll", address, "--name", "fifth", "--relay", "none", "--no-discovery")
+    assert next(r for r in enrolled(a) if r["name"] == "fifth")["role"] == "admin"
+    t.ok("enabled permissions renew automatically after unrelated removal while disabled ones stay disabled")
+    invited.refusal("enrollment", "revoke", user, contains="only an admin")
+    stranger.refusal("enrollment", "revoke", other_user, contains="itself")
     assert "Removed 2" in a.cli("enrollment", "revoke", user)
     assert enrolled(a) == [stranger_row]
-    until("both admins see the revocation", lambda: enrolled(stranger) == [stranger_row])
+    until("both admins see the revocation and drop permissions", lambda: (
+        enrolled(stranger) == [stranger_row]
+        and users(a)[user]["role"] is None and users(a)[user]["issuers"] == 0
+        and users(stranger)[user]["role"] is None and users(stranger)[user]["issuers"] == 0
+    ))
     assert "invited" in [m["name"] for m in json.loads(a.cli("members", "--json"))]
     a.refusal("enrollment", "revoke", user, contains="no active permission")
     c.refusal(*args, contains="not enabled")
-    t.ok("revocation removes all linked devices and preserves unrelated members")
+    c.refusal("enroll", stranger.cli("address"), "--name", "third", "--relay", "none", "--no-discovery",
+              contains="not enabled")
+    t.ok("revocation removes all linked devices, stops renewal across admins, and preserves unrelated members")
     abandoned = c.home / "pending-enrollment.json"
     abandoned.write_text(json.dumps([user, original]))
     c.cli("enrollment", "cancel", device)

@@ -1687,7 +1687,7 @@ private struct EnrollmentSheet: View {
             Button("Allow", role: role == .admin ? .destructive : nil) { refresh(change: id, to: role) }
         } message: {
             let label = userNames[id].map { "\($0)\n" } ?? ""
-            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable enrollment or the pool key changes.\n\n\(label)\(id)")
+            Text("Anyone holding this identity can enroll devices as \(role.title) until you disable or revoke enrollment.\n\n\(label)\(id)")
         }
     }
 
@@ -1733,7 +1733,7 @@ private struct EnrollmentSheet: View {
                     }.frame(height: 156)
                 }
             }
-            Text("Disabling stops new enrollments here. Remove existing devices separately in Devices. Changing the pool key ends all current permissions.")
+            Text("Disabling stops new enrollments here. Remove existing devices separately in Devices. Enabled permissions renew automatically when the pool key changes.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
@@ -1895,7 +1895,7 @@ private struct EnrollmentSheet: View {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 160)
             }
-            Text("Role changes and Disable affect future enrollments through this Mac. Existing devices keep their roles unless you reset them. Reset removes linked devices and expires all invites and permissions.")
+            Text("Role changes and Disable affect future enrollments through this Mac. Existing devices keep their roles unless you reset them. Reset removes linked devices and expires all invites.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if users != nil, let usersError {
@@ -2049,7 +2049,7 @@ private struct EnrollmentSheet: View {
         } message: { group in
             let shown = group.devices.count == 1 ? "1 device shown" : "\(group.devices.count) devices shown"
             let label = userNames[group.user].map { "\($0)\n" } ?? ""
-            Text("Removes all currently known personally enrolled devices for this personal ID in \(pool.name) (\(shown)). This rotates the pool key, ending all users’ enrollment permissions and all outstanding invites.\n\nIt does not cover older devices or devices added with an invite. Offline peers may still admit devices until they sync, so check this roster again after sync.\n\n\(label)\(group.user)")
+            Text("Removes all currently known personally enrolled devices for this personal ID in \(pool.name) (\(shown)). This rotates the pool key, ending all outstanding invites and this person’s permissions. Other people’s permissions renew automatically.\n\nIt does not cover older devices or devices added with an invite. Offline peers may still admit devices until they sync, so check this roster again after sync.\n\n\(label)\(group.user)")
         }
     }
 

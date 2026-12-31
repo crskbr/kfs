@@ -242,10 +242,8 @@ impl Core {
 impl Core {
     // A capped log may lose the tail of an author's history, including a disable.
     // Only the issuing admin needs this extra local check. Missing state fails closed.
-    pub(super) fn enabled_grants(&self) -> Result<BTreeMap<EndpointId, [u8; 32]>> {
-        let path = self.set.home.join("enrollments.bin");
-        if !path.try_exists()? { return Ok(BTreeMap::new()) }
-        postcard::from_bytes(&std::fs::read(path)?).context("cannot read local enrollment permissions")
+    pub(super) fn enabled_grants(&self, view: &View) -> Result<BTreeMap<EndpointId, [u8; 32]>> {
+        enrollments::active_grants(&self.set.home, view, self.ep.id())
     }
 
     fn let_in(&self, from: EndpointId, request: Request) -> Result<Vec<u8>> {
@@ -274,16 +272,19 @@ impl Core {
                 ensure!(from == device.id, "wrong device");
                 crate::members::check_device(&device)?;
                 check_enrollment(self.pool, admin, user, &device, grant, &proof)?;
-                let permission = || self.members.read().unwrap().view.enrollment(admin, user);
-                let (current, _) = permission().context("enrollment is not enabled here for this identity")?;
-                ensure!(self.enabled_grants()?.get(&user) == Some(&current), "enrollment disabled");
+                let current = {
+                    let m = self.members.read().unwrap();
+                    let (current, _) = m.view.enrollment(admin, user).context("enrollment is not enabled here for this identity")?;
+                    ensure!(self.enabled_grants(&m.view)?.get(&user) == Some(&current), "enrollment disabled");
+                    current
+                };
                 let Some(grant) = grant else { return Ok(current.to_vec()) };
                 ensure!(current == grant, "enrollment permission changed");
                 self.change_members(|log, ring| {
                     let view = log.view();
                     let (current, role) = view.enrollment(admin, user).context("enrollment disabled")?;
                     ensure!(current == grant && !view.removed.contains(&from)
-                        && self.enabled_grants()?.get(&user) == Some(&grant), "enrollment permission changed");
+                        && self.enabled_grants(&view)?.get(&user) == Some(&grant), "enrollment permission changed");
                     log.add_enrolled(&self.key, device, role, user, grant, proof, now_ms())?;
                     log.grant(&self.key, from, ring, now_ms())
                 })?;

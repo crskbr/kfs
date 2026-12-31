@@ -1067,11 +1067,11 @@ struct PoolUser: Decodable, Identifiable, Equatable {
         var message: String {
             var paragraphs: [String] = []
             if resetDevices {
-                paragraphs.append("All linked devices for this ID will be removed. The new pool key expires everyone’s invites and permissions. This person must enroll again through this Mac as \(role.title). Check older and invited devices separately.")
+                paragraphs.append("All linked devices for this ID will be removed. The new pool key expires all outstanding invites. Other people’s permissions renew automatically. This person must enroll again through this Mac as \(role.title). Check older and invited devices separately.")
             } else if let current = user.role {
                 paragraphs.append("Replaces this Mac’s future enrollment role from \(current.title) to \(role.title) for new devices enrolling through this Mac only.")
             } else {
-                paragraphs.append("Allows anyone holding this personal identity to enroll future devices through this Mac as \(role.title) until you disable enrollment or the pool key changes.")
+                paragraphs.append("Allows anyone holding this personal identity to enroll future devices through this Mac as \(role.title) until you disable or revoke enrollment.")
             }
             if role == .admin {
                 paragraphs.append("An admin can invite and remove devices, rotate the pool key and manage enrollment.")

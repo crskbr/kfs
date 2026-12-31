@@ -332,11 +332,12 @@ and Re-enroll** from the role menu on Mac, or run the following command.
 
     kfs users role USER_ID --role reader --reset-devices
 
-**This removes all linked devices and expires every outstanding invite and
-permission in the pool.** If you cannot remove every device, nothing changes.
-A successful reset grants the chosen role on this admin. The person must enroll
-again with fresh device keys. The same limits as revocation below apply.
-For a stolen identity, revoke it without issuing a new grant.
+**This removes all linked devices and expires every outstanding invite.**
+Other people's enabled permissions renew automatically after the key change.
+If you cannot remove every device, nothing changes. A successful reset grants
+the chosen role on this admin. The person must enroll again with fresh device
+keys. The same limits as revocation below apply. For a stolen identity, revoke
+it without issuing a new grant.
 
 ### Check enrolled devices
 
@@ -358,17 +359,21 @@ in **Enrolled Devices**. This removes all known devices linked to the ID across
 issuing admins. If you cannot remove every device, the command changes nothing.
 Use an admin that brought the affected admins into the pool.
 
-**The pool key changes. All outstanding invites and enrollment permissions
-expire for everyone.** Issue fresh ones where needed. A new permission can
-allow the same identity back in. If you suspect theft, use a new identity.
+**The pool key changes. All outstanding invites expire, and this identity's
+permissions end across admins.** Other people's enabled permissions renew
+automatically once their issuing admin is online. A new permission can allow
+the same identity back in. If you suspect theft, use a new identity.
 
 Check `kfs members` for older or invited devices and remove those separately.
 Check again when offline admins reconnect. Updated peers withhold new keys from
-late enrollments made under older keys when the revoking admin has authority
-over the device. An authorized updated admin must be online to finish removal.
-Older peers may still share keys until they see that removal. Devices can
-keep files they already had. Forgetting a local identity with
-`kfs identity forget USER_ID` leaves devices, permissions and backups intact.
+late enrollments made under older keys or competing equal-number keys when the
+revoking admin has authority over the device. An authorized updated admin must
+be online to finish removal. When a partitioned issuer returns after renewing
+on a longer competing branch, it withdraws the permission and removes the
+devices it admitted through that renewal. If that issuer never returns, remove
+those devices manually. Older peers may still share keys until they see that
+removal. Devices can keep files they already had. Forgetting a local identity
+with `kfs identity forget USER_ID` leaves devices, permissions and backups intact.
 
 ## Find a pool by domain
 
