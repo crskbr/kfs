@@ -85,7 +85,7 @@ enum EnrollmentAction {
 enum PasskeyAction {
     /// List passkeys allowed to give orders on this admin device
     List,
-    /// Add an ES256 passkey public key after checking its number locally
+    /// Add an ES256 passkey public key after comparing its check code
     Add {
         #[arg(long)] org_id: String,
         #[arg(long)] credential_id: String,
@@ -797,18 +797,18 @@ async fn main() -> Result<()> {
             ensure!(status.role.as_deref() == Some("admin"), "this device must be a running pool admin");
             let (pool, _) = puddle::cli::pool_metadata(&home)?;
             let check = |key: &Passkey| -> Result<()> {
-                let number = key.check_number(&pool)?;
-                println!("Passkey check number: {number}");
-                println!("Compare this with the passkey registration source, then type the number here:");
+                let code = key.check_code(&pool)?;
+                println!("Passkey check code: {code}");
+                println!("Compare this with the passkey registration source, then type the code here:");
                 let mut typed = String::new();
                 std::io::stdin().read_line(&mut typed)?;
-                ensure!(typed.trim() == number, "check number did not match; passkey unchanged");
+                ensure!(typed.trim().eq_ignore_ascii_case(&code), "the check code did not match, so nothing was added");
                 Ok(())
             };
             match action {
                 PasskeyAction::List => {
                     for key in Registry::load(&home)?.passkeys {
-                        println!("{}  {}  {}  check {}", key.credential_id, key.rp_id, key.origin, key.check_number(&pool)?);
+                        println!("{}  {}  {}  check {}", key.credential_id, key.rp_id, key.origin, key.check_code(&pool)?);
                     }
                 }
                 PasskeyAction::Add { org_id, credential_id, public_key, rp_id, origin } => {
@@ -818,9 +818,6 @@ async fn main() -> Result<()> {
                     println!("Passkey added to this admin device for this pool.");
                 }
                 PasskeyAction::Remove { credential_id } => {
-                    let key = Registry::load(&home)?.passkeys.into_iter()
-                        .find(|key| key.credential_id == credential_id).context("passkey not found")?;
-                    check(&key)?;
                     Registry::remove(&home, &credential_id)?;
                     println!("Passkey removed from this admin device for this pool.");
                 }

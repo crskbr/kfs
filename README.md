@@ -778,7 +778,7 @@ touching any pool.
 On a running admin device, `puddle passkey add --org-id ID --credential-id ID
 --public-key KEY --rp-id HOST --origin URL` registers one ES256 passkey for the
 selected pool. Use `--pool NAME` when you have several pools. The command shows
-a check number and requires you to type it locally. `puddle passkey list` shows
+a check code and requires you to type it locally. `puddle passkey list` shows
 registered keys and `puddle passkey remove ID` revokes one on this device. Add
 or remove it separately on other admin devices. The service must supply a signed
 order and WebAuthn assertion; its own action text is ignored. The admin device

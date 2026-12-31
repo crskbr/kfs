@@ -195,7 +195,7 @@ impl Passkey {
         Ok(())
     }
 
-    pub fn check_number(&self, pool: &EndpointId) -> Result<String> {
+    pub fn check_code(&self, pool: &EndpointId) -> Result<String> {
         self.validate()?;
         let mut bytes = Vec::new();
         for part in [self.org_id.as_bytes(), pool.as_bytes(), self.credential_id.as_bytes(),
@@ -204,7 +204,10 @@ impl Passkey {
             bytes.extend_from_slice(part);
         }
         let digest = blake3::derive_key(CHECK_CONTEXT, &bytes);
-        Ok(format!("{:06}", u32::from_be_bytes(digest[..4].try_into().unwrap()) % 1_000_000))
+        // 80 bits. The server may choose the key it offers and knows the code it has to match, so
+        // it could search for a match to a short one.
+        let code = data_encoding::BASE32_NOPAD.encode(&digest[..10]);
+        Ok(format!("{}-{}-{}-{}", &code[..4], &code[4..8], &code[8..12], &code[12..]))
     }
 }
 
@@ -281,7 +284,8 @@ pub fn verify(order: &Order, assertion: &Assertion, key: &Passkey) -> Result<()>
     let sig = base64("signature", &assertion.signature, 128)?;
     let signature = Signature::from_der(&sig).map_err(|_| anyhow!("invalid ES256 DER signature"))?;
     ensure!(signature.to_der().as_bytes() == sig, "non-canonical ES256 signature");
-    ensure!(signature.normalize_s().is_none(), "high-S ES256 signature refused");
+    // About half of genuine WebAuthn signatures have a high S, so both forms are accepted. The
+    // order ID stops a replay, whichever form the signature has.
     let public = base64("public key", &key.public_key, 65)?;
     let verifier = VerifyingKey::from_sec1_bytes(&public).map_err(|_| anyhow!("invalid P-256 key"))?;
     let mut message = auth;
@@ -363,7 +367,6 @@ mod tests {
         let mut message = auth.clone();
         message.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &client).as_ref());
         let signature: Signature = signing.sign(&message);
-        let signature = signature.normalize_s().unwrap_or(signature);
         Assertion { credential_id: key.credential_id.clone(),
             client_data_json: BASE64URL_NOPAD.encode(&client),
             authenticator_data: BASE64URL_NOPAD.encode(&auth),
@@ -420,6 +423,33 @@ mod tests {
         let mut sig = BASE64URL_NOPAD.decode(a.signature.as_bytes()).unwrap();
         sig[10] ^= 1; a.signature = BASE64URL_NOPAD.encode(&sig);
         assert!(verify(&order, &a, &key).is_err());
+    }
+
+    #[test]
+    fn both_forms_of_a_genuine_signature_are_accepted() {
+        let (mut order, key, signing) = sample();
+        let (mut low, mut high) = (0, 0);
+        for n in 1..=32 {
+            order.id = Hex32([n; 32]);
+            let a = assertion(&order, &key, &signing);
+            let sig = Signature::from_der(&BASE64URL_NOPAD.decode(a.signature.as_bytes()).unwrap()).unwrap();
+            if sig.normalize_s().is_some() { high += 1 } else { low += 1 }
+            verify(&order, &a, &key).unwrap();
+        }
+        assert!(low > 0 && high > 0, "{low} low, {high} high");
+    }
+
+    #[test]
+    fn check_code_is_long_and_covers_every_field() {
+        let (_, key, _) = sample();
+        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let code = key.check_code(&pool).unwrap();
+        assert_eq!(code.len(), 19);
+        let mut other = key.clone(); other.credential_id = BASE64URL_NOPAD.encode(&[4; 16]);
+        assert_ne!(other.check_code(&pool).unwrap(), code);
+        let mut other = key.clone(); other.org_id = "02".repeat(16);
+        assert_ne!(other.check_code(&pool).unwrap(), code);
+        assert_ne!(key.check_code(&iroh::SecretKey::from_bytes(&[5; 32]).public()).unwrap(), code);
     }
 
     #[test]

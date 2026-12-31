@@ -357,8 +357,8 @@ one before it by the same author.
 - **The recovery code** is the pool's first admin, kept offline.
 - **Console orders (optional `service` build).** An admin device keeps its own
   passkey public keys, RP IDs, origins and organization IDs in a private local
-  file. A local `puddle passkey add` shows a check number derived from the key
-  and asks for that number before saving it; `list` and `remove` use the same
+  file. A local `puddle passkey add` shows a check code derived from the key
+  and asks for that code before saving it; `list` and `remove` use the same
   local record. This is per admin device rather than a member-log operation:
   it gives each admin an independent way to revoke a browser credential without
   changing the pool's authorization rules or exposing credential IDs to storage

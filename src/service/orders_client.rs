@@ -48,11 +48,17 @@ pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &
         ensure!(waiting.text.as_ref().is_none_or(|s| s.len() <= 256), "service action text is too long");
         let result = executor.execute(waiting.order, waiting.assertion).await;
         let (status, message) = match result {
-            Ok(message) => (Status::Done, message),
-            Err(e) => (Status::Refused, format!("{e:#}")),
+            Ok(done) => {
+                tracing::info!("console order: {done}");
+                (Status::Done, "Done")
+            }
+            Err(e) => {
+                tracing::warn!("console order refused: {e:#}");
+                (Status::Refused, "Refused by the admin device. Its log says why.")
+            }
         };
-        let message: String = message.chars().filter(|c| !c.is_control()).take(256).collect();
-        mailbox.report(&waiting.id, status, &message).await?;
+        // The local text can hold names the service must not learn, so it stays here.
+        mailbox.report(&waiting.id, status, message).await?;
     }
     Ok(())
 }
@@ -127,7 +133,7 @@ mod tests {
         let recorder = Recorder(Mutex::new(Vec::new()));
         process(&server, &recorder).await.unwrap();
         assert_eq!(recorder.0.lock().unwrap().as_slice(), &[order]);
-        assert_eq!(server.results.lock().unwrap()[0].2, "Local action only");
+        assert_eq!(server.results.lock().unwrap()[0].2, "Done", "local text stays on this device");
     }
 
     #[tokio::test]
@@ -167,7 +173,6 @@ mod tests {
         let mut message = auth.clone();
         message.extend_from_slice(ring::digest::digest(&ring::digest::SHA256, &client).as_ref());
         let sig: Signature = signing.sign(&message);
-        let sig = sig.normalize_s().unwrap_or(sig);
         let assertion = Assertion { credential_id: key.credential_id.clone(),
             client_data_json: BASE64URL_NOPAD.encode(&client), authenticator_data: BASE64URL_NOPAD.encode(&auth),
             signature: BASE64URL_NOPAD.encode(sig.to_der().as_bytes()) };
@@ -185,7 +190,7 @@ mod tests {
         let results = server.results.lock().unwrap();
         assert_eq!(results[0].1, Status::Refused);
         assert_eq!(results[1].1, Status::Done);
-        assert_eq!(results[1].2, "Set local storage limit");
+        assert_eq!(results[1].2, "Done");
         std::fs::remove_dir_all(home).unwrap();
     }
 }
