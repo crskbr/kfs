@@ -409,6 +409,8 @@ struct StatusKey {
     state: u64,
     tree: u64,
     role: Option<Role>,
+    #[cfg(feature = "service")]
+    readable: bool,
     transient: bool,
     uncounted: bool,
     counted: Vec<EndpointId>,
@@ -424,6 +426,14 @@ struct StatusCounts {
     damaged: usize,
     cached: u64,
     peer_files: HashMap<EndpointId, usize>,
+    #[cfg(feature = "service")]
+    pool_size: u64,
+    #[cfg(feature = "service")]
+    holds_bytes: u64,
+    #[cfg(feature = "service")]
+    used_bytes: u64,
+    #[cfg(feature = "service")]
+    complete: bool,
 }
 
 struct CachedCounts {
@@ -2142,6 +2152,8 @@ impl Core {
             state: TrackedRead::version(&st),
             tree: TrackedRead::version(&tree),
             role: m.role,
+            #[cfg(feature = "service")]
+            readable: m.role.is_some_and(Role::trusted) && m.view.epoch().is_some_and(|(_, id)| m.ring.contains_key(&id)),
             transient,
             uncounted,
             counted,
@@ -2258,6 +2270,48 @@ impl Core {
                         (shared, only_here, only_here_bytes, last_copies, peer_files)
                     };
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
+                    #[cfg(feature = "service")]
+                    let (pool_size, holds_bytes, used_bytes, complete) = {
+                        let mut used_bytes = 0u64;
+                        let mut holds_bytes = 0u64;
+                        for (h, b) in &st.blobs {
+                            used_bytes = used_bytes.saturating_add(b.bytes);
+                            if b.complete && !st.damaged.contains(h) {
+                                holds_bytes = holds_bytes.saturating_add(b.bytes);
+                            }
+                        }
+                        if storage {
+                            let mut size = 0u64;
+                            let mut complete = st.wanted_known;
+                            for (h, &s) in &st.wanted {
+                                if st.past.contains(h) {
+                                    continue;
+                                }
+                                size = size.saturating_add(s);
+                                if complete && (!st.blobs.get(h).is_some_and(|b| b.complete) || st.damaged.contains(h)) {
+                                    complete = false;
+                                }
+                            }
+                            (size, holds_bytes, used_bytes, complete)
+                        } else if key.readable {
+                            let mut size = 0u64;
+                            let mut complete = true;
+                            for node in tree.nodes.values() {
+                                let crate::index::Kind::File(f) = &node.kind else { continue };
+                                size = size.saturating_add(f.len());
+                                if complete
+                                    && !st.all_blobs(f, |h| {
+                                        st.blobs.get(h).is_some_and(|b| b.complete) && !st.damaged.contains(h)
+                                    })
+                                {
+                                    complete = false;
+                                }
+                            }
+                            (size, holds_bytes, used_bytes, complete)
+                        } else {
+                            (0, holds_bytes, used_bytes, false)
+                        }
+                    };
                     let counts = Arc::new(StatusCounts {
                         files,
                         shared,
@@ -2267,6 +2321,14 @@ impl Core {
                         damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
                         cached: st.cache_used(uncounted),
                         peer_files,
+                        #[cfg(feature = "service")]
+                        pool_size,
+                        #[cfg(feature = "service")]
+                        holds_bytes,
+                        #[cfg(feature = "service")]
+                        used_bytes,
+                        #[cfg(feature = "service")]
+                        complete,
                     });
                     *cache = Some(CachedCounts { key, counts: counts.clone(), at: Instant::now() });
                     counts
@@ -2331,6 +2393,67 @@ impl Core {
             overwrites_paused,
             peers,
         }
+    }
+
+    /// Cached summary of this pool for the optional service reporter. Reuses `status_counts`
+    /// so gathering a report does not rescan files or blobs.
+    #[cfg(feature = "service")]
+    pub fn service_snapshot(&self) -> crate::service::PoolSnapshot {
+        let counts = {
+            let cached = self.status_counts.lock().unwrap().as_ref().map(|c| c.counts.clone());
+            match cached {
+                Some(c) => c,
+                None => {
+                    let _ = self.status();
+                    self.status_counts.lock().unwrap().as_ref().expect("status populated counts").counts.clone()
+                }
+            }
+        };
+        let role = self.role();
+        crate::service::PoolSnapshot {
+            pool: self.pool,
+            name: self.name.clone(),
+            role,
+            size: counts.pool_size,
+            holds: counts.holds_bytes,
+            used: counts.used_bytes,
+            limit: if self.set.cache_limited() { self.set.cache_limit() } else { 0 },
+            offload: self.set.offload(),
+            transient: self.set.transient,
+            complete: counts.complete,
+        }
+    }
+
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) fn insert_test_file_for_service(&self, path: &str, body: FileBody, local_complete: bool) {
+        let now = now_ms();
+        {
+            let mut st = self.state.write().unwrap();
+            let sealed = body.sealed();
+            let hash = body.hash;
+            st.index.write(path, self.ep.id(), Body::File(body), now, now);
+            if local_complete {
+                st.blobs.insert(hash, storage::Item { bytes: sealed, complete: true, used: Instant::now() });
+            }
+        }
+        self.rebuild();
+        let _ = self.status();
+    }
+
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) fn set_storage_wanted_for_service(&self, wanted: &[(Hash, u64)], held: &[Hash], known: bool) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.wanted = wanted.iter().copied().collect();
+            st.past.clear();
+            st.wanted_known = known;
+            st.blobs.clear();
+            for &h in held {
+                let bytes = st.wanted.get(&h).copied().unwrap_or(0);
+                st.blobs.insert(h, storage::Item { bytes, complete: true, used: Instant::now() });
+            }
+        }
+        let _ = self.status();
     }
 }
 

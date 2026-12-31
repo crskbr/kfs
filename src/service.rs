@@ -1,0 +1,1662 @@
+// SPDX-License-Identifier: MPL-2.0
+//! Optional client for linking this machine to a hosted kfs-service and sending
+//! periodic pool summaries. The service is untrusted: every response is size-bounded
+//! and validated, redirects are refused, HTTPS is required outside loopback, and
+//! nothing in a response can change a pool, setting or file.
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use iroh::EndpointId;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, watch};
+use url::{Host, Url};
+
+use crate::{config::write_durable, members::Role, node::now_ms};
+
+/// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
+/// same opaque ID without sending the raw pool public key.
+pub const POOL_ID_CONTEXT: &str = "kfs service pool id v1";
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+const MAX_URL_LEN: usize = 2048;
+const MAX_POLL_SECRET_LEN: usize = 256;
+const MAX_LINK_CODE_LEN: usize = 32;
+const MAX_MACHINE_ID_LEN: usize = 128;
+const MAX_TOKEN_LEN: usize = 256;
+const MAX_ERROR_LEN: usize = 256;
+const MAX_NAME_LEN: usize = 120;
+const MAX_POOLS_PER_REPORT: usize = 128;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const RATE_LIMIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_LINK_WAIT: Duration = Duration::from_secs(15 * 60);
+
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+const BACKOFF_BASE: Duration = Duration::from_secs(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// Plain disclosure printed before linking a machine to a service.
+pub fn disclosure(service_url: &str) -> String {
+    format!(
+        "Linking this device to {service_url}.\n\
+         The service will see this device's name, pool names, sizes, roles, storage use and when it is online.\n\
+         It never sees file names, contents or keys."
+    )
+}
+
+/// Derive the opaque pool ID sent in reports from the pool's public key.
+pub fn service_pool_id(pool: &EndpointId) -> String {
+    let derived = blake3::derive_key(POOL_ID_CONTEXT, pool.as_bytes());
+    data_encoding::HEXLOWER.encode(&derived)
+}
+
+fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "ios" => "iOS",
+        other => other,
+    }
+}
+
+fn is_loopback_host(host: Option<Host<&str>>) -> bool {
+    match host {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Validate and normalize a base service URL. Requires `https://`, except `http://`
+/// is permitted for loopback (`localhost`, `127.0.0.1`, `[::1]`).
+pub fn validate_service_url(raw: &str) -> Result<String> {
+    ensure!(!raw.chars().any(char::is_control), "service URL contains control characters");
+    let raw = raw.trim();
+    ensure!(!raw.is_empty(), "service URL cannot be empty");
+    ensure!(raw.len() <= MAX_URL_LEN, "service URL is too long");
+    let url = Url::parse(raw).context("invalid service URL")?;
+    ensure!(url.username().is_empty() && url.password().is_none(), "service URL must not contain credentials");
+    ensure!(url.query().is_none() && url.fragment().is_none(), "service URL must not contain a query or fragment");
+    ensure!(url.host().is_some(), "service URL must include a host");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(url.host()) => {}
+        "http" => bail!("service URL must use https (http is only allowed for loopback)"),
+        _ => bail!("service URL must use https"),
+    }
+    let normalized = url.as_str().trim_end_matches('/').to_string();
+    Ok(normalized)
+}
+
+/// Validate a URL returned by the service before displaying it to the user.
+fn validate_display_url(raw: &str) -> Result<String> {
+    ensure!(!raw.is_empty(), "service returned an empty URL");
+    ensure!(raw.len() <= MAX_URL_LEN, "service returned an oversized URL");
+    ensure!(!raw.chars().any(char::is_control), "service returned a URL with control characters");
+    let url = Url::parse(raw).context("service returned an invalid URL")?;
+    ensure!(url.username().is_empty() && url.password().is_none(), "service returned a URL with credentials");
+    ensure!(url.host().is_some(), "service returned a URL without a host");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_host(url.host()) => {}
+        _ => bail!("service returned a non-https URL"),
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_field(field: &str, value: &str, max_len: usize) -> Result<String> {
+    ensure!(!value.is_empty(), "service returned an empty {field}");
+    ensure!(value.len() <= max_len, "service returned an oversized {field}");
+    ensure!(!value.chars().any(char::is_control), "service returned control characters in {field}");
+    Ok(value.to_string())
+}
+
+fn sanitize_text(value: &str, max_len: usize) -> String {
+    let cleaned: String = value.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_len {
+        return trimmed.to_string();
+    }
+    let end = trimmed.floor_char_boundary(max_len);
+    trimmed[..end].trim_end().to_string()
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+// ---- persistent link state (`service.json`) ----
+
+fn file_path(base: &Path) -> PathBuf {
+    base.join("service.json")
+}
+
+fn lock_home(base: &Path) -> Result<File> {
+    std::fs::create_dir_all(base)?;
+    let dir = File::open(base)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredLink {
+    pub url: String,
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ended: bool,
+}
+
+impl fmt::Debug for StoredLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredLink")
+            .field("url", &self.url)
+            .field("machine_id", &self.machine_id)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("last_report", &self.last_report)
+            .field("ended", &self.ended)
+            .finish()
+    }
+}
+
+impl StoredLink {
+    pub fn is_active(&self) -> bool {
+        !self.ended && self.token.as_deref().is_some_and(|t| !t.is_empty())
+    }
+}
+
+/// Public link status shown by `kfs up --status [--json]`. Never contains the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkStatus {
+    pub linked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_report: Option<u64>,
+}
+
+fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
+    match std::fs::read(file_path(base)) {
+        Ok(raw) => {
+            let link: StoredLink = serde_json::from_slice(&raw)
+                .context("service.json is damaged; run `kfs down` to clear it")?;
+            Ok(Some(link))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("reading service.json"),
+    }
+}
+
+pub fn load(base: &Path) -> Result<Option<StoredLink>> {
+    if !base.exists() {
+        return Ok(None);
+    }
+    let _lock = lock_home(base)?;
+    load_unlocked(base)
+}
+
+pub fn status(base: &Path) -> Result<LinkStatus> {
+    match load(base)? {
+        None => Ok(LinkStatus {
+            linked: false,
+            ended: false,
+            url: None,
+            machine_id: None,
+            last_report: None,
+        }),
+        Some(s) => Ok(LinkStatus {
+            linked: s.is_active(),
+            ended: s.ended,
+            url: Some(s.url),
+            machine_id: Some(s.machine_id),
+            last_report: s.last_report,
+        }),
+    }
+}
+
+fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> Result<()> {
+    let _lock = lock_home(base)?;
+    let link = StoredLink {
+        url,
+        machine_id,
+        token: Some(token),
+        last_report: None,
+        ended: false,
+    };
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&link)?);
+    write_durable(&file_path(base), &bytes)
+}
+
+/// Remove `service.json` under lock. Works offline and touches no pool.
+/// Returns `true` if a link file existed and was removed.
+pub fn unlink(base: &Path) -> Result<bool> {
+    if !base.exists() {
+        return Ok(false);
+    }
+    let dir = lock_home(base)?;
+    match std::fs::remove_file(file_path(base)) {
+        Ok(()) => {
+            dir.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).context("removing service.json"),
+    }
+}
+
+/// Update `last_report` only if `service.json` still holds the same active link.
+/// Prevents resurrecting `service.json` if `kfs down` ran while a report was in flight.
+fn record_report(base: &Path, url: &str, machine_id: &str, token: &str, at: u64) -> Result<bool> {
+    let _lock = lock_home(base)?;
+    let Some(mut link) = load_unlocked(base)? else {
+        return Ok(false);
+    };
+    if !link.is_active()
+        || link.url != url
+        || link.machine_id != machine_id
+        || link.token.as_deref() != Some(token)
+    {
+        return Ok(false);
+    }
+    link.last_report = Some(at);
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&link)?);
+    write_durable(&file_path(base), &bytes)?;
+    Ok(true)
+}
+
+/// Mark the link ended and wipe its token, only if `service.json` still holds the same link.
+fn record_ended(base: &Path, url: &str, machine_id: &str, token: &str) -> Result<bool> {
+    let _lock = lock_home(base)?;
+    let Some(mut link) = load_unlocked(base)? else {
+        return Ok(false);
+    };
+    if link.url != url || link.machine_id != machine_id || link.token.as_deref() != Some(token) {
+        return Ok(false);
+    }
+    link.token = None;
+    link.ended = true;
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec_pretty(&link)?);
+    write_durable(&file_path(base), &bytes)?;
+    Ok(true)
+}
+
+// ---- HTTP client & bounded response reading ----
+
+fn build_client() -> Result<reqwest::Client> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .context("creating HTTP client")
+}
+
+async fn read_bounded(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        bail!("service response exceeded {limit} byte limit");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("reading service response")? {
+        ensure!(
+            buf.len().saturating_add(chunk.len()) <= limit,
+            "service response exceeded {limit} byte limit"
+        );
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: Option<String>,
+}
+
+fn format_service_error(status: reqwest::StatusCode, body: &[u8]) -> String {
+    if let Ok(parsed) = serde_json::from_slice::<ErrorBody>(body)
+        && let Some(msg) = parsed.error
+    {
+        let clean = sanitize_text(&msg, MAX_ERROR_LEN);
+        if !clean.is_empty() {
+            return format!("service returned {status}: {clean}");
+        }
+    }
+    format!("service returned {status}")
+}
+
+// ---- linking (`kfs up`) ----
+
+#[derive(Serialize)]
+struct LinkStartRequest<'a> {
+    name: &'a str,
+    platform: &'a str,
+    version: &'a str,
+}
+
+#[derive(Deserialize)]
+struct LinkStartResponse {
+    poll_secret: String,
+    link_code: String,
+    url: String,
+    expires: u64,
+}
+
+#[derive(Serialize)]
+struct LinkPollRequest<'a> {
+    poll_secret: &'a str,
+}
+
+#[derive(Deserialize)]
+struct LinkPollResponse {
+    status: String,
+    #[serde(default)]
+    machine_id: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LinkOutcome {
+    AlreadyLinked { url: String, machine_id: String },
+    Linked { url: String, machine_id: String },
+    Cancelled,
+}
+
+pub async fn link_machine(
+    base: &Path,
+    service_url: &str,
+    name: &str,
+    stop: watch::Receiver<bool>,
+    on_disclosure: impl FnOnce(&str),
+    on_url: impl FnOnce(&str),
+) -> Result<LinkOutcome> {
+    link_machine_with(
+        base,
+        service_url,
+        name,
+        stop,
+        MIN_POLL_INTERVAL,
+        on_disclosure,
+        on_url,
+    )
+    .await
+}
+
+async fn link_machine_with(
+    base: &Path,
+    service_url: &str,
+    name: &str,
+    mut stop: watch::Receiver<bool>,
+    poll_interval: Duration,
+    on_disclosure: impl FnOnce(&str),
+    on_url: impl FnOnce(&str),
+) -> Result<LinkOutcome> {
+    let base_url = validate_service_url(service_url)?;
+    if let Some(existing) = load(base)?
+        && existing.is_active()
+    {
+        return Ok(LinkOutcome::AlreadyLinked {
+            url: existing.url,
+            machine_id: existing.machine_id,
+        });
+    }
+
+    on_disclosure(&disclosure(&base_url));
+
+    let client = build_client()?;
+    let start_url = format!("{base_url}/v1/link/start");
+    let start_req = LinkStartRequest {
+        name,
+        platform: platform_name(),
+        version: env!("CARGO_PKG_VERSION"),
+    };
+    let start_body = serde_json::to_vec(&start_req)?;
+    let resp = tokio::select! {
+        r = client
+            .post(&start_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(start_body)
+            .send() => r.context("contacting service")?,
+        _ = stop.wait_for(|s| *s) => return Ok(LinkOutcome::Cancelled),
+    };
+    let status = resp.status();
+    if status.is_redirection() {
+        bail!("service returned a redirect, which is refused");
+    }
+    let body = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        bail!("{}", format_service_error(status, &body));
+    }
+    let started: LinkStartResponse =
+        serde_json::from_slice(&body).context("service returned a malformed link response")?;
+    let poll_secret = zeroize::Zeroizing::new(validate_field("poll_secret", &started.poll_secret, MAX_POLL_SECRET_LEN)?);
+    let _link_code = validate_field("link_code", &started.link_code, MAX_LINK_CODE_LEN)?;
+    let display_url = validate_display_url(&started.url)?;
+    ensure!(started.expires > 0, "service returned an invalid expiry");
+
+    on_url(&display_url);
+
+    let now = now_ms();
+    if started.expires <= now {
+        bail!("link expired; run `kfs up` again");
+    }
+    let wait_ms = started.expires.saturating_sub(now);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms).min(MAX_LINK_WAIT);
+    let poll_url = format!("{base_url}/v1/link/poll");
+    let mut next_wait = poll_interval;
+
+    loop {
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return Ok(LinkOutcome::Cancelled),
+            _ = tokio::time::sleep(next_wait) => {}
+        }
+        next_wait = poll_interval;
+        if Instant::now() >= deadline || now_ms() >= started.expires {
+            bail!("link expired; run `kfs up` again");
+        }
+
+        let poll_body = zeroize::Zeroizing::new(serde_json::to_vec(&LinkPollRequest {
+            poll_secret: &poll_secret,
+        })?);
+        let send = client
+            .post(&poll_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(poll_body.to_vec())
+            .send();
+        let resp = match tokio::select! {
+            r = send => r,
+            _ = stop.wait_for(|s| *s) => return Ok(LinkOutcome::Cancelled),
+        } {
+            Ok(r) => r,
+            Err(e) => {
+                // Lost reply or transient network failure: the same poll_secret can
+                // be retried until the token is first used.
+                tracing::debug!("link poll failed, retrying: {e}");
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status.is_redirection() {
+            bail!("service returned a redirect, which is refused");
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            bail!("link expired; run `kfs up` again");
+        }
+        if status == reqwest::StatusCode::GONE {
+            bail!("link was already completed");
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            next_wait = poll_interval.max(RATE_LIMIT_POLL_INTERVAL);
+            continue;
+        }
+        if status.is_server_error() {
+            tracing::debug!("link poll got {status}, retrying");
+            continue;
+        }
+        let body = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            bail!("{}", format_service_error(status, &body));
+        }
+        let polled: LinkPollResponse =
+            serde_json::from_slice(&body).context("service returned a malformed poll response")?;
+        match polled.status.as_str() {
+            "waiting" => {}
+            "linked" => {
+                let machine_id = validate_field(
+                    "machine_id",
+                    polled.machine_id.as_deref().unwrap_or(""),
+                    MAX_MACHINE_ID_LEN,
+                )?;
+                let token = validate_field(
+                    "token",
+                    polled.token.as_deref().unwrap_or(""),
+                    MAX_TOKEN_LEN,
+                )?;
+                save_linked(base, base_url.clone(), machine_id.clone(), token)?;
+                return Ok(LinkOutcome::Linked { url: base_url, machine_id });
+            }
+            other => {
+                let clean = sanitize_text(other, 32);
+                bail!("service returned unknown link status {clean:?}");
+            }
+        }
+    }
+}
+
+// ---- pool snapshots & report construction ----
+
+/// Per-pool summary published by each running pool to the supervisor's registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolSnapshot {
+    pub pool: EndpointId,
+    pub name: String,
+    pub role: Option<Role>,
+    pub size: u64,
+    pub holds: u64,
+    pub used: u64,
+    pub limit: u64,
+    pub offload: bool,
+    pub transient: bool,
+    pub complete: bool,
+}
+
+/// Exact payload for `POST /v1/report` per API.md.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportRequest {
+    pub version: String,
+    pub used: u64,
+    pub limit: u64,
+    pub offload: bool,
+    pub kind: String,
+    pub admin: bool,
+    pub pools: Vec<ReportPool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPool {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    pub role: String,
+    pub holds: u64,
+    pub complete: bool,
+}
+
+pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
+    let cap = |n: u64| n.min(i64::MAX as u64);
+    let mut used = 0u64;
+    let mut limit = 0u64;
+    let mut offload = false;
+    let mut admin = false;
+    let mut transient = false;
+    let mut pools = Vec::new();
+
+    for s in snaps {
+        used = cap(used.saturating_add(s.used));
+        limit = cap(limit.saturating_add(s.limit));
+        offload |= s.offload;
+        transient |= s.transient;
+        if let Some(role) = s.role {
+            if role == Role::Admin {
+                admin = true;
+            }
+            let name = sanitize_text(&s.name, MAX_NAME_LEN);
+            let name = if name.is_empty() { "pool".to_string() } else { name };
+            pools.push(ReportPool {
+                id: service_pool_id(&s.pool),
+                name,
+                size: cap(s.size),
+                role: role.to_string(),
+                holds: cap(s.holds),
+                complete: s.complete,
+            });
+        }
+    }
+
+    pools.sort_by(|a, b| a.id.cmp(&b.id));
+    pools.truncate(MAX_POOLS_PER_REPORT);
+
+    let kind = if cfg!(target_os = "ios") || transient {
+        "phone"
+    } else if pools.is_empty() {
+        "unassigned"
+    } else if pools.iter().all(|p| p.role == "storage") {
+        "storage"
+    } else {
+        "computer"
+    };
+
+    ReportRequest {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        used,
+        limit,
+        offload,
+        kind: kind.to_string(),
+        admin,
+        pools,
+    }
+}
+
+/// Shared registry of running pool snapshots owned by the supervisor.
+#[derive(Default)]
+pub struct PoolRegistry {
+    pools: Mutex<BTreeMap<PathBuf, PoolSnapshot>>,
+    changed: Notify,
+}
+
+impl PoolRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn update(&self, home: PathBuf, snap: PoolSnapshot) {
+        let mut map = self.pools.lock().unwrap();
+        let changed = map.get(&home).is_none_or(|prev| prev != &snap);
+        if changed {
+            map.insert(home, snap);
+            drop(map);
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn remove(&self, home: &Path) {
+        let removed = self.pools.lock().unwrap().remove(home).is_some();
+        if removed {
+            self.changed.notify_one();
+        }
+    }
+
+    pub fn build_report(&self) -> ReportRequest {
+        let map = self.pools.lock().unwrap();
+        let snaps: Vec<PoolSnapshot> = map.values().cloned().collect();
+        drop(map);
+        build_report_from_snapshots(&snaps)
+    }
+
+    async fn notified(&self) {
+        self.changed.notified().await;
+    }
+}
+
+// ---- background reporting task ----
+
+/// Exponential backoff capped at `max`, with jitter in `[0.75, 1.0]` of the base delay.
+pub fn backoff_delay(failures: u32, base: Duration, max: Duration, jitter_unit: f64) -> Duration {
+    let shift = failures.saturating_sub(1).min(10);
+    let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    let raw = base.saturating_mul(mult).min(max);
+    let factor = 0.75 + 0.25 * jitter_unit.clamp(0.0, 1.0);
+    Duration::from_secs_f64((raw.as_secs_f64() * factor).min(max.as_secs_f64()))
+}
+
+enum ReportOutcome {
+    Accepted,
+    Unauthorized,
+}
+
+async fn send_report(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: &str,
+    report: &ReportRequest,
+) -> Result<ReportOutcome> {
+    let url = format!("{base_url}/v1/report");
+    let body = serde_json::to_vec(report)?;
+    let resp = client
+        .post(&url)
+        .bearer_auth(token)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| anyhow!("report request failed: {}", e.without_url()))?;
+    let status = resp.status();
+    if status.is_redirection() {
+        bail!("service returned a redirect, which is refused");
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(ReportOutcome::Unauthorized);
+    }
+    if status == reqwest::StatusCode::NO_CONTENT || status.is_success() {
+        return Ok(ReportOutcome::Accepted);
+    }
+    let body = read_bounded(resp, MAX_RESPONSE_BYTES).await.unwrap_or_default();
+    bail!("{}", format_service_error(status, &body));
+}
+
+#[derive(Clone, Copy)]
+struct ReporterConfig {
+    report_interval: Duration,
+    reload_interval: Duration,
+    backoff_base: Duration,
+    backoff_max: Duration,
+}
+
+impl Default for ReporterConfig {
+    fn default() -> Self {
+        Self {
+            report_interval: REPORT_INTERVAL,
+            reload_interval: RELOAD_INTERVAL,
+            backoff_base: BACKOFF_BASE,
+            backoff_max: BACKOFF_MAX,
+        }
+    }
+}
+
+/// Runs in the supervisor for the lifetime of `kfs start`. Never delays or stops a pool.
+pub async fn run_reporter(base: PathBuf, registry: Arc<PoolRegistry>, stop: watch::Receiver<bool>) {
+    run_reporter_with(base, registry, stop, ReporterConfig::default()).await;
+}
+
+async fn run_reporter_with(
+    base: PathBuf,
+    registry: Arc<PoolRegistry>,
+    mut stop: watch::Receiver<bool>,
+    cfg: ReporterConfig,
+) {
+    let client = match build_client() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("service reporter could not create HTTP client: {e:#}");
+            return;
+        }
+    };
+
+    let mut active_key: Option<(String, String, String)> = None;
+    let mut last_sent: Option<ReportRequest> = None;
+    let mut last_sent_at: Option<Instant> = None;
+    let mut failures: u32 = 0;
+    let mut next_retry: Option<Instant> = None;
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+
+        let current = match load(&base) {
+            Ok(Some(link)) if link.is_active() => {
+                match validate_service_url(&link.url) {
+                    Ok(valid_url) => link.token.map(|t| (valid_url, link.machine_id, t)),
+                    Err(e) => {
+                        tracing::debug!("ignoring invalid service URL in service.json: {e:#}");
+                        None
+                    }
+                }
+            }
+            Ok(_) => None,
+            Err(e) => {
+                tracing::debug!("reading service.json: {e:#}");
+                None
+            }
+        };
+
+        let Some((url, machine_id, token)) = current else {
+            active_key = None;
+            last_sent = None;
+            last_sent_at = None;
+            failures = 0;
+            next_retry = None;
+            tokio::select! {
+                _ = stop.wait_for(|s| *s) => break,
+                _ = tokio::time::sleep(cfg.reload_interval) => {}
+            }
+            continue;
+        };
+
+        let key = (url.clone(), machine_id.clone(), token.clone());
+        if active_key.as_ref() != Some(&key) {
+            active_key = Some(key);
+            last_sent = None;
+            last_sent_at = None;
+            failures = 0;
+            next_retry = None;
+        }
+
+        if let Some(retry_at) = next_retry {
+            let now = Instant::now();
+            if now < retry_at {
+                let wait = (retry_at - now).min(cfg.reload_interval);
+                tokio::select! {
+                    _ = stop.wait_for(|s| *s) => break,
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                continue;
+            }
+        }
+
+        let report = registry.build_report();
+        let due = last_sent.as_ref() != Some(&report)
+            || last_sent_at.is_none_or(|t| t.elapsed() >= cfg.report_interval);
+
+        if due {
+            let outcome = tokio::select! {
+                r = send_report(&client, &url, &token, &report) => r,
+                _ = stop.wait_for(|s| *s) => break,
+            };
+            match outcome {
+                Ok(ReportOutcome::Accepted) => {
+                    last_sent = Some(report);
+                    last_sent_at = Some(Instant::now());
+                    failures = 0;
+                    next_retry = None;
+                    if let Err(e) = record_report(&base, &url, &machine_id, &token, now_ms()) {
+                        tracing::debug!("updating service.json after report: {e:#}");
+                    }
+                }
+                Ok(ReportOutcome::Unauthorized) => {
+                    tracing::warn!("service link ended (unauthorized); run `kfs up` to link again");
+                    if let Err(e) = record_ended(&base, &url, &machine_id, &token) {
+                        tracing::debug!("marking service link ended: {e:#}");
+                    }
+                    active_key = None;
+                    last_sent = None;
+                    last_sent_at = None;
+                    failures = 0;
+                    next_retry = None;
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    let delay = backoff_delay(
+                        failures,
+                        cfg.backoff_base,
+                        cfg.backoff_max,
+                        rand::random::<f64>(),
+                    );
+                    next_retry = Some(Instant::now() + delay);
+                    tracing::debug!(
+                        "service report failed (attempt {failures}, retrying in {:.1}s): {e:#}",
+                        delay.as_secs_f64()
+                    );
+                }
+            }
+            continue;
+        }
+
+        let until_heartbeat = last_sent_at
+            .map(|t| cfg.report_interval.saturating_sub(t.elapsed()))
+            .unwrap_or(Duration::ZERO);
+        let wait = until_heartbeat.min(cfg.reload_interval);
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => break,
+            _ = registry.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kfs-svc-{name}-{:016x}",
+            rand::random::<u64>()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[derive(Clone, Debug)]
+    struct TestReq {
+        method: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl TestReq {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    enum TestReply {
+        Raw(Vec<u8>),
+        Drop,
+    }
+
+    impl TestReply {
+        fn json(status: u16, reason: &str, body: &serde_json::Value) -> Self {
+            let bytes = serde_json::to_vec(body).unwrap();
+            Self::bytes(status, reason, "application/json", &bytes)
+        }
+
+        fn bytes(status: u16, reason: &str, content_type: &str, body: &[u8]) -> Self {
+            let mut raw = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            Self::Raw(raw)
+        }
+
+        fn status(status: u16, reason: &str) -> Self {
+            Self::Raw(
+                format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .into_bytes(),
+            )
+        }
+
+        fn redirect(location: &str) -> Self {
+            Self::Raw(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            )
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<TestReq> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = head.split("\r\n");
+        let first = lines.next()?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let v = v.trim().to_string();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.parse().unwrap_or(0);
+                }
+                headers.push((k.trim().to_string(), v));
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_len);
+        Some(TestReq { method, path, headers, body })
+    }
+
+    async fn start_server<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(TestReq) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = TestReply> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    if let Some(req) = read_http_request(&mut stream).await {
+                        match handler(req).await {
+                            TestReply::Raw(bytes) => {
+                                let _ = stream.write_all(&bytes).await;
+                                let _ = stream.shutdown().await;
+                            }
+                            TestReply::Drop => {
+                                drop(stream);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn validates_service_urls_and_refuses_non_loopback_http() {
+        assert_eq!(
+            validate_service_url("https://service.example.com/").unwrap(),
+            "https://service.example.com"
+        );
+        assert_eq!(
+            validate_service_url("http://127.0.0.1:8791/").unwrap(),
+            "http://127.0.0.1:8791"
+        );
+        assert_eq!(
+            validate_service_url("http://localhost:8791").unwrap(),
+            "http://localhost:8791"
+        );
+        assert_eq!(
+            validate_service_url("http://[::1]:8791/").unwrap(),
+            "http://[::1]:8791"
+        );
+        assert!(validate_service_url("http://example.com").is_err());
+        assert!(validate_service_url("http://192.168.1.5:8787").is_err());
+        assert!(validate_service_url("ftp://localhost").is_err());
+        assert!(validate_service_url("https://user:pass@example.com").is_err());
+        assert!(validate_service_url("https://example.com?a=1").is_err());
+        assert!(validate_service_url("https://example.com\n").is_err());
+        assert!(validate_service_url("https://example.com/\x1b[31m").is_err());
+        assert!(validate_display_url("http://example.com/d/12345678").is_err());
+        assert!(validate_display_url("https://example.com/d/1234\x1b[2J").is_err());
+        assert!(validate_display_url("javascript:alert(1)").is_err());
+        assert!(validate_display_url("http://127.0.0.1:8787/d/ABCD1234").is_ok());
+    }
+
+    #[test]
+    fn backoff_scales_with_jitter_and_caps_at_five_minutes() {
+        let base = BACKOFF_BASE;
+        let max = BACKOFF_MAX;
+        assert_eq!(backoff_delay(1, base, max, 1.0), Duration::from_secs(5));
+        assert_eq!(backoff_delay(1, base, max, 0.0), Duration::from_millis(3750));
+        assert_eq!(backoff_delay(2, base, max, 1.0), Duration::from_secs(10));
+        assert_eq!(backoff_delay(3, base, max, 1.0), Duration::from_secs(20));
+        assert_eq!(backoff_delay(20, base, max, 1.0), max);
+        assert_eq!(backoff_delay(20, base, max, 0.0), Duration::from_secs(225));
+        for attempt in 1..=15 {
+            let lo = backoff_delay(attempt, base, max, 0.0);
+            let hi = backoff_delay(attempt, base, max, 1.0);
+            assert!(lo <= hi && hi <= max);
+        }
+    }
+
+    #[tokio::test]
+    async fn link_success_file_mode_already_linked_and_status_hides_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = scratch("link-ok");
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let (url, srv) = start_server(move |req| {
+            let polls = polls_srv.clone();
+            async move {
+                match (req.method.as_str(), req.path.as_str()) {
+                    ("POST", "/v1/link/start") => TestReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({
+                            "poll_secret": "a".repeat(64),
+                            "link_code": "ABCD1234",
+                            "url": "https://service.example/d/ABCD1234",
+                            "expires": now_ms() + 60_000,
+                        }),
+                    ),
+                    ("POST", "/v1/link/poll") => {
+                        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            TestReply::json(200, "OK", &serde_json::json!({"status": "waiting"}))
+                        } else {
+                            TestReply::json(
+                                200,
+                                "OK",
+                                &serde_json::json!({
+                                    "status": "linked",
+                                    "machine_id": "11111111111111111111111111111111",
+                                    "token": "super-secret-machine-token-999",
+                                }),
+                            )
+                        }
+                    }
+                    _ => TestReply::status(404, "Not Found"),
+                }
+            }
+        })
+        .await;
+
+        let (_tx, rx) = watch::channel(false);
+        let mut disclosed = String::new();
+        let mut shown_url = String::new();
+        let out = link_machine_with(
+            &base,
+            &url,
+            "my-laptop",
+            rx.clone(),
+            Duration::from_millis(10),
+            |m| disclosed = m.to_string(),
+            |u| shown_url = u.to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            LinkOutcome::Linked {
+                url: url.clone(),
+                machine_id: "11111111111111111111111111111111".into(),
+            }
+        );
+        assert!(disclosed.contains("never sees file names, contents or keys"));
+        assert_eq!(shown_url, "https://service.example/d/ABCD1234");
+
+        // File mode must be 0600.
+        let mode = std::fs::metadata(file_path(&base)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Status JSON and Debug output must never contain the token.
+        let st = status(&base).unwrap();
+        assert!(st.linked && !st.ended);
+        let st_json = serde_json::to_string(&st).unwrap();
+        assert!(!st_json.contains("super-secret-machine-token-999"));
+        let stored = load(&base).unwrap().unwrap();
+        assert!(!format!("{stored:?}").contains("super-secret-machine-token-999"));
+
+        // Running link again reports AlreadyLinked without contacting the server.
+        let out2 = link_machine_with(&base, &url, "my-laptop", rx, Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            out2,
+            LinkOutcome::AlreadyLinked {
+                url: url.clone(),
+                machine_id: "11111111111111111111111111111111".into(),
+            }
+        );
+
+        // Unlink works offline and clears state.
+        assert!(unlink(&base).unwrap());
+        assert!(!unlink(&base).unwrap());
+        assert!(!status(&base).unwrap().linked);
+
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn link_expiry_and_interruption() {
+        let base = scratch("link-exp-int");
+        let (url, srv) = start_server(|req| async move {
+            match req.path.as_str() {
+                "/v1/link/start" => TestReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "poll_secret": "b".repeat(64),
+                        "link_code": "WXYZ5678",
+                        "url": "https://service.example/d/WXYZ5678",
+                        "expires": now_ms() + 60_000,
+                    }),
+                ),
+                "/v1/link/poll" => TestReply::status(404, "Not Found"),
+                _ => TestReply::status(404, "Not Found"),
+            }
+        })
+        .await;
+        let (_tx, rx) = watch::channel(false);
+        let err = link_machine_with(&base, &url, "dev", rx, Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("expired"), "{err:#}");
+        assert!(load(&base).unwrap().is_none());
+        srv.abort();
+
+        // Interruption while polling.
+        let (url2, srv2) = start_server(|req| async move {
+            match req.path.as_str() {
+                "/v1/link/start" => TestReply::json(
+                    200,
+                    "OK",
+                    &serde_json::json!({
+                        "poll_secret": "c".repeat(64),
+                        "link_code": "INT12345",
+                        "url": "https://service.example/d/INT12345",
+                        "expires": now_ms() + 60_000,
+                    }),
+                ),
+                "/v1/link/poll" => TestReply::json(200, "OK", &serde_json::json!({"status": "waiting"})),
+                _ => TestReply::status(404, "Not Found"),
+            }
+        })
+        .await;
+        let (tx, rx) = watch::channel(false);
+        let cancel = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(true);
+        });
+        let out = link_machine_with(&base, &url2, "dev", rx, Duration::from_secs(5), |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(out, LinkOutcome::Cancelled);
+        assert!(load(&base).unwrap().is_none());
+        cancel.await.unwrap();
+        srv2.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn link_recovers_from_lost_reply_on_poll() {
+        let base = scratch("link-lost");
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let (url, srv) = start_server(move |req| {
+            let polls = polls_srv.clone();
+            async move {
+                match req.path.as_str() {
+                    "/v1/link/start" => TestReply::json(
+                        200,
+                        "OK",
+                        &serde_json::json!({
+                            "poll_secret": "d".repeat(64),
+                            "link_code": "LOST1234",
+                            "url": "https://service.example/d/LOST1234",
+                            "expires": now_ms() + 60_000,
+                        }),
+                    ),
+                    "/v1/link/poll" => match polls.fetch_add(1, Ordering::SeqCst) {
+                        0 => TestReply::Drop,
+                        1 => TestReply::status(503, "Service Unavailable"),
+                        _ => TestReply::json(
+                            200,
+                            "OK",
+                            &serde_json::json!({
+                                "status": "linked",
+                                "machine_id": "22222222222222222222222222222222",
+                                "token": "recovered-token-abc",
+                            }),
+                        ),
+                    },
+                    _ => TestReply::status(404, "Not Found"),
+                }
+            }
+        })
+        .await;
+        let (_tx, rx) = watch::channel(false);
+        let out = link_machine_with(&base, &url, "dev", rx, Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            LinkOutcome::Linked {
+                url,
+                machine_id: "22222222222222222222222222222222".into(),
+            }
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn refuses_redirects_oversized_malformed_and_control_chars() {
+        let base = scratch("link-hostile");
+        let (_tx, rx) = watch::channel(false);
+
+        // 1. Redirect refusal (and verify redirect target is never hit).
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = target_hits.clone();
+        let (url, srv) = start_server(move |req| {
+            let hits = hits_srv.clone();
+            async move {
+                if req.path == "/redirected" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return TestReply::status(200, "OK");
+                }
+                TestReply::redirect("/redirected")
+            }
+        })
+        .await;
+        let err = link_machine_with(&base, &url, "dev", rx.clone(), Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("redirect"), "{err:#}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+        srv.abort();
+
+        // 2. Oversized response (> 16 KiB).
+        let (url, srv) = start_server(|_| async move {
+            let huge = vec![b'x'; MAX_RESPONSE_BYTES + 100];
+            TestReply::bytes(200, "OK", "application/json", &huge)
+        })
+        .await;
+        let err = link_machine_with(&base, &url, "dev", rx.clone(), Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("limit"), "{err:#}");
+        srv.abort();
+
+        // 3. Malformed JSON.
+        let (url, srv) = start_server(|_| async move {
+            TestReply::bytes(200, "OK", "application/json", b"{not valid json")
+        })
+        .await;
+        let err = link_machine_with(&base, &url, "dev", rx.clone(), Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("malformed"), "{err:#}");
+        srv.abort();
+
+        // 4. Control characters in returned URL.
+        let (url, srv) = start_server(|_| async move {
+            TestReply::json(
+                200,
+                "OK",
+                &serde_json::json!({
+                    "poll_secret": "e".repeat(64),
+                    "link_code": "CTRL1234",
+                    "url": "https://service.example/d/CTRL1234\x1b]0;pwned\x07",
+                    "expires": now_ms() + 60_000,
+                }),
+            )
+        })
+        .await;
+        let err = link_machine_with(&base, &url, "dev", rx.clone(), Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("control"), "{err:#}");
+        srv.abort();
+
+        // 5. Control characters in error message are stripped.
+        let (url, srv) = start_server(|_| async move {
+            TestReply::json(
+                400,
+                "Bad Request",
+                &serde_json::json!({"error": "bad\x1b[31m\ninput"}),
+            )
+        })
+        .await;
+        let err = link_machine_with(&base, &url, "dev", rx, Duration::from_millis(10), |_| {}, |_| {})
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.chars().any(char::is_control), "{msg:?}");
+        assert!(msg.contains("bad[31minput"), "{msg:?}");
+        srv.abort();
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn reporter_handles_401_and_stops() {
+        let base = scratch("rep-401");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (url, srv) = start_server(move |req| {
+            let hits = hits_srv.clone();
+            async move {
+                if req.path == "/v1/report" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return TestReply::status(401, "Unauthorized");
+                }
+                TestReply::status(404, "Not Found")
+            }
+        })
+        .await;
+        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "tok-401".into()).unwrap();
+
+        let registry = PoolRegistry::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ReporterConfig {
+            report_interval: Duration::from_millis(40),
+            reload_interval: Duration::from_millis(20),
+            backoff_base: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(run_reporter_with(base.clone(), registry, stop_rx, cfg));
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must stop reporting after 401");
+        let st = status(&base).unwrap();
+        assert!(!st.linked);
+        assert!(st.ended);
+        assert_eq!(st.machine_id.as_deref(), Some("33333333333333333333333333333333"));
+        assert!(load(&base).unwrap().unwrap().token.is_none(), "token must be wiped on 401");
+
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn down_while_report_is_in_flight_does_not_resurrect_service_json() {
+        let base = scratch("rep-inflight-down");
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_srv = entered.clone();
+        let release_srv = release.clone();
+        let (url, srv) = start_server(move |req| {
+            let entered = entered_srv.clone();
+            let release = release_srv.clone();
+            async move {
+                if req.path == "/v1/report" {
+                    entered.notify_one();
+                    release.notified().await;
+                    return TestReply::status(204, "No Content");
+                }
+                TestReply::status(404, "Not Found")
+            }
+        })
+        .await;
+        save_linked(&base, url, "44444444444444444444444444444444".into(), "tok-inflight".into()).unwrap();
+
+        let registry = PoolRegistry::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ReporterConfig {
+            report_interval: Duration::from_secs(60),
+            reload_interval: Duration::from_millis(20),
+            backoff_base: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(run_reporter_with(base.clone(), registry, stop_rx, cfg));
+
+        // Wait until the report request is in flight on the server.
+        entered.notified().await;
+        // Run `kfs down` while the request is in flight.
+        assert!(unlink(&base).unwrap());
+        assert!(!file_path(&base).exists());
+        // Let the server reply 204.
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+
+        assert!(!file_path(&base).exists(), "service.json must not be resurrected after down");
+        assert!(!status(&base).unwrap().linked);
+
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
+    async fn reporter_notices_up_and_down_without_restart() {
+        let base = scratch("rep-live-up-down");
+        let received = Arc::new(Mutex::new(Vec::<ReportRequest>::new()));
+        let received_srv = received.clone();
+        let (url, srv) = start_server(move |req| {
+            let received = received_srv.clone();
+            async move {
+                if req.path == "/v1/report" && req.header("authorization") == Some("Bearer tok-live") {
+                    let parsed: ReportRequest = serde_json::from_slice(&req.body).unwrap();
+                    received.lock().unwrap().push(parsed);
+                    return TestReply::status(204, "No Content");
+                }
+                TestReply::status(401, "Unauthorized")
+            }
+        })
+        .await;
+
+        let registry = PoolRegistry::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ReporterConfig {
+            report_interval: Duration::from_secs(60),
+            reload_interval: Duration::from_millis(20),
+            backoff_base: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(run_reporter_with(base.clone(), registry.clone(), stop_rx, cfg));
+
+        // Starts unlinked: no reports sent.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(received.lock().unwrap().is_empty());
+
+        // Link while running: reporter picks it up and sends initial report.
+        save_linked(&base, url, "55555555555555555555555555555555".into(), "tok-live".into()).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert!(status(&base).unwrap().last_report.is_some());
+
+        // Pool change triggers another report immediately.
+        let pool_id = iroh::SecretKey::generate().public();
+        registry.update(
+            base.join("pool-a"),
+            PoolSnapshot {
+                pool: pool_id,
+                name: "studio".into(),
+                role: Some(Role::Admin),
+                size: 1024,
+                holds: 1040,
+                used: 1040,
+                limit: 5 << 30,
+                offload: false,
+                transient: false,
+                complete: true,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        // Unlink while running: further pool changes send nothing.
+        assert!(unlink(&base).unwrap());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let count_after_down = received.lock().unwrap().len();
+        registry.remove(&base.join("pool-a"));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(received.lock().unwrap().len(), count_after_down);
+
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn report_from_real_pool_omits_file_names_raw_pool_id_and_member_ids() -> Result<()> {
+        use crate::{
+            config::Config,
+            index::FileBody,
+            members::Log,
+            node::{Discovery, Settings, start},
+        };
+
+        let dir = scratch("rep-privacy");
+        let root = iroh::SecretKey::generate();
+        let pool_id = root.public();
+        let alice_cfg = Config::new(pool_id, "Studio".into(), "alice-mac".into());
+        let bob_cfg = Config::new(pool_id, "Studio".into(), "bob-box".into());
+        let alice_id = alice_cfg.key().public();
+        let bob_id = bob_cfg.key().public();
+        let now = now_ms();
+        let (mut log, _) = Log::create(&root, alice_cfg.as_device(), now)?;
+        log.add(&root, bob_cfg.as_device(), Role::Storage, now + 1)?;
+        alice_cfg.init(&dir, &log)?;
+
+        let work = crate::layout::work(&dir)?;
+        let set = Settings::new(dir.clone(), work, iroh::RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&dir, None)?, set, &mut stop).await?.context("stopped")?;
+
+        let secret_file_name = "top-secret-payroll-2026-xyz987.xlsx";
+        let file_size = 42_000u64;
+        let hash = iroh_blobs::Hash::new("secret-blob-bytes");
+        let body = FileBody::new(hash, file_size, [3; 32], [9; 32], false);
+        core.insert_test_file_for_service(secret_file_name, body.clone(), true);
+
+        let snap = core.service_snapshot();
+        let report = build_report_from_snapshots(&[snap]);
+        let json = serde_json::to_string(&report)?;
+
+        assert!(!json.contains(secret_file_name), "leaked file name: {json}");
+        assert!(!json.contains("payroll"), "leaked file path part: {json}");
+        assert!(!json.contains(&pool_id.to_string()), "leaked raw pool ID: {json}");
+        assert!(!json.contains(&pool_id.fmt_short().to_string()), "leaked short pool ID: {json}");
+        assert!(!json.contains(&alice_id.to_string()), "leaked member ID: {json}");
+        assert!(!json.contains(&bob_id.to_string()), "leaked member ID: {json}");
+        assert!(!json.contains("bob-box"), "leaked peer device name: {json}");
+
+        assert_eq!(report.kind, "computer");
+        assert!(report.admin);
+        assert_eq!(report.pools.len(), 1);
+        assert_eq!(report.pools[0].id, service_pool_id(&pool_id));
+        assert_eq!(report.pools[0].name, "Studio");
+        assert_eq!(report.pools[0].role, "admin");
+        assert_eq!(report.pools[0].size, file_size);
+        assert_eq!(report.pools[0].holds, body.sealed());
+        assert!(report.pools[0].complete);
+
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_device_reports_complete_only_when_wanted_is_known_and_held() -> Result<()> {
+        use crate::{
+            config::Config,
+            members::Log,
+            node::{Discovery, Settings, start},
+        };
+
+        let dir = scratch("rep-storage");
+        let root = iroh::SecretKey::generate();
+        let pool_id = root.public();
+        let admin_cfg = Config::new(pool_id, "Archive".into(), "admin-mac".into());
+        let box_cfg = Config::new(pool_id, "Archive".into(), "tank".into());
+        let now = now_ms();
+        let (mut log, _) = Log::create(&root, admin_cfg.as_device(), now)?;
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 1)?;
+        box_cfg.init(&dir, &log)?;
+
+        let work = crate::layout::work(&dir)?;
+        let set = Settings::new(dir.clone(), work, iroh::RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&dir, None)?, set, &mut stop).await?.context("stopped")?;
+
+        // Before hearing any wanted list, wanted_known is false -> complete must be false.
+        let snap = core.service_snapshot();
+        assert!(!snap.complete);
+        let rep = build_report_from_snapshots(&[snap]);
+        assert_eq!(rep.kind, "storage");
+        assert!(!rep.admin);
+        assert_eq!(rep.pools[0].role, "storage");
+        assert!(!rep.pools[0].complete);
+
+        // Once wanted_known is true and all current blobs are held, complete is true.
+        let h1 = iroh_blobs::Hash::new("blob-1");
+        let h2 = iroh_blobs::Hash::new("blob-2");
+        core.set_storage_wanted_for_service(&[(h1, 1000), (h2, 2000)], &[h1, h2], true);
+        let snap = core.service_snapshot();
+        assert!(snap.complete);
+        assert_eq!(snap.size, 3000);
+        assert_eq!(snap.holds, 3000);
+
+        // Missing one current blob -> complete is false.
+        core.set_storage_wanted_for_service(&[(h1, 1000), (h2, 2000)], &[h1], true);
+        let snap = core.service_snapshot();
+        assert!(!snap.complete);
+        assert_eq!(snap.size, 3000);
+        assert_eq!(snap.holds, 1000);
+
+        // wanted_known false even when holding all listed blobs -> complete is false.
+        core.set_storage_wanted_for_service(&[(h1, 1000)], &[h1], false);
+        assert!(!core.service_snapshot().complete);
+
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+}
