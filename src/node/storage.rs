@@ -114,6 +114,39 @@ const QUICK: u64 = 64 << 20;
 const BUDGET: u64 = 32;
 /// Candidates looked up in one pass over the wanted list.
 const BATCH: usize = 64;
+/// Moves caused by a changed placement are paced by the two-second storage loop.
+const PLACEMENT_BATCH: usize = 8;
+const STORAGE_OFFLINE_WAIT: Duration = Duration::from_secs(15 * 60);
+
+fn offline_wait() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("PUDDLE_TEST_STORAGE_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()) {
+        return Duration::from_secs(secs.min(15 * 60));
+    }
+    STORAGE_OFFLINE_WAIT
+}
+
+/// A smaller exponential-race score ranks first. The capacity is stable between
+/// limit changes; free space is used only to skip a device that cannot take a blob.
+fn placement_score(hash: &Hash, id: &EndpointId, capacity: u64) -> f64 {
+    let digest = blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat());
+    let bits = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) >> 11;
+    let u = (bits as f64 + 0.5) / (1u64 << 53) as f64;
+    -u.ln() / capacity.max(1) as f64
+}
+
+fn ahead(hash: &Hash, a: (EndpointId, u64), b: (EndpointId, u64)) -> bool {
+    placement_score(hash, &a.0, a.1).total_cmp(&placement_score(hash, &b.0, b.1))
+        .then_with(|| a.0.cmp(&b.0)).is_lt()
+}
+
+/// This fixed order is an extra deletion guard. Capacity announcements can be
+/// stale, so two devices can disagree about the weighted order. They cannot
+/// disagree about this order, and a chain of deletions ends at N holders.
+fn fixed_ahead(hash: &Hash, a: EndpointId, b: EndpointId) -> bool {
+    let score = |id: EndpointId| blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat());
+    score(a).as_bytes().cmp(score(b).as_bytes()).then_with(|| a.cmp(&b)).is_lt()
+}
 
 #[derive(Clone)]
 pub struct Item {
@@ -377,6 +410,48 @@ impl Pressure {
 }
 
 impl State {
+    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
+        self.copies(self.peers.values().filter(|p| p.online()
+            && storage.contains(&p.ann.addr.id) && p.ann.capacity.is_some()
+            && !self.pending.contains_key(&p.ann.addr.id)), hash).count()
+    }
+
+    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
+        self.copies(self.peers.values().filter(|p| p.online()
+            && storage.contains(&p.ann.addr.id) && p.ann.capacity.is_some()
+            && !self.pending.contains_key(&p.ann.addr.id)), hash)
+            .filter(|p| fixed_ahead(hash, p.ann.addr.id, me))
+            .take(target).count() >= target
+    }
+
+    fn storage_place(&self, hash: &Hash, size: u64, me: EndpointId, capacity: u64,
+                     storage: &HashSet<EndpointId>, target: usize, started: Instant, allow_move: bool) -> bool {
+        if !self.peers.values().any(|p| p.online() && p.complete.contains(hash) && !self.unconfirmed.contains_key(&p.ann.addr.id)) {
+            return false;
+        }
+        let live = self.storage_holders(hash, storage);
+        if live >= target && !allow_move { return false }
+        // Wait for an offline box only while another online box holds the blob.
+        // A restart starts its own monotonic grace period for previously known peers.
+        if live > 0 {
+            let waiting = self.copies(self.peers.values().filter(|p| {
+                let id = p.ann.addr.id;
+                storage.contains(&id) && p.ann.capacity.is_some() && !p.online()
+                    && !self.pending.contains_key(&id)
+                    && p.last_seen.map_or(started.elapsed() < offline_wait(), |t| t.elapsed() < offline_wait())
+            }), hash).count();
+            if live + waiting >= target { return false }
+        }
+        let mine = (me, capacity);
+        let ahead = self.peers.values().filter(|p| {
+            let id = p.ann.addr.id;
+            p.online() && storage.contains(&id) && p.ann.capacity.is_some()
+                && !self.unconfirmed.contains_key(&id) && !self.pending.contains_key(&id)
+                && (p.complete.contains(hash) || p.ann.free >= size)
+                && ahead(hash, (id, p.ann.capacity.unwrap()), mine)
+        }).count();
+        ahead < target
+    }
     fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
         if !online.iter().any(|p| p.complete.contains(hash)) {
             return 0;
@@ -433,6 +508,13 @@ impl State {
         });
         self.copies(live, hash).next().is_some()
     }
+
+    fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
+        self.copies(self.peers.values().filter(|p| {
+            p.online() && p.ann.capacity.is_some() && !self.pending.contains_key(&p.ann.addr.id)
+                && keepers.contains(&p.ann.addr.id)
+        }), hash).take(target).count() >= target
+    }
 }
 
 impl Core {
@@ -442,7 +524,7 @@ impl Core {
 
     /// Free and total bytes of the volume holding the pool. Zeros if it cannot say. Tests
     /// of the end-to-end suite may give their own as `PUDDLE_TEST_VOLUME=total,free`.
-    fn volume(&self) -> (u64, u64) {
+    pub(super) fn volume(&self) -> (u64, u64) {
         #[cfg(debug_assertions)]
         if let Some((total, free)) = std::env::var("PUDDLE_TEST_VOLUME").ok().and_then(|v| {
             let (total, free) = v.split_once(',')?;
@@ -1961,7 +2043,7 @@ impl Core {
     }
 
     pub(super) fn free(&self) -> u64 {
-        if self.set.uncounted() || self.set.replicas() == 0 || self.leaving.load(Ordering::Relaxed) {
+        if self.set.uncounted() || self.set.replicas() == 0 && self.copies_target().is_none() || self.leaving.load(Ordering::Relaxed) {
             return 0;
         }
         let st = self.state.read().unwrap();
@@ -2065,6 +2147,9 @@ impl Core {
         let uncounted = self.set.uncounted();
         let offload = self.set.offload();
         let recent = self.set.recent();
+        let copies_target = self.copies_target();
+        let storage_member = self.role() == Some(Role::Storage);
+        let storage_set = if storage_member && copies_target.is_some() { storage() } else { HashSet::new() };
         // Others may still be counting on the copies here, and dropping theirs.
         let relied_on = uncounted && !self.may_rely_on_others();
         let trusted = self.role().is_some_and(Role::trusted);
@@ -2137,6 +2222,9 @@ impl Core {
                 } else {
                     0
                 };
+                let short = if storage_member && copies_target.is_some() {
+                    short.max(self.room.lock().unwrap().short)
+                } else { short };
                 over.max(short)
             };
             // Recent mode: the heads of every record. Blobs that are not among them are old.
@@ -2165,8 +2253,17 @@ impl Core {
             let mut room = self.room.lock().unwrap();
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
-                    let go = (st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
-                        || freed < room.short && st.old_and_elsewhere(h))
+                    let normal = if let Some(target) = copies_target.filter(|_| storage_member && st.wanted.contains_key(*h)) {
+                        freed < need && st.safe_storage_surplus(h, me, &storage_set, target as usize)
+                    } else {
+                        st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
+                    };
+                    let offload_safe = if uncounted {
+                        copies_target.is_none_or(|n| keepers.as_ref().is_none_or(|ids| st.backed_up_by_n(h, ids, n as usize)))
+                    } else { true };
+                    let old_fallback = !(storage_member && copies_target.is_some())
+                        && freed < room.short && st.old_and_elsewhere(h);
+                    let go = ((normal || old_fallback) && offload_safe)
                         && !trusted_lists.contains(*h);
                     if go {
                         freed = freed.saturating_add(b.bytes);
@@ -2184,6 +2281,8 @@ impl Core {
         for h in drop {
             // Members before state. The storage devices may have changed since the list.
             let keepers = if uncounted { self.keepers(storage) } else { None };
+            let latest_target = self.copies_target();
+            let latest_storage = if storage_member && latest_target.is_some() { storage() } else { HashSet::new() };
             {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
@@ -2194,11 +2293,17 @@ impl Core {
                 }
                 // Turning the setting off lets others count on the copies here again.
                 if self.set.uncounted() != uncounted || self.set.offload() != offload || self.set.recent() != recent { break }
+                if latest_target != copies_target { break }
                 // Other candidates may have taken time to delete. The backup must still
                 // be there, even if the holder just changed its list.
                 if uncounted && (st.blobs[&h].used.elapsed() <= quiet || !st.evictable(&h, me, true, !relied_on, keepers.as_ref())) {
                     continue;
                 }
+                if uncounted && let (Some(n), Some(ids)) = (copies_target, keepers.as_ref())
+                    && !st.backed_up_by_n(&h, ids, n as usize) { continue }
+                if storage_member && let Some(n) = copies_target
+                    && st.wanted.contains_key(&h) && !st.safe_storage_surplus(&h, me, &latest_storage, n as usize)
+                    { continue }
                 let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
                 // Before the deletion, which can fail: a pass cut short must count as a round too,
                 // or the next one would drop more at once.
@@ -2222,7 +2327,10 @@ impl Core {
         // setting once: it can change while this runs.
         let replicas = self.set.replicas();
         let Some(role) = self.role() else { return vec![] };
-        let automatic = replicas != 0 && self.started.elapsed() >= Duration::from_secs(8);
+        let target = if role == Role::Storage { self.copies_target() } else { None };
+        let storage = if target.is_some() { self.storage_ids() } else { HashSet::new() };
+        let capacity = self.set.cache_limit().min(self.volume().1).max(1);
+        let automatic = (replicas != 0 || target.is_some()) && self.started.elapsed() >= Duration::from_secs(8);
         let me = self.ep.id();
         let skip = {
             let mut skip = self.skip.lock().unwrap();
@@ -2273,21 +2381,24 @@ impl Core {
             {
                 continue;
             }
-            let needed = st.needs_replica(&online, hash, replicas);
-            if needed == 0 {
-                continue;
-            }
-            let score = |id: &EndpointId| *blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
-            let my = score(&me);
-            let ahead = online
-                .iter()
-                .filter(|p| !p.ann.transient && !p.complete.contains(hash) && p.ann.free >= size && score(&p.ann.addr.id) > my)
-                .count();
-            if ahead < needed && size > free {
+            let chosen = if let Some(target) = target {
+                st.storage_place(hash, size, me, capacity, &storage, target as usize, self.started,
+                    free >= size.saturating_mul(3))
+            } else {
+                let needed = st.needs_replica(&online, hash, replicas);
+                let score = |id: &EndpointId| *blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
+                let my = score(&me);
+                let ahead = online.iter()
+                    .filter(|p| !p.ann.transient && !p.complete.contains(hash) && p.ann.free >= size && score(&p.ann.addr.id) > my)
+                    .count();
+                needed > 0 && ahead < needed
+            };
+            if chosen && size > free {
                 (blocked, bytes) = (blocked + 1, bytes.saturating_add(size));
-            } else if ahead < needed {
+            } else if chosen {
                 free -= size;
                 batch.push(Candidate { hash: *hash, size, marked: false });
+                if target.is_some() && batch.len() >= PLACEMENT_BATCH { break }
             }
         }
         if role == Role::Storage {
@@ -2485,6 +2596,106 @@ fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_placement_balances_and_moves_only_new_owners() {
+        let ids: Vec<_> = (0..4).map(|_| SecretKey::generate().public()).collect();
+        let pick = |hash: &Hash, weights: &[u64]| {
+            (0..weights.len()).min_by(|&a, &b| {
+                placement_score(hash, &ids[a], weights[a]).total_cmp(&placement_score(hash, &ids[b], weights[b]))
+            }).unwrap()
+        };
+        let mut equal = [0usize; 3];
+        let mut unequal = [0usize; 3];
+        let mut moved = 0;
+        for n in 0u64..10000 {
+            let h = Hash::new(&n.to_le_bytes());
+            equal[pick(&h, &[1, 1, 1])] += 1;
+            unequal[pick(&h, &[1, 2, 3])] += 1;
+            let old = pick(&h, &[1, 1, 1]);
+            let new = pick(&h, &[1, 1, 1, 1]);
+            if old != new { moved += 1; assert_eq!(new, 3) }
+        }
+        assert!(equal.iter().all(|n| (3000..3700).contains(n)), "{equal:?}");
+        assert!(unequal[0] < unequal[1] && unequal[1] < unequal[2], "{unequal:?}");
+        assert!((1800..3200).contains(&moved), "{moved}");
+    }
+
+    #[test]
+    fn stale_views_cannot_make_storage_drop_below_target() {
+        let ids: Vec<_> = (0..8).map(|_| SecretKey::generate().public()).collect();
+        let storage: HashSet<_> = ids.iter().copied().collect();
+        for seed in 0u64..200 {
+            let h = Hash::new(&seed.to_le_bytes());
+            let target = 1 + (seed as usize % 4);
+            let mut actual: HashSet<_> = storage.clone();
+            for round in 0..32 {
+                let me = ids[(seed as usize + round) % ids.len()];
+                if !actual.contains(&me) { continue }
+                let mut st = State::default();
+                for (i, &id) in ids.iter().enumerate() {
+                    if id == me || (seed + round as u64 + i as u64) % 5 == 0 { continue }
+                    let mut p = holder(h, false);
+                    p.ann.addr.id = id;
+                    p.ann.capacity = Some(1 + ((seed + round as u64 + i as u64) % 50));
+                    st.peers.insert(id, p);
+                }
+                if st.safe_storage_surplus(&h, me, &storage, target) {
+                    actual.remove(&me);
+                }
+                assert!(actual.len() >= target, "seed {seed}, round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn offline_storage_waits_but_a_missing_online_copy_does_not() {
+        let me = SecretKey::generate().public();
+        let live = SecretKey::generate().public();
+        let offline = SecretKey::generate().public();
+        let storage = HashSet::from([me, live, offline]);
+        let h = (0u64..100).map(|n| Hash::new(&n.to_le_bytes()))
+            .find(|h| ahead(h, (me, 1), (live, 1))).unwrap();
+        let mut st = State::default();
+        let mut live_peer = holder(h, false);
+        live_peer.ann.addr.id = live;
+        live_peer.ann.capacity = Some(1);
+        st.peers.insert(live, live_peer);
+        let mut offline_peer = holder(h, false);
+        offline_peer.ann.addr.id = offline;
+        offline_peer.ann.capacity = Some(1);
+        offline_peer.last_seen = Some(Instant::now() - wire::OFFLINE_AFTER - Duration::from_secs(1));
+        st.peers.insert(offline, offline_peer);
+        assert!(!st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true));
+        st.peers.get_mut(&offline).unwrap().last_seen = Some(Instant::now() - offline_wait() - Duration::from_secs(1));
+        assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true));
+        st.peers.get_mut(&live).unwrap().last_seen = None;
+        assert!(!st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "no online source");
+        let mut computer = holder(h, false);
+        computer.ann.capacity = None;
+        st.peers.insert(computer.ann.addr.id, computer);
+        assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "an online computer can supply the only surviving copy");
+    }
+
+    #[test]
+    fn offload_needs_distinct_complete_storage_holders_at_the_target() {
+        let h = Hash::new("offloaded-file");
+        let mut st = State::default();
+        let mut ids = HashSet::new();
+        for _ in 0..2 {
+            let mut p = holder(h, false);
+            p.ann.capacity = Some(100);
+            ids.insert(p.ann.addr.id);
+            st.peers.insert(p.ann.addr.id, p);
+        }
+        assert!(st.backed_up_by_n(&h, &ids, 2));
+        let id = *ids.iter().next().unwrap();
+        st.peers.get_mut(&id).unwrap().last_seen = None;
+        assert!(!st.backed_up_by_n(&h, &ids, 2));
+        st.peers.get_mut(&id).unwrap().last_seen = Some(Instant::now());
+        st.unconfirmed.insert(id, 1);
+        assert!(!st.backed_up_by_n(&h, &ids, 2));
+    }
 
     /// A disk with room to spare: recent mode frees nothing on it.
     const HEALTHY_DISK: (u64, u64) = (500 << 30, 1000 << 30);

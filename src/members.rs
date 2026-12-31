@@ -124,6 +124,8 @@ pub enum Body {
     /// Names the previous grant hash so every updated peer can trace the permission
     /// back to its human-approved origin epoch.
     RenewEnrollment { user: EndpointId, previous: OpHash },
+    /// Desired copies on distinct storage devices. None restores the old behavior.
+    SetCopies { number: u32, copies: Option<u8> },
     /// From a newer puddle. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
@@ -131,7 +133,7 @@ pub enum Body {
 }
 
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 13;
+const KINDS: u32 = 14;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -234,6 +236,7 @@ pub struct View {
     keyed: BTreeSet<EndpointId>,
     /// The number, operation and value of the history setting, if an admin made one.
     keep: Option<(u32, OpHash, Keep)>,
+    copies: Option<(u32, OpHash, Option<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +365,7 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
         Body::UserName { sealed, .. } => ensure!(sealed.is_empty() || (41..=40 + MAX_NAME).contains(&sealed.len()), "bad label size"),
         Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
         Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
+        Body::SetCopies { copies, .. } => ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default"),
         Body::Remove { .. }
         | Body::Grant { .. }
         | Body::RevokeEnrollment { .. }
@@ -776,6 +780,17 @@ impl Log {
         self.push(me, Body::KeepHistory { number, keep }, now).map(drop)
     }
 
+    /// Admin only. Set the pool's storage-device copy target, or restore the old rule.
+    pub fn set_copies(&mut self, me: &SecretKey, copies: Option<u8>, now: u64) -> Result<()> {
+        ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default");
+        let view = self.view();
+        ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can change copies");
+        ensure!(view.keyed.contains(&me.public()), NO_KEY_YET);
+        if view.copies() == copies { return Ok(()) }
+        let number = view.copies.map_or(0, |c| c.0).checked_add(1).ok_or_else(|| anyhow!("too many changes to this setting"))?;
+        self.push(me, Body::SetCopies { number, copies }, now).map(drop)
+    }
+
     /// Lets `to` read the current key, for devices that joined after it was made.
     pub fn grant(&mut self, me: &SecretKey, to: EndpointId, ring: &Ring, now: u64) -> Result<()> {
         let by = me.public();
@@ -910,6 +925,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut epochs = Vec::new();
     let mut grants = Vec::new();
     let mut keeps = Vec::new();
+    let mut copies_ops = Vec::new();
 
     while let Some(x) = queue.pop_front() {
         let floor = nodes[&x].floor;
@@ -1011,6 +1027,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     grants.push(GrantRec { author: x, key: *key, to: *to, sealed: sealed.clone() })
                 }
                 Body::KeepHistory { number, keep } => keeps.push((x, (*number, s.hash, *keep))),
+                Body::SetCopies { number, copies } => copies_ops.push((x, (*number, s.hash, *copies))),
                 Body::Enrollment { user, role, epoch } => {
                     match role {
                         Some(role) => {
@@ -1193,6 +1210,10 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         .filter(|(author, _)| keyed.contains(author))
         .map(|(_, k)| k)
         .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
+    let copies = copies_ops.into_iter()
+        .filter(|(author, _)| keyed.contains(author))
+        .map(|(_, c)| c)
+        .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
 
     // An offline issuer can race the rotation. Only honor a keyed admin's
     // cutoff, within that admin's normal removal authority. Compare each
@@ -1235,7 +1256,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         level = next;
     }
-    View { pool, members, removed, nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
+    View { pool, members, removed, nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep, copies }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -1362,6 +1383,10 @@ impl View {
     /// How long old versions are kept, if an admin has set it.
     pub fn keep_set(&self) -> Option<Keep> {
         self.keep.map(|k| k.2)
+    }
+
+    pub fn copies(&self) -> Option<u8> {
+        self.copies.and_then(|c| c.2)
     }
 
     pub fn keep(&self) -> Keep {
@@ -2316,7 +2341,7 @@ mod tests {
     #[test]
     fn operations_from_a_newer_puddle_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
-        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::RenewEnrollment { user: who("user").device.id, previous: [0; 32] } };
+        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::SetCopies { number: 1, copies: Some(2) } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();
@@ -2450,6 +2475,31 @@ mod tests {
         b.merge(from_a);
         assert_eq!(a.view().keep(), b.view().keep());
         assert_eq!(Log::decode(a.pool, &a.encode()).unwrap().view().keep(), a.view().keep());
+    }
+
+    #[test]
+    fn copies_setting_is_bounded_admin_only_and_order_independent() {
+        let (_root, creator, mut log, _) = pool();
+        let editor = join(&mut log, &creator.key, Role::Editor, "editor");
+        let other = join(&mut log, &creator.key, Role::Admin, "other");
+        give_key(&mut log, &creator, &other);
+        assert_eq!(log.view().copies(), None);
+        assert!(log.set_copies(&editor.key, Some(2), NOW).is_err());
+        assert!(log.set_copies(&creator.key, Some(0), NOW).is_err());
+        assert!(log.set_copies(&creator.key, Some(17), NOW).is_err());
+        log.set_copies(&creator.key, Some(2), NOW).unwrap();
+        let (mut a, mut b) = (log.clone(), log.clone());
+        a.set_copies(&creator.key, None, NOW + 1000).unwrap();
+        b.set_copies(&other.key, Some(3), NOW - 1000).unwrap();
+        a.merge(b.ops());
+        b.merge(a.ops());
+        assert_eq!(a.view().copies(), b.view().copies());
+        let mut reversed = Log::new(log.pool);
+        let mut ops = a.ops();
+        ops.reverse();
+        reversed.merge(ops);
+        assert_eq!(reversed.view().copies(), a.view().copies());
+        assert_eq!(Log::decode(log.pool, &a.encode()).unwrap().view().copies(), a.view().copies());
     }
 
     #[test]

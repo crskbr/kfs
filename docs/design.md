@@ -496,6 +496,61 @@ remember offline copies for 30 days on ordinary devices. A transient device such
 can supply a download, even the only copy, but never counts towards the target. It offers
 no free space and defaults to zero automatic copies. Explicitly kept paths still download.
 
+An admin may set `copies` to 1 through 16 in the signed member log, or clear it. Like the
+history setting, the highest change number wins, with the smallest operation hash breaking a
+tie. Wall clocks do not choose the value. Storage devices can read this operation without a
+pool key. With no value, replication and eviction use the old rules exactly. With a value N,
+updated storage devices aim to put each wanted blob on N distinct storage devices. Copies on
+computers and phones do not count. An updated storage device signs its stable capacity in a
+trailing announcement field: the smaller of its cache limit and volume size. A device without
+that field still supplies downloads but does not count toward the new target. Free space is
+announced separately and can change often. Both the size of a wanted blob and a peer's claim
+to free space are untrusted; the existing limits and local disk check still apply.
+
+For each blob, storage devices use a rendezvous score `-ln(U) / capacity`, where U is made
+from the blob hash and device ID. The N lowest eligible scores win. A complete holder is
+eligible; a missing holder must announce enough free space. This spreads equal-sized boxes
+roughly evenly and gives a larger box proportionally more blobs. A full box falls out of the
+missing candidates, so the next box takes its place. The copy loop launches at most eight
+placement moves per two-second pass, with the existing transfer budget, and checks disk space
+again before each transfer. Joining, removal and a changed limit alter the candidate set.
+Extra copies may remain while there is room; they are removed only to free needed space.
+
+An offline storage member's last complete listing is reserved for 15 minutes after its last
+live announcement. The timer is monotonic, not the sender's clock; after restart an old
+listing gets a fresh 15-minute grace period. A removed member is excluded immediately. If
+no online storage device has a complete copy, the grace period is bypassed so an online
+computer can supply it. A partition can therefore produce extra copies; reconnection does
+not force a deletion. It cannot make an unavailable file readable without a source.
+
+A storage device drops a wanted surplus copy only under space pressure and only after it
+still sees N other online, confirmed, complete storage holders ranking ahead in a fixed
+hash-and-ID order. Capacity can change while announcements are delayed, so the weighted
+placement order is unsuitable for deciding deletion. Every deletion therefore points to N holders
+strictly earlier in one order that never changes. Even if the devices have stale holdings or
+different capacity views and delete concurrently, the earliest N holders in that chain
+cannot all delete; following the chain ends at N retained holders. When N holders already
+exist, a device makes a placement move only with at least three blob sizes free, so a box
+that just freed space under pressure does not immediately copy the surplus again. Before every individual
+deletion, it rereads membership and holdings, checks the setting and generation again, and
+aborts on a change. A false or malicious claim of a complete copy remains outside this
+guarantee, as it did before. A copy used in the last minute, explicitly kept, staged,
+unpublished or needed by an unread listing keeps its existing protection. History and
+snapshots remain wanted until their normal expiry. With `copies` set, the device does not
+use the old one-online-editor exception for old versions; it may run out of room sooner.
+Fixed-order caution can leave extra
+copies on a full box, so a pool may need more capacity than the theoretical minimum.
+
+An offloading computer needs N distinct online updated storage holders before it drops
+its own copy. The phone rule stays unchanged. Status counts the actual complete holdings
+reported by online updated storage devices. Its shortfall sums missing copies times sealed
+blob size; a readable device counts affected current files and a storage device counts
+blobs. Loss tolerance is the smallest reported holder count for a wanted blob, minus one.
+For capacities sorted largest first, usable unique data at N copies is the minimum, for
+`k = 0..N-1`, of the sum of capacities after the k largest divided by `N-k`, rounded down.
+This enforces that a single box cannot hold two copies of one blob. It is a capacity bound,
+not a promise of successful placement or a backup of unannounced edits.
+
 On a phone, only a full copy reported by another online, non-transient member counts as a
 backup. Until then the phone lists its copy and keeps its own uploads even over the cache
 limit. Afterwards they can be evicted like other cached files. Ordinary devices always
@@ -627,6 +682,16 @@ generated on this device carry that name in the existing ticket field.
   kind must be safe to ignore: a device with an older Puddle build goes on as if it had not been sent.
   Contents of a new kind that a newer Puddle build cannot use are ignored too, never rejected, so that
   all versions hold the same log.
+- The `SetCopies` operation is kept but ignored by an older build. An older storage device
+  therefore continues to keep everything it can fit; it announces no placement capacity and
+  is not counted toward the new target by updated devices. An older computer keeps its own
+  replica and offload rules, including offloading after one storage copy. An older phone keeps
+  its previous backup rule. Updated readers and editors see the target but still use their
+  existing ordinary-device replica rule. A mixed-version pool reaches the full new offload
+  guarantee only after its offloading computers have been updated.
+- Capacity follows the existing optional announcement fields. Older readers verify the same
+  signature, read the fields they know, and ignore the short trailing marker and capacity.
+  An older storage device can still exchange blobs with an updated one.
 - Protocol version 2 has its own protocol names and invite prefix (`puddle2`), so incompatible
   formats ignore each other instead of misreading each other.
 - Local preference and state files (`root.json`, `root-mount.json`,

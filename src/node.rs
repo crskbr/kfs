@@ -1095,6 +1095,10 @@ impl Core {
         self.members.read().unwrap().view.keep()
     }
 
+    fn copies_target(&self) -> Option<u8> {
+        self.members.read().unwrap().view.copies()
+    }
+
     /// The current pool key, if this device has it.
     fn pool_key(&self) -> Option<(KeyId, Key)> {
         let m = self.members.read().unwrap();
@@ -1881,6 +1885,9 @@ impl Core {
         }
         ann.transient = uncounted;
         ann.free = self.free();
+        if self.role() == Some(Role::Storage) {
+            ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
+        }
         ann.cancelled = Some(self.cancelled());
         let msg = GossipMsg::Live(Signed::new(&ann, &self.key, &self.pool));
         let send = self.gossip.broadcast(postcard::to_stdvec(&msg)?.into());
@@ -2171,6 +2178,44 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
+        let copies = m.view.copies().map(|target| {
+            let boxes: Vec<(EndpointId, u64)> = m.view.members.iter().filter_map(|(&id, member)| {
+                if member.role != Role::Storage { return None }
+                if id == self.ep.id() && m.role == Some(Role::Storage) {
+                    return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
+                }
+                let peer = st.peers.get(&id)?;
+                (peer.online() && peer.ann.capacity.is_some()).then_some((id, peer.ann.capacity.unwrap_or(1)))
+            }).collect();
+            let total_capacity = boxes.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(*c));
+            let usable_capacity = usable_capacity(boxes.iter().map(|(_, c)| *c).collect(), target as usize);
+            let mut counts = HashMap::with_capacity(st.wanted.len());
+            let mut short_bytes = 0u64;
+            let mut short_blobs = 0usize;
+            let mut least = usize::MAX;
+            for (hash, &size) in &st.wanted {
+                let mut n = usize::from(m.role == Some(Role::Storage)
+                    && st.blobs.get(hash).is_some_and(|b| b.complete) && !st.damaged.contains(hash));
+                for (id, _) in &boxes {
+                    if *id != self.ep.id() && let Some(p) = st.peers.get(id)
+                        && p.complete.contains(hash) && !st.unconfirmed.contains_key(id) && !st.pending.contains_key(id) {
+                        n += 1;
+                    }
+                }
+                least = least.min(n);
+                let missing = (target as usize).saturating_sub(n);
+                if missing > 0 { short_blobs += 1 }
+                short_bytes = short_bytes.saturating_add(size.saturating_mul(missing as u64));
+                counts.insert(*hash, n);
+            }
+            let short_items = if m.role == Some(Role::Storage) { short_blobs } else {
+                let mut seen = HashSet::new();
+                st.index.records.values().flat_map(|r| &r.heads).filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
+                    .filter(|f| seen.insert(f.hash) && !st.all_blobs(f, |h| counts.get(h).copied().unwrap_or(0) >= target as usize)).count()
+            };
+            CopiesStatus { target, short_bytes, short_items, total_capacity, usable_capacity,
+                loss_tolerance: if least == usize::MAX { 0 } else { least.saturating_sub(1) } }
+        });
         let local = wire::Puddle::local();
         let newest = m.view.members.keys()
             .filter_map(|id| st.peers.get(id)?.ann.puddle.as_ref().map(|k| k.build))
@@ -2425,6 +2470,7 @@ impl Core {
             cache_limit: self.set.cache_limit(),
             cache_limited: self.set.cache_limited(),
             replicas: self.set.replicas(),
+            copies,
             no_room: self.room.lock().unwrap().blobs,
             offload: self.set.offload(),
             recent: self.set.recent(),
@@ -2596,6 +2642,9 @@ pub struct Status {
     pub cached: u64,
     pub cache_limit: u64,
     pub replicas: usize,
+    /// Pool-wide storage copy target and progress, when one has been set.
+    #[serde(default)]
+    pub copies: Option<CopiesStatus>,
     /// On a storage device: blobs of current files that do not fit here.
     #[serde(default)]
     pub no_room: usize,
@@ -2616,6 +2665,32 @@ pub struct Status {
     #[serde(default)]
     pub overwrites_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct CopiesStatus {
+    pub target: u8,
+    pub short_bytes: u64,
+    /// Files on a readable device, blobs on a storage device.
+    pub short_items: usize,
+    pub total_capacity: u64,
+    pub usable_capacity: u64,
+    /// Based on complete copies currently reported by online storage devices.
+    pub loss_tolerance: usize,
+}
+
+/// Largest amount of distinct data that can have N copies. A box can hold at
+/// most one copy of a blob, so total capacity divided by N alone is too high.
+fn usable_capacity(mut capacities: Vec<u64>, target: usize) -> u64 {
+    if target == 0 || capacities.len() < target { return 0 }
+    capacities.sort_unstable_by(|a, b| b.cmp(a));
+    let mut left: u128 = capacities.iter().map(|&c| c as u128).sum();
+    let mut bound = u128::MAX;
+    for removed in 0..target {
+        bound = bound.min(left / (target - removed) as u128);
+        left -= capacities[removed] as u128;
+    }
+    bound.min(u64::MAX as u128) as u64
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2653,6 +2728,15 @@ fn holder(hash: Hash, transient: bool) -> Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unequal_boxes_cannot_hold_two_copies_of_one_blob() {
+        assert_eq!(usable_capacity(vec![10, 1, 1], 2), 2);
+        assert_eq!(usable_capacity(vec![3, 3, 3], 2), 4);
+        assert_eq!(usable_capacity(vec![5, 5], 2), 5);
+        assert_eq!(usable_capacity(vec![100], 2), 0);
+        assert_eq!(usable_capacity(vec![9, 2, 1], 1), 12);
+    }
 
     #[test]
     fn transient_copies() {

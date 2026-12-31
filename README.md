@@ -650,12 +650,13 @@ already disappeared from the local inventory.
     puddle set                             # prints them; "(default)" marks unset ones
 
 `--cache` is the disk space this device uses for other members' files, per pool (default
-5G). `--replicas` is how many copies of each file the pool keeps (default 2). A storage
-device keeps as many as it can fit. `--replicas 0` stops automatic replication. Files
+5G). `--replicas` is how many copies of each file ordinary devices try to keep (default 2).
+Without a pool-wide copy target, a storage device keeps as many as it can fit.
+`--replicas 0` stops automatic replication on ordinary devices. Files
 kept with `puddle keep` still download. Other members’ files kept this way count toward
 the cache limit and can take it over the limit. A running pool
-applies a change within seconds. `puddle set --history` is different: it changes the whole
-pool (see History and restore). A `--cache` or `--replicas` given to `puddle start` wins
+applies a change within seconds. `puddle set --history` and `puddle set --copies` change the whole
+pool (see History and restore, and Storage devices). A `--cache` or `--replicas` given to `puddle start` wins
 until that process stops. Lowering the cache never removes a copy used in the last minute.
 
 To keep little on this device, let files leave it once a storage device has them:
@@ -672,7 +673,8 @@ change. Turning it on takes about a minute and a half to have an effect. Then:
 
 - Files still show, and download again when you open them. That needs a device with a copy
   to be online. Files marked with `puddle keep` stay.
-- A computer removes a file only while an online storage device holds a full copy. A copy on
+- A computer removes a file only while an online storage device holds a full copy. If the pool
+  has `--copies N`, it waits for N distinct online storage devices instead. A copy on
   another computer is not enough. A pool without a storage device removes nothing, and
   `puddle set` and `puddle status` say so.
 - A device with this setting does not count its copies for the other members. A phone never
@@ -721,8 +723,18 @@ interrupted, Puddle will not start that pool until you finish with
 A storage device keeps encrypted copies of files for the other members. It cannot read
 file names, folder names or contents, and it never gets the pool key. It can see how large
 each stored part is, including each part of a large file. Run one on a server
-that is always on, so the pool stays available while your laptops are off. It keeps as
-many files as its cache allows (5G by default). Once that is full, it gives up old versions
+that is always on, so the pool stays available while your laptops are off. By default it keeps as
+many files as its cache allows (5G by default). For several smaller storage devices, an admin can set
+`puddle set --copies 2` (1 to 16). They then spread blobs across devices, aiming for that many
+complete copies on distinct storage devices. Ordinary computers do not count toward this target.
+`puddle set --copies default` restores the old behavior. `puddle set --json` and `puddle status --json`
+show the setting. A storage device that fills is passed over for one with room. An offline device
+gets 15 minutes to return before a replacement copy is made, unless no online storage device has
+the blob. A removed device counts as gone immediately. A spare copy stays until a device needs room.
+`puddle status` shows the shortfall, the total and usable capacity for the target, and how many
+storage devices can currently be lost without losing a copy. Usable capacity can be much less than
+total capacity divided by the target: one device cannot hold two copies of the same blob.
+When the cache is full, a device also gives up old versions
 that an online device also has, to make room for current files. If there is still no room,
 `puddle status` there says so.
 

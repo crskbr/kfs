@@ -440,8 +440,10 @@ enum Cmd {
     /// With no options, prints the current values. --cache, --replicas, --offload and --mount
     /// are for this device. A --cache or --replicas given to `puddle start` takes precedence until that
     /// puddle stops.
-    /// --history is for the whole pool.
+    /// --history and --copies are for the whole pool.
     Set {
+        #[arg(long)]
+        json: bool,
         /// Disk space for other members' files, e.g. 500M or 20G, or "default" [default: 5G]
         ///
         /// "default" removes the saved value. With `--offload recent` and no limit, files leave
@@ -474,6 +476,10 @@ enum Cmd {
         /// Older versions are removed for good. The current version of a file always stays.
         #[arg(long, value_name = "DAYS")]
         history: Option<Keep>,
+        /// Copies on distinct storage devices, 1 to 16, or "default" to use the old rule.
+        /// Admins only, while puddle is running.
+        #[arg(long, value_parser = parse_copies_arg)]
+        copies: Option<CopiesArg>,
     },
     /// Leave a pool and delete its data from this device
     ///
@@ -579,6 +585,17 @@ fn parse_relay(s: &str) -> Result<RelayMode, String> {
 enum CacheArg {
     Bytes(u64),
     Default,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopiesArg { Count(u8), Default }
+
+fn parse_copies_arg(s: &str) -> Result<CopiesArg, String> {
+    if s.eq_ignore_ascii_case("default") { return Ok(CopiesArg::Default) }
+    match s.parse::<u8>() {
+        Ok(n @ 1..=16) => Ok(CopiesArg::Count(n)),
+        _ => Err("copies must be 1 to 16, or default".into()),
+    }
 }
 
 fn parse_cache_arg(s: &str) -> Result<CacheArg, String> {
@@ -1115,7 +1132,7 @@ async fn main() -> Result<()> {
                 running.iter().for_each(print_status);
             }
         }
-        Cmd::Set { cache, replicas, offload, mount, history } => {
+        Cmd::Set { json, cache, replicas, offload, mount, history, copies } => {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
@@ -1129,7 +1146,13 @@ async fn main() -> Result<()> {
             }
             // First, because it can be refused, and then nothing should have changed.
             if let Some(keep) = history {
-                say(request(&first, &Request::KeepHistory { keep }).await?);
+                let reply = request(&first, &Request::KeepHistory { keep }).await?;
+                if !json { say(reply); }
+            }
+            if let Some(copies) = copies {
+                let value = match copies { CopiesArg::Count(n) => Some(n), CopiesArg::Default => None };
+                let reply = request(&first, &Request::SetCopies { copies: value }).await?;
+                if !json { say(reply); }
             }
             let mode = offload.map(|m| m.saved()).unwrap_or_default();
             let changes = settings::Saved {
@@ -1147,22 +1170,38 @@ async fn main() -> Result<()> {
             }
             let saved = settings::load(&first)?;
             let storage = log.view().members.values().any(|m| m.role == Role::Storage);
-            println!("Pool {name:?}: {}", describe(saved));
-            if saved.offload == Some(true) {
+            if !json { println!("Pool {name:?}: {}", describe(saved)); }
+            if !json && saved.offload == Some(true) {
                 let recent = saved.recent == Some(true);
                 println!("{}, and no automatic copies are made here (saved)", offloading(recent, saved.cache.is_some()));
                 if !storage {
                     println!("Nothing leaves this device until the pool has a storage device");
                 }
             }
-            if saved.mount == Some(false) {
+            if !json && saved.mount == Some(false) {
                 println!("Not mounted on this device (saved)");
             }
             // Read again, since --history changes it.
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
             let view = log.view();
+            if json {
+                println!("{}", serde_json::json!({
+                    "cache": saved.cache,
+                    "replicas": saved.replicas,
+                    "offload": saved.offload,
+                    "recent": saved.recent,
+                    "mount": saved.mount,
+                    "history_days": view.keep().days(),
+                    "copies": view.copies(),
+                }));
+                return Ok(());
+            }
             let source = if view.keep_set().is_some() { "set by an admin" } else { "default" };
             println!("Old versions are kept {} on every device ({source})", view.keep());
+            match view.copies() {
+                Some(n) => println!("Storage devices aim for {n} copies of each blob (set by an admin)"),
+                None => println!("Storage devices keep as much as they can (default)"),
+            }
             if changing {
                 println!("A running pool applies this within a few seconds.");
             }
@@ -1761,6 +1800,10 @@ fn print_status(s: &node::Status) {
         println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
     } else {
         println!("Holding {} for the pool", human(s.cached));
+    }
+    if let Some(c) = &s.copies {
+        println!("Storage target: {} copies; {} {items} and {} short; capacity {} total, {} usable; {} storage devices can be lost without losing a copy",
+            c.target, c.short_items, human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
     }
     if s.offload {
         println!("{}", offloading(s.recent, s.cache_limited));
