@@ -1117,6 +1117,8 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         let mut void_keyed: BTreeSet<EndpointId> = keyed.clone();
         let mut void_queue: VecDeque<EndpointId> = cut_keyed_admins.into_iter().collect();
         let mut visited: BTreeSet<EndpointId> = void_queue.iter().copied().collect();
+        // One look at an invite's joins is enough. A removed admin could repeat it thousands of times.
+        let mut seen_invites: BTreeSet<EndpointId> = BTreeSet::new();
         while let Some(x) = void_queue.pop_front() {
             let floor = admin_floors[&x];
             let (cut_of_x, mut last_ep) = admin_cuts
@@ -1135,7 +1137,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                             void_queue.push_back(device.id);
                         }
                     }
-                    Body::Invite { id, role: Role::Admin, .. } => {
+                    Body::Invite { id, role: Role::Admin, .. } if seen_invites.insert(*id) => {
                         for j in joins.get(id).map_or(&[][..], Vec::as_slice) {
                             let Body::Join { device, .. } = &j.op.body else { continue };
                             if device.id != pool {
@@ -2984,6 +2986,36 @@ mod tests {
         assert!(log2.view().has_renewable_enrollment(owner2.device.id));
         let renewed_bob = log2.renew_enrollment(&owner2.key, bob.device.id, g_bob, NOW).unwrap();
         assert_eq!(log2.view().enrollment(owner2.device.id, bob.device.id), Some((renewed_bob, Role::Reader)));
+    }
+
+    #[test]
+    fn a_removed_admin_repeating_an_invite_does_not_slow_evaluation() {
+        let evaluation = |repeat: bool| {
+            let (_, owner, mut log, _) = pool();
+            let bad = join(&mut log, &owner.key, Role::Admin, "bad");
+            give_key(&mut log, &owner, &bad);
+            let ring = ring_of(&log, &owner);
+            log.remove(&owner.key, bad.device.id, &ring, NOW).unwrap();
+            let seed = SecretKey::generate();
+            let invite = |id| Body::Invite { id, role: Role::Admin, expires: NOW + DAY_MS, uses: 1, epoch: 1 };
+            for _ in 0..800 {
+                let id = if repeat { seed.public() } else { SecretKey::generate().public() };
+                raw(&mut log, &bad.key, invite(id));
+            }
+            for _ in 0..800 {
+                let guest = who("guest");
+                log.join(&guest.key, &seed.to_bytes(), guest.device, NOW).unwrap();
+            }
+            let view = log.view();
+            assert!(view.removed.contains(&bad.device.id));
+            (0..3).map(|_| {
+                let begun = std::time::Instant::now();
+                std::hint::black_box(log.view());
+                begun.elapsed()
+            }).min().unwrap()
+        };
+        let (plain, repeated) = (evaluation(false), evaluation(true));
+        assert!(repeated < plain * 10, "one evaluation took {repeated:?}, against {plain:?} without the repeats");
     }
 
     #[test]
