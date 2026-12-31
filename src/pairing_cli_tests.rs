@@ -1441,3 +1441,120 @@ async fn storage_offer_partial_conflict_joins_valid_pool_and_exits_nonzero() {
     // The valid pool joined into base (since blocked was refused before touching base).
     assert_eq!(kfs::pool_name(&base).unwrap(), "good-vault");
 }
+
+#[tokio::test]
+async fn approve_stops_if_roles_change_after_confirmation() {
+    let user = SecretKey::generate().public();
+    let pool_id = SecretKey::generate().public();
+    let admin = EndpointAddr::from(SecretKey::generate().public());
+    let perm = [7u8; 32];
+    let home = PathBuf::from("/unused/pool");
+
+    // 1. Personal pool shown as reader, changed to admin before confirmation finishes.
+    let choice = ApprovedChoice {
+        home: home.clone(),
+        name: "family".into(),
+        grant: None,
+        shown_roles: BTreeSet::from(["reader".to_owned()]),
+    };
+    let err = resolve_confirmed_personal(vec![choice], user, |_, req| {
+        let admin = admin.clone();
+        async move {
+            match req {
+                Request::PairingView { .. } => Ok(serde_json::json!({
+                    "pool": pool_id,
+                    "name": "family",
+                    "role": "editor",
+                    "admins": [{"addr": admin, "permission": perm, "role": "admin"}],
+                })),
+                _ => panic!("unexpected request"),
+            }
+        }
+    }).await.unwrap_err();
+    assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
+
+    // 2. Grant choice where another admin added a permission before confirmation: must not call SetEnrollment.
+    let grant_choice = ApprovedChoice {
+        home: home.clone(),
+        name: "family".into(),
+        grant: Some(Role::Editor),
+        shown_roles: BTreeSet::from(["editor".to_owned()]),
+    };
+    let set_called = Arc::new(Mutex::new(false));
+    let set_called_cb = set_called.clone();
+    let err = resolve_confirmed_personal(vec![grant_choice], user, |_, req| {
+        let admin = admin.clone();
+        let set_called = set_called_cb.clone();
+        async move {
+            match req {
+                Request::PairingView { .. } => Ok(serde_json::json!({
+                    "pool": pool_id,
+                    "name": "family",
+                    "role": "admin",
+                    "admins": [{"addr": admin, "permission": perm, "role": "admin"}],
+                })),
+                Request::SetEnrollment { .. } => {
+                    *set_called.lock().unwrap() = true;
+                    Ok(serde_json::Value::Null)
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    }).await.unwrap_err();
+    assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
+    assert!(!*set_called.lock().unwrap(), "must not mutate enrollment after roles changed");
+
+    // 3. Unchanged personal roles succeed.
+    let ok_choice = ApprovedChoice {
+        home: home.clone(),
+        name: "family".into(),
+        grant: None,
+        shown_roles: BTreeSet::from(["editor".to_owned()]),
+    };
+    let pools = resolve_confirmed_personal(vec![ok_choice], user, |_, req| {
+        let admin = admin.clone();
+        async move {
+            match req {
+                Request::PairingView { .. } => Ok(serde_json::json!({
+                    "pool": pool_id,
+                    "name": "family",
+                    "role": "editor",
+                    "admins": [{"addr": admin, "permission": perm, "role": "editor"}],
+                })),
+                _ => panic!("unexpected request"),
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].id, pool_id);
+
+    // 4. Storage pool where device lost admin role before confirmation: must not mint an invite.
+    let storage_choice = ApprovedChoice {
+        home,
+        name: "vault".into(),
+        grant: None,
+        shown_roles: BTreeSet::from(["storage".to_owned()]),
+    };
+    let invite_called = Arc::new(Mutex::new(false));
+    let invite_called_cb = invite_called.clone();
+    let err = resolve_confirmed_storage(&[storage_choice], |_, req| {
+        let invite_called = invite_called_cb.clone();
+        async move {
+            match req {
+                Request::PairingView { .. } => Ok(serde_json::json!({
+                    "pool": pool_id,
+                    "name": "vault",
+                    "role": "editor",
+                    "admins": [],
+                })),
+                Request::PairStorageInvite => {
+                    *invite_called.lock().unwrap() = true;
+                    Ok(serde_json::json!("kfs-ticket"))
+                }
+                _ => panic!("unexpected request"),
+            }
+        }
+    }).await.unwrap_err();
+    assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
+    assert!(!*invite_called.lock().unwrap(), "must not mint storage invite after role changed");
+}

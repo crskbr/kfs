@@ -1396,6 +1396,83 @@ async fn complete_personal_approval_with<M: MailboxApi>(
     Ok(())
 }
 
+struct ApprovedChoice {
+    home: PathBuf,
+    name: String,
+    grant: Option<Role>,
+    shown_roles: BTreeSet<String>,
+}
+
+fn view_roles(view: &serde_json::Value, storage: bool) -> Result<BTreeSet<String>> {
+    let mut roles = BTreeSet::new();
+    if storage {
+        let role: Role = serde_json::from_value(view["role"].clone())?;
+        if role == Role::Admin { roles.insert("storage".to_owned()); }
+    } else if let Some(admins) = view["admins"].as_array() {
+        for admin in admins {
+            if let Some(role) = admin["role"].as_str() { roles.insert(role.to_owned()); }
+        }
+    }
+    Ok(roles)
+}
+
+async fn resolve_confirmed_personal<F, Fut>(
+    choices: Vec<ApprovedChoice>,
+    user: EndpointId,
+    mut send: F,
+) -> Result<Vec<Pool>>
+where
+    F: FnMut(PathBuf, Request) -> Fut,
+    Fut: Future<Output = Result<serde_json::Value>>,
+{
+    let mut views = Vec::with_capacity(choices.len());
+    for choice in &choices {
+        let view = send(choice.home.clone(), Request::PairingView { user: Some(user) }).await?;
+        let current = view_roles(&view, false)?;
+        let changed = if choice.grant.is_some() {
+            let role: Role = serde_json::from_value(view["role"].clone())?;
+            role != Role::Admin || !current.is_empty()
+        } else {
+            current != choice.shown_roles
+        };
+        ensure!(!changed, "roles for {:?} changed before confirmation; run `kfs approve` again", choice.name);
+        views.push(view);
+    }
+    let mut pools = Vec::with_capacity(choices.len());
+    for (choice, mut view) in choices.into_iter().zip(views) {
+        if let Some(role) = choice.grant {
+            send(choice.home.clone(), Request::SetEnrollment { user, role: Some(role) }).await?;
+            view = send(choice.home.clone(), Request::PairingView { user: Some(user) }).await?;
+            ensure!(view_roles(&view, false)? == choice.shown_roles,
+                "roles for {:?} changed before confirmation; run `kfs approve` again", choice.name);
+        }
+        let admins = serde_json::from_value(view["admins"].clone())?;
+        pools.push(Pool { id: serde_json::from_value(view["pool"].clone())?, name: choice.name, admins });
+    }
+    Ok(pools)
+}
+
+async fn resolve_confirmed_storage<F, Fut>(
+    choices: &[ApprovedChoice],
+    mut send: F,
+) -> Result<Zeroizing<Vec<String>>>
+where
+    F: FnMut(PathBuf, Request) -> Fut,
+    Fut: Future<Output = Result<serde_json::Value>>,
+{
+    for choice in choices {
+        let view = send(choice.home.clone(), Request::PairingView { user: None }).await?;
+        ensure!(view_roles(&view, true)? == choice.shown_roles,
+            "roles for {:?} changed before confirmation; run `kfs approve` again", choice.name);
+    }
+    let mut tickets = Zeroizing::new(Vec::new());
+    for choice in choices {
+        tickets.push(send(choice.home.clone(), Request::PairStorageInvite).await?.as_str()
+            .context("invalid local storage invite")?.to_owned());
+    }
+    Ok(tickets)
+}
+
 pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<String>, storage: bool) -> Result<()> {
     let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
     let mail = Mailbox::new(&link)?;
@@ -1406,7 +1483,7 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
     println!("New device: {}\nPlatform: {}\nVersion: {}", matched.hello.name, matched.hello.platform, matched.hello.version);
     println!("Only continue if the code came from a device in front of you.");
     let identity = if storage { None } else { Some(Identity::load(base)?) };
-    let mut choices = Vec::new();
+    let mut choices: Vec<ApprovedChoice> = Vec::new();
     let mut homes = Vec::new();
     for home in kfs::pool_homes(base)? {
         let (_, name) = kfs::cli::pool_metadata(&home)?;
@@ -1439,47 +1516,33 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
                 "reader" => Some(Role::Reader), "editor" => Some(Role::Editor), "admin" => Some(Role::Admin),
                 "" => None, _ => bail!("choose reader, editor, admin or blank"),
             }) else { continue };
-            choices.push((home, name, Some(grant_role), grant_role.to_string()));
+            choices.push(ApprovedChoice {
+                home, name, grant: Some(grant_role),
+                shown_roles: BTreeSet::from([grant_role.to_string()]),
+            });
         } else {
-            let mut roles = BTreeSet::new();
-            if storage { roles.insert("storage".to_owned()); }
-            else if let Some(admins) = view["admins"].as_array() {
-                for admin in admins {
-                    if let Some(role) = admin["role"].as_str() { roles.insert(role.to_owned()); }
-                }
-            }
-            choices.push((home, name, None, roles.into_iter().collect::<Vec<_>>().join(" or ")));
+            let shown_roles = view_roles(&view, storage)?;
+            choices.push(ApprovedChoice { home, name, grant: None, shown_roles });
         }
         ensure!(choices.len() <= 8, "choose at most eight pools");
     }
     ensure!(!choices.is_empty(), "no eligible pools were selected");
-    for (_, name, grant, role) in &choices {
-        match grant {
-            Some(role) => println!("  {name}: allow this identity as {role}, then offer"),
-            None => println!("  {name}: offer as {role}"),
+    for choice in &choices {
+        let role = choice.shown_roles.iter().cloned().collect::<Vec<_>>().join(" or ");
+        match choice.grant {
+            Some(role) => println!("  {}: allow this identity as {role}, then offer", choice.name),
+            None => println!("  {}: offer as {role}", choice.name),
         }
     }
     ensure!(prompt("Approve these pools? Type yes: ")? == "yes", "pairing cancelled");
     if storage {
-        let mut tickets = Zeroizing::new(Vec::new());
-        for (home, _, _, _) in &choices {
-            tickets.push(request(home, &Request::PairStorageInvite).await?.as_str()
-                .context("invalid local storage invite")?.to_owned());
-        }
+        let tickets = resolve_confirmed_storage(&choices, |home, req| async move { request(&home, &req).await }).await?;
         let refs: Vec<&str> = tickets.iter().map(String::as_str).collect();
         send_storage_offer_with(&mail, matched, &refs, timing).await?;
         println!("Storage invite sent for {} pool(s).", choices.len());
     } else {
         let identity = identity.unwrap();
-        let mut pools = Vec::new();
-        for (home, name, grant, _) in choices {
-            if let Some(role) = grant {
-                request(&home, &Request::SetEnrollment { user: identity.id(), role: Some(role) }).await?;
-            }
-            let view = request(&home, &Request::PairingView { user: Some(identity.id()) }).await?;
-            let admins = serde_json::from_value(view["admins"].clone())?;
-            pools.push(Pool { id: serde_json::from_value(view["pool"].clone())?, name, admins });
-        }
+        let pools = resolve_confirmed_personal(choices, identity.id(), |home, req| async move { request(&home, &req).await }).await?;
         complete_personal_approval_with(&mail, matched, &identity, pools, timing).await?;
         println!("Enrollment proofs sent. The new device is contacting an issuing admin.");
     }
