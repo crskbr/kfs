@@ -461,7 +461,7 @@ impl Core {
                 let has = p.remembered(now)
                     && p.complete.contains(hash)
                     && chunks.is_none_or(|cs| cs.iter().all(|h| p.complete.contains(h)));
-                (has, m.view.role(id) == Some(Role::Storage), p.online(), p.ann.addr.clone())
+                (has, m.view.keeps_copies(id), p.online(), p.ann.addr.clone())
             })
             .filter(|(has, storage, ..)| *has || *storage)
             .collect();

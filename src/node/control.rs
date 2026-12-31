@@ -51,6 +51,9 @@ pub enum Request {
     Remove { device: String, recovery: Option<String> },
     #[cfg(feature = "service")]
     RunOrder { order: crate::orders::Order, assertion: crate::orders::Assertion },
+    /// For the devices that the order names, so that they can join.
+    #[cfg(all(feature = "service", feature = "cli"))]
+    Welcomes { order: crate::orders::Hex32 },
     KeepHistory { keep: Keep },
     SetCopies { copies: Option<u8> },
     Share { path: String, days: u32 },
@@ -274,6 +277,14 @@ impl Core {
             #[cfg(feature = "service")]
             Request::RunOrder { order, assertion } => {
                 return Ok(json!(self.run_order(&order, &assertion)?));
+            }
+            #[cfg(all(feature = "service", feature = "cli"))]
+            Request::Welcomes { order } => {
+                let online: Vec<_> = self.state.read().unwrap().peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).collect();
+                let m = self.members.read().unwrap();
+                let list = crate::service::pools::welcomes(&self.key, self.pool, &m.log, &order,
+                    std::iter::once(self.addr()).chain(online).collect())?;
+                return Ok(json!(list));
             }
             Request::KeepHistory { keep } => {
                 self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
@@ -542,6 +553,9 @@ impl Core {
 
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        if self.members.read().unwrap().view.governed.is_some() {
+            return self.carry_out(order, assertion);
+        }
         let registry = Registry::load(&self.set.home)?;
         let pinned = crate::service::pinned_for_home(&self.set.home)?;
         let passkey = pinned.iter().find(|p| p.credential_id == assertion.credential_id)
@@ -577,8 +591,7 @@ impl Core {
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("not supported: cache time is not implemented on this device"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
-            Action::AddDevices { .. } => bail!("not supported: device admission is not implemented"),
-            Action::SetDevice { .. } => bail!("not supported: device settings are not implemented"),
+            Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
@@ -602,6 +615,38 @@ impl Core {
             _ => unreachable!("unsupported actions refused before consumption"),
         }
         Ok(description)
+    }
+
+    /// In a pool made in the console every member checks the order for itself, since it goes into
+    /// the member log. It is used up last: stopped halfway, it can be carried out again.
+    #[cfg(feature = "service")]
+    fn carry_out(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
+        use crate::orders::{Action, SignedOrder};
+        ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
+            "not for a pool made in the console");
+        // The service did not hear that this was done.
+        if let Err(e) = crate::orders::check_unused(&self.set.home, order) {
+            ensure!(self.members.read().unwrap().log.has_order(order), e);
+            return Ok("This was done before".into());
+        }
+        let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
+        self.change_members(|log, ring| log.carry_out(&self.key, signed, ring, now_ms()))?;
+        if let Action::SetDevice { .. } = &order.action {
+            let settings = self.members.read().unwrap().view.governed.as_ref()
+                .and_then(|g| g.settings.get(&self.ep.id()).cloned()).context("settings were not recorded")?;
+            crate::settings::apply(&self.set.home, &settings)?;
+            self.set.reload();
+        }
+        #[cfg(feature = "cli")]
+        if let Action::AddDevices { .. } = &order.action {
+            crate::service::pools::mark_due(&self.set.home, &order.id)?;
+        }
+        crate::orders::consume_order(&self.set.home, order)?;
+        Ok(match &order.action {
+            Action::AddDevices { members } => format!("Added {} devices", members.len()),
+            Action::RemoveDevice { device } => format!("Removed device {}", device.fmt_short()),
+            _ => "Changed this device's settings".into(),
+        })
     }
 
     pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<String> {
@@ -629,6 +674,7 @@ impl Core {
                 log.remove(&root, id, &ring, now_ms())
             })?;
         } else {
+            ensure!(self.members.read().unwrap().view.governed.is_none(), "this pool was made in the console; remove {name:?} there, or use --recovery");
             ensure!(may, "this device may not remove {name:?}; an admin who was there before it can, or use --recovery");
             self.change_members(|log, ring| log.remove(&self.key, id, ring, now_ms()))?;
         }

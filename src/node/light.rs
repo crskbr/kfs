@@ -83,7 +83,7 @@ impl Light {
             Some(_) => {}
         }
         let mut members: Vec<_> = view.members.keys().copied().filter(|id| *id != key.public()).collect();
-        members.sort_by_key(|id| view.role(id) != Some(Role::Storage));
+        members.sort_by_key(|id| !view.keeps_copies(id));
 
         let lookup = MemoryLookup::new();
         for p in &cfg.peers {

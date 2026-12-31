@@ -206,6 +206,12 @@ impl Config {
         }
     }
 
+    /// For a device whose keys were announced before the pool existed.
+    #[cfg(feature = "service")]
+    pub(crate) fn with_keys(pool: EndpointId, name: String, device: String, key: &SecretKey, seal: &SealKey) -> Self {
+        Self { node_key: KeyBytes(key.to_bytes()), seal_key: KeyBytes(seal.to_bytes()), ..Self::new(pool, name, device) }
+    }
+
     pub(crate) fn with_store(mut self, store: Option<Arc<dyn KeyStore>>) -> Self {
         self.external = store.map(|store| ExternalKeys {
             id: format!("{:032x}", rand::random::<u128>()),

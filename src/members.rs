@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Key, SealKey, open_bytes, seal_bytes, seal_to};
 use crate::index::Keep;
-use crate::orders::{Action, DeviceSettings, Founding, SignedOrder, service_pool_id};
+use crate::orders::{Action, DeviceSettings, Founding, KeepMode, SignedOrder, service_pool_id};
 
 /// Identifies a pool key without revealing it.
 pub type KeyId = [u8; 16];
@@ -277,7 +277,7 @@ pub struct View {
     keep: Option<(u32, OpHash, Keep)>,
     copies: Option<(u32, OpHash, Option<u8>)>,
     /// Set for a pool made in the console.
-    governed: Option<Governed>,
+    pub(crate) governed: Option<Governed>,
 }
 
 /// What only a pool made in the console has. Passkeys decide who is in it, and every member
@@ -578,6 +578,37 @@ impl Log {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The approved orders that let devices into a pool made in the console.
+    pub fn admitting(&self) -> Vec<&crate::orders::Order> {
+        let Some((by, founding)) = founding(self.pool, &self.ops) else { return vec![] };
+        std::iter::once(&founding.create.order)
+            .chain(self.ops.values().filter_map(|s| s.order(&by, founding)).map(|s| &s.order)
+                .filter(|o| matches!(o.action, Action::AddDevices { .. })))
+            .collect()
+    }
+
+    #[cfg(feature = "service")]
+    pub fn has_order(&self, order: &crate::orders::Order) -> bool {
+        self.ops.values().any(|s| matches!(&s.op.body, Body::Ordered { signed } if signed.order == *order))
+    }
+
+    /// What a new device needs to see the same members, and who has the current key. It
+    /// gets the rest from them. Without every removal it would take a removed device for a
+    /// member, and give it the key.
+    pub fn introduction(&self) -> Log {
+        let view = self.view();
+        let current = view.current().map(|e| (e.hash, e.key));
+        let mut log = self.clone();
+        log.ops.retain(|hash, s| s.op.author == self.pool || match &s.op.body {
+            Body::Ordered { signed } => !matches!(signed.order.action, Action::SetDevice { .. }),
+            Body::Remove { device, .. } => *device == s.op.author,
+            Body::Epoch { .. } => current.is_some_and(|c| c.0 == *hash),
+            Body::Grant { key, .. } => current.is_some_and(|c| c.1 == *key),
+            _ => false,
+        });
+        log
     }
 
     /// In a pool made in the console, orders name devices by key only. Each device says itself
@@ -1689,6 +1720,13 @@ impl View {
                 && self.grant_usable(user, rec))
             .then_some((user, rec.role))
         }).collect()
+    }
+
+    /// Whether this device is there to hold copies for the others: a storage device, or a
+    /// member that the console told to keep everything.
+    pub fn keeps_copies(&self, id: &EndpointId) -> bool {
+        self.role(id).is_some_and(|role| role == Role::Storage
+            || self.governed.as_ref().and_then(|g| g.settings.get(id)).is_some_and(|s| s.keep == KeepMode::All))
     }
 
     /// How long old versions are kept, if an admin has set it.
@@ -3412,7 +3450,7 @@ mod tests {
 
     // ---- pools made in the console ----
 
-    use crate::orders::{Hex32, KeepMode, Order, OrderMember, testing::{assertion, passkey}};
+    use crate::orders::{Hex32, Order, OrderMember, testing::{assertion, passkey}};
 
     fn settings(keep: KeepMode) -> DeviceSettings {
         DeviceSettings { keep, limit: None, mount: true }

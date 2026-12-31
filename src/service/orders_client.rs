@@ -6,11 +6,22 @@ use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{node::control::{Request, request}, orders::{Assertion, Order}};
+use crate::{node::control::{Request, request}, orders::{Action, Assertion, Hex32, Order, SignedOrder}};
 
-use super::{OrgPasskeys, read_bounded};
+use super::{OrgPasskeys, pools, read_bounded};
 
 const MAX_ORDERS_BYTES: usize = 128 * 1024;
+/// Four at a time, as base64url in JSON.
+const MAX_WELCOMES_BYTES: usize = 4 * (pools::MAX_WELCOME / 3 * 4 + 1024);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub struct WaitingWelcome {
+    pub order_id: Hex32,
+    pub sealed: String,
+}
+
+#[derive(Deserialize)]
+struct Welcomes { welcomes: Vec<WaitingWelcome> }
 
 /// Expected `GET /v1/actions` item. `text` is deliberately ignored, even if
 /// the service shows it to a person. The signed `order` decides the action.
@@ -76,10 +87,14 @@ pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &
     Ok(())
 }
 
-pub struct LocalExecutor { pub homes: BTreeMap<String, PathBuf> }
+pub struct LocalExecutor { pub homes: BTreeMap<String, PathBuf>, pub base: PathBuf }
 
 impl OrderExecutor for LocalExecutor {
     async fn execute(&self, order: Order, assertion: Assertion) -> Result<String> {
+        if matches!(order.action, Action::CreatePool { .. }) {
+            let home = pools::make(&self.base, SignedOrder { order, assertion })?;
+            return Ok(format!("made the pool in {}", home.display()));
+        }
         let home = self.homes.get(&order.pool_id).context("order is for another pool")?;
         let reply = request(home, &Request::RunOrder { order, assertion }).await?;
         reply.as_str().map(str::to_owned).context("pool returned an invalid order result")
@@ -105,6 +120,82 @@ impl HttpMailbox<'_> {
             WaitingResponse::Legacy(actions) => Ok((actions, None)),
             WaitingResponse::Current { actions, org } => Ok((actions, Some(org))),
         }
+    }
+}
+
+impl HttpMailbox<'_> {
+    async fn send(&self, call: reqwest::RequestBuilder, body: Option<Vec<u8>>, limit: usize) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+        let mut call = call.bearer_auth(self.token);
+        if let Some(body) = body { call = call.header(reqwest::header::CONTENT_TYPE, "application/json").body(body); }
+        let resp = call.send().await.map_err(|e| anyhow::anyhow!("request failed: {}", e.without_url()))?;
+        let status = resp.status();
+        Ok((status, read_bounded(resp, limit).await?))
+    }
+
+    pub async fn welcomes(&self, wait: Duration) -> Result<Vec<WaitingWelcome>> {
+        let call = self.client.get(format!("{}/v1/welcomes?wait={}", self.base_url, wait.as_secs())).timeout(wait + super::REQUEST_TIMEOUT);
+        let (status, body) = self.send(call, None, MAX_WELCOMES_BYTES).await?;
+        ensure!(status.is_success(), "service refused to list new pools: {status}");
+        let list: Welcomes = serde_json::from_slice(&body).context("service returned an invalid list of new pools")?;
+        ensure!(list.welcomes.len() <= 4, "service returned too many new pools");
+        Ok(list.welcomes)
+    }
+
+    pub async fn welcomed(&self, order: &Hex32) -> Result<()> {
+        let id = data_encoding::HEXLOWER.encode(&order.0);
+        let (status, _) = self.send(self.client.delete(format!("{}/v1/welcomes/{id}", self.base_url)), None, super::MAX_RESPONSE_BYTES).await?;
+        ensure!(status.is_success() || status == reqwest::StatusCode::NOT_FOUND, "service refused: {status}");
+        Ok(())
+    }
+
+    /// Sends what the devices named in an order need to join. True if some are left.
+    pub async fn tell(&self, homes: &BTreeMap<String, PathBuf>) -> bool {
+        let mut left = false;
+        for home in homes.values() {
+            for order in pools::due(home) {
+                if let Err(e) = self.tell_one(home, &order).await {
+                    tracing::warn!("telling devices about their new pool, will try again: {e:#}");
+                    left = true;
+                }
+            }
+        }
+        left
+    }
+
+    async fn tell_one(&self, home: &std::path::Path, order: &Hex32) -> Result<()> {
+        let list: Vec<(String, String)> = serde_json::from_value(request(home, &Request::Welcomes { order: *order }).await?)?;
+        for (device, sealed) in list {
+            let body = serde_json::to_vec(&serde_json::json!({ "order_id": order, "device_key": device, "sealed": sealed }))?;
+            let call = self.client.post(format!("{}/v1/welcomes", self.base_url));
+            let (status, _) = self.send(call, Some(body), super::MAX_RESPONSE_BYTES).await?;
+            // It has one already: this was cut off before.
+            ensure!(status.is_success() || status == reqwest::StatusCode::CONFLICT, "service refused a welcome: {status}");
+        }
+        pools::told(home, order)
+    }
+
+    /// Puts the recovery code of pools made here where only the owner's passkey opens it, and
+    /// forgets it here once it is certainly there.
+    pub async fn back_up(&self, homes: &BTreeMap<String, PathBuf>) {
+        for home in homes.values() {
+            if let Err(e) = self.back_up_one(home).await {
+                tracing::warn!("backing up a recovery code, will try again: {e:#}");
+            }
+        }
+    }
+
+    async fn back_up_one(&self, home: &std::path::Path) -> Result<()> {
+        let Some((pool, backup)) = pools::backup(home)? else { return Ok(()) };
+        let url = format!("{}/v1/pools/{pool}/backup", self.base_url);
+        let limit = 256 * 1024;
+        let (status, _) = self.send(self.client.put(&url), Some(serde_json::to_vec(&backup)?), limit).await?;
+        ensure!(status.is_success(), "service refused the backup: {status}");
+        let (status, body) = self.send(self.client.get(&url), None, limit).await?;
+        ensure!(status.is_success(), "service does not return the backup: {status}");
+        ensure!(serde_json::from_slice::<pools::Backup>(&body).is_ok_and(|b| b == backup), "service returned another backup");
+        pools::forget_code(home)?;
+        tracing::info!(target: "puddle", "the recovery code is backed up in the console and no longer on this device");
+        Ok(())
     }
 }
 

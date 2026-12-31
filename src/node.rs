@@ -117,6 +117,7 @@ pub struct Settings {
     /// Given as flags to `puddle start`. They win over settings.json until restart.
     flags: settings::Saved,
     saved: RwLock<settings::Saved>,
+    /// Whether this device is there to hold copies, see `View::keeps_copies`.
     storage: AtomicBool,
     /// Set while a malformed settings.json is being ignored, so it is reported once.
     bad: AtomicBool,
@@ -1099,6 +1100,11 @@ impl Core {
         self.members.read().unwrap().view.keep()
     }
 
+    /// Whether others count on this device to hold copies. A phone never does.
+    fn keeps_copies(&self) -> bool {
+        !self.set.transient && self.members.read().unwrap().view.keeps_copies(&self.ep.id())
+    }
+
     fn copies_target(&self) -> Option<u8> {
         self.members.read().unwrap().view.copies()
     }
@@ -1189,7 +1195,7 @@ impl Core {
             let members: HashSet<EndpointId> = m.view.members.keys().copied().collect();
             (members, m.role, m.view.removed.contains(&self.ep.id()), (m.role == Some(Role::Storage)).then(|| m.view.clone()))
         };
-        self.set.storage.store(role == Some(Role::Storage), Ordering::Relaxed);
+        self.set.storage.store(self.keeps_copies(), Ordering::Relaxed);
         let save_departed = {
             let mut st_guard = self.state.write().unwrap();
             let st = &mut *st_guard;
@@ -1889,7 +1895,7 @@ impl Core {
         }
         ann.transient = uncounted;
         ann.free = self.free();
-        if self.role() == Some(Role::Storage) {
+        if self.keeps_copies() {
             ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
         }
         ann.cancelled = Some(self.cancelled());
@@ -2183,9 +2189,10 @@ impl Core {
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
         let copies = m.view.copies().map(|target| {
-            let boxes: Vec<(EndpointId, u64)> = m.view.members.iter().filter_map(|(&id, member)| {
-                if member.role != Role::Storage { return None }
-                if id == self.ep.id() && m.role == Some(Role::Storage) {
+            let here = !self.set.transient && m.view.keeps_copies(&self.ep.id());
+            let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
+                if !m.view.keeps_copies(&id) { return None }
+                if id == self.ep.id() && here {
                     return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
                 }
                 let peer = st.peers.get(&id)?;
@@ -2198,7 +2205,7 @@ impl Core {
             let mut short_blobs = 0usize;
             let mut least = usize::MAX;
             for (hash, &size) in &st.wanted {
-                let mut n = usize::from(m.role == Some(Role::Storage)
+                let mut n = usize::from(here
                     && st.blobs.get(hash).is_some_and(|b| b.complete) && !st.damaged.contains(hash));
                 for (id, _) in &boxes {
                     if *id != self.ep.id() && let Some(p) = st.peers.get(id)
@@ -2514,6 +2521,7 @@ impl Core {
             offload: self.set.offload(),
             transient: self.set.transient,
             complete: counts.complete,
+            recovery_unsaved: self.set.home.join("recovery.key").exists(),
         }
     }
 

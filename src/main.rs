@@ -241,6 +241,11 @@ enum Cmd {
         #[arg(long = "name")]
         device: Option<String>,
     },
+    /// Show the recovery code of a pool that the console made on this device
+    ///
+    /// Only until it is saved: in the console, or by you. Then this device forgets it.
+    #[cfg(feature = "service")]
+    RecoveryCode,
     /// Get back into a pool with its recovery code, as an admin
     ///
     /// One device of the pool must be online. Run `puddle address` there and pass its output
@@ -920,6 +925,23 @@ async fn main() -> Result<()> {
             let (name, role) = puddle::join_local(&home, selected_pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
+        #[cfg(feature = "service")]
+        Cmd::RecoveryCode => {
+            use puddle::cli::service::pools;
+            use std::io::Write;
+            let Some(code) = pools::unsaved_code(&first)? else { bail!("this device does not have a recovery code to save") };
+            println!("Recovery code:\n\n    {}\n\nWrite it down and keep it offline. Anyone who has it controls the pool.", code.as_str());
+            print!("Type \"saved\" to erase it from this device: ");
+            std::io::stdout().flush()?;
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            if line.trim() == "saved" {
+                pools::forget_code(&first)?;
+                println!("Erased from this device.");
+            } else {
+                println!("\nIt stays on this device for now.");
+            }
+        }
         Cmd::Recover { from, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
@@ -1118,11 +1140,11 @@ async fn main() -> Result<()> {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
-            if log.view().role(&cfg.key().public()) == Some(Role::Storage) {
+            if log.view().keeps_copies(&cfg.key().public()) {
                 if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent)) {
                     bail!("a storage device is there to keep copies, so it cannot offload them");
                 }
-                if mount == Some(true) {
+                if mount == Some(true) && log.view().role(&cfg.key().public()) == Some(Role::Storage) {
                     bail!("a storage device cannot read the pool, so it cannot mount it");
                 }
             }
@@ -1151,7 +1173,7 @@ async fn main() -> Result<()> {
                 settings::update(&first, changes, cache == Some(CacheArg::Default))?;
             }
             let saved = settings::load(&first)?;
-            let storage = log.view().members.values().any(|m| m.role == Role::Storage);
+            let storage = { let view = log.view(); view.members.keys().any(|id| view.keeps_copies(id)) };
             if !json { println!("Pool {name:?}: {}", describe(saved)); }
             if !json && saved.offload == Some(true) {
                 let recent = saved.recent == Some(true);
@@ -1348,6 +1370,8 @@ fn format_up_status(st: &puddle::cli::service::LinkStatus, json: bool) -> Result
             Some(at) => format!("Pinned passkeys: {} (since {})", st.pinned_passkeys, ago(at)),
             None => "Pinned passkeys: none yet".to_owned(),
         });
+        // To compare with another device: the service named these.
+        lines.extend(st.passkey_codes.iter().map(|code| format!("  {code}")));
         match st.last_report {
             Some(ms) => lines.push(format!("Last report: {}", ago(ms))),
             None => lines.push("Last report: none yet".to_owned()),

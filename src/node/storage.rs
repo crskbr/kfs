@@ -620,13 +620,11 @@ impl Core {
             .map_or((0, 0), |v| (v.f_bavail.saturating_mul(v.f_frsize), v.f_blocks.saturating_mul(v.f_frsize)))
     }
 
-    /// The members with the storage role, from the member log. Read before the state lock,
-    /// since members come first.
+    /// The members that are there to hold copies, from the member log. Read before the state
+    /// lock, since members come first.
     fn storage_ids(&self) -> HashSet<EndpointId> {
-        self.members.read().unwrap().view.members.iter()
-            .filter(|(_, m)| m.role == Role::Storage)
-            .map(|(id, _)| *id)
-            .collect()
+        let m = self.members.read().unwrap();
+        m.view.members.keys().copied().filter(|id| m.view.keeps_copies(id)).collect()
     }
 
     /// Who must hold a copy before a computer's copy may leave: the online storage devices.
@@ -986,7 +984,7 @@ impl Core {
             wanted.keys().filter(|h| !current.contains(*h)).copied().collect()
         };
         st.past = past;
-        st.storage = m.view.members.iter().filter(|(_, m)| m.role == Role::Storage).map(|(id, _)| *id).collect();
+        st.storage = m.view.members.keys().copied().filter(|id| m.view.keeps_copies(id)).collect();
         let me = self.ep.id();
         let mut mine = HashSet::new();
         for h in st.index.records.values().flat_map(|r| &r.heads).filter(|h| h.author == me) {
@@ -2232,7 +2230,7 @@ impl Core {
         let offload = self.set.offload();
         let recent = self.set.recent();
         let copies_target = self.copies_target();
-        let storage_member = self.role() == Some(Role::Storage);
+        let storage_member = self.keeps_copies();
         let storage_set = if storage_member && copies_target.is_some() { storage() } else { HashSet::new() };
         // Others may still be counting on the copies here, and dropping theirs.
         let relied_on = uncounted && !self.may_rely_on_others();
@@ -2411,7 +2409,8 @@ impl Core {
         // setting once: it can change while this runs.
         let replicas = self.set.replicas();
         let Some(role) = self.role() else { return vec![] };
-        let target = if role == Role::Storage { self.copies_target() } else { None };
+        let keeper = self.keeps_copies();
+        let target = if keeper { self.copies_target() } else { None };
         let storage = if target.is_some() { self.storage_ids() } else { HashSet::new() };
         let capacity = self.set.cache_limit().min(self.volume().1).max(1);
         let automatic = (replicas != 0 || target.is_some()) && self.started.elapsed() >= Duration::from_secs(8);
@@ -2497,7 +2496,7 @@ impl Core {
         }
         if target.is_some() { stalls.passed(Instant::now(), &held, owed_blobs, batch.is_empty()) }
         drop(stalls);
-        if role == Role::Storage {
+        if keeper {
             let mut room = self.room.lock().unwrap();
             (room.blobs, room.short) = (blocked, bytes.saturating_sub(free));
         }

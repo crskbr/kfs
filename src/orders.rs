@@ -18,6 +18,19 @@ use crate::config::write_durable;
 pub const POOL_ID_CONTEXT: &str = "puddle service pool id v1";
 pub const CHALLENGE_CONTEXT: &str = "puddle console order challenge v1";
 const CHECK_CONTEXT: &str = "puddle console passkey check v1";
+const DEVICE_CODE_CONTEXT: &str = "puddle 2026-12 pinned passkey code v1";
+
+fn short_code(context: &str, parts: &[&str]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        bytes.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    // 80 bits. The server may choose the key it offers and knows the code it has to match, so
+    // it could search for a match to a short one.
+    let code = data_encoding::BASE32_NOPAD.encode(&blake3::derive_key(context, &bytes)[..10]);
+    format!("{}-{}-{}-{}", &code[..4], &code[4..8], &code[8..12], &code[12..])
+}
 const DOMAIN: &[u8] = b"puddle-console-order\0";
 const MAX_ORDER_AGE: u64 = 60 * 60 * 1000;
 const MAX_FUTURE: u64 = 5 * 60 * 1000;
@@ -29,7 +42,7 @@ pub fn service_pool_id(pool: &EndpointId) -> String {
     HEXLOWER.encode(&blake3::derive_key(POOL_ID_CONTEXT, pool.as_bytes()))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Hex32(pub [u8; 32]);
 
 impl Serialize for Hex32 {
@@ -351,17 +364,13 @@ impl Passkey {
         self.validate()?;
         // The derived ID, so the console can show the same code without learning the real one.
         let pool = service_pool_id(pool);
-        let mut bytes = Vec::new();
-        for part in [self.org_id.as_bytes(), pool.as_bytes(), self.credential_id.as_bytes(),
-            self.public_key.as_bytes(), self.rp_id.as_bytes(), self.origin.as_bytes()] {
-            bytes.extend_from_slice(&(part.len() as u16).to_be_bytes());
-            bytes.extend_from_slice(part);
-        }
-        let digest = blake3::derive_key(CHECK_CONTEXT, &bytes);
-        // 80 bits. The server may choose the key it offers and knows the code it has to match, so
-        // it could search for a match to a short one.
-        let code = data_encoding::BASE32_NOPAD.encode(&digest[..10]);
-        Ok(format!("{}-{}-{}-{}", &code[..4], &code[4..8], &code[8..12], &code[12..]))
+        Ok(short_code(CHECK_CONTEXT, &[&self.org_id, &pool, &self.credential_id, &self.public_key, &self.rp_id, &self.origin]))
+    }
+
+    /// The same on every device that knows this passkey, to compare what the service told each.
+    pub fn device_code(&self) -> String {
+        short_code(DEVICE_CODE_CONTEXT, &[&self.org_id, &self.credential_id, &self.public_key, &self.rp_id, &self.origin,
+            self.backup_key.as_deref().unwrap_or_default()])
     }
 }
 
@@ -447,29 +456,29 @@ pub fn verify(order: &Order, assertion: &Assertion, key: &Passkey) -> Result<()>
     verifier.verify(&message, &signature).map_err(|_| anyhow!("invalid WebAuthn signature"))
 }
 
-/// The ID is fsynced before the caller can act. A crash after this point may
-/// lose the action, but it can never make it run again on this executor.
-pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
-    order.validate()?;
-    let dir = File::open(home)?;
-    dir.lock()?;
-    let path = home.join("orders-used.bin");
-    let old = match fs::read(&path) {
+fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
+    match action {
+        Action::SetStorageLimit { device, .. } => (1, *device.as_bytes()),
+        Action::SetOffload { device, .. } => (2, *device.as_bytes()),
+        Action::SetCacheDays { device, .. } => (3, *device.as_bytes()),
+        Action::RemoveDevice { device } => (5, *device.as_bytes()),
+        Action::RemovePerson { person } => (6, *person.as_bytes()),
+        Action::CreatePool { .. } => (7, id.0),
+        Action::AddDevices { .. } => (8, id.0),
+        Action::SetDevice { device, .. } => (9, *device.as_bytes()),
+    }
+}
+
+/// The caller holds the directory lock. Fails if the order, or a newer one for the same
+/// target, was used here before.
+fn check_used(home: &Path, order: &Order) -> Result<Vec<u8>> {
+    let old = match fs::read(home.join("orders-used.bin")) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).context("reading used order IDs"),
     };
     ensure!(old.len() <= MAX_JOURNAL && old.len() % RECORD_LEN == 0, "damaged or full order ID journal");
-    let (tag, target) = match &order.action {
-        Action::SetStorageLimit { device, .. } => (1u8, device.as_bytes()),
-        Action::SetOffload { device, .. } => (2, device.as_bytes()),
-        Action::SetCacheDays { device, .. } => (3, device.as_bytes()),
-        Action::RemoveDevice { device } => (5, device.as_bytes()),
-        Action::RemovePerson { person } => (6, person.as_bytes()),
-        Action::CreatePool { .. } => (7, &order.id.0),
-        Action::AddDevices { .. } => (8, &order.id.0),
-        Action::SetDevice { device, .. } => (9, device.as_bytes()),
-    };
+    let (tag, target) = target(&order.action, &order.id);
     for record in old.chunks_exact(RECORD_LEN) {
         ensure!(record[..32] != order.id.0, "order already used");
         if record[40] == tag && record[41..] == target[..] {
@@ -479,12 +488,31 @@ pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
         }
     }
     ensure!(old.len() <= MAX_JOURNAL - RECORD_LEN, "order ID journal is full");
+    Ok(old)
+}
+
+/// For an order that can be repeated without harm: look first, and use it up once it is done.
+pub fn check_unused(home: &Path, order: &Order) -> Result<()> {
+    let dir = File::open(home)?;
+    dir.lock()?;
+    check_used(home, order).map(drop)
+}
+
+/// The ID is fsynced before the caller can act. A crash after this point may
+/// lose the action, but it can never make it run again on this executor.
+pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
+    order.validate()?;
+    let dir = File::open(home)?;
+    dir.lock()?;
+    let old = check_used(home, order)?;
+    let path = home.join("orders-used.bin");
+    let (tag, target) = target(&order.action, &order.id);
     let new_file = old.is_empty() && !path.exists();
     let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
     file.write_all(&order.id.0)?;
     file.write_all(&order.issued_ms.to_be_bytes())?;
     file.write_all(&[tag])?;
-    file.write_all(target)?;
+    file.write_all(&target)?;
     file.sync_all()?;
     if new_file { dir.sync_all()?; }
     Ok(())
@@ -607,6 +635,22 @@ mod tests {
             verify(&order, &a, &key).unwrap();
         }
         assert!(low > 0 && high > 0, "{low} low, {high} high");
+    }
+
+    #[test]
+    fn device_code_covers_every_field() {
+        let (key, _) = testing::passkey(7);
+        let mut codes = vec![key.device_code()];
+        for change in [|k: &mut Passkey| k.org_id.push('x'), |k| k.credential_id.push('x'), |k| k.public_key.push('x'),
+            |k| k.rp_id.push('x'), |k| k.origin.push('x'), |k| k.backup_key = Some("x".into())] {
+            let mut k = key.clone();
+            change(&mut k);
+            codes.push(k.device_code());
+        }
+        let all = codes.len();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), all);
     }
 
     #[test]

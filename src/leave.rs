@@ -52,6 +52,10 @@ pub const OWN_FILES: &[&str] = &[
     "nfs.sock",
     "life.json",
     "life.tmp",
+    "recovery.key",
+    "backup.json",
+    "orders-passkeys.json",
+    "orders-used.bin",
     "pool.lock",
     // Leftovers of write_private, which writes `<file>.tmp` before renaming it into place.
     "config.tmp",
@@ -103,6 +107,9 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
         config::leaving_metadata(home, store.as_deref())?.name
     };
     // Nothing changes until the checks pass.
+    if !force && home.join("recovery.key").exists() {
+        bail!("Not leaving {name:?}: its recovery code is only on this device. Run `puddle --pool {name:?} recovery-code` and write it down first, or add --force to lose it");
+    }
     let mut running = crate::read_status(home).ok();
     while !force && running.as_ref().is_some_and(|s| s.uptime < SETTLED) {
         std::thread::sleep(Duration::from_secs(1));
@@ -354,6 +361,12 @@ fn delete_own(home: &Path) -> Result<()> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    // One for each order that other devices still had to be told of.
+    for entry in std::fs::read_dir(home)?.flatten() {
+        if entry.file_name().to_str().is_some_and(|n| n.starts_with("welcome-") && n.len() == 72) {
+            std::fs::remove_file(entry.path())?;
         }
     }
     for name in OWN_DIRS {
