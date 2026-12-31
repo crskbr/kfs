@@ -382,6 +382,9 @@ impl Core {
                     // The invite text is untrusted. Check its signed role as well.
                     ensure!(!cfg.external_keys() || !self.set.transient || role != Role::Storage,
                         "a phone cannot join as storage");
+                    // Refused before the member list is kept: it can hold the pool key sealed for this device.
+                    ensure!(role == invite.role,
+                        "this invite says {}, but the pool let this device in as {role}. Ask for a new invite", invite.role);
                     return self.change_members(|log, _| {
                         log.merge(theirs.ops());
                         Ok(())
