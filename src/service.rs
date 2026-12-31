@@ -60,7 +60,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 pub fn disclosure(service_url: &str) -> String {
     format!(
         "Linking this device to {service_url}.\n\
-         The service will see this device's name, pool names, sizes, roles, storage use and when it is online.\n\
+         The service will see this device's name, pool names, sizes, roles, storage use and when it is online,\n\
+         and its public keys in each pool: this device's and its owner's.\n\
          An approved console order also reveals its target public keys, value and passkey assertion.\n\
          It never sees file names, contents or private keys."
     )
@@ -616,6 +617,10 @@ async fn link_machine_with(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSnapshot {
     pub pool: EndpointId,
+    /// This device's own public key in the pool.
+    pub device: EndpointId,
+    /// The person this device was enrolled for, if any.
+    pub person: Option<EndpointId>,
     pub name: String,
     pub role: Option<Role>,
     pub size: u64,
@@ -647,6 +652,11 @@ pub struct ReportPool {
     pub role: String,
     pub holds: u64,
     pub complete: bool,
+    /// Public keys that a passkey order has to name. A device reports only its own.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
 }
 
 pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
@@ -676,6 +686,8 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 role: role.to_string(),
                 holds: cap(s.holds),
                 complete: s.complete,
+                device_id: Some(s.device.to_string()),
+                person_id: s.person.map(|id| id.to_string()),
             });
         }
     }
@@ -1605,6 +1617,8 @@ mod tests {
 
         let mut snap = PoolSnapshot {
             pool: iroh::SecretKey::generate().public(),
+            device: iroh::SecretKey::generate().public(),
+            person: None,
             name: "studio".into(),
             role: Some(Role::Editor),
             size: 0,
@@ -1678,6 +1692,8 @@ mod tests {
             base.join("pool-a"),
             PoolSnapshot {
                 pool: pool_id,
+                device: iroh::SecretKey::generate().public(),
+                person: None,
                 name: "studio".into(),
                 role: Some(Role::Admin),
                 size: 1024,
@@ -1707,7 +1723,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn report_from_real_pool_omits_file_names_raw_pool_id_and_member_ids() -> Result<()> {
+    async fn report_from_real_pool_omits_file_names_raw_pool_id_and_other_members() -> Result<()> {
         use crate::{
             config::Config,
             index::FileBody,
@@ -1746,7 +1762,6 @@ mod tests {
         assert!(!json.contains("payroll"), "leaked file path part: {json}");
         assert!(!json.contains(&pool_id.to_string()), "leaked raw pool ID: {json}");
         assert!(!json.contains(&pool_id.fmt_short().to_string()), "leaked short pool ID: {json}");
-        assert!(!json.contains(&alice_id.to_string()), "leaked member ID: {json}");
         assert!(!json.contains(&bob_id.to_string()), "leaked member ID: {json}");
         assert!(!json.contains("bob-box"), "leaked peer device name: {json}");
 
@@ -1754,6 +1769,8 @@ mod tests {
         assert!(report.admin);
         assert_eq!(report.pools.len(), 1);
         assert_eq!(report.pools[0].id, service_pool_id(&pool_id));
+        assert_eq!(report.pools[0].device_id, Some(alice_id.to_string()));
+        assert_eq!(report.pools[0].person_id, None);
         assert_eq!(report.pools[0].name, "Studio");
         assert_eq!(report.pools[0].role, "admin");
         assert_eq!(report.pools[0].size, file_size);

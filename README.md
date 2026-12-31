@@ -768,8 +768,9 @@ There is no public service yet.
 `puddle up` prints what the service will see and a URL to open in your browser. Once you
 confirm there, it saves the link in `service.json` (mode `0600`). While `puddle start` runs,
 it reports this device's Puddle version, storage use, limit, offload setting, and each
-pool's derived ID, name, size, role, held bytes and completeness. It never sends file
-names, paths, contents, member lists, addresses, keys, invites or recovery codes.
+pool's derived ID, name, size, role, held bytes and completeness, with this device's own
+public key there and its owner's. It never sends file names, paths, contents, member lists,
+addresses, private keys, invites or recovery codes.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without
 printing the token. `puddle down` removes `service.json` offline and stops reporting without

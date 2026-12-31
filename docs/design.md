@@ -358,7 +358,7 @@ one before it by the same author.
 - **Console orders (optional `service` build).** An admin device keeps its own
   passkey public keys, RP IDs, origins and organization IDs in a private local
   file. A local `puddle passkey add` shows a check code derived from the key
-  and asks for that code before saving it; `list` and `remove` use the same
+  and the derived pool ID, and asks for that code before saving it; `list` and `remove` use the same
   local record. This is per admin device rather than a member-log operation:
   it gives each admin an independent way to revoke a browser credential without
   changing the pool's authorization rules or exposing credential IDs to storage
@@ -367,6 +367,9 @@ one before it by the same author.
   key becomes an admin again, remove unwanted passkeys locally. Different admins do not merge passkey lists; register or
   revoke a credential on each admin device that should accept it. Older builds
   ignore these local files, so a mixed-version pool retains the same member log.
+  Each linked device reports its own public key in the pool, and the key of the
+  person it was enrolled for, because an order has to name them. Both are
+  hints: the executor checks its member log, never the report.
   An order binds the organization, derived pool ID, one executor, exact target
   keys and values, random ID, issue time and expiry. The challenge is BLAKE3
   `derive_key` over the canonical encoding in `tests/order_vectors.json`.

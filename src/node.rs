@@ -2454,8 +2454,11 @@ impl Core {
             }
         };
         let role = self.role();
+        let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
         crate::service::PoolSnapshot {
             pool: self.pool,
+            device: self.ep.id(),
+            person,
             name: self.name.clone(),
             role,
             size: counts.pool_size,

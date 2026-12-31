@@ -197,6 +197,8 @@ impl Passkey {
 
     pub fn check_code(&self, pool: &EndpointId) -> Result<String> {
         self.validate()?;
+        // The derived ID, so the console can show the same code without learning the real one.
+        let pool = crate::service::service_pool_id(pool);
         let mut bytes = Vec::new();
         for part in [self.org_id.as_bytes(), pool.as_bytes(), self.credential_id.as_bytes(),
             self.public_key.as_bytes(), self.rp_id.as_bytes(), self.origin.as_bytes()] {
@@ -444,7 +446,8 @@ mod tests {
         let (_, key, _) = sample();
         let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let code = key.check_code(&pool).unwrap();
-        assert_eq!(code.len(), 19);
+        // The console's tests expect the same value.
+        assert_eq!(code, "EAJT-667G-OIVW-HR32");
         let mut other = key.clone(); other.credential_id = BASE64URL_NOPAD.encode(&[4; 16]);
         assert_ne!(other.check_code(&pool).unwrap(), code);
         let mut other = key.clone(); other.org_id = "02".repeat(16);
