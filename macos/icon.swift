@@ -16,7 +16,7 @@ for points in [16, 32, 128, 256, 512] {
         NSGraphicsContext.current!.imageInterpolation = .high
         let tile = NSRect(x: px * 0.1, y: px * 0.1, width: px * 0.8, height: px * 0.8)
         let shape = NSBezierPath(roundedRect: tile, xRadius: px * 0.18, yRadius: px * 0.18)
-        NSColor(red: 1, green: 0.95, blue: 0.84, alpha: 1).setFill()
+        NSColor(red: 0.812, green: 0.91, blue: 0.984, alpha: 1).setFill()
         shape.fill()
         shape.addClip()
         let width = tile.width * 0.94
