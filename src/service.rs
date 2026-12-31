@@ -41,6 +41,10 @@ const RATE_LIMIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_LINK_WAIT: Duration = Duration::from_secs(15 * 60);
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+/// Totals change every second during a transfer. Changes wait this long after the last report.
+const CHANGE_INTERVAL: Duration = Duration::from_secs(10);
+/// Pools take a moment to open. Until then "no pools" would be wrong, so nothing is sent.
+const STARTUP_GRACE: Duration = Duration::from_secs(10);
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -357,7 +361,6 @@ struct LinkStartResponse {
     poll_secret: String,
     link_code: String,
     url: String,
-    expires: u64,
 }
 
 #[derive(Serialize)]
@@ -451,16 +454,12 @@ async fn link_machine_with(
     let poll_secret = zeroize::Zeroizing::new(validate_field("poll_secret", &started.poll_secret, MAX_POLL_SECRET_LEN)?);
     let _link_code = validate_field("link_code", &started.link_code, MAX_LINK_CODE_LEN)?;
     let display_url = validate_display_url(&started.url)?;
-    ensure!(started.expires > 0, "service returned an invalid expiry");
 
     on_url(&display_url);
 
-    let now = now_ms();
-    if started.expires <= now {
-        bail!("link expired; run `kfs up` again");
-    }
-    let wait_ms = started.expires.saturating_sub(now);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms).min(MAX_LINK_WAIT);
+    // The service decides when the link expires and answers 404. This device's clock may be
+    // wrong, so its `expires` time is not compared here.
+    let deadline = Instant::now() + MAX_LINK_WAIT;
     let poll_url = format!("{base_url}/v1/link/poll");
     let mut next_wait = poll_interval;
 
@@ -470,7 +469,7 @@ async fn link_machine_with(
             _ = tokio::time::sleep(next_wait) => {}
         }
         next_wait = poll_interval;
-        if Instant::now() >= deadline || now_ms() >= started.expires {
+        if Instant::now() >= deadline {
             bail!("link expired; run `kfs up` again");
         }
 
@@ -513,7 +512,15 @@ async fn link_machine_with(
             tracing::debug!("link poll got {status}, retrying");
             continue;
         }
-        let body = read_bounded(resp, MAX_RESPONSE_BYTES).await?;
+        let body = match read_bounded(resp, MAX_RESPONSE_BYTES).await {
+            Ok(body) => body,
+            // The connection broke mid-reply. The same secret gets a fresh token.
+            Err(e) if e.is::<reqwest::Error>() => {
+                tracing::debug!("link poll reply was cut off, retrying: {e:#}");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if !status.is_success() {
             bail!("{}", format_service_error(status, &body));
         }
@@ -727,6 +734,8 @@ async fn send_report(
 #[derive(Clone, Copy)]
 struct ReporterConfig {
     report_interval: Duration,
+    change_interval: Duration,
+    startup_grace: Duration,
     reload_interval: Duration,
     backoff_base: Duration,
     backoff_max: Duration,
@@ -736,6 +745,8 @@ impl Default for ReporterConfig {
     fn default() -> Self {
         Self {
             report_interval: REPORT_INTERVAL,
+            change_interval: CHANGE_INTERVAL,
+            startup_grace: STARTUP_GRACE,
             reload_interval: RELOAD_INTERVAL,
             backoff_base: BACKOFF_BASE,
             backoff_max: BACKOFF_MAX,
@@ -762,7 +773,10 @@ async fn run_reporter_with(
         }
     };
 
+    let started = Instant::now();
     let mut active_key: Option<(String, String, String)> = None;
+    // Saved for `kfs up --status`, at most once per report interval to spare the disk.
+    let mut last_saved_at: Option<Instant> = None;
     let mut last_sent: Option<ReportRequest> = None;
     let mut last_sent_at: Option<Instant> = None;
     let mut failures: u32 = 0;
@@ -806,6 +820,7 @@ async fn run_reporter_with(
         let key = (url.clone(), machine_id.clone(), token.clone());
         if active_key.as_ref() != Some(&key) {
             active_key = Some(key);
+            last_saved_at = None;
             last_sent = None;
             last_sent_at = None;
             failures = 0;
@@ -825,8 +840,9 @@ async fn run_reporter_with(
         }
 
         let report = registry.build_report();
-        let due = last_sent.as_ref() != Some(&report)
-            || last_sent_at.is_none_or(|t| t.elapsed() >= cfg.report_interval);
+        let opening = report.pools.is_empty() && started.elapsed() < cfg.startup_grace;
+        let wait_for = if last_sent.as_ref() == Some(&report) { cfg.report_interval } else { cfg.change_interval };
+        let due = !opening && last_sent_at.is_none_or(|t| t.elapsed() >= wait_for);
 
         if due {
             let outcome = tokio::select! {
@@ -839,8 +855,11 @@ async fn run_reporter_with(
                     last_sent_at = Some(Instant::now());
                     failures = 0;
                     next_retry = None;
-                    if let Err(e) = record_report(&base, &url, &machine_id, &token, now_ms()) {
-                        tracing::debug!("updating service.json after report: {e:#}");
+                    if last_saved_at.is_none_or(|t| t.elapsed() >= cfg.report_interval / 2) {
+                        match record_report(&base, &url, &machine_id, &token, now_ms()) {
+                            Ok(_) => last_saved_at = Some(Instant::now()),
+                            Err(e) => tracing::debug!("updating service.json after report: {e:#}"),
+                        }
                     }
                 }
                 Ok(ReportOutcome::Unauthorized) => {
@@ -872,13 +891,15 @@ async fn run_reporter_with(
             continue;
         }
 
-        let until_heartbeat = last_sent_at
-            .map(|t| cfg.report_interval.saturating_sub(t.elapsed()))
-            .unwrap_or(Duration::ZERO);
-        let wait = until_heartbeat.min(cfg.reload_interval);
+        let until_due = match last_sent_at {
+            Some(t) => wait_for.saturating_sub(t.elapsed()),
+            None => cfg.startup_grace.saturating_sub(started.elapsed()),
+        };
+        let wait = until_due.min(cfg.reload_interval);
+        let pacing = last_sent.is_some() && last_sent.as_ref() != Some(&report);
         tokio::select! {
             _ = stop.wait_for(|s| *s) => break,
-            _ = registry.notified() => {}
+            _ = registry.notified(), if !pacing => {}
             _ = tokio::time::sleep(wait) => {}
         }
     }
@@ -1252,12 +1273,15 @@ mod tests {
                             "poll_secret": "d".repeat(64),
                             "link_code": "LOST1234",
                             "url": "https://service.example/d/LOST1234",
-                            "expires": now_ms() + 60_000,
+                            // As seen by a device whose clock runs far ahead.
+                            "expires": 1,
                         }),
                     ),
                     "/v1/link/poll" => match polls.fetch_add(1, Ordering::SeqCst) {
                         0 => TestReply::Drop,
                         1 => TestReply::status(503, "Service Unavailable"),
+                        // Cut off after the headers, with the token already issued.
+                        2 => TestReply::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{\"status\":".to_vec()),
                         _ => TestReply::json(
                             200,
                             "OK",
@@ -1284,7 +1308,7 @@ mod tests {
                 machine_id: "22222222222222222222222222222222".into(),
             }
         );
-        assert_eq!(polls.load(Ordering::SeqCst), 3);
+        assert_eq!(polls.load(Ordering::SeqCst), 4);
         srv.abort();
         std::fs::remove_dir_all(&base).ok();
     }
@@ -1400,6 +1424,8 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let cfg = ReporterConfig {
             report_interval: Duration::from_millis(40),
+            change_interval: Duration::from_millis(10),
+            startup_grace: Duration::ZERO,
             reload_interval: Duration::from_millis(20),
             backoff_base: Duration::from_millis(10),
             backoff_max: Duration::from_millis(50),
@@ -1447,6 +1473,8 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let cfg = ReporterConfig {
             report_interval: Duration::from_secs(60),
+            change_interval: Duration::from_millis(10),
+            startup_grace: Duration::ZERO,
             reload_interval: Duration::from_millis(20),
             backoff_base: Duration::from_millis(10),
             backoff_max: Duration::from_millis(50),
@@ -1473,6 +1501,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reporter_waits_for_pools_to_open_and_paces_changes() {
+        let base = scratch("rep-pace");
+        let received = Arc::new(Mutex::new(Vec::<ReportRequest>::new()));
+        let received_srv = received.clone();
+        let (url, srv) = start_server(move |req| {
+            received_srv.lock().unwrap().push(serde_json::from_slice(&req.body).unwrap());
+            async { TestReply::status(204, "No Content") }
+        })
+        .await;
+        save_linked(&base, url, "66666666666666666666666666666666".into(), "tok-pace".into()).unwrap();
+        let registry = PoolRegistry::new();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let cfg = ReporterConfig {
+            report_interval: Duration::from_secs(60),
+            change_interval: Duration::from_millis(500),
+            startup_grace: Duration::from_secs(60),
+            reload_interval: Duration::from_millis(10),
+            backoff_base: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(50),
+        };
+        let task = tokio::spawn(run_reporter_with(base.clone(), registry.clone(), stop_rx, cfg));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(received.lock().unwrap().is_empty(), "reported no pools while they were still opening");
+
+        let mut snap = PoolSnapshot {
+            pool: iroh::SecretKey::generate().public(),
+            name: "studio".into(),
+            role: Some(Role::Editor),
+            size: 0,
+            holds: 0,
+            used: 0,
+            limit: 0,
+            offload: false,
+            transient: false,
+            complete: false,
+        };
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(900) {
+            snap.size += 1;
+            registry.update(base.join("pool-a"), snap.clone());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let got = received.lock().unwrap().clone();
+        assert!((2..=4).contains(&got.len()), "sent {} reports", got.len());
+        assert_eq!(got.last().unwrap().pools[0].size, snap.size, "the last change was not reported");
+
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[tokio::test]
     async fn reporter_notices_up_and_down_without_restart() {
         let base = scratch("rep-live-up-down");
         let received = Arc::new(Mutex::new(Vec::<ReportRequest>::new()));
@@ -1494,6 +1576,8 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let cfg = ReporterConfig {
             report_interval: Duration::from_secs(60),
+            change_interval: Duration::from_millis(10),
+            startup_grace: Duration::ZERO,
             reload_interval: Duration::from_millis(20),
             backoff_base: Duration::from_millis(10),
             backoff_max: Duration::from_millis(50),
@@ -1638,22 +1722,22 @@ mod tests {
         // Once wanted_known is true and all current blobs are held, complete is true.
         let h1 = iroh_blobs::Hash::new("blob-1");
         let h2 = iroh_blobs::Hash::new("blob-2");
-        core.set_storage_wanted_for_service(&[(h1, 1000), (h2, 2000)], &[h1, h2], true);
-        let snap = core.service_snapshot();
-        assert!(snap.complete);
-        assert_eq!(snap.size, 3000);
-        assert_eq!(snap.holds, 3000);
-
+        // The running node recomputes this state now and then, so set it again until it is seen.
+        let settles = |wanted: &[(iroh_blobs::Hash, u64)], held: &[iroh_blobs::Hash], known, expected: (bool, u64, u64)| {
+            let mut seen = None;
+            for _ in 0..50 {
+                core.set_storage_wanted_for_service(wanted, held, known);
+                let snap = core.service_snapshot();
+                seen = Some((snap.complete, snap.size, snap.holds));
+                if seen == Some(expected) { return }
+            }
+            panic!("expected {expected:?}, last saw {seen:?}");
+        };
+        settles(&[(h1, 1000), (h2, 2000)], &[h1, h2], true, (true, 3000, 3000));
         // Missing one current blob -> complete is false.
-        core.set_storage_wanted_for_service(&[(h1, 1000), (h2, 2000)], &[h1], true);
-        let snap = core.service_snapshot();
-        assert!(!snap.complete);
-        assert_eq!(snap.size, 3000);
-        assert_eq!(snap.holds, 1000);
-
+        settles(&[(h1, 1000), (h2, 2000)], &[h1], true, (false, 3000, 1000));
         // wanted_known false even when holding all listed blobs -> complete is false.
-        core.set_storage_wanted_for_service(&[(h1, 1000)], &[h1], false);
-        assert!(!core.service_snapshot().complete);
+        settles(&[(h1, 1000)], &[h1], false, (false, 1000, 1000));
 
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
