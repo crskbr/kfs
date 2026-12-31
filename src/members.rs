@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{EndpointId, SecretKey, Signature};
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Key, SealKey, open_bytes, seal_bytes, seal_to};
 use crate::index::Keep;
+use crate::orders::{Action, DeviceSettings, Founding, KeepMode, SignedOrder, service_pool_id};
 
 /// Identifies a pool key without revealing it.
 pub type KeyId = [u8; 16];
@@ -32,6 +34,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A device let in just before its invite expired still gets the key this much later.
 const LATE_MS: u64 = 7 * DAY_MS;
 const NO_KEY_YET: &str = "this device does not have the pool's key yet; wait until another member has given it";
+const USE_CONSOLE: &str = "this pool was made in the console; add and remove devices there";
 const SIG_PREFIX: &[u8] = b"puddle-member-v2";
 const JOIN_PREFIX: &[u8] = b"puddle-member-join-v2";
 
@@ -126,14 +129,33 @@ pub enum Body {
     RenewEnrollment { user: EndpointId, previous: OpHash },
     /// Desired copies on distinct storage devices. None restores the old behavior.
     SetCopies { number: u32, copies: Option<u8> },
+    /// By the root, right after it admits itself: from now on only orders signed by one of
+    /// these passkeys, and the root, change who is in the pool. See `governed`.
+    Founding { #[serde(with = "as_json")] founding: Box<Founding> },
+    /// An order signed by such a passkey, written by the member that carries it out.
+    Ordered { #[serde(with = "as_json")] signed: Box<SignedOrder> },
     /// From a newer puddle. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
     Unknown,
 }
 
+/// Orders are JSON where they are signed and sent, so the log holds the same JSON as bytes.
+/// `read_known` accepts only the one form that this writes.
+mod as_json {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer, T: Serialize>(value: &T, s: S) -> std::result::Result<S::Ok, S::Error> {
+        serde_json::to_vec(value).map_err(serde::ser::Error::custom)?.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> std::result::Result<T, D::Error> {
+        serde_json::from_slice(&Vec::<u8>::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 14;
+const KINDS: u32 = 16;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -169,6 +191,23 @@ struct Stored {
     hash: OpHash,
     signed: SignedOp,
     op: Op,
+    /// Whether a passkey of the founding with this hash signed the order in it. Checking takes
+    /// far longer than the rest of a view.
+    approved: OnceLock<(OpHash, bool)>,
+}
+
+impl Stored {
+    fn new(hash: OpHash, signed: SignedOp, op: Op) -> Self {
+        Self { hash, signed, op, approved: OnceLock::new() }
+    }
+
+    /// The order in this operation, if a passkey of this pool signed it.
+    fn order(&self, by: &OpHash, founding: &Founding) -> Option<&SignedOrder> {
+        let Body::Ordered { signed } = &self.op.body else { return None };
+        let check = || founding.approves(signed).is_ok();
+        let &(at, ok) = self.approved.get_or_init(|| (*by, check()));
+        (if at == *by { ok } else { check() }).then_some(signed)
+    }
 }
 
 #[derive(Clone)]
@@ -237,6 +276,20 @@ pub struct View {
     /// The number, operation and value of the history setting, if an admin made one.
     keep: Option<(u32, OpHash, Keep)>,
     copies: Option<(u32, OpHash, Option<u8>)>,
+    /// Set for a pool made in the console.
+    pub(crate) governed: Option<Governed>,
+}
+
+/// What only a pool made in the console has. Passkeys decide who is in it, and every member
+/// is an equal: `Role::Admin` stands for that, without its power over other members.
+#[derive(Debug, Clone)]
+pub struct Governed {
+    pub founding: Founding,
+    /// The settings each device was last given in the console.
+    pub settings: BTreeMap<EndpointId, DeviceSettings>,
+    /// Keys by devices that were removed since. Nobody may use them for anything new, but
+    /// they still open what was encrypted before.
+    old_epochs: Vec<EpochRec>,
 }
 
 #[derive(Debug, Clone)]
@@ -366,6 +419,17 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
         Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
         Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
         Body::SetCopies { copies, .. } => ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default"),
+        Body::Founding { founding } => {
+            ensure!(op.author == *pool && op.n == 2, "only the root founds a pool, once");
+            founding.validate()?;
+        }
+        Body::Ordered { signed } => {
+            let order = &signed.order;
+            order.validate()?;
+            ensure!(order.executor == op.author && order.pool_id == service_pool_id(pool), "order for another device or pool");
+            ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
+                "not an order that is kept");
+        }
         Body::Remove { .. }
         | Body::Grant { .. }
         | Body::RevokeEnrollment { .. }
@@ -446,6 +510,140 @@ impl Log {
         Ok((log, key))
     }
 
+    /// Starts a pool as ordered in the console, on the device that carries out the order. The
+    /// caller has checked that the order is for this device and has not expired.
+    pub fn found(root: &SecretKey, maker: &Device, founding: Founding, now: u64) -> Result<(Log, Key)> {
+        founding.validate()?;
+        let Action::CreatePool { members, .. } = &founding.create.order.action else { bail!("not a create order") };
+        ensure!(founding.create.order.executor == maker.id && members.iter().any(|m| m.device == maker.id && m.seal_key.0 == maker.seal),
+            "the order names another device or key");
+        let pool = root.public();
+        ensure!(members.iter().all(|m| m.device != pool), "a device cannot be the root");
+        let root_device = Device { id: pool, seal: root_seal(root).public(), name: "Recovery code".into() };
+        let mut to = vec![(pool, root_device.seal)];
+        to.extend(members.iter().map(|m| (m.device, m.seal_key.0)));
+        let mut log = Log::new(pool);
+        log.push(root, Body::Add { device: root_device, role: Role::Admin }, now)?;
+        log.push(root, Body::Founding { founding: Box::new(founding) }, now)?;
+        let key: Key = rand::random();
+        let kid = key_id(&key);
+        let sealed = to.iter()
+            .map(|(id, seal)| Ok((*id, seal_to(seal, &envelope_ctx(&pool, &kid, id), &key)?)))
+            .collect::<Result<_>>()?;
+        let ring = seal_bytes(&key, &ring_ctx(&pool, &kid), &postcard::to_stdvec(&Ring::new())?);
+        log.push(root, Body::Epoch { number: 1, key: kid, sealed, ring }, now)?;
+        ensure!(log.view().role(&maker.id).is_some(), "could not make the pool");
+        Ok((log, key))
+    }
+
+    /// Records an order for a pool made in the console, and does what follows from it: new
+    /// devices get the key, and a removal changes it. The caller has checked that the order is
+    /// fresh, and `me` is its executor. Doing it again changes nothing.
+    pub fn carry_out(&mut self, me: &SecretKey, signed: SignedOrder, ring: &Ring, now: u64) -> Result<()> {
+        let view = self.view();
+        let founding = &view.governed.as_ref().context("this pool was not made in the console")?.founding;
+        let by = me.public();
+        ensure!(view.role(&by).is_some(), "this device is no longer a member");
+        ensure!(signed.order.executor == by, "the order is for another device");
+        founding.approves(&signed)?;
+        ensure!(!matches!(signed.order.action, Action::AddDevices { .. }) || view.epoch().is_some_and(|(_, k)| ring.contains_key(&k)), NO_KEY_YET);
+        if let Action::AddDevices { members } = &signed.order.action {
+            for m in members {
+                ensure!(m.device != self.pool && !view.removed.contains(&m.device), "a removed device needs a new key to come back");
+                ensure!(view.nodes.get(&m.device).is_none_or(|n| n.device.seal == m.seal_key.0), "this device is already known by another key");
+            }
+        }
+        if let Action::RemoveDevice { device } = &signed.order.action {
+            ensure!(*device != by, "another device must carry out the removal of this one");
+            ensure!(view.nodes.contains_key(device) && *device != self.pool, "not a device of this pool");
+        }
+        let action = signed.order.action.clone();
+        let known = self.ops.values().any(|s| matches!(&s.op.body, Body::Ordered { signed: s } if s.order == signed.order));
+        if !known { self.push(me, Body::Ordered { signed: Box::new(signed) }, now)?; }
+        let view = self.view();
+        match action {
+            Action::AddDevices { members } => {
+                ensure!(members.iter().all(|m| view.role(&m.device).is_some()), "the devices were not recorded");
+                // A pending rotation gives the new key to everybody.
+                if view.needs_rotation() { return self.rotate(me, ring, now).map(drop) }
+                let lacking = view.without_key(now);
+                for m in members.iter().filter(|m| lacking.contains(&m.device)) {
+                    self.grant(me, m.device, ring, now)?;
+                }
+            }
+            Action::RemoveDevice { device } => {
+                ensure!(view.removed.contains(&device), "the removal was not recorded");
+                // The removal must stand even if nobody has the current key: a member can announce
+                // one that nobody was given, and only its removal ends that. Without the
+                // key here, another device changes it.
+                if view.needs_rotation() && view.epoch().is_some_and(|(_, k)| ring.contains_key(&k)) { self.rotate(me, ring, now)?; }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The approved orders that let devices into a pool made in the console.
+    pub fn admitting(&self) -> Vec<&crate::orders::Order> {
+        let Some((by, founding)) = founding(self.pool, &self.ops) else { return vec![] };
+        std::iter::once(&founding.create.order)
+            .chain(self.ops.values().filter_map(|s| s.order(&by, founding)).map(|s| &s.order)
+                .filter(|o| matches!(o.action, Action::AddDevices { .. })))
+            .collect()
+    }
+
+    #[cfg(feature = "service")]
+    pub fn has_order(&self, order: &crate::orders::Order) -> bool {
+        self.ops.values().any(|s| matches!(&s.op.body, Body::Ordered { signed } if signed.order == *order))
+    }
+
+    /// In a pool made in the console: every order that a passkey signed, and that a device left,
+    /// each once. Only devices that the pool knows count, or anybody could add to this.
+    fn deciding(&self, view: &View) -> BTreeSet<OpHash> {
+        let Some((by, founding)) = founding(self.pool, &self.ops) else { return BTreeSet::new() };
+        let mut out = BTreeMap::new();
+        for s in self.ops.values().filter(|s| view.nodes.contains_key(&s.op.author)) {
+            let what = match &s.op.body {
+                Body::Remove { device, .. } if *device == s.op.author => *device.as_bytes(),
+                _ => match s.order(&by, founding).and_then(|o| o.order.challenge().ok()) {
+                    Some(challenge) => challenge,
+                    None => continue,
+                },
+            };
+            out.entry(what).or_insert(s.hash);
+        }
+        out.into_values().collect()
+    }
+
+    /// What a new device needs to see the same members, and who has the current key. It gets the
+    /// rest from them. Without every removal it would take a removed device for a member.
+    pub fn introduction(&self) -> Log {
+        let view = self.view();
+        let deciding = self.deciding(&view);
+        let current = view.current().map(|e| (e.hash, e.key));
+        let mut granted = BTreeSet::new();
+        let mut log = self.clone();
+        // A member can write anything into the log, so no more than one short grant for each.
+        log.ops.retain(|hash, s| s.op.author == self.pool || current.is_some_and(|c| match &s.op.body {
+            Body::Epoch { .. } => c.0 == *hash,
+            Body::Grant { key, to, sealed } => c.1 == *key && sealed.len() <= 256 && view.members.contains_key(to)
+                && view.members.contains_key(&s.op.author) && granted.insert(*to),
+            _ => false,
+        }) || deciding.contains(hash) && !matches!(&s.op.body, Body::Ordered { signed } if matches!(signed.order.action, Action::SetDevice { .. })));
+        log
+    }
+
+    /// In a pool made in the console, orders name devices by key only. Each device says itself
+    /// what it is called.
+    pub fn name_self(&mut self, me: &SecretKey, device: Device, now: u64) -> Result<()> {
+        let view = self.view();
+        ensure!(view.governed.is_some() && view.role(&me.public()).is_some(), "not a member of a pool made in the console");
+        ensure!(device.id == me.public(), "a device can only name itself");
+        check_device(&device)?;
+        if view.name(&device.id).as_ref() == Some(&device.name) { return Ok(()) }
+        self.push(me, Body::Add { device, role: Role::Admin }, now).map(drop)
+    }
+
     /// Adds the operations we do not have yet. Returns true if any were kept.
     /// Bad operations are ignored. Over the cap, `trim` decides what stays.
     pub fn merge(&mut self, ops: Vec<SignedOp>) -> bool {
@@ -456,7 +654,7 @@ impl Log {
                 continue;
             }
             let Ok(op) = verify(&self.pool, &s) else { continue };
-            self.ops.insert(hash, Stored { hash, signed: s, op });
+            self.ops.insert(hash, Stored::new(hash, s, op));
             fresh.push(hash);
         }
         self.trim();
@@ -470,6 +668,8 @@ impl Log {
     /// author gets an equal share of the space, so one can only push out its own. Whoever
     /// has an invite can sign joins under any number of names, so only as many as it has
     /// uses count as members here, first those that were given a key.
+    /// What decides who is in a pool made in the console ranks with the root's operations:
+    /// without it a removed device would be back.
     /// The choice depends only on the set, never on the order it arrived in.
     fn trim(&mut self) {
         let bytes = |ops: &BTreeMap<OpHash, Stored>| ops.values().map(|s| s.signed.size()).sum::<usize>();
@@ -493,11 +693,13 @@ impl Log {
         for s in self.ops.values() {
             by_author.entry(s.op.author).or_default().push(s);
         }
+        let deciding = self.deciding(&view);
         let mut ranked = Vec::with_capacity(self.ops.len());
         for (author, mut list) in by_author {
             let node = view.nodes.get(&author).filter(|_| !extra.contains(&author));
             let group = match node {
                 _ if author == self.pool => 0,
+                Some(_) if view.governed.is_some() && view.removed.contains(&author) => 2,
                 Some(n) if n.role == Role::Admin => 1,
                 Some(_) => 2,
                 None => 3,
@@ -507,7 +709,7 @@ impl Log {
             list.sort_by_key(|s| (!admits(s), s.op.n, s.hash));
             let mut used = 0;
             for s in list {
-                ranked.push((if admits(s) { group.min(1) } else { group }, used, s.hash, s.signed.size()));
+                ranked.push((if deciding.contains(&s.hash) { 0 } else if admits(s) { group.min(1) } else { group }, used, s.hash, s.signed.size()));
                 used += s.signed.size();
             }
         }
@@ -545,7 +747,7 @@ impl Log {
         for s in list {
             let hash = hash_of(&s);
             let op = verify(&pool, &s)?;
-            log.ops.insert(hash, Stored { hash, signed: s, op });
+            log.ops.insert(hash, Stored::new(hash, s, op));
         }
         Ok(log)
     }
@@ -584,6 +786,7 @@ impl Log {
     pub fn add(&mut self, me: &SecretKey, device: Device, role: Role, now: u64) -> Result<()> {
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can add a device");
+        ensure!(view.governed.is_none() || me.public() == self.pool, USE_CONSOLE);
         ensure!(!view.nodes.contains_key(&device.id), "this device is already known");
         check_device(&device)?;
         self.push(me, Body::Add { device, role }, now).map(drop)
@@ -637,6 +840,7 @@ impl Log {
         let view = self.view();
         let by = me.public();
         ensure!(view.role(&by) == Some(Role::Admin), "only an admin can allow enrollment");
+        ensure!(view.governed.is_none(), USE_CONSOLE);
         ensure!(view.keyed.contains(&by), NO_KEY_YET);
         ensure!(role != Some(Role::Storage), "storage devices require an invite");
         let (_, epoch) = view.epoch().context(NO_KEY_YET)?;
@@ -667,6 +871,7 @@ impl Log {
     pub fn invite(&mut self, me: &SecretKey, role: Role, uses: u32, expires: u64, now: u64) -> Result<[u8; 32]> {
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can invite");
+        ensure!(view.governed.is_none(), USE_CONSOLE);
         ensure!(view.keyed.contains(&me.public()), NO_KEY_YET);
         ensure!(uses >= 1, "an invite needs at least one use");
         ensure!(expires > now, "invite expires before it is made");
@@ -750,6 +955,8 @@ impl Log {
         let view = self.view();
         ensure!(view.role(&by) == Some(Role::Admin), "only an admin can rotate the key");
         ensure!(view.may_rotate(&by), NO_KEY_YET);
+        // Every member of a pool made in the console may, also one that was not given a key yet.
+        ensure!(view.governed.is_none() || view.epoch().is_none_or(|(_, k)| ring.contains_key(&k)), NO_KEY_YET);
         let number = view
             .epoch()
             .map_or(0, |(n, _)| n)
@@ -857,7 +1064,152 @@ fn admit(
     true
 }
 
-/// Evaluates the set. The result depends only on the set, never on arrival order.
+/// The operation that makes this a pool made in the console, if it is one.
+fn founding(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> Option<(OpHash, &Founding)> {
+    ops.values().find_map(|s| {
+        let Body::Founding { founding } = &s.op.body else { return None };
+        ops.get(&s.op.prev).filter(|first| first.op.author == pool && first.op.n == 1 && matches!(
+            &first.op.body, Body::Add { device, role: Role::Admin } if device.id == pool))?;
+        Some((s.hash, &**founding))
+    })
+}
+
+/// Evaluates a pool made in the console. As `evaluate`, the result depends only on the set.
+///
+/// 1. The members are those of the order that made the pool, those of every order that adds
+///    devices, and those the root added. An order counts if a passkey of the pool signed it for
+///    the member that wrote it down. Removing that member later changes nothing: the person
+///    approved the order, not the device.
+/// 2. A device is out if an order or the root removes it, or if it left. That is final, in
+///    whatever order the operations arrive, so an order used late can bring nobody back.
+/// 3. Whatever else would change who is in the pool is void.
+/// 4. A key counts only while the device that made it is a member. A removed device would
+///    otherwise make the next one.
+///
+/// Counters do not matter for any of it. Whoever uses one twice could otherwise take back an
+/// order that it wrote down.
+fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, founding: &Founding) -> View {
+    let mut list: Vec<&Stored> = ops.values().collect();
+    list.sort_by_key(|s| (s.op.author, s.op.n, s.hash));
+    let mut nodes = BTreeMap::new();
+    let mut settings = BTreeMap::new();
+    let admit = |nodes: &mut BTreeMap<EndpointId, Node>, device: Device| {
+        let parent = (device.id != pool).then_some(pool);
+        nodes.entry(device.id).or_insert(Node { device, role: Role::Admin, parent, floor: 0 });
+    };
+    if let Some(Body::Add { device, .. }) = ops.get(&ops[&by].op.prev).map(|s| &s.op.body) {
+        admit(&mut nodes, device.clone());
+    }
+    let unnamed = |id: EndpointId, seal: [u8; 32]| Device { id, seal, name: id.to_string()[..12].into() };
+    let Action::CreatePool { members, copies, .. } = &founding.create.order.action else { unreachable!("checked in check_body") };
+    for m in members {
+        admit(&mut nodes, unnamed(m.device, m.seal_key.0));
+        settings.insert(m.device, m.settings.clone());
+    }
+    for s in list.iter().filter(|s| s.op.author == pool) {
+        if let Body::Add { device, .. } = &s.op.body { admit(&mut nodes, device.clone()); }
+    }
+    let orders: Vec<&Stored> = list.iter().copied().filter(|s| matches!(s.op.body, Body::Ordered { .. })).collect();
+    // Only for an author that is known, since anybody can sign operations and checking is slow.
+    fn action<'a>(s: &'a Stored, by: &OpHash, founding: &Founding) -> Option<&'a Action> { Some(&s.order(by, founding)?.order.action) }
+    // A new member can write down the next order, so go on until nobody new appears.
+    loop {
+        let mut fresh = BTreeMap::new();
+        for s in &orders {
+            if !nodes.contains_key(&s.op.author) { continue }
+            let Some(Action::AddDevices { members }) = action(s, &by, founding) else { continue };
+            for m in members.iter().filter(|m| !nodes.contains_key(&m.device)) {
+                // Orders that disagree on a key would need two approvals. The smallest wins.
+                fresh.entry(m.device).and_modify(|old: &mut &crate::orders::OrderMember| if m.seal_key.0 < old.seal_key.0 { *old = m })
+                    .or_insert(m);
+            }
+        }
+        if fresh.is_empty() { break }
+        for (id, m) in fresh {
+            admit(&mut nodes, unnamed(id, m.seal_key.0));
+            settings.insert(id, m.settings.clone());
+        }
+    }
+
+    let mut removed = BTreeSet::new();
+    for s in &orders {
+        if !nodes.contains_key(&s.op.author) { continue }
+        match action(s, &by, founding) {
+            Some(Action::RemoveDevice { device }) => { removed.insert(*device); }
+            // In counter order, so the last one stays.
+            Some(Action::SetDevice { device, settings: new }) => { settings.insert(*device, new.clone()); }
+            _ => {}
+        }
+    }
+    for s in &list {
+        if let Body::Remove { device, .. } = &s.op.body && (s.op.author == pool || s.op.author == *device) {
+            removed.insert(*device);
+        }
+    }
+    removed.remove(&pool);
+    // A stranger can sign that it leaves. Only what the pool knew is worth remembering, but a
+    // removal can arrive before the order that adds the device.
+    removed.retain(|id| nodes.contains_key(id));
+
+    let member = |id: &EndpointId| nodes.contains_key(id) && !removed.contains(id);
+    let (mut epochs, mut old_epochs, mut grants) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut keeps, mut copies_set) = (Vec::new(), vec![(0, by, *copies)]);
+    let mut names = BTreeMap::new();
+    for s in list.iter().filter(|s| nodes.contains_key(&s.op.author)) {
+        let author = s.op.author;
+        match &s.op.body {
+            Body::Epoch { number, key, sealed, ring } => {
+                let epoch = EpochRec { author, hash: s.hash, number: *number, key: *key, sealed: sealed.clone(), ring: ring.clone() };
+                if member(&author) { epochs.push(epoch) } else { old_epochs.push(epoch) }
+            }
+            Body::Grant { key, to, sealed } => grants.push(GrantRec { author, key: *key, to: *to, sealed: sealed.clone() }),
+            Body::KeepHistory { number, keep } if member(&author) => keeps.push((*number, s.hash, *keep)),
+            Body::SetCopies { number, copies } if member(&author) => copies_set.push((*number, s.hash, *copies)),
+            Body::Add { device, .. } if device.id == author && device.seal == nodes[&author].device.seal => {
+                names.insert(author, device.name.clone());
+            }
+            _ => {}
+        }
+    }
+    for (id, name) in names {
+        if let Some(node) = nodes.get_mut(&id) { node.device.name = name; }
+    }
+    let members: BTreeMap<_, _> = nodes.iter().filter(|(id, _)| !removed.contains(*id))
+        .map(|(id, n)| (*id, Member { device: n.device.clone(), role: n.role, #[cfg(test)] by: n.parent.unwrap_or(pool) }))
+        .collect();
+    let mut epoch_numbers = BTreeMap::new();
+    for e in &epochs {
+        epoch_numbers.entry(e.key).and_modify(|n: &mut u32| *n = (*n).min(e.number)).or_insert(e.number);
+    }
+    // The highest number wins. Among equal numbers, the smallest hash wins.
+    let keep = keeps.into_iter().max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
+    let copies = copies_set.into_iter().max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
+    View {
+        pool,
+        keyed: members.keys().copied().collect(),
+        members,
+        removed,
+        nodes,
+        enrolled: BTreeMap::new(),
+        revocations: Vec::new(),
+        void_revocations: BTreeMap::new(),
+        epoch_numbers,
+        pending_removals: BTreeSet::new(),
+        names: BTreeMap::new(),
+        enrollments: BTreeMap::new(),
+        invites: BTreeMap::new(),
+        invite_uses: BTreeMap::new(),
+        joined: BTreeMap::new(),
+        epochs,
+        grants,
+        keep,
+        copies,
+        governed: Some(Governed { founding: founding.clone(), settings, old_epochs }),
+    }
+}
+
+/// Evaluates the set. The result depends only on the set, never on arrival order. A pool made
+/// in the console has its own rules, see `governed`. For the others:
 ///
 /// 1. Each author's operations are used in counter order. A counter used twice is
 ///    dropped entirely, so a removed device cannot rewrite its history with a new
@@ -867,6 +1219,9 @@ fn admit(
 ///    device it cuts is read.
 /// 3. Devices that are not admins only grant keys and leave.
 fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
+    if let Some((by, founding)) = founding(pool, ops) {
+        return governed(pool, ops, by, founding);
+    }
     let mut by_author: BTreeMap<EndpointId, Vec<&Stored>> = BTreeMap::new();
     for s in ops.values() {
         by_author.entry(s.op.author).or_default().push(s);
@@ -1054,6 +1409,8 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                         None => { enrollments.remove(&(x, *user)); }
                     }
                 }
+                // Only in a pool made in the console, or void.
+                Body::Founding { .. } | Body::Ordered { .. } => {}
                 Body::Join { .. } | Body::Unknown => {}
             }
         }
@@ -1256,7 +1613,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         level = next;
     }
-    View { pool, members, removed, nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep, copies }
+    View { pool, members, removed, nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep, copies, governed: None }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -1380,6 +1737,13 @@ impl View {
         }).collect()
     }
 
+    /// Whether this device is there to hold copies for the others: a storage device, or a
+    /// member that the console told to keep everything.
+    pub fn keeps_copies(&self, id: &EndpointId) -> bool {
+        self.role(id).is_some_and(|role| role == Role::Storage
+            || self.governed.as_ref().and_then(|g| g.settings.get(id)).is_some_and(|s| s.keep == KeepMode::All))
+    }
+
     /// How long old versions are kept, if an admin has set it.
     pub fn keep_set(&self) -> Option<Keep> {
         self.keep.map(|k| k.2)
@@ -1443,6 +1807,11 @@ impl View {
         self.role(id) == Some(Role::Admin) && self.keyed.contains(id)
     }
 
+    /// In a pool made in the console, a removed device can still claim to have given a key.
+    fn counts(&self, author: &EndpointId) -> bool {
+        self.governed.is_none() || self.members.contains_key(author)
+    }
+
     /// Active trusted devices with no way to read the current key, except withheld ones.
     pub fn without_key(&self, now: u64) -> Vec<EndpointId> {
         let current = self.current();
@@ -1454,7 +1823,7 @@ impl View {
             .filter(|id| {
                 let Some(e) = current else { return true };
                 !e.sealed.iter().any(|(s, _)| s == id)
-                    && !self.grants.iter().any(|g| g.key == e.key && g.to == *id)
+                    && !self.grants.iter().any(|g| g.key == e.key && g.to == *id && self.counts(&g.author))
             })
             .collect()
     }
@@ -1467,7 +1836,7 @@ impl View {
         if by == device {
             return self.members.contains_key(by);
         }
-        if self.role(by) != Some(Role::Admin) {
+        if self.role(by) != Some(Role::Admin) || self.governed.is_some() && *by != self.pool {
             return false;
         }
         match self.role(device) {
@@ -1481,6 +1850,10 @@ impl View {
         self.nodes.get(id).map(|n| n.device.name.clone())
     }
 
+    fn all_epochs(&self) -> impl Iterator<Item = &EpochRec> {
+        self.epochs.iter().chain(self.governed.iter().flat_map(|g| &g.old_epochs))
+    }
+
     /// Returns the keys this device can open, following rings back to older keys. A
     /// removed device still opens what it was given before, so it can save its files.
     pub fn unlock(&self, me: &EndpointId, seal: &SealKey) -> Ring {
@@ -1490,7 +1863,7 @@ impl View {
             return ring;
         }
         let mut todo = Vec::new();
-        for e in &self.epochs {
+        for e in self.all_epochs() {
             for (id, env) in &e.sealed {
                 if id != me {
                     continue;
@@ -1510,7 +1883,7 @@ impl View {
             }
         }
         let mut by_key: BTreeMap<KeyId, Vec<&EpochRec>> = BTreeMap::new();
-        for e in &self.epochs {
+        for e in self.all_epochs() {
             by_key.entry(e.key).or_default().push(e);
         }
         while let Some(kid) = todo.pop() {
@@ -2341,7 +2714,9 @@ mod tests {
     #[test]
     fn operations_from_a_newer_puddle_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
-        let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::SetCopies { number: 1, copies: Some(2) } };
+        let x = who("x");
+        let signed = ordered(None, &x, Action::SetDevice { device: x.device.id, settings: settings(KeepMode::All) }, 7);
+        let last = Op { author: x.device.id, n: 1, prev: [0; 32], time: NOW, body: Body::Ordered { signed: Box::new(signed) } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();
@@ -2880,7 +3255,7 @@ mod tests {
             let sig: [u8; 64] = signed.sig.as_slice().try_into().unwrap();
             op.author.verify(&sig_message(&log.pool, &signed.body), &Signature::from_bytes(&sig)).unwrap();
             let hash = hash_of(&signed);
-            old_ops.insert(hash, Stored { hash, signed, op });
+            old_ops.insert(hash, Stored::new(hash, signed, op));
         }
         assert!(saw_unknown_renewal);
 
@@ -3086,5 +3461,349 @@ mod tests {
         let ring = ring_of(&log, &admin);
         log.remove(&admin.key, guest.device.id, &ring, NOW).unwrap();
         assert_eq!(log.view().epoch().unwrap().0, 2);
+    }
+
+    // ---- pools made in the console ----
+
+    use crate::orders::{Hex32, Order, OrderMember, testing::{assertion, passkey}};
+
+    fn settings(keep: KeepMode) -> DeviceSettings {
+        DeviceSettings { keep, limit: None, mount: true }
+    }
+
+    fn named(devices: &[&Who]) -> Vec<OrderMember> {
+        let mut out: Vec<_> = devices.iter().map(|w| OrderMember {
+            device: w.device.id, seal_key: Hex32(w.device.seal), settings: settings(KeepMode::Used) }).collect();
+        out.sort_by_key(|m| *m.device.as_bytes());
+        out
+    }
+
+    /// An order signed by the passkey with this seed. Pools here trust only the one with 7.
+    fn ordered(pool: Option<EndpointId>, executor: &Who, action: Action, seed: u8) -> SignedOrder {
+        let (key, signing) = passkey(seed);
+        let order = Order { version: 1, org_id: key.org_id.clone(),
+            pool_id: pool.map_or("00".repeat(32), |p| service_pool_id(&p)),
+            executor: executor.device.id, action, id: Hex32(rand::random()), issued_ms: NOW, expires_ms: NOW + 60_000 };
+        let assertion = assertion(&order, &key, &signing);
+        SignedOrder { order, assertion }
+    }
+
+    fn found(root: &SecretKey, devices: &[&Who]) -> Log {
+        let create = Action::CreatePool { name: "family".into(), copies: Some(2), members: named(devices) };
+        let founding = Founding { passkeys: vec![passkey(7).0], create: ordered(None, devices[0], create, 7) };
+        Log::found(root, &devices[0].device, founding, NOW).unwrap().0
+    }
+
+    fn order(log: &mut Log, by: &Who, action: Action) -> Result<()> {
+        let ring = ring_of(log, by);
+        let signed = ordered(Some(log.pool), by, action, 7);
+        log.carry_out(&by.key, signed, &ring, NOW)
+    }
+
+    fn holds_current(log: &Log, w: &Who) -> bool {
+        ring_of(log, w).contains_key(&log.view().epoch().unwrap().1)
+    }
+
+    #[test]
+    fn a_console_pool_gives_equal_members_the_key_and_takes_it_away() {
+        let root = SecretKey::generate();
+        let (a, b, c) = (who("a"), who("b"), who("c"));
+        let mut log = found(&root, &[&a, &b]);
+        for w in [&a, &b] {
+            assert_eq!(log.view().role(&w.device.id), Some(Role::Admin));
+            assert!(holds_current(&log, w));
+        }
+        assert_eq!(log.view().copies(), Some(2));
+        // The one that did not make the pool is as good as the other.
+        order(&mut log, &b, Action::AddDevices { members: named(&[&c]) }).unwrap();
+        assert!(holds_current(&log, &c));
+        log.name_self(&c.key, c.device.clone(), NOW).unwrap();
+        assert_eq!(log.view().name(&c.device.id).as_deref(), Some("c"));
+        order(&mut log, &c, Action::RemoveDevice { device: a.device.id }).unwrap();
+        let v = log.view();
+        assert!(v.role(&a.device.id).is_none() && !v.needs_rotation());
+        assert!(!holds_current(&log, &a) && holds_current(&log, &b) && holds_current(&log, &c));
+        // It still opens what was encrypted before.
+        assert_eq!(ring_of(&log, &a).len(), 1);
+        assert_eq!(ring_of(&log, &b).len(), 2);
+        assert!(order(&mut log, &b, Action::AddDevices { members: named(&[&a]) }).is_err());
+        let all = Action::SetDevice { device: b.device.id, settings: settings(KeepMode::All) };
+        order(&mut log, &b, all).unwrap();
+        assert_eq!(log.view().governed.unwrap().settings[&b.device.id].keep, KeepMode::All);
+        // The log is saved and sent as bytes.
+        assert_eq!(format!("{:?}", Log::decode(log.pool, &log.encode()).unwrap().view()), format!("{:?}", log.view()));
+    }
+
+    #[test]
+    fn carrying_out_an_order_again_changes_nothing() {
+        let root = SecretKey::generate();
+        let (a, b, c) = (who("a"), who("b"), who("c"));
+        let mut log = found(&root, &[&a, &b]);
+        for action in [Action::AddDevices { members: named(&[&c]) }, Action::RemoveDevice { device: b.device.id }] {
+            let signed = ordered(Some(log.pool), &a, action, 7);
+            // Stopped right after the order was written down.
+            let mut half = log.clone();
+            raw(&mut half, &a.key, Body::Ordered { signed: Box::new(signed.clone()) });
+            for log in [&mut log, &mut half] {
+                for _ in 0..2 {
+                    let ring = ring_of(log, &a);
+                    log.carry_out(&a.key, signed.clone(), &ring, NOW).unwrap();
+                }
+                assert_eq!(log.ops.values().filter(|s| matches!(s.op.body, Body::Ordered { .. }) && s.order(&founding(log.pool, &log.ops).unwrap().0,
+                    &log.view().governed.unwrap().founding).unwrap() == &signed).count(), 1);
+                assert!(holds_current(log, &c) && !log.view().needs_rotation() && log.view().without_key(NOW).is_empty());
+            }
+            assert_eq!(log.ops.len(), half.ops.len());
+        }
+    }
+
+    #[test]
+    fn no_member_changes_a_console_pool_without_the_passkey() {
+        let root = SecretKey::generate();
+        let (a, b, c, d) = (who("a"), who("b"), who("c"), who("d"));
+        let log = found(&root, &[&a, &b]);
+        let before = format!("{:?}", log.view());
+        let pool = log.pool;
+        let add = Action::AddDevices { members: named(&[&c]) };
+        let invite = SecretKey::generate();
+        let proof = invite.sign(&join_message(&pool, &c.device).unwrap()).to_bytes().to_vec();
+        let kid = log.view().epoch().unwrap().1;
+        let mut swapped = ordered(Some(pool), &a, Action::AddDevices { members: named(&[&d]) }, 7);
+        swapped.order.action = add.clone();
+        let real = log.view().governed.unwrap().founding;
+        let (other, _) = passkey(8);
+        let own = Founding { passkeys: vec![other], create: ordered(None, &a, real.create.order.action.clone(), 8) };
+        own.validate().unwrap();
+        let bad: Vec<(&str, &Who, Vec<Body>)> = vec![
+            ("add", &a, vec![Body::Add { device: c.device.clone(), role: Role::Admin }]),
+            ("rename another", &a, vec![Body::Add { device: Device { name: "x".into(), ..b.device.clone() }, role: Role::Admin }]),
+            ("change its own key", &a, vec![Body::Add { device: Device { seal: [9; 32], ..a.device.clone() }, role: Role::Admin }]),
+            ("remove", &a, vec![Body::Remove { device: b.device.id, upto: 0, last: [0; 32] }]),
+            ("invite", &a, vec![Body::Invite { id: invite.public(), role: Role::Admin, expires: NOW + DAY_MS, uses: 9, epoch: 1 }]),
+            ("enroll", &a, vec![Body::Enrollment { user: d.device.id, role: Some(Role::Admin), epoch: kid }]),
+            ("revoke", &a, vec![Body::RevokeEnrollment { user: b.device.id }]),
+            ("another passkey", &a, vec![Body::Ordered { signed: Box::new(ordered(Some(pool), &a, add.clone(), 8)) }]),
+            ("another pool", &a, vec![Body::Ordered { signed: Box::new(ordered(Some(d.device.id), &a, add.clone(), 7)) }]),
+            ("an order for another device", &a, vec![Body::Ordered { signed: Box::new(ordered(Some(pool), &b, add.clone(), 7)) }]),
+            ("a changed order", &a, vec![Body::Ordered { signed: Box::new(swapped) }]),
+            ("an order for a stranger", &c, vec![Body::Ordered { signed: Box::new(ordered(Some(pool), &c, Action::AddDevices { members: named(&[&d]) }, 7)) }]),
+            ("new passkeys", &a, vec![Body::Unknown, Body::Founding { founding: Box::new(own.clone()) }]),
+            ("leave for the root", &a, vec![Body::Remove { device: pool, upto: 0, last: [0; 32] }]),
+        ];
+        for (what, by, bodies) in bad {
+            let mut log = log.clone();
+            for body in bodies {
+                // `push` checks what it writes. Here it must arrive like from another device.
+                let (n, prev) = log.last(&by.device.id);
+                let body = if body == Body::Unknown { Body::RevokeEnrollment { user: b.device.id } } else { body };
+                let op = Op { author: by.device.id, n: n + 1, prev, time: NOW, body };
+                let body = postcard::to_stdvec(&op).unwrap();
+                let sig = by.key.sign(&sig_message(&pool, &body)).to_bytes().to_vec();
+                assert!(log.merge(vec![SignedOp { body, sig }]), "{what}: other versions must keep it too");
+            }
+            if what == "invite" {
+                raw(&mut log, &c.key, Body::Join { invite: invite.public(), device: c.device.clone(), proof: proof.clone() });
+            }
+            assert_eq!(format!("{:?}", log.view()), before, "{what}");
+        }
+        let mut log = log;
+        assert!(log.add(&a.key, c.device.clone(), Role::Admin, NOW).is_err());
+        assert!(log.invite(&a.key, Role::Admin, 1, NOW + DAY_MS, NOW).is_err());
+        let ring = ring_of(&log, &a);
+        assert!(log.remove(&a.key, b.device.id, &ring, NOW).is_err());
+        assert!(!log.view().may_remove(&a.device.id, &b.device.id));
+        assert_eq!(format!("{:?}", log.view()), before);
+        // The recovery code still does both.
+        log.add(&root, c.device.clone(), Role::Admin, NOW).unwrap();
+        let ring = log.view().unlock(&pool, &root_seal(&root));
+        log.remove(&root, a.device.id, &ring, NOW).unwrap();
+        assert!(log.view().role(&c.device.id).is_some() && log.view().removed.contains(&a.device.id));
+        assert!(holds_current(&log, &b) && holds_current(&log, &c) && !holds_current(&log, &a));
+        // And a device added by the recovery code is a member like any other.
+        let e = who("e");
+        order(&mut log, &c, Action::AddDevices { members: named(&[&e]) }).unwrap();
+        assert!(holds_current(&log, &e));
+    }
+
+    #[test]
+    fn a_removed_device_cannot_undo_it_or_make_the_next_key() {
+        let root = SecretKey::generate();
+        let (a, b, c) = (who("a"), who("b"), who("c"));
+        let mut log = found(&root, &[&a, &b, &c]);
+        // `a` removes `c`, so its operation is what keeps `c` out.
+        order(&mut log, &a, Action::RemoveDevice { device: c.device.id }).unwrap();
+        let at = log.ops.values().find(|s| matches!(s.op.body, Body::Ordered { .. })).unwrap().op.clone();
+        order(&mut log, &b, Action::RemoveDevice { device: a.device.id }).unwrap();
+        let (number, key) = log.view().epoch().unwrap();
+        // Using its counters again would void its operations in other pools.
+        let body = postcard::to_stdvec(&Op { body: Body::RevokeEnrollment { user: c.device.id }, ..at }).unwrap();
+        let sig = a.key.sign(&sig_message(&log.pool, &body)).to_bytes().to_vec();
+        assert!(log.merge(vec![SignedOp { body, sig }]));
+        // Nor does the order it once had to add `c`, or a key that it made.
+        let again = ordered(Some(log.pool), &a, Action::AddDevices { members: named(&[&c]) }, 7);
+        raw(&mut log, &a.key, Body::Ordered { signed: Box::new(again) });
+        let own: Key = [5; 32];
+        let sealed = [&a, &b].iter().map(|w| (w.device.id, seal_to(&w.device.seal, &envelope_ctx(&log.pool, &key_id(&own), &w.device.id), &own).unwrap())).collect();
+        raw(&mut log, &a.key, Body::Epoch { number: 99, key: key_id(&own), sealed, ring: vec![] });
+        raw(&mut log, &a.key, Body::KeepHistory { number: 9, keep: Keep::default() });
+        // A claim to have given `d` the key must not stop others from giving it.
+        let d = who("d");
+        let add = ordered(Some(log.pool), &b, Action::AddDevices { members: named(&[&d]) }, 7);
+        raw(&mut log, &b.key, Body::Ordered { signed: Box::new(add) });
+        raw(&mut log, &a.key, Body::Grant { key, to: d.device.id, sealed: vec![1] });
+        assert_eq!(log.view().without_key(NOW), [d.device.id]);
+        let v = log.view();
+        assert_eq!(v.epoch(), Some((number, key)));
+        assert!(v.keep_set().is_none());
+        assert_eq!(v.removed, BTreeSet::from([a.device.id, c.device.id]));
+        assert!(holds_current(&log, &b) && !holds_current(&log, &a) && !holds_current(&log, &c));
+    }
+
+    #[test]
+    fn a_member_cannot_block_its_removal_with_a_key_that_nobody_has() {
+        let root = SecretKey::generate();
+        let (a, b, m, z) = (who("a"), who("b"), who("m"), who("z"));
+        let mut log = found(&root, &[&a, &b, &m, &z]);
+        for (w, number) in [(&m, 2), (&z, 3)] {
+            raw(&mut log, &w.key, Body::Epoch { number, key: [number as u8; 16], sealed: vec![], ring: vec![] });
+        }
+        assert!(!holds_current(&log, &a));
+        order(&mut log, &a, Action::RemoveDevice { device: m.device.id }).unwrap();
+        assert!(log.view().removed.contains(&m.device.id));
+        order(&mut log, &b, Action::RemoveDevice { device: z.device.id }).unwrap();
+        assert!(!log.view().needs_rotation());
+        for (w, has) in [(&a, true), (&b, true), (&m, false), (&z, false)] { assert_eq!(holds_current(&log, w), has); }
+    }
+
+    #[test]
+    fn a_new_device_is_sent_only_what_decides_who_is_in() {
+        let root = SecretKey::generate();
+        let (a, b, m) = (who("a"), who("b"), who("m"));
+        let mut log = found(&root, &[&a, &b, &m]);
+        let ring = ring_of(&log, &b);
+        log.remove(&b.key, b.device.id, &ring, NOW).unwrap();
+        let add = ordered(Some(log.pool), &m, Action::AddDevices { members: named(&[&who("c")]) }, 7);
+        raw(&mut log, &m.key, Body::Ordered { signed: Box::new(add.clone()) });
+        let size = log.introduction().ops.len();
+        // Strangers that leave, the same order over and over, orders that nobody approved.
+        for _ in 0..50 {
+            let x = who("x");
+            raw(&mut log, &x.key, Body::Remove { device: x.device.id, upto: 0, last: [0; 32] });
+            raw(&mut log, &m.key, Body::Remove { device: m.device.id, upto: 0, last: [0; 32] });
+            raw(&mut log, &m.key, Body::Ordered { signed: Box::new(add.clone()) });
+            let other = ordered(Some(log.pool), &m, add.order.action.clone(), 8);
+            raw(&mut log, &m.key, Body::Ordered { signed: Box::new(other) });
+            raw(&mut log, &m.key, Body::Grant { key: [1; 16], to: a.device.id, sealed: vec![0; 5000] });
+        }
+        let intro = log.introduction();
+        assert_eq!(intro.ops.len(), size + 1, "one more: `m` left too");
+        assert_eq!(intro.view().members.keys().collect::<Vec<_>>(), log.view().members.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nobody_can_push_an_order_out_of_a_full_log() {
+        let root = SecretKey::generate();
+        let (a, b, z) = (who("a"), who("b"), who("z"));
+        let mut log = found(&root, &[&a, &b, &z]);
+        let fill = |log: &Log, w: &Who, count: usize| {
+            let mut own = Vec::new();
+            for n in 1..=count as u64 {
+                let op = Op { author: w.device.id, n, prev: [0; 32], time: 0, body: Body::RevokeEnrollment { user: w.device.id } };
+                let body = postcard::to_stdvec(&op).unwrap();
+                let sig = w.key.sign(&sig_message(&log.pool, &body)).to_bytes().to_vec();
+                own.push(SignedOp { body, sig });
+            }
+            own
+        };
+        // It has written so much that its last operations are the first of its own to go.
+        log.merge(fill(&log, &a, MAX_OPS * 3 / 4));
+        order(&mut log, &a, Action::RemoveDevice { device: b.device.id }).unwrap();
+        let spam = [&b, &z, &who("x")].map(|w| fill(&log, w, MAX_OPS)).concat();
+        log.merge(spam);
+        assert_eq!(log.ops.len(), MAX_OPS);
+        let v = log.view();
+        assert!(v.removed.contains(&b.device.id) && v.role(&a.device.id).is_some());
+
+        // Nor that a device left.
+        let mut log = found(&root, &[&a, &b, &z]);
+        let ring = ring_of(&log, &b);
+        log.merge(fill(&log, &b, 5));
+        log.remove(&b.key, b.device.id, &ring, NOW).unwrap();
+        let before = log.ops();
+        log.merge(fill(&log, &z, MAX_OPS));
+        assert!(log.view().removed.contains(&b.device.id));
+        log.merge(before);
+        assert!(log.view().removed.contains(&b.device.id));
+    }
+
+    /// Several devices change a console pool apart, some of them removed or hostile. Every
+    /// device that hears everything agrees, in whatever order it heard it, and nothing it
+    /// hears later brings a removed device back.
+    #[test]
+    fn console_pools_merge_the_same_in_any_order() {
+        for seed in 1..=if cfg!(debug_assertions) { 12 } else { 100 } {
+            let mut rng = Prng(seed);
+            let root = SecretKey::generate();
+            let all: Vec<Who> = (0..7).map(|n| who(&format!("d{n}"))).collect();
+            let mut logs = vec![found(&root, &[&all[0], &all[1], &all[2]]); 3];
+            let pool = logs[0].pool;
+            for _ in 0..40 {
+                let at = rng.next() as usize % logs.len();
+                let (w, x) = (&all[rng.next() as usize % all.len()], &all[rng.next() as usize % all.len()]);
+                let log = &mut logs[at];
+                let ring = ring_of(log, w);
+                match rng.next() % 12 {
+                    0..=2 if w.device.id != x.device.id => { let _ = order(log, w, Action::AddDevices { members: named(&[x]) }); }
+                    3 => { let _ = order(log, w, Action::RemoveDevice { device: x.device.id }); }
+                    4 => { let _ = order(log, w, Action::SetDevice { device: w.device.id, settings: settings(if at == 0 { KeepMode::All } else { KeepMode::Recent }) }); }
+                    5 => { let _ = log.rotate(&w.key, &ring, NOW); }
+                    6 => { let _ = log.name_self(&w.key, Device { name: format!("n{}", rng.next() % 9), ..w.device.clone() }, NOW); }
+                    7 => { raw(log, &w.key, Body::Epoch { number: 1 + (rng.next() % 9) as u32, key: [at as u8; 16], sealed: vec![], ring: vec![] }); }
+                    8 if w.device.id != x.device.id => { raw(log, &w.key, Body::Ordered { signed: Box::new(ordered(Some(pool), w, Action::AddDevices { members: named(&[x]) }, 8)) }); }
+                    9 if w.device.id != x.device.id => {
+                        // An order that waited, written down by whoever holds it, member or not.
+                        raw(log, &w.key, Body::Ordered { signed: Box::new(ordered(Some(pool), w, Action::AddDevices { members: named(&[x]) }, 7)) });
+                    }
+                    10 if rng.next() % 4 == 0 => { raw(log, &w.key, Body::Remove { device: w.device.id, upto: 1, last: [0; 32] }); }
+                    _ => {
+                        let ops = logs[rng.next() as usize % 3].ops();
+                        logs[at].merge(ops);
+                    }
+                }
+            }
+            let mut ops: Vec<SignedOp> = logs.iter().flat_map(Log::ops).collect();
+            let mut whole = Log::new(pool);
+            whole.merge(ops.clone());
+            let want = format!("{:?}", whole.view());
+            for _ in 0..4 {
+                rng.shuffle(&mut ops);
+                let mut log = Log::new(pool);
+                let (mut gone, mut seen) = (BTreeSet::new(), BTreeSet::new());
+                for part in ops.chunks(1 + rng.next() as usize % 9) {
+                    log.merge(part.to_vec());
+                    let v = log.view();
+                    if v.governed.is_none() { continue }
+                    assert!(v.removed.is_superset(&gone), "seed {seed}: a removed device came back");
+                    assert!(seen.iter().all(|id| v.members.contains_key(id) || v.removed.contains(id)), "seed {seed}");
+                    gone = v.removed.clone();
+                    seen = v.members.keys().copied().collect();
+                }
+                assert_eq!(format!("{:?}", log.view()), want, "seed {seed}");
+            }
+            // What the members do next puts the key back in order.
+            for _ in 0..4 {
+                let v = whole.view();
+                let Some(w) = all.iter().find(|w| v.role(&w.device.id).is_some() && holds_current(&whole, w)) else { break };
+                let ring = ring_of(&whole, w);
+                if v.needs_rotation() { whole.rotate(&w.key, &ring, NOW).unwrap(); continue }
+                for id in v.without_key(NOW) { whole.grant(&w.key, id, &ring, NOW).unwrap(); }
+            }
+            let v = whole.view();
+            if all.iter().any(|w| v.role(&w.device.id).is_some() && holds_current(&whole, w)) {
+                for w in &all {
+                    assert_eq!(holds_current(&whole, w), v.role(&w.device.id).is_some(), "seed {seed} {}", w.device.name);
+                }
+            }
+        }
     }
 }

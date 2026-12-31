@@ -34,10 +34,6 @@ pub enum Request {
     Keep { path: Option<String>, stop: bool },
     Restore { path: String, version: Option<String> },
     Invite { role: Role, uses: u32, days: u32 },
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    PairingView { user: Option<EndpointId> },
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    PairStorageInvite,
     Verify,
     Repair,
     Address,
@@ -55,6 +51,9 @@ pub enum Request {
     Remove { device: String, recovery: Option<String> },
     #[cfg(feature = "service")]
     RunOrder { order: crate::orders::Order, assertion: crate::orders::Assertion },
+    /// For the devices that the order names, so that they can join.
+    #[cfg(all(feature = "service", feature = "cli"))]
+    Welcomes { order: crate::orders::Hex32 },
     KeepHistory { keep: Keep },
     SetCopies { copies: Option<u8> },
     Share { path: String, days: u32 },
@@ -225,28 +224,6 @@ impl Core {
                     .map(|(user, role)| json!({"id": user.to_string(), "role": role})).collect();
                 return Ok(json!(list));
             }
-            #[cfg(all(feature = "service", feature = "pairing"))]
-            Request::PairingView { user } => {
-                let m = self.members.read().unwrap();
-                let role = m.view.role(&self.ep.id()).context("this device is not a member")?;
-                let mut admins = Vec::new();
-                if let Some(user) = user {
-                    let enabled = self.enabled_grants()?;
-                    let st = self.state.read().unwrap();
-                    for (&id, member) in &m.view.members {
-                        if member.role != Role::Admin { continue; }
-                        let Some((grant, permission_role)) = m.view.enrollment(id, user) else { continue };
-                        if id == self.ep.id() && enabled.get(&user) != Some(&grant) { continue; }
-                        let addr = if id == self.ep.id() { Some(self.addr()) }
-                            else { st.peers.get(&id).map(|p| p.ann.addr.clone()) };
-                        if let Some(addr) = addr {
-                            admins.push(json!({"addr": addr, "permission": grant, "role": permission_role}));
-                        }
-                        if admins.len() == 4 { break; }
-                    }
-                }
-                return Ok(json!({"pool": self.pool, "name": self.name, "role": role, "admins": admins}));
-            }
             Request::RevokeEnrollment { user } => {
                 let count = self.change_members(|log, ring| {
                     log.revoke_enrollment(&self.key, user, ring, now_ms())
@@ -293,14 +270,6 @@ impl Core {
             Request::Address => return Ok(json!(self.ticket(None).encode())),
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
             Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),
-            #[cfg(all(feature = "service", feature = "pairing"))]
-            Request::PairStorageInvite => {
-                ensure!(self.role() == Some(Role::Admin), "only an admin can invite storage devices");
-                let now = now_ms();
-                let expires = now + 10 * 60 * 1000;
-                let seed = self.change_members(|log, _| log.invite(&self.key, Role::Storage, 1, expires, now))?;
-                return Ok(json!(self.ticket(Some(Invite { seed, role: Role::Storage, expires })).encode()));
-            }
             Request::Remove { device, recovery } => {
                 let name = self.remove_member(&device, recovery)?;
                 return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")));
@@ -308,6 +277,18 @@ impl Core {
             #[cfg(feature = "service")]
             Request::RunOrder { order, assertion } => {
                 return Ok(json!(self.run_order(&order, &assertion)?));
+            }
+            #[cfg(all(feature = "service", feature = "cli"))]
+            Request::Welcomes { order } => {
+                let online: Vec<_> = self.state.read().unwrap().peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).collect();
+                // An order is marked before it is written down. If that never happened, nobody
+                // has to be told.
+                let _order_gate = self.order_gate.lock().unwrap();
+                let m = self.members.read().unwrap();
+                if !m.log.admitting().iter().any(|o| o.id == order) { return Ok(json!([])) }
+                let list = crate::service::pools::welcomes(&self.key, self.pool, &m.log, &order,
+                    std::iter::once(self.addr()).chain(online).collect())?;
+                return Ok(json!(list));
             }
             Request::KeepHistory { keep } => {
                 self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
@@ -575,7 +556,12 @@ impl Core {
         let _order_gate = self.order_gate.lock().unwrap();
 
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
+        if self.members.read().unwrap().view.governed.is_some() {
+            return self.carry_out(order, assertion);
+        }
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        // Only what a person added here with its check code. The passkeys that the service named
+        // decide over the pools made with them, not over this one.
         let registry = Registry::load(&self.set.home)?;
         let passkey = crate::orders::authorized_key(&registry, assertion)?;
         crate::orders::verify(order, assertion, passkey)?;
@@ -607,7 +593,8 @@ impl Core {
             }
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("not supported: cache time is not implemented on this device"),
-            Action::AdmitDevice { .. } => bail!("not supported: admission needs a device possession proof"),
+            Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
+            Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
@@ -631,6 +618,42 @@ impl Core {
             _ => unreachable!("unsupported actions refused before consumption"),
         }
         Ok(description)
+    }
+
+    /// In a pool made in the console every member checks the order for itself, since it goes into
+    /// the member log. It is used up last: stopped halfway, it can be carried out again.
+    #[cfg(feature = "service")]
+    fn carry_out(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
+        use crate::orders::{Action, SignedOrder};
+        ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
+            "not for a pool made in the console");
+        // Once it is written down it stands, also after it expired: stopped halfway, the rest
+        // still has to be done.
+        let written = self.members.read().unwrap().log.has_order(order);
+        if !written { order.check_scope(&self.pool, &self.ep.id(), now_ms())?; }
+        if let Err(e) = crate::orders::check_unused(&self.set.home, order) {
+            ensure!(written, e);
+            // The service did not hear that this was done.
+            return Ok("This was done before".into());
+        }
+        #[cfg(feature = "cli")]
+        if let Action::AddDevices { .. } = &order.action {
+            crate::service::pools::mark_due(&self.set.home, &order.id)?;
+        }
+        let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
+        self.change_members(|log, ring| log.carry_out(&self.key, signed, ring, now_ms()))?;
+        if let Action::SetDevice { .. } = &order.action {
+            let settings = self.members.read().unwrap().view.governed.as_ref()
+                .and_then(|g| g.settings.get(&self.ep.id()).cloned()).context("settings were not recorded")?;
+            crate::settings::apply(&self.set.home, &settings)?;
+            self.set.reload();
+        }
+        crate::orders::consume_order(&self.set.home, order)?;
+        Ok(match &order.action {
+            Action::AddDevices { members } => format!("Added {} devices", members.len()),
+            Action::RemoveDevice { device } => format!("Removed device {}", device.fmt_short()),
+            _ => "Changed this device's settings".into(),
+        })
     }
 
     pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<String> {
@@ -658,6 +681,7 @@ impl Core {
                 log.remove(&root, id, &ring, now_ms())
             })?;
         } else {
+            ensure!(self.members.read().unwrap().view.governed.is_none(), "this pool was made in the console; remove {name:?} there, or use --recovery");
             ensure!(may, "this device may not remove {name:?}; an admin who was there before it can, or use --recovery");
             self.change_members(|log, ring| log.remove(&self.key, id, ring, now_ms()))?;
         }
@@ -718,4 +742,94 @@ fn below<'a>(index: &'a Index, path: &'a str) -> impl Iterator<Item = (&'a Strin
         .range(prefix.clone()..)
         .take_while(move |(p, _)| p.starts_with(&prefix))
         .filter(|(p, _)| !p.starts_with(TAG_PREFIX))
+}
+
+#[cfg(all(test, feature = "service", feature = "cli"))]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config, members::Log, node::{Discovery, Settings, start},
+        orders::{Action, DeviceSettings, Founding, Hex32, KeepMode, Order, OrderMember, Passkey, SignedOrder, consume_order, service_pool_id,
+            testing::{assertion, passkey}},
+        service::{PinnedPasskeys, StoredLink, pools},
+    };
+
+    fn scratch() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("puddle-control-{:x}", rand::random::<u64>()))
+    }
+
+    async fn running(home: &std::path::Path) -> std::sync::Arc<Core> {
+        let set = Settings::new(home.to_owned(), crate::layout::work(home).unwrap(), iroh::RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = tokio::sync::watch::channel(false);
+        start(Config::load_with(home, None).unwrap(), set, &mut stop).await.unwrap().unwrap()
+    }
+
+    async fn end(core: std::sync::Arc<Core>) {
+        core.stop(std::time::Instant::now() + std::time::Duration::from_secs(2)).await;
+    }
+
+    fn sign(pool: Option<EndpointId>, executor: EndpointId, action: Action, issued_ms: u64) -> SignedOrder {
+        let (key, signing) = passkey(7);
+        let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: pool.map_or("00".repeat(32), |p| service_pool_id(&p)),
+            executor, action, id: Hex32(rand::random()), issued_ms, expires_ms: issued_ms + 60_000 };
+        SignedOrder { assertion: assertion(&order, &key, &signing), order }
+    }
+
+    /// The service named the pinned passkeys, so they are nobody's in a pool made here.
+    #[tokio::test]
+    async fn a_pinned_passkey_decides_nothing_in_another_pool() {
+        let base = scratch();
+        let home = base.join("pools/old");
+        let root = SecretKey::generate();
+        let (a, b) = (Config::new(root.public(), "old".into(), "a".into()), Config::new(root.public(), "old".into(), "b".into()));
+        let (mut log, _) = Log::create(&root, a.as_device(), now_ms()).unwrap();
+        log.add(&a.key(), b.as_device(), Role::Editor, now_ms()).unwrap();
+        a.init(&home, &log).unwrap();
+        let key: Passkey = passkey(7).0;
+        let link = StoredLink { url: "https://console.example".into(), machine_id: "01".repeat(16), name: None, token: Some("t".into()),
+            last_report: None, ended: false, join_key: None, pinned: Some(PinnedPasskeys { org_id: key.org_id.clone(), at_ms: 1, passkeys: vec![key] }) };
+        std::fs::write(base.join("service.json"), serde_json::to_vec(&link).unwrap()).unwrap();
+        let core = running(&home).await;
+        let s = sign(Some(root.public()), a.key().public(), Action::RemoveDevice { device: b.key().public() }, now_ms());
+        assert!(core.run_order(&s.order, &s.assertion).is_err());
+        assert!(!core.members.read().unwrap().view.removed.contains(&b.key().public()));
+        end(core).await;
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Stopped after the order was written down, and asked again only after it expired.
+    #[tokio::test]
+    async fn an_order_that_was_cut_off_is_finished_after_it_expired() {
+        let home = scratch();
+        let root = SecretKey::generate();
+        let (a, c, d) = (Config::new(root.public(), "p".into(), "a".into()), Config::new(root.public(), "p".into(), "c".into()),
+            Config::new(root.public(), "p".into(), "d".into()));
+        let member = |c: &Config| OrderMember { device: c.key().public(), seal_key: Hex32(c.seal().public()),
+            settings: DeviceSettings { keep: KeepMode::Used, limit: None, mount: false } };
+        let me = a.key().public();
+        let long_ago = now_ms() - 3_600_000;
+        let create = sign(None, me, Action::CreatePool { name: "p".into(), copies: None, members: vec![member(&a)] }, long_ago);
+        let (mut log, _) = Log::found(&root, &a.as_device(), Founding { passkeys: vec![passkey(7).0], create }, long_ago).unwrap();
+        let add = sign(Some(root.public()), me, Action::AddDevices { members: vec![member(&c)] }, long_ago);
+        let ring = log.view().unlock(&me, &a.seal());
+        log.carry_out(&a.key(), add.clone(), &ring, long_ago).unwrap();
+        a.init(&home, &log).unwrap();
+        let core = running(&home).await;
+        assert!(pools::due(&home).is_empty());
+        core.run_order(&add.order, &add.assertion).unwrap();
+        assert_eq!(pools::due(&home), [add.order.id]);
+        assert_eq!(core.run_order(&add.order, &add.assertion).unwrap(), "This was done before");
+        // One that never began stays refused, and so does one that was used up without a trace.
+        let late = sign(Some(root.public()), me, Action::AddDevices { members: vec![member(&d)] }, long_ago);
+        assert!(core.run_order(&late.order, &late.assertion).is_err());
+        let used = sign(Some(root.public()), me, Action::AddDevices { members: vec![member(&d)] }, now_ms());
+        consume_order(&home, &used.order).unwrap();
+        assert!(core.run_order(&used.order, &used.assertion).is_err());
+        assert!(core.members.read().unwrap().view.role(&d.key().public()).is_none());
+        // Marked, but stopped before it was written down: nobody has to be told.
+        let list = core.command(Request::Welcomes { order: late.order.id }).await.unwrap();
+        assert_eq!(list, json!([]));
+        end(core).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
 }

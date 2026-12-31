@@ -87,15 +87,7 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --workspace --locked
       - if: steps.changes.outputs.code == 'true'
-        run: cargo test --lib --locked --features service service
-      - if: steps.changes.outputs.code == 'true'
-        run: cargo test --lib --locked --features pairing pair
-      - if: steps.changes.outputs.code == 'true'
-        run: cargo test --lib --bin puddle --locked --features service,pairing pair
-      - if: steps.changes.outputs.code == 'true'
-        run: |
-          cargo build --locked --features service,pairing
-          python3 tests/e2e.py pairing
+        run: cargo test --lib --bin puddle --locked --features service -- service orders members leave
       - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'

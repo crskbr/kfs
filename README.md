@@ -768,55 +768,72 @@ Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.puddle`.
 
-## Hosted service (optional feature)
+## The console (optional feature)
 
 Only available in builds with the `service` feature (`cargo build --features service`).
-There is no public service yet.
 
     puddle up --service https://service.example --name laptop
     puddle up --status
     puddle down
 
-`puddle up` prints what the service will see and a URL to open in your browser. Once you
-confirm there, it saves the link in `service.json` (mode `0600`). While `puddle start` runs,
-it reports this device's Puddle version, storage use, limit, offload setting, and each
-pool's derived ID, name, size, role, held bytes and completeness, with this device's own
-public key there and its owner's. It never sends file names, paths, contents, member lists,
-addresses, private keys, invites or recovery codes.
+`puddle up` prints what the service will see and a URL to open in your browser. Approve the
+device there with your passkey, and it belongs to your organization. The link is saved in
+`service.json` (mode `0600`). While `puddle start` runs, the device reports its Puddle version,
+storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
+size, role, held bytes and completeness, with this device's own public key there and its
+owner's. A device that keeps everything also reports how much of the pool it could hold, and how
+many copies the pool asks for. It never sends file names, paths, contents, member lists, addresses, private keys or
+invites.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without
 printing the token. `puddle down` removes `service.json` offline and stops reporting without
-touching any pool.
+touching any pool. A pool keeps working while the service is down.
+
+### Make a pool in the console
+
+Choose a name, the devices, and one of them to make it, then approve with your passkey. That
+device makes the pool and tells the others, which join when they are next online. You type
+nothing on any of them.
+
+All devices in such a pool are equals: each one can read and change every file. What differs is
+how each is set up, which you also choose in the console:
+
+- **Keep everything**: holds a copy of every file, up to its limit, for a server that is always
+  on. Without a limit it uses the free space of its disk, but leaves 5% of the disk free (at
+  least 2 GB, at most 20 GB). With several of these you can instead choose how many of them
+  hold each file. It has the pool key, so do not use it on a computer that you do not trust.
+  For that, make a pool on the command line and add a [storage device](#storage-devices).
+- **Keep what is used**: keeps the files you open there, up to its limit, or 5 GB if none is set.
+- **Keep recent files**: frees space sooner, once other devices hold a file.
+
+Adding a device, removing one and changing its settings are also approved with a passkey. No
+device can do these by itself, so `puddle invite` and `puddle remove` refuse in such a pool. A
+removed device is out for good. To bring that computer back, run `puddle down` and `puddle up`,
+approve it again, and add it as a new device.
+
+The recovery code is sealed for your passkeys and kept in the console. Only a browser in which
+you use one of those passkeys can open it, not the service. If none of your passkeys can do that,
+the console says so. Run this on the device that made the pool and write the code down:
+
+    puddle recovery-code
+
+Write it down even if the console has it, in case the console is ever gone. Until the code is saved in one of these ways, that device refuses to leave the pool.
+With the code, [recover the pool](#recover-a-pool) as usual. It opens only what some device still
+holds: the console has no copy of your files.
+
+### Approve changes to other pools
 
 On a running admin device, `puddle passkey add --org-id ID --credential-id ID
---public-key KEY --rp-id HOST --origin URL` registers one ES256 passkey for the
-selected pool. Use `--pool NAME` when you have several pools. The command shows
+--public-key KEY --rp-id HOST --origin URL` registers one ES256 passkey for a pool that was not
+made in the console. Use `--pool NAME` when you have several pools. The command shows
 a check code and requires you to type it locally. `puddle passkey list` shows
 registered keys and `puddle passkey remove ID` revokes one on this device. Add
-or remove it separately on other admin devices. The service must supply a signed
-order and WebAuthn assertion; its own action text is ignored. The admin device
-can currently change its own per-pool storage limit or offload mode, remove a
-member, and revoke a person's enrollment. Cache time, new-device admission, and
-settings on another device return `not supported`. A crash after an order is
-recorded may leave it unapplied; sign a fresh order then. Console orders have
-not had an outside security review.
+or remove it separately on other admin devices. The admin device can then change its own storage
+limit or offload mode for that pool, remove a member, and revoke a person's enrollment, each
+approved with the passkey. A crash after an order is recorded may leave it unapplied; sign a
+fresh order then.
 
-### Add a device with a code
-
-Only in builds with both `service` and `pairing` (`cargo build --features service,pairing`).
-After linking a device with no pools, `puddle up` shows a six-character code. Use
-`puddle up --code` to show a code or resume an unfinished request. On a device that
-already has your personal identity, run `puddle approve` and enter the code at the
-prompt. It shows the new device and the pools before asking you to confirm. Use
-repeated `--pool NAME` options to choose pools. For storage, use
-`puddle up --code --storage` and `puddle approve --storage` on an admin device. If
-an issuing admin is offline, run `puddle up --retry` later. If pairing stopped with
-saved keys but no proof, run `puddle up --code` to finish with those keys, or
-`puddle up --cancel` to drop them.
-Run `puddle start` to mount joined personal pools or connect a storage device.
-`puddle up --status` lists unfinished pairings. `puddle up --cancel` discards them,
-even when offline. If proofs were already saved, it prints each device ID
-because an admin may already have admitted it and may need to remove it.
+Console orders have not had an outside security review.
 
 ## How it works
 

@@ -9,18 +9,40 @@ use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use iroh::EndpointId;
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
-use crate::{config::write_durable, members::Role, service::service_pool_id};
+use crate::config::write_durable;
 
+/// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
+/// same opaque ID without sending the raw pool public key.
+pub const POOL_ID_CONTEXT: &str = "puddle service pool id v1";
 pub const CHALLENGE_CONTEXT: &str = "puddle console order challenge v1";
 const CHECK_CONTEXT: &str = "puddle console passkey check v1";
+const DEVICE_CODE_CONTEXT: &str = "puddle 2026-12 pinned passkey code v1";
+
+fn short_code(context: &str, parts: &[&str]) -> String {
+    let mut bytes = Vec::new();
+    for part in parts {
+        bytes.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    // 80 bits. The server may choose the key it offers and knows the code it has to match, so
+    // it could search for a match to a short one.
+    let code = data_encoding::BASE32_NOPAD.encode(&blake3::derive_key(context, &bytes)[..10]);
+    format!("{}-{}-{}-{}", &code[..4], &code[4..8], &code[8..12], &code[12..])
+}
 const DOMAIN: &[u8] = b"puddle-console-order\0";
 const MAX_ORDER_AGE: u64 = 60 * 60 * 1000;
 const MAX_FUTURE: u64 = 5 * 60 * 1000;
 const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const RECORD_LEN: usize = 73;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Derive the opaque pool ID sent in reports from the pool's public key.
+pub fn service_pool_id(pool: &EndpointId) -> String {
+    HEXLOWER.encode(&blake3::derive_key(POOL_ID_CONTEXT, pool.as_bytes()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Hex32(pub [u8; 32]);
 
 impl Serialize for Hex32 {
@@ -46,9 +68,66 @@ pub enum Action {
     SetStorageLimit { device: EndpointId, bytes: u64 },
     SetOffload { device: EndpointId, mode: OffloadMode },
     SetCacheDays { device: EndpointId, days: u32 },
-    AdmitDevice { device: EndpointId, seal_key: Hex32, role: Role },
     RemoveDevice { device: EndpointId },
     RemovePerson { person: EndpointId },
+    CreatePool { name: String, copies: Option<u8>, members: Vec<OrderMember> },
+    AddDevices { members: Vec<OrderMember> },
+    SetDevice { device: EndpointId, settings: DeviceSettings },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepMode { All, Used, Recent }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceSettings {
+    pub keep: KeepMode,
+    pub limit: Option<u64>,
+    pub mount: bool,
+}
+
+impl DeviceSettings {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.limit.is_none_or(|n| (1..=9_007_199_254_740_991).contains(&n)),
+            "device space limit is invalid");
+        Ok(())
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.push(match self.keep { KeepMode::All => 1, KeepMode::Used => 2, KeepMode::Recent => 3 });
+        out.extend_from_slice(&self.limit.unwrap_or(0).to_be_bytes());
+        out.push(u8::from(self.mount));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderMember {
+    pub device: EndpointId,
+    pub seal_key: Hex32,
+    pub settings: DeviceSettings,
+}
+
+fn check_members(members: &[OrderMember]) -> Result<()> {
+    ensure!((1..=64).contains(&members.len()), "order must name 1 to 64 devices");
+    let mut previous: Option<EndpointId> = None;
+    for member in members {
+        member.settings.validate()?;
+        ensure!(previous.is_none_or(|p| p.as_bytes() < member.device.as_bytes()),
+            "order devices must be unique and sorted by key");
+        previous = Some(member.device);
+    }
+    Ok(())
+}
+
+fn encode_members(out: &mut Vec<u8>, members: &[OrderMember]) {
+    out.extend_from_slice(&(members.len() as u16).to_be_bytes());
+    for member in members {
+        out.extend_from_slice(member.device.as_bytes());
+        out.extend_from_slice(&member.seal_key.0);
+        member.settings.encode(out);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +168,30 @@ impl Order {
         if let Action::SetCacheDays { days, .. } = &self.action {
             ensure!(*days <= 3650, "cache days exceed limit");
         }
+        match &self.action {
+            Action::CreatePool { name, copies, members } => {
+                ensure!(self.pool_id == "00".repeat(32), "create order must not name an existing pool");
+                ensure!(!name.is_empty() && name.len() <= 64 && name.nfc().eq(name.chars())
+                    && name.trim() == name && name != "." && name != ".."
+                    && !name.contains('/') && !name.chars().any(char::is_control), "invalid pool name");
+                // A local pool home also disallows these path characters and hidden names.
+                crate::layout::validate(name)?;
+                ensure!(copies.is_none_or(|n| (1..=8).contains(&n)), "invalid copy count");
+                check_members(members)?;
+                ensure!(members.iter().any(|member| member.device == self.executor),
+                    "maker is not a named member");
+            }
+            Action::AddDevices { members } => {
+                check_members(members)?;
+                ensure!(!members.iter().any(|member| member.device == self.executor),
+                    "executor is already a member");
+            }
+            Action::SetDevice { device, settings } => {
+                settings.validate()?;
+                ensure!(*device == self.executor, "device setting must be executed by its target");
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -119,12 +222,19 @@ impl Order {
             Action::SetCacheDays { device, days } => {
                 action.push(3); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&days.to_be_bytes());
             }
-            Action::AdmitDevice { device, seal_key, role } => {
-                action.push(4); action.extend_from_slice(device.as_bytes()); action.extend_from_slice(&seal_key.0);
-                action.push(match role { Role::Reader => 1, Role::Editor => 2, Role::Admin => 3, Role::Storage => 4 });
-            }
             Action::RemoveDevice { device } => { action.push(5); action.extend_from_slice(device.as_bytes()); }
             Action::RemovePerson { person } => { action.push(6); action.extend_from_slice(person.as_bytes()); }
+            Action::CreatePool { name, copies, members } => {
+                action.push(7);
+                action.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                action.extend_from_slice(name.as_bytes());
+                action.push(copies.unwrap_or(0));
+                encode_members(&mut action, members);
+            }
+            Action::AddDevices { members } => { action.push(8); encode_members(&mut action, members); }
+            Action::SetDevice { device, settings } => {
+                action.push(9); action.extend_from_slice(device.as_bytes()); settings.encode(&mut action);
+            }
         }
         field(&mut out, &action);
         field(&mut out, &self.id.0);
@@ -139,15 +249,25 @@ impl Order {
 
     pub fn check_scope(&self, pool: &EndpointId, me: &EndpointId, now: u64) -> Result<()> {
         self.validate()?;
+        ensure!(!matches!(&self.action, Action::CreatePool { .. }), "create order has no pool yet");
         ensure!(self.pool_id == service_pool_id(pool), "order is for another pool");
         ensure!(self.executor == *me, "order is for another admin device");
         ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
         ensure!(self.expires_ms > now, "order has expired");
         Ok(())
     }
+
+    pub fn check_create_scope(&self, me: &EndpointId, now: u64) -> Result<()> {
+        self.validate()?;
+        ensure!(matches!(&self.action, Action::CreatePool { .. }), "not a create order");
+        ensure!(self.executor == *me, "create order is for another device");
+        ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
+        ensure!(self.expires_ms > now, "order has expired");
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assertion {
     pub credential_id: String,
@@ -156,7 +276,7 @@ pub struct Assertion {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Passkey {
     pub org_id: String,
@@ -165,6 +285,46 @@ pub struct Passkey {
     pub public_key: String,
     pub rp_id: String,
     pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_key: Option<String>,
+}
+
+/// An order with the passkey's signature, as a pool's member log keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedOrder {
+    pub order: Order,
+    pub assertion: Assertion,
+}
+
+/// What a pool made in the console starts from: the passkeys that decide who is in it, and
+/// the order one of them signed to make it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Founding {
+    pub passkeys: Vec<Passkey>,
+    pub create: SignedOrder,
+}
+
+impl Founding {
+    pub fn validate(&self) -> Result<()> {
+        self.create.order.validate()?;
+        ensure!(matches!(self.create.order.action, Action::CreatePool { .. }), "not a create order");
+        ensure!((1..=16).contains(&self.passkeys.len()), "a pool needs 1 to 16 passkeys");
+        for (i, key) in self.passkeys.iter().enumerate() {
+            key.validate()?;
+            ensure!(key.org_id == self.create.order.org_id, "passkey belongs to another organization");
+            ensure!(!self.passkeys[..i].iter().any(|p| p.credential_id == key.credential_id), "passkey listed twice");
+        }
+        self.approves(&self.create)
+    }
+
+    /// Whether one of this pool's passkeys signed the order.
+    pub fn approves(&self, signed: &SignedOrder) -> Result<()> {
+        let key = self.passkeys.iter().find(|p| p.credential_id == signed.assertion.credential_id)
+            .context("the order is signed by a passkey this pool does not know")?;
+        verify(&signed.order, &signed.assertion, key)
+    }
 }
 
 fn base64(field: &str, value: &str, max: usize) -> Result<Vec<u8>> {
@@ -192,24 +352,25 @@ impl Passkey {
         ensure!(host == self.rp_id || host.ends_with(&format!(".{}", self.rp_id)), "RP ID does not match origin");
         ensure!(origin.scheme() == "https" || (host == "localhost" && origin.scheme() == "http"),
             "origin must use HTTPS");
+        if let Some(backup) = &self.backup_key {
+            let key = base64("backup key", backup, 65)?;
+            ensure!(key.len() == 65 && key[0] == 4, "backup key must be uncompressed P-256");
+            VerifyingKey::from_sec1_bytes(&key).map_err(|_| anyhow!("invalid P-256 backup key"))?;
+        }
         Ok(())
     }
 
     pub fn check_code(&self, pool: &EndpointId) -> Result<String> {
         self.validate()?;
         // The derived ID, so the console can show the same code without learning the real one.
-        let pool = crate::service::service_pool_id(pool);
-        let mut bytes = Vec::new();
-        for part in [self.org_id.as_bytes(), pool.as_bytes(), self.credential_id.as_bytes(),
-            self.public_key.as_bytes(), self.rp_id.as_bytes(), self.origin.as_bytes()] {
-            bytes.extend_from_slice(&(part.len() as u16).to_be_bytes());
-            bytes.extend_from_slice(part);
-        }
-        let digest = blake3::derive_key(CHECK_CONTEXT, &bytes);
-        // 80 bits. The server may choose the key it offers and knows the code it has to match, so
-        // it could search for a match to a short one.
-        let code = data_encoding::BASE32_NOPAD.encode(&digest[..10]);
-        Ok(format!("{}-{}-{}-{}", &code[..4], &code[4..8], &code[8..12], &code[12..]))
+        let pool = service_pool_id(pool);
+        Ok(short_code(CHECK_CONTEXT, &[&self.org_id, &pool, &self.credential_id, &self.public_key, &self.rp_id, &self.origin]))
+    }
+
+    /// The same on every device that knows this passkey, to compare what the service told each.
+    pub fn device_code(&self) -> String {
+        short_code(DEVICE_CODE_CONTEXT, &[&self.org_id, &self.credential_id, &self.public_key, &self.rp_id, &self.origin,
+            self.backup_key.as_deref().unwrap_or_default()])
     }
 }
 
@@ -295,27 +456,29 @@ pub fn verify(order: &Order, assertion: &Assertion, key: &Passkey) -> Result<()>
     verifier.verify(&message, &signature).map_err(|_| anyhow!("invalid WebAuthn signature"))
 }
 
-/// The ID is fsynced before the caller can act. A crash after this point may
-/// lose the action, but it can never make it run again on this executor.
-pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
-    order.validate()?;
-    let dir = File::open(home)?;
-    dir.lock()?;
-    let path = home.join("orders-used.bin");
-    let old = match fs::read(&path) {
+fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
+    match action {
+        Action::SetStorageLimit { device, .. } => (1, *device.as_bytes()),
+        Action::SetOffload { device, .. } => (2, *device.as_bytes()),
+        Action::SetCacheDays { device, .. } => (3, *device.as_bytes()),
+        Action::RemoveDevice { device } => (5, *device.as_bytes()),
+        Action::RemovePerson { person } => (6, *person.as_bytes()),
+        Action::CreatePool { .. } => (7, id.0),
+        Action::AddDevices { .. } => (8, id.0),
+        Action::SetDevice { device, .. } => (9, *device.as_bytes()),
+    }
+}
+
+/// The caller holds the directory lock. Fails if the order, or a newer one for the same
+/// target, was used here before.
+fn check_used(home: &Path, order: &Order) -> Result<Vec<u8>> {
+    let old = match fs::read(home.join("orders-used.bin")) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).context("reading used order IDs"),
     };
     ensure!(old.len() <= MAX_JOURNAL && old.len() % RECORD_LEN == 0, "damaged or full order ID journal");
-    let (tag, target) = match &order.action {
-        Action::SetStorageLimit { device, .. } => (1u8, device.as_bytes()),
-        Action::SetOffload { device, .. } => (2, device.as_bytes()),
-        Action::SetCacheDays { device, .. } => (3, device.as_bytes()),
-        Action::AdmitDevice { device, .. } => (4, device.as_bytes()),
-        Action::RemoveDevice { device } => (5, device.as_bytes()),
-        Action::RemovePerson { person } => (6, person.as_bytes()),
-    };
+    let (tag, target) = target(&order.action, &order.id);
     for record in old.chunks_exact(RECORD_LEN) {
         ensure!(record[..32] != order.id.0, "order already used");
         if record[40] == tag && record[41..] == target[..] {
@@ -325,12 +488,31 @@ pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
         }
     }
     ensure!(old.len() <= MAX_JOURNAL - RECORD_LEN, "order ID journal is full");
+    Ok(old)
+}
+
+/// For an order that can be repeated without harm: look first, and use it up once it is done.
+pub fn check_unused(home: &Path, order: &Order) -> Result<()> {
+    let dir = File::open(home)?;
+    dir.lock()?;
+    check_used(home, order).map(drop)
+}
+
+/// The ID is fsynced before the caller can act. A crash after this point may
+/// lose the action, but it can never make it run again on this executor.
+pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
+    order.validate()?;
+    let dir = File::open(home)?;
+    dir.lock()?;
+    let old = check_used(home, order)?;
+    let path = home.join("orders-used.bin");
+    let (tag, target) = target(&order.action, &order.id);
     let new_file = old.is_empty() && !path.exists();
     let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
     file.write_all(&order.id.0)?;
     file.write_all(&order.issued_ms.to_be_bytes())?;
     file.write_all(&[tag])?;
-    file.write_all(target)?;
+    file.write_all(&target)?;
     file.sync_all()?;
     if new_file { dir.sync_all()?; }
     Ok(())
@@ -341,25 +523,20 @@ pub fn authorized_key<'a>(registry: &'a Registry, assertion: &Assertion) -> Resu
         .context("passkey is not registered on this admin device")
 }
 
+/// A passkey in software, for tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
     use p256::ecdsa::{SigningKey, signature::Signer};
 
-    fn sample() -> (Order, Passkey, SigningKey) {
-        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
-        let me = iroh::SecretKey::from_bytes(&[2; 32]).public();
-        let signing = SigningKey::from_slice(&[7; 32]).unwrap();
-        let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
+    pub fn passkey(seed: u8) -> (Passkey, SigningKey) {
+        let signing = SigningKey::from_slice(&[seed; 32]).unwrap();
+        (Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[seed; 16]),
             public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
-            rp_id: "console.example".into(), origin: "https://console.example".into() };
-        let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: service_pool_id(&pool),
-            executor: me, action: Action::SetStorageLimit { device: me, bytes: 500_000_000 },
-            id: Hex32([9; 32]), issued_ms: 1_700_000_000_000, expires_ms: 1_700_000_060_000 };
-        (order, key, signing)
+            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None }, signing)
     }
 
-    fn assertion(order: &Order, key: &Passkey, signing: &SigningKey) -> Assertion {
+    pub fn assertion(order: &Order, key: &Passkey, signing: &SigningKey) -> Assertion {
         let client = serde_json::json!({"type":"webauthn.get",
             "challenge":BASE64URL_NOPAD.encode(&order.challenge().unwrap()),
             "origin":key.origin,"crossOrigin":false});
@@ -373,6 +550,25 @@ mod tests {
             client_data_json: BASE64URL_NOPAD.encode(&client),
             authenticator_data: BASE64URL_NOPAD.encode(&auth),
             signature: BASE64URL_NOPAD.encode(signature.to_der().as_bytes()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{*, testing::assertion};
+    use p256::ecdsa::SigningKey;
+
+    fn sample() -> (Order, Passkey, SigningKey) {
+        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let me = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let signing = SigningKey::from_slice(&[7; 32]).unwrap();
+        let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
+            public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
+            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None };
+        let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: service_pool_id(&pool),
+            executor: me, action: Action::SetStorageLimit { device: me, bytes: 500_000_000 },
+            id: Hex32([9; 32]), issued_ms: 1_700_000_000_000, expires_ms: 1_700_000_060_000 };
+        (order, key, signing)
     }
 
     fn replace_client(a: &mut Assertion, f: impl FnOnce(&mut serde_json::Value)) {
@@ -442,6 +638,23 @@ mod tests {
     }
 
     #[test]
+    fn device_code_covers_every_field() {
+        let (key, _) = testing::passkey(7);
+        let mut codes = vec![key.device_code()];
+        let changes: [fn(&mut Passkey); 6] = [|k| k.org_id.push('x'), |k| k.credential_id.push('x'), |k| k.public_key.push('x'),
+            |k| k.rp_id.push('x'), |k| k.origin.push('x'), |k| k.backup_key = Some("x".into())];
+        for change in changes {
+            let mut k = key.clone();
+            change(&mut k);
+            codes.push(k.device_code());
+        }
+        let all = codes.len();
+        codes.sort();
+        codes.dedup();
+        assert_eq!(codes.len(), all);
+    }
+
+    #[test]
     fn check_code_is_long_and_covers_every_field() {
         let (_, key, _) = sample();
         let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
@@ -499,12 +712,92 @@ mod tests {
     }
 
     #[test]
-    fn vector() {
-        let (order, _, _) = sample();
-        let vector = serde_json::json!({"order":order,
-            "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
-            "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())});
+    fn vectors() {
+        let (base, _, _) = sample();
+        let settings = DeviceSettings { keep: KeepMode::All, limit: Some(1_000_000_000), mount: false };
+        let mut members: Vec<_> = (2..=4).map(|n| OrderMember {
+            device: iroh::SecretKey::from_bytes(&[n; 32]).public(),
+            seal_key: Hex32([n + 10; 32]), settings: settings.clone(),
+        }).collect();
+        members.sort_by(|a, b| a.device.as_bytes().cmp(b.device.as_bytes()));
+        let mut create = base.clone();
+        create.id = Hex32([10; 32]);
+        create.pool_id = "00".repeat(32);
+        create.action = Action::CreatePool { name: "family".into(), copies: Some(2), members: members.clone() };
+        let mut add = base.clone();
+        add.id = Hex32([11; 32]);
+        add.action = Action::AddDevices { members: members.into_iter().filter(|m| m.device != base.executor).collect() };
+        let mut set = base.clone();
+        set.id = Hex32([12; 32]);
+        set.action = Action::SetDevice { device: base.executor, settings };
+        let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
+            ("add_devices", add), ("set_device", set)].into_iter().map(|(name, order)| {
+            serde_json::json!({"name":name, "order":order,
+                "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
+                "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())})
+        }).collect();
         let expected: serde_json::Value = serde_json::from_str(include_str!("../tests/order_vectors.json")).unwrap();
-        assert_eq!(vector, expected, "generated vector: {}", serde_json::to_string_pretty(&vector).unwrap());
+        assert_eq!(serde_json::json!(vector), expected, "generated vector: {}", serde_json::to_string_pretty(&vector).unwrap());
+    }
+
+    #[test]
+    fn new_actions_check_names_counts_settings_and_targets() {
+        let (base, _, _) = sample();
+        let good = DeviceSettings { keep: KeepMode::Used, limit: None, mount: true };
+        let member = OrderMember { device: base.executor, seal_key: Hex32([4; 32]), settings: good.clone() };
+        let mut order = base.clone();
+        order.pool_id = "00".repeat(32);
+        order.action = Action::CreatePool { name: "pool".into(), copies: None, members: vec![member.clone()] };
+        order.validate().unwrap();
+        order.check_create_scope(&base.executor, order.issued_ms).unwrap();
+        for bad in ["", ".", "..", "bad/name", "bad\\name", " bad", "e\u{301}", ".hidden"] {
+            let mut altered = order.clone();
+            altered.action = Action::CreatePool { name: bad.into(), copies: None, members: vec![member.clone()] };
+            assert!(altered.validate().is_err(), "accepted {bad:?}");
+        }
+        for invalid in [0, 9] {
+            let mut altered = order.clone();
+            altered.action = Action::CreatePool { name: "pool".into(), copies: Some(invalid), members: vec![member.clone()] };
+            assert!(altered.validate().is_err());
+        }
+        let mut altered = order.clone();
+        altered.action = Action::CreatePool { name: "pool".into(), copies: None, members: vec![member.clone(), member.clone()] };
+        assert!(altered.validate().is_err());
+        altered.action = Action::SetDevice { device: base.executor, settings: DeviceSettings { limit: Some(0), ..good } };
+        altered.pool_id = base.pool_id.clone();
+        assert!(altered.validate().is_err());
+    }
+
+    #[test]
+    fn create_assertion_binds_name_member_keys_settings_copies_and_executor() {
+        let (mut order, key, signing) = sample();
+        let settings = DeviceSettings { keep: KeepMode::Used, limit: None, mount: true };
+        let member = OrderMember { device: order.executor, seal_key: Hex32([4; 32]), settings };
+        order.pool_id = "00".repeat(32);
+        order.action = Action::CreatePool { name: "family".into(), copies: Some(2), members: vec![member] };
+        let signed = assertion(&order, &key, &signing);
+        verify(&order, &signed, &key).unwrap();
+        order.check_create_scope(&order.executor, order.issued_ms).unwrap();
+        assert!(order.check_create_scope(&order.executor, order.expires_ms).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { name, .. } = &mut changed.action { *name = "other".into(); }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { copies, .. } = &mut changed.action { *copies = Some(3); }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { members, .. } = &mut changed.action { members[0].seal_key = Hex32([5; 32]); }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { members, .. } = &mut changed.action { members[0].settings.keep = KeepMode::All; }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        if let Action::CreatePool { members, .. } = &mut changed.action {
+            members[0].device = iroh::SecretKey::from_bytes(&[5; 32]).public();
+        }
+        assert!(verify(&changed, &signed, &key).is_err());
+        let mut changed = order.clone();
+        changed.executor = iroh::SecretKey::from_bytes(&[5; 32]).public();
+        assert!(verify(&changed, &signed, &key).is_err());
     }
 }

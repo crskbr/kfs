@@ -134,6 +134,8 @@ pub async fn run(
         service_registry.clone(),
         stop.clone(),
     ));
+    #[cfg(all(feature = "service", feature = "cli"))]
+    let welcomes_task = tokio::spawn(crate::service::run_welcomes(base.clone(), stop.clone()));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let registry = RootRegistry::new();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -359,7 +361,7 @@ pub async fn run(
     #[cfg(feature = "service")]
     let _ = service_task.await;
     #[cfg(all(feature = "service", feature = "cli"))]
-    let _ = orders_task.await;
+    let _ = tokio::join!(orders_task, welcomes_task);
     Ok(())
 }
 

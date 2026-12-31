@@ -190,7 +190,7 @@ impl Core {
         let st = self.state.read().unwrap();
         let others = || m.view.members.iter().filter(|(id, _)| **id != self.ep.id() && **id != self.pool);
         let boxes: Vec<StorageBox> = others()
-            .filter(|(_, d)| d.role == Role::Storage)
+            .filter(|(id, _)| m.view.keeps_copies(id))
             .map(|(id, d)| StorageBox { name: &d.device.name, peer: st.peers.get(id) })
             .collect();
         let mine = |h: &Hash| st.blobs.get(h).is_some_and(|b| b.complete) && !st.damaged.contains(h);
@@ -264,7 +264,7 @@ impl Core {
             devices.push(json!({ "name": self.device, "role": role, "this": true, "online": true,
                                  "holds": holds(my_full, my_part) }));
             let mut rest: Vec<_> = others().map(|(id, d)| (d, st.peers.get(id))).collect();
-            rest.sort_by_key(|(d, _)| (d.role != Role::Storage, d.device.name.clone()));
+            rest.sort_by_key(|(d, _)| (!m.view.keeps_copies(&d.device.id), d.device.name.clone()));
             devices.extend(rest.into_iter().map(|(d, p)| {
                 let (full, part) = match &blobs {
                     Some(blobs) => (

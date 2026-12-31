@@ -15,21 +15,20 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::EndpointId;
+use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use url::{Host, Url};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{config::write_durable, members::Role, node::now_ms};
+use crate::{config::write_durable, crypto::SealKey, members::Role, node::now_ms};
 
-#[cfg(feature = "pairing")]
-pub mod mailbox;
 #[cfg(feature = "cli")]
 pub mod orders_client;
+#[cfg(feature = "cli")]
+pub mod pools;
 
-/// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
-/// same opaque ID without sending the raw pool public key.
-pub const POOL_ID_CONTEXT: &str = "puddle service pool id v1";
+pub use crate::orders::{POOL_ID_CONTEXT, service_pool_id};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_URL_LEN: usize = 2048;
@@ -57,7 +56,7 @@ const STARTUP_GRACE: Duration = Duration::from_secs(10);
 const ORDER_WAIT: Duration = Duration::from_secs(25);
 /// Between requests for orders, for a service that answers at once or repeats itself.
 #[cfg(feature = "cli")]
-const ORDER_INTERVAL: Duration = Duration::from_secs(5);
+const ORDER_INTERVAL: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(5) };
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -71,12 +70,6 @@ pub fn disclosure(service_url: &str) -> String {
          An approved console order also reveals its target public keys, value and passkey assertion.\n\
          It never sees file names, contents or private keys."
     )
-}
-
-/// Derive the opaque pool ID sent in reports from the pool's public key.
-pub fn service_pool_id(pool: &EndpointId) -> String {
-    let derived = blake3::derive_key(POOL_ID_CONTEXT, pool.as_bytes());
-    data_encoding::HEXLOWER.encode(&derived)
 }
 
 fn platform_name() -> &'static str {
@@ -169,27 +162,145 @@ fn lock_home(base: &Path) -> Result<File> {
     Ok(dir)
 }
 
-fn clear_pairing_counters_unlocked(base: &Path, dir: &File) -> Result<()> {
-    match std::fs::remove_file(base.join("pair-counters.json")) {
-        Ok(()) => {
-            dir.sync_all()?;
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context("removing pair-counters.json"),
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredLink {
     pub url: String,
     pub machine_id: String,
+    /// What this device was called when it was linked, which pools call it too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_report: Option<u64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<PinnedPasskeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_key: Option<JoinKey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PinnedPasskeys {
+    pub org_id: String,
+    pub at_ms: u64,
+    pub passkeys: Vec<crate::orders::Passkey>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JoinKey {
+    device_secret: [u8; 32],
+    seal_secret: [u8; 32],
+}
+
+impl JoinKey {
+    fn fresh() -> Self {
+        Self { device_secret: SecretKey::generate().to_bytes(), seal_secret: SealKey::generate().to_bytes() }
+    }
+    pub fn device(&self) -> SecretKey { SecretKey::from_bytes(&self.device_secret) }
+    pub fn seal(&self) -> SealKey { SealKey::from_bytes(&self.seal_secret) }
+    fn report(&self, url: &str, machine_id: &str) -> JoinReport {
+        let device = self.device();
+        let seal_key = data_encoding::HEXLOWER.encode(&self.seal().public());
+        let message = format!("puddle service join key v1\n{url}\n{machine_id}\n{seal_key}");
+        JoinReport { device_key: device.public().to_string(), seal_key,
+            proof: data_encoding::BASE64URL_NOPAD.encode(&device.sign(message.as_bytes()).to_bytes()) }
+    }
+}
+
+impl Drop for JoinKey {
+    fn drop(&mut self) { self.device_secret.zeroize(); self.seal_secret.zeroize(); }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinReport {
+    pub device_key: String,
+    pub seal_key: String,
+    pub proof: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OrgPasskeys {
+    pub org_id: String,
+    pub passkeys: Vec<OrgCredential>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct OrgCredential {
+    pub credential_id: String,
+    pub public_key: String,
+    pub rp_id: String,
+    pub origin: String,
+    #[serde(default)]
+    pub backup_key: Option<String>,
+}
+
+fn checked_passkeys(url: &str, org: &OrgPasskeys) -> Result<Vec<crate::orders::Passkey>> {
+    let service = Url::parse(url)?;
+    let origin = service.origin().ascii_serialization();
+    let host = service.host_str().context("service URL has no host")?;
+    ensure!(org.passkeys.len() <= 16, "service offered too many passkeys");
+    let mut keys = Vec::with_capacity(org.passkeys.len());
+    for row in &org.passkeys {
+        ensure!(row.origin == origin && row.rp_id == host, "passkey does not match service URL");
+        let key = crate::orders::Passkey { org_id: org.org_id.clone(), credential_id: row.credential_id.clone(),
+            public_key: row.public_key.clone(), rp_id: row.rp_id.clone(), origin: row.origin.clone(),
+            backup_key: row.backup_key.clone() };
+        key.validate()?;
+        ensure!(!keys.iter().any(|prior: &crate::orders::Passkey| prior.credential_id == key.credential_id),
+            "service offered duplicate passkeys");
+        keys.push(key);
+    }
+    Ok(keys)
+}
+
+/// The first non-empty list is bound to the active link. Later service lists cannot replace it.
+pub fn pin_passkeys(base: &Path, expected: &StoredLink, org: &OrgPasskeys) -> Result<()> {
+    let _dir = lock_home(base)?;
+    let mut current = load_unlocked(base)?.context("service link was removed")?;
+    ensure!(current.is_active() && current.url == expected.url && current.machine_id == expected.machine_id
+        && current.token == expected.token, "service link changed");
+    if current.pinned.is_some() { return Ok(()); }
+    let keys = checked_passkeys(&expected.url, org)?;
+    if keys.is_empty() { return Ok(()); }
+    current.pinned = Some(PinnedPasskeys { org_id: org.org_id.clone(), at_ms: now_ms(), passkeys: keys });
+    write_durable(&file_path(base), &serde_json::to_vec_pretty(&current)?)?;
+    Ok(())
+}
+
+fn join_report(base: &Path, url: &str, machine_id: &str, token: &str) -> Result<Option<JoinReport>> {
+    let _dir = lock_home(base)?;
+    let Some(mut link) = load_unlocked(base)? else { return Ok(None) };
+    if !link.is_active() || link.url != url || link.machine_id != machine_id
+        || link.token.as_deref() != Some(token) { return Ok(None) }
+    if settle(base, &mut link)? {
+        write_durable(&file_path(base), &serde_json::to_vec_pretty(&link)?)?;
+    }
+    Ok(link.join_key.as_ref().map(|key| key.report(url, machine_id)))
+}
+
+/// A join key is for one pool. Once a pool here uses it, the next one gets another. This looks
+/// at the pools, so it also catches up after a stop in between.
+fn settle(base: &Path, link: &mut StoredLink) -> Result<bool> {
+    let used = |key: &JoinKey| -> Result<bool> {
+        let me = key.device().public();
+        Ok(crate::layout::private_homes(base)?.iter()
+            .any(|home| crate::config::Config::load_with(home, None).is_ok_and(|cfg| cfg.key().public() == me)))
+    };
+    if match &link.join_key { Some(key) => !used(key)?, None => false } { return Ok(false) }
+    link.join_key = Some(JoinKey::fresh());
+    Ok(true)
+}
+
+#[cfg(feature = "cli")]
+fn settle_join_key(base: &Path) -> Result<()> {
+    let _dir = lock_home(base)?;
+    let Some(mut link) = load_unlocked(base)? else { return Ok(()) };
+    if link.is_active() && settle(base, &mut link)? {
+        write_durable(&file_path(base), &Zeroizing::new(serde_json::to_vec_pretty(&link)?))?;
+    }
+    Ok(())
 }
 
 impl fmt::Debug for StoredLink {
@@ -200,6 +311,7 @@ impl fmt::Debug for StoredLink {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("last_report", &self.last_report)
             .field("ended", &self.ended)
+            .field("pinned_passkeys", &self.pinned.as_ref().map(|p| p.passkeys.len()))
             .finish()
     }
 }
@@ -228,6 +340,11 @@ pub struct LinkStatus {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_report: Option<u64>,
+    pub pinned_passkeys: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passkey_codes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_at_ms: Option<u64>,
 }
 
 fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
@@ -251,23 +368,6 @@ pub fn load(base: &Path) -> Result<Option<StoredLink>> {
     load_unlocked(base)
 }
 
-/// Save a request only while the link that opened it is still current.
-pub fn save_pairing_counters_if_link(base: &Path, expected: &StoredLink, bytes: &[u8]) -> Result<()> {
-    let _lock = lock_home(base)?;
-    let current = load_unlocked(base)?.context("service link was removed; pairing stopped")?;
-    anyhow::ensure!(current.is_active() && current.url == expected.url
-        && current.machine_id == expected.machine_id && current.token == expected.token,
-        "service link changed; pairing stopped");
-    write_durable(&base.join("pair-counters.json"), bytes)
-}
-
-pub fn pairing_link_is_current(base: &Path, expected: &StoredLink) -> Result<bool> {
-    let _lock = lock_home(base)?;
-    Ok(load_unlocked(base)?.is_some_and(|current| current.is_active()
-        && current.url == expected.url && current.machine_id == expected.machine_id
-        && current.token == expected.token))
-}
-
 pub fn status(base: &Path) -> Result<LinkStatus> {
     match load(base)? {
         None => Ok(LinkStatus {
@@ -276,6 +376,9 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
             url: None,
             machine_id: None,
             last_report: None,
+            pinned_passkeys: 0,
+            passkey_codes: vec![],
+            pinned_at_ms: None,
         }),
         Some(s) => Ok(LinkStatus {
             linked: s.is_active(),
@@ -283,22 +386,35 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
             url: Some(s.url.clone()),
             machine_id: Some(s.machine_id.clone()),
             last_report: s.last_report,
+            pinned_passkeys: s.pinned.as_ref().map_or(0, |p| p.passkeys.len()),
+            passkey_codes: s.pinned.iter().flat_map(|p| &p.passkeys).map(|k| k.device_code()).collect(),
+            pinned_at_ms: s.pinned.as_ref().map(|p| p.at_ms),
         }),
     }
 }
 
-fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> Result<()> {
-    let dir = lock_home(base)?;
+fn save_linked(base: &Path, url: String, machine_id: String, name: &str, token: String, org: Option<OrgPasskeys>) -> Result<()> {
+    let _dir = lock_home(base)?;
+    let pinned = match org {
+        Some(org) => {
+            let keys = checked_passkeys(&url, &org)?;
+            (!keys.is_empty()).then_some(PinnedPasskeys { org_id: org.org_id, at_ms: now_ms(), passkeys: keys })
+        }
+        None => None,
+    };
     let link = StoredLink {
         url,
         machine_id,
+        name: Some(name.into()),
         token: Some(token),
         last_report: None,
         ended: false,
+        pinned,
+        join_key: Some(JoinKey::fresh()),
     };
     let bytes = Zeroizing::new(serde_json::to_vec_pretty(&link)?);
     write_durable(&file_path(base), &bytes)?;
-    clear_pairing_counters_unlocked(base, &dir)
+    Ok(())
 }
 
 /// Remove `service.json` under lock. Works offline and touches no pool.
@@ -316,7 +432,6 @@ pub fn unlink(base: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e).context("removing service.json"),
     };
-    clear_pairing_counters_unlocked(base, &dir)?;
     Ok(removed)
 }
 
@@ -436,6 +551,8 @@ struct LinkPollResponse {
     machine_id: Option<String>,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    org: Option<OrgPasskeys>,
 }
 
 impl Drop for LinkPollResponse {
@@ -606,7 +723,7 @@ async fn link_machine_with(
                     polled.token.as_deref().unwrap_or(""),
                     MAX_TOKEN_LEN,
                 )?);
-                save_linked(base, base_url.clone(), machine_id.clone(), std::mem::take(&mut *token))?;
+                save_linked(base, base_url.clone(), machine_id.clone(), name, std::mem::take(&mut *token), polled.org.clone())?;
                 return Ok(LinkOutcome::Linked { url: base_url, machine_id });
             }
             other => {
@@ -636,6 +753,12 @@ pub struct PoolSnapshot {
     pub offload: bool,
     pub transient: bool,
     pub complete: bool,
+    /// How much of the pool this device could hold, if it is there to keep every file.
+    pub capacity: Option<u64>,
+    /// How many devices should have each file, if the pool sets it.
+    pub copies: Option<u8>,
+    /// The recovery code is only on this device so far.
+    pub recovery_unsaved: bool,
 }
 
 /// Exact payload for `POST /v1/report` per API.md.
@@ -648,6 +771,11 @@ pub struct ReportRequest {
     pub kind: String,
     pub admin: bool,
     pub pools: Vec<ReportPool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<JoinReport>,
+    /// The passkeys this device accepts orders from. Those in the console may be more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -669,6 +797,12 @@ pub struct ReportPool {
     pub device_proof: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recovery_unsaved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u8>,
 }
 
 pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
@@ -702,6 +836,9 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 person_id: s.person.map(|id| id.to_string()),
                 device_proof: None,
                 person_proof: None,
+                recovery_unsaved: s.recovery_unsaved,
+                capacity: s.capacity.map(cap),
+                copies: s.copies,
             });
         }
     }
@@ -727,6 +864,8 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         kind: kind.to_string(),
         admin,
         pools,
+        join: None,
+        pinned: Vec::new(),
     }
 }
 
@@ -799,7 +938,6 @@ impl PoolRegistry {
     #[cfg(feature = "cli")]
     fn order_homes(&self) -> BTreeMap<String, PathBuf> {
         self.pools.lock().unwrap().iter()
-            .filter(|(home, snap)| snap.role == Some(Role::Admin) && home.join("orders-passkeys.json").is_file())
             .map(|(home, snap)| (service_pool_id(&snap.pool), home.clone()))
             .collect()
     }
@@ -908,30 +1046,109 @@ pub async fn run_orders(base: PathBuf, registry: Arc<PoolRegistry>, stop: watch:
     run_orders_with(base, registry, stop, ORDER_INTERVAL).await;
 }
 
+/// Runs beside them: joins the pools that the console has put this device in.
+#[cfg(feature = "cli")]
+pub async fn run_welcomes(base: PathBuf, stop: watch::Receiver<bool>) {
+    run_welcomes_with(base, stop, ORDER_INTERVAL).await;
+}
+
+#[cfg(feature = "cli")]
+async fn run_welcomes_with(base: PathBuf, mut stop: watch::Receiver<bool>, interval: Duration) {
+    let Ok(client) = build_client() else { return };
+    let mut failures = 0u32;
+    // A welcome that cannot be used stays there for a person to look at.
+    let mut refused = std::collections::BTreeSet::new();
+    while !*stop.borrow() {
+        let mut pause = RELOAD_INTERVAL.min(interval);
+        if let Some(link) = active_link(&base) {
+            let begun = Instant::now();
+            let mailbox = orders_client::HttpMailbox { client: &client, base_url: &link.0, token: &link.2 };
+            let answer = tokio::select! {
+                r = mailbox.welcomes(ORDER_WAIT) => r,
+                _ = stop.wait_for(|s| *s) => return,
+            };
+            let done = async {
+                for w in answer? {
+                    if active_link(&base).as_ref() != Some(&link) { break }
+                    if refused.contains(&w) { continue }
+                    match pools::join(&base, &w.order_id, &w.sealed) {
+                        Ok(()) => mailbox.welcomed(&w.order_id).await?,
+                        Err(e) if e.is::<pools::Unusable>() => {
+                            tracing::warn!("not joining a pool from the console: {e:#}");
+                            if refused.len() >= 64 { refused.clear() }
+                            refused.insert(w);
+                        }
+                        Err(e) => {
+                            tracing::warn!("joining a pool from the console, will try again: {e:#}");
+                            return Err(e);
+                        }
+                    }
+                }
+                anyhow::Ok(())
+            }.await;
+            pause = match done {
+                Ok(()) => {
+                    failures = 0;
+                    interval.saturating_sub(begun.elapsed())
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    tracing::debug!("asking for new pools failed: {e:#}");
+                    backoff_delay(failures, interval, BACKOFF_MAX, rand::random::<f64>())
+                }
+            };
+        }
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return,
+            _ = tokio::time::sleep(pause) => {}
+        }
+    }
+}
+
 #[cfg(feature = "cli")]
 async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: watch::Receiver<bool>, interval: Duration) {
     let Ok(client) = build_client() else { return };
     let mut failures = 0u32;
+    let mut backed_up_at: Option<Instant> = None;
     while !*stop.borrow() {
         let homes = registry.order_homes();
-        let link = if homes.is_empty() { None } else { active_link(&base) };
+        let link = active_link(&base);
         let mut pause = RELOAD_INTERVAL.min(interval);
         if let Some(link) = link {
             let begun = Instant::now();
             let mailbox = orders_client::HttpMailbox { client: &client, base_url: &link.0, token: &link.2 };
+            // The pool answers once it runs, which takes a moment for a new one.
+            let mut left = mailbox.tell(&homes).await;
+            if backed_up_at.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
+                backed_up_at = Some(Instant::now());
+                mailbox.back_up(&homes).await;
+            }
+            left |= crate::layout::private_homes(&base).is_ok_and(|all| all.iter().any(|h| !pools::due(h).is_empty()));
+            let wait = if left { Duration::from_secs(1) } else { ORDER_WAIT };
             let answer = tokio::select! {
-                r = mailbox.waiting(ORDER_WAIT) => r,
+                r = mailbox.waiting(wait) => r,
                 _ = stop.wait_for(|s| *s) => return,
             };
             let done = match answer {
-                Ok(orders) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders,
-                    || active_link(&base).as_ref() == Some(&link)).await,
+                Ok((orders, org)) => {
+                    let pinned = if let Some(org) = org {
+                        load(&base).and_then(|link| {
+                            let expected = link.context("service link ended")?;
+                            pin_passkeys(&base, &expected, &org)
+                        })
+                    } else { Ok(()) };
+                    match pinned {
+                        Ok(()) => orders_client::process(&mailbox, &orders_client::LocalExecutor { registry: registry.clone(), base: base.clone() }, orders,
+                            || active_link(&base).as_ref() == Some(&link)).await,
+                        Err(e) => Err(e),
+                    }
+                }
                 Err(e) => Err(e),
             };
             pause = match done {
                 Ok(()) => {
                     failures = 0;
-                    interval.saturating_sub(begun.elapsed())
+                    if left { RELOAD_INTERVAL.min(interval) } else { interval.saturating_sub(begun.elapsed()) }
                 }
                 Err(e) => {
                     failures = failures.saturating_add(1);
@@ -1018,9 +1235,17 @@ async fn run_reporter_with(
         if due {
             let mut proven = report.clone();
             prove_keys(&mut proven, &registry.homes(), &base, &url, &machine_id);
-            let outcome = tokio::select! {
-                r = send_report(&client, &url, &token, &proven) => r,
-                _ = stop.wait_for(|s| *s) => break,
+            let outcome = match join_report(&base, &url, &machine_id, &token) {
+                Ok(join) => {
+                    proven.join = join;
+                    proven.pinned = load(&base).ok().flatten().and_then(|link| link.pinned.clone())
+                        .map(|p| p.passkeys.into_iter().map(|key| key.credential_id).collect()).unwrap_or_default();
+                    tokio::select! {
+                        r = send_report(&client, &url, &token, &proven) => r,
+                        _ = stop.wait_for(|s| *s) => break,
+                    }
+                }
+                Err(e) => Err(e),
             };
             match outcome {
                 Ok(ReportOutcome::Accepted) => {
@@ -1081,11 +1306,15 @@ async fn run_reporter_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::Signature;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    #[cfg(feature = "cli")]
+    mod pools;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1095,6 +1324,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn first_passkeys_are_pinned_to_the_link_and_join_key_rotates_once() {
+        let base = scratch("pin-join");
+        let url = "https://console.example";
+        save_linked(&base, url.into(), "01".repeat(16), "studio", "token".into(), None).unwrap();
+        let link = load(&base).unwrap().unwrap();
+        let signing = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let credential = OrgCredential {
+            credential_id: data_encoding::BASE64URL_NOPAD.encode(&[3; 16]),
+            public_key: data_encoding::BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
+            rp_id: "console.example".into(), origin: url.into(), backup_key: None,
+        };
+        let org = OrgPasskeys { org_id: "02".repeat(16), passkeys: vec![credential.clone()] };
+        let mut bad = org.clone();
+        bad.passkeys[0].origin = "https://attacker.example".into();
+        assert!(pin_passkeys(&base, &link, &bad).is_err());
+        assert_eq!(status(&base).unwrap().pinned_passkeys, 0);
+        pin_passkeys(&base, &link, &org).unwrap();
+        let first = load(&base).unwrap().unwrap().pinned.clone().unwrap();
+        assert_eq!(first.passkeys.len(), 1);
+        let other = OrgPasskeys { org_id: "03".repeat(16), passkeys: vec![OrgCredential {
+            credential_id: "changed".into(), ..credential
+        }] };
+        pin_passkeys(&base, &link, &other).unwrap();
+        assert_eq!(load(&base).unwrap().unwrap().pinned.clone().unwrap().org_id, first.org_id);
+
+        let report = join_report(&base, url, &link.machine_id, "token").unwrap().unwrap();
+        let device: EndpointId = report.device_key.parse().unwrap();
+        let message = format!("puddle service join key v1\n{url}\n{}\n{}", link.machine_id, report.seal_key);
+        let sig = data_encoding::BASE64URL_NOPAD.decode(report.proof.as_bytes()).unwrap();
+        device.verify(message.as_bytes(), &Signature::from_bytes(&sig.try_into().unwrap())).unwrap();
+        assert_eq!(join_report(&base, url, &link.machine_id, "token").unwrap().unwrap().device_key, report.device_key);
+        // A pool that uses it, however it got there.
+        let join = load(&base).unwrap().unwrap().join_key.clone().unwrap();
+        let cfg = crate::config::Config::with_keys(SecretKey::generate().public(), "x".into(), "x".into(), &join.device(), &join.seal());
+        cfg.init(&base.join("pools/x"), &crate::members::Log::new(cfg.pool)).unwrap();
+        assert_ne!(join_report(&base, url, &link.machine_id, "token").unwrap().unwrap().device_key, report.device_key);
+        unlink(&base).unwrap();
+        assert_eq!(status(&base).unwrap().pinned_passkeys, 0);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[derive(Clone, Debug)]
@@ -1591,7 +1862,7 @@ mod tests {
             }
         })
         .await;
-        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "tok-401".into()).unwrap();
+        save_linked(&base, url.clone(), "33333333333333333333333333333333".into(), "studio", "tok-401".into(), None).unwrap();
 
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1640,7 +1911,7 @@ mod tests {
             }
         })
         .await;
-        save_linked(&base, url, "44444444444444444444444444444444".into(), "tok-inflight".into()).unwrap();
+        save_linked(&base, url, "44444444444444444444444444444444".into(), "studio", "tok-inflight".into(), None).unwrap();
 
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
@@ -1683,7 +1954,7 @@ mod tests {
             async { TestReply::status(204, "No Content") }
         })
         .await;
-        save_linked(&base, url, "66666666666666666666666666666666".into(), "tok-pace".into()).unwrap();
+        save_linked(&base, url, "66666666666666666666666666666666".into(), "studio", "tok-pace".into(), None).unwrap();
         let registry = PoolRegistry::new();
         let (stop_tx, stop_rx) = watch::channel(false);
         let cfg = ReporterConfig {
@@ -1711,6 +1982,9 @@ mod tests {
             offload: false,
             transient: false,
             complete: false,
+            capacity: None,
+                copies: None,
+                recovery_unsaved: false,
         };
         let begun = Instant::now();
         while begun.elapsed() < Duration::from_millis(900) {
@@ -1731,7 +2005,7 @@ mod tests {
 
     #[cfg(feature = "cli")]
     #[tokio::test]
-    async fn orders_are_asked_for_only_with_a_trusted_passkey_and_dropped_after_unlinking() {
+    async fn orders_are_polled_for_linked_devices_and_dropped_after_unlinking() {
         let base = scratch("orders-poll");
         let home = base.join("pool-a");
         std::fs::create_dir_all(&home).unwrap();
@@ -1757,17 +2031,13 @@ mod tests {
                 if polls >= 2 { TestReply::json(200, "OK", &order) } else { TestReply::json(200, "OK", &serde_json::json!([])) }
             }
         }).await;
-        save_linked(&base, url, "55".repeat(16), "tok".into()).unwrap();
+        save_linked(&base, url, "55".repeat(16), "studio", "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
         registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
-            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true });
+            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, capacity: None, copies: None, recovery_unsaved: false });
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(seen.lock().unwrap().is_empty(), "asked for orders without a trusted passkey");
-
-        std::fs::write(home.join("orders-passkeys.json"), "{}").unwrap();
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         let paths = seen.lock().unwrap().clone();
         let result = format!("/v1/actions/{}/result", "03".repeat(16));
         assert_eq!(paths, ["/v1/actions?wait=25", "/v1/actions?wait=25", &result, "/v1/actions?wait=25"],
@@ -1813,7 +2083,7 @@ mod tests {
         assert!(received.lock().unwrap().is_empty());
 
         // Link while running: reporter picks it up and sends initial report.
-        save_linked(&base, url, "55555555555555555555555555555555".into(), "tok-live".into()).unwrap();
+        save_linked(&base, url, "55555555555555555555555555555555".into(), "studio", "tok-live".into(), None).unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(received.lock().unwrap().len(), 1);
         assert!(status(&base).unwrap().last_report.is_some());
@@ -1835,6 +2105,9 @@ mod tests {
                 offload: false,
                 transient: false,
                 complete: true,
+                capacity: None,
+                copies: None,
+                recovery_unsaved: false,
             },
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1987,40 +2260,5 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn unlink_and_relink_clear_pairing_counters() {
-        let dir = scratch("clear-counters");
-        let counters = dir.join("pair-counters.json");
-        save_linked(&dir, "http://127.0.0.1:9".into(), "m-old".into(), "tok-old".into()).unwrap();
-        write_durable(&counters, b"{\"old\":true}").unwrap();
-        assert!(unlink(&dir).unwrap());
-        assert!(!counters.exists(), "puddle down (unlink) must clear pair-counters.json");
 
-        // Now relink through the real link flow with counters already present.
-        write_durable(&counters, b"{\"stale\":true}").unwrap();
-        let (url, server) = start_server(|req| async move {
-            match req.path.as_str() {
-                "/v1/link/start" => TestReply::json(200, "OK", &serde_json::json!({
-                    "poll_secret": "sec-relink",
-                    "link_code": "ABCD-1234",
-                    "url": "https://service.example/link/ABCD-1234"
-                })),
-                "/v1/link/poll" => TestReply::json(200, "OK", &serde_json::json!({
-                    "status": "linked",
-                    "machine_id": "m-new",
-                    "token": "tok-new"
-                })),
-                _ => TestReply::status(404, "Not Found"),
-            }
-        }).await;
-        let (_tx, stop) = watch::channel(false);
-        let outcome = link_machine_with(
-            &dir, &url, "laptop", stop, Duration::from_millis(5), |_| {}, |_| {},
-        ).await.unwrap();
-        assert!(matches!(outcome, LinkOutcome::Linked { .. }), "{outcome:?}");
-        assert!(!counters.exists(), "relink must clear pair-counters.json");
-
-        server.abort();
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }

@@ -495,16 +495,6 @@ impl SealKey {
     }
 }
 
-/// Check that HPKE's X25519 exchange accepts this sealing public key.
-#[cfg(feature = "pairing")]
-pub(crate) fn check_seal_public(public: &Key) -> Result<()> {
-    let key = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(public)
-        .map_err(|_| anyhow!("bad HPKE public key"))?;
-    X25519HkdfSha256::encap_with_rng(&key, None, &mut rand::rng())
-        .map_err(|_| anyhow!("unusable HPKE public key"))?;
-    Ok(())
-}
-
 /// HPKE base mode (X25519, HKDF-SHA256, ChaCha20-Poly1305). Output is the
 /// ephemeral key followed by the ciphertext.
 pub fn seal_to(public: &[u8; 32], context: &[u8], data: &[u8]) -> Result<Vec<u8>> {
@@ -522,6 +512,28 @@ pub fn seal_to(public: &[u8; 32], context: &[u8], data: &[u8]) -> Result<Vec<u8>
     out.extend_from_slice(enc.to_bytes().as_slice());
     out.extend_from_slice(&ct);
     Ok(out)
+}
+
+/// For tests, what the browser does with it.
+#[cfg(all(test, feature = "service"))]
+pub fn open_p256(secret: &[u8], context: &[u8], sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    use hpke::{aead::AesGcm256, kem::DhP256HkdfSha256};
+    let sk = <<DhP256HkdfSha256 as Kem>::PrivateKey as Deserializable>::from_bytes(secret).map_err(|_| anyhow!("bad key"))?;
+    let (enc, body) = sealed.split_at_checked(65).context("too short")?;
+    let enc = <<DhP256HkdfSha256 as Kem>::EncappedKey as Deserializable>::from_bytes(enc).map_err(|_| anyhow!("bad enc"))?;
+    single_shot_open::<AesGcm256, HkdfSha256, DhP256HkdfSha256>(&OpModeR::Base, &sk, &enc, context, body, aad)
+        .map_err(|_| anyhow!("cannot open"))
+}
+
+/// The same for a browser, which has P-256 and AES-256-GCM but not the above.
+#[cfg(feature = "service")]
+pub fn seal_to_p256(public: &[u8], context: &[u8], data: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
+    use hpke::{aead::AesGcm256, kem::DhP256HkdfSha256};
+    let pk = <<DhP256HkdfSha256 as Kem>::PublicKey as Deserializable>::from_bytes(public)
+        .map_err(|_| anyhow!("bad public key"))?;
+    let (enc, ct) = single_shot_seal::<AesGcm256, HkdfSha256, DhP256HkdfSha256>(&OpModeS::Base, &pk, context, data, aad)
+        .map_err(|_| anyhow!("seal failed"))?;
+    Ok([enc.to_bytes().as_slice(), &ct].concat())
 }
 
 fn to_array(bytes: &[u8]) -> [u8; 32] {

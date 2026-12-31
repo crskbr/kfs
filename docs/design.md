@@ -280,24 +280,6 @@ one before it by the same author.
   role and seals the pool key to it. The client verifies the signed log and opens
   the current key before making the pool visible. A lost reply can be retried with
   the same device. The resulting membership lasts independently of the permission.
-- **Code pairing.** When both optional features are built, a linked new device
-  opens a bounded service mailbox and shows a short code locally. The code
-  authenticates a sealed exchange with an existing device that holds the
-  person's identity. The approver selects locally known permissions, checks
-  roles again after confirmation, and signs enrollment proofs. The new device
-  checks local pool names before creating directories or sending device records.
-  It saves its keys before sending device records, then uses
-  the ordinary enrollment request and final member check. Unfinished keys and
-  proofs stay in a private pairing directory until admission is checked. An
-  entry with only keys needs `puddle up --code` to reuse those keys, or
-  `puddle up --cancel` to drop them. An entry with proofs can finish with
-  `puddle up --retry`. Cancelling clears staged files and any unfinished local
-  home, and prints the device ID for entries that had proofs so an admin can
-  remove an already admitted device. Attempt counters persist across service
-  failures and are cleared on completion, cancellation, expiry, the attempt
-  limit, unlinking, relinking, or a request disappearing from the mailbox. For
-  storage, an admin sends a single-use invite through the sealed exchange. The
-  service can relay or block messages but cannot choose a pool or a role.
 - **Personal devices.** Immediately after the ordinary Add, the issuing admin
   records the signed personal proof and permission hash. Replay links the
   device only if that Add won admission, the full device and role match, and
@@ -386,16 +368,62 @@ one before it by the same author.
   new one. A torn journal fails closed. No local clock participates in member-log
   merge. WebAuthn signature counters are not used as replay protection: synced
   passkeys commonly report zero, and the durable order IDs provide it instead.
-  Only local settings on the executor and existing member removal and personal
-  revocation paths can run now. Admission needs a possession proof from the new
-  device; a different device's storage setting needs a signed peer command.
-  Both are refused until implemented. The proposed peer command has a domain,
-  version, pool and exact signer and target keys, order ID, setting and value,
-  monotonic counter and expiry, all signed by the admin device key. The target
-  would verify the peer's transport identity, current admin membership in that
-  shared pool, signature, clock bound and durable per-admin counter before saving
-  its setting. A new peer command needs an explicit compatibility path for older
-  devices, which is why it is not sent yet.
+  In a pool that was not made in the console, an order can only change the
+  executor's own settings, remove a member, or revoke a person.
+
+### Pools made in the console
+
+The owner approves a device once, in the console. From then on any pool can be sent to it, with
+nothing to type there. All members are equal; a "storage device" is only one that is told to
+keep everything. The owner's passkeys decide who is in the pool, not any device, so there is no
+admin device to lose or to steal.
+
+- **Founding.** The device named in the order makes a root key, as for any pool. The root admits
+  itself, then signs a `Founding` operation: the owner's passkeys and the signed order that asked
+  for the pool. Its presence switches that pool to other rules, for good.
+- **Who is a member** is a pure function of the log. Members are the devices in the founding order,
+  in each `Ordered` operation that adds devices, and those the root added with the recovery code.
+  An order counts if a founding passkey signed it for this pool and any device that was ever
+  a member wrote it down. It does not matter which, because the passkey approved it, not the device.
+- **Removal is final**, by order, by the root, or by the device itself. An order that waited, or
+  arrives late, can then never undo a removal, whatever the order of arrival. A computer
+  comes back with new keys. The device that carries out a removal changes the pool key at once.
+  Keys made by a removed device no longer count as the pool's key, but open old files.
+- **Time.** The executor checks the expiry before it writes an order down. The log has no clock,
+  so nobody checks it afterwards: a dishonest member could write down an expired order. That gives
+  nothing the owner did not approve, and removal still wins.
+- **Settings** of a device travel in the orders too. The device applies its own; the others read
+  only whether it keeps everything, to count it as a copy.
+- **Size.** Approved orders, and that a device left, are the last things dropped from a full log,
+  next to the root's operations. Each counts once, so a member cannot push them out with repeats.
+  Orders are stored as the canonical JSON that was signed. A welcome holds all of them and may be
+  256 KiB, so a pool can add and replace roughly a hundred devices, one order each. After that it
+  needs a shorter form.
+- **A key that nobody has.** Any member can announce a new pool key, also a false one. Until that
+  member is removed, no device can be added. Removal therefore does not need the current key.
+- **Keeping less.** A device that is told to stop keeping everything drops nothing until the
+  others have had time to hear of it. Otherwise it and another keeper could go by different rules
+  and both drop the last copy.
+- **Join keys.** A linked device makes the keys for its next pool ahead of time and reports the
+  public halves with a signature. They are used for one pool only, so pools cannot be linked by
+  their members' keys. An order names a device by those keys.
+- **Pinned passkeys.** A device takes the owner's passkeys from the service with its approval
+  and never changes them after that. A pool made there trusts exactly these.
+- **Welcome.** The executor seals to each new device the pool's ID, some addresses and the
+  operations that prove its membership, and signs that. The service passes it on. The device joins
+  only if the sender is the executor named in the order, and every founding passkey is one it
+  pinned. The first check is needed because the service has the order as well, and could found
+  a pool of its own with it. The welcome has no pool key: that comes from a member over the
+  ordinary connection, once both are online.
+- **Interruption.** A new pool is prepared in `making-pool` and appears under `pools/` in one rename.
+  What is left to do is a file in it: `welcome-<order>` until the service has the welcomes,
+  `recovery.key` until the code is saved. Orders are repeated safely: the log is asked first
+  whether it was done. An order in the log is finished even after it expired.
+- **Recovery backup.** The browser derives a P-256 key from the passkey (WebAuthn PRF) and
+  registers its public half. The device that made the pool seals the recovery code to it with
+  HPKE, bound to the pool and the passkey, uploads it once, reads it back and then deletes its own copy. The
+  service refuses to replace a backup, and can still lose it. Without such a key the code stays on that device, and
+  `puddle leave` refuses until `puddle recovery-code` has shown it.
 
 ## Encryption
 
@@ -543,7 +571,8 @@ tie. Wall clocks do not choose the value. Storage devices can read this operatio
 pool key. With no value, replication and eviction use the old rules exactly. With a value N,
 updated storage devices aim to put each wanted blob on N distinct storage devices. Copies on
 computers and phones do not count. An updated storage device signs its stable capacity in a
-trailing announcement field: the smaller of its cache limit and volume size. A device without
+trailing announcement field: the smaller of its cache limit and volume size. A device that the
+console told to keep every file, with no limit set, has only its volume as a limit. A device without
 that field still supplies downloads but does not count toward the new target. Free space is
 announced separately and can change often. Both the size of a wanted blob and a peer's claim
 to free space are untrusted; the existing limits and local disk check still apply.
@@ -737,6 +766,9 @@ generated on this device carry that name in the existing ticket field.
   its previous backup rule. Updated readers and editors see the target but still use their
   existing ordinary-device replica rule. A mixed-version pool reaches the full new offload
   guarantee only after its offloading computers have been updated.
+- `Founding` and `Ordered` operations are kept but ignored by an older build. It cannot join a
+  pool made in the console, and a device that goes back to one stops there: it sees only the root as
+  a member, so it refuses to connect to the others and changes nothing.
 - Capacity follows the existing optional announcement fields. Older readers verify the same
   signature, read the fields they know, and ignore the short trailing marker and capacity.
   An older storage device can still exchange blobs with an updated one.

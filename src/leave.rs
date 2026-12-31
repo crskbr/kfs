@@ -52,6 +52,10 @@ pub const OWN_FILES: &[&str] = &[
     "nfs.sock",
     "life.json",
     "life.tmp",
+    "recovery.key",
+    "backup.json",
+    "orders-passkeys.json",
+    "orders-used.bin",
     "pool.lock",
     // Leftovers of write_private, which writes `<file>.tmp` before renaming it into place.
     "config.tmp",
@@ -80,33 +84,6 @@ fn lock_path(home: &Path) -> PathBuf {
     home.join("pool.lock")
 }
 
-/// Where a device's keys for `pool` wait until an admin lets it in after pairing with a code.
-pub fn pairing_stage(base: &Path, pool: iroh::EndpointId) -> Result<PathBuf> {
-    let root = base.join("pairing");
-    let stage = root.join(data_encoding::HEXLOWER.encode(pool.as_bytes()));
-    if root.is_symlink() || stage.is_symlink() {
-        bail!("pairing directory is a symbolic link");
-    }
-    Ok(stage)
-}
-
-/// Delete a staging directory, with any half-written key file a crash left in it.
-pub fn clear_pairing_stage(stage: &Path) -> Result<()> {
-    if stage.is_symlink() {
-        bail!("pairing directory is a symbolic link");
-    }
-    match std::fs::remove_dir_all(stage) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        Err(e) => return Err(e).context("removing pending pairing keys"),
-    }
-    let root = stage.parent().context("no parent directory")?;
-    if !root.exists() { return Ok(()); }
-    File::open(root)?.sync_all()?;
-    let _ = std::fs::remove_dir(root); // Fails unless it is empty.
-    Ok(())
-}
-
 /// The lock a running pool holds for its whole life. None if another puddle holds it.
 pub fn try_lock(home: &Path) -> Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -130,6 +107,9 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
         config::leaving_metadata(home, store.as_deref())?.name
     };
     // Nothing changes until the checks pass.
+    if !force && home.join("recovery.key").exists() {
+        bail!("Not leaving {name:?}: its recovery code is only on this device. Run `puddle --pool {name:?} recovery-code` and write it down first, or add --force to lose it");
+    }
     let mut running = crate::read_status(home).ok();
     while !force && running.as_ref().is_some_and(|s| s.uptime < SETTLED) {
         std::thread::sleep(Duration::from_secs(1));
@@ -181,11 +161,6 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
-    // A crash just after admission leaves the same device key staged. It must not outlive the
-    // pool, or a retry would bring back a key that has left.
-    if let Ok(pool) = config::leaving_metadata(home, store.as_deref()).map(|m| m.pool) {
-        clear_pairing_stage(&pairing_stage(base, pool)?)?;
-    }
     let (dest, renamed) = finish(home, &name, dest, store, false)?;
     let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
     // Empty once unmounted. Anything else in it makes this fail, which is fine.
@@ -386,6 +361,12 @@ fn delete_own(home: &Path) -> Result<()> {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    // One for each order that other devices still had to be told of.
+    for entry in std::fs::read_dir(home)?.flatten() {
+        if entry.file_name().to_str().is_some_and(|n| n.starts_with("welcome-") && n.len() == 72) {
+            std::fs::remove_file(entry.path())?;
         }
     }
     for name in OWN_DIRS {

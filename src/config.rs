@@ -145,18 +145,6 @@ impl Ticket {
         postcard::from_bytes(&bytes).context("the invite is damaged or incomplete")
     }
 
-    #[cfg(feature = "pairing")]
-    pub(crate) fn decode_exact(s: &str) -> Result<Self> {
-        let body = s.strip_prefix(Self::PREFIX).context("not a puddle invite")?;
-        let upper = Zeroizing::new(body.to_ascii_uppercase());
-        let encoding = data_encoding::BASE32_NOPAD;
-        let len = encoding.decode_len(upper.len())?;
-        let mut bytes = Zeroizing::new(vec![0; len]);
-        let written = encoding.decode_mut(upper.as_bytes(), &mut bytes).map_err(|error| error.error)?;
-        let (ticket, trailing) = postcard::take_from_bytes(&bytes[..written])?;
-        anyhow::ensure!(trailing.is_empty(), "the invite has extra data");
-        Ok(ticket)
-    }
 }
 
 /// Protocol name for one pool. The pool's id is public, so this reveals nothing secret.
@@ -216,6 +204,12 @@ impl Config {
             joining: None,
             external: None,
         }
+    }
+
+    /// For a device whose keys were announced before the pool existed.
+    #[cfg(feature = "service")]
+    pub(crate) fn with_keys(pool: EndpointId, name: String, device: String, key: &SecretKey, seal: &SealKey) -> Self {
+        Self { node_key: KeyBytes(key.to_bytes()), seal_key: KeyBytes(seal.to_bytes()), ..Self::new(pool, name, device) }
     }
 
     pub(crate) fn with_store(mut self, store: Option<Arc<dyn KeyStore>>) -> Self {

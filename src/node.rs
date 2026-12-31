@@ -63,8 +63,6 @@ pub(crate) use join::{enroll_with, approval_with};
 pub use join::ApprovalResult;
 #[cfg(feature = "cli")]
 pub use join::{enroll, request_approval};
-#[cfg(all(feature = "service", feature = "pairing"))]
-pub use join::{EnrollPairedError, enroll_paired};
 #[cfg(feature = "cli")]
 pub use join::{PendingSummary, all_pending_enrollments, cancel_pending_enrollment, pending_enrollment};
 #[cfg(feature = "cli")]
@@ -119,7 +117,11 @@ pub struct Settings {
     /// Given as flags to `puddle start`. They win over settings.json until restart.
     flags: settings::Saved,
     saved: RwLock<settings::Saved>,
+    /// Whether this device is there to hold copies, see `View::keeps_copies`.
     storage: AtomicBool,
+    /// Whether the console told this device to keep every file. Without a limit it then uses
+    /// the free space of its disk.
+    keeps_all: AtomicBool,
     /// Set while a malformed settings.json is being ignored, so it is reported once.
     bad: AtomicBool,
 }
@@ -136,15 +138,26 @@ impl Settings {
             flags,
             saved: Default::default(),
             storage: AtomicBool::new(false),
+            keeps_all: AtomicBool::new(false),
             bad: AtomicBool::new(false),
         };
         set.reload();
         set
     }
 
+    /// The limit someone set, if any.
+    fn cache_set(&self) -> Option<u64> {
+        self.flags.cache.or(self.saved.read().unwrap().cache)
+    }
+
     /// Bytes for files other members added, on this device, for this pool.
     pub fn cache_limit(&self) -> u64 {
-        self.flags.cache.or(self.saved.read().unwrap().cache).unwrap_or(settings::DEFAULT_CACHE)
+        self.cache_set().unwrap_or(if self.whole_disk() { u64::MAX } else { settings::DEFAULT_CACHE })
+    }
+
+    /// Whether only the free space of the disk limits what is kept here.
+    pub fn whole_disk(&self) -> bool {
+        self.keeps_all.load(Ordering::Relaxed) && self.cache_set().is_none()
     }
 
     /// Copies to keep of every file across the pool. Zero turns copying off.
@@ -170,9 +183,10 @@ impl Settings {
         !self.transient && self.offload() && self.flags.recent.or(self.saved.read().unwrap().recent).unwrap_or(false)
     }
 
-    /// Whether `cache_limit` applies. Recent mode has no limit unless one was set.
+    /// Whether `cache_limit` applies. Recent mode has no limit unless one was set, and neither
+    /// has a device that the console told to keep every file.
     pub fn cache_limited(&self) -> bool {
-        !self.recent() || self.flags.cache.or(self.saved.read().unwrap().cache).is_some()
+        !self.recent() && !self.whole_disk() || self.cache_set().is_some()
     }
 
     /// Whether the pool should be mounted, where `puddle start` does not decide that.
@@ -516,6 +530,8 @@ pub struct Core {
     inflight: Mutex<HashMap<Hash, u64>>,
     /// When this run first announced that its copies do not count. None while they do.
     uncounted_since: Mutex<Option<Instant>>,
+    /// Until when others may still take this device for one that keeps everything.
+    keeper_until: Mutex<Instant>,
     /// Pace of the rounds that free space when the disk runs low in recent mode.
     pressure: Mutex<storage::Pressure>,
     stalls: Mutex<storage::Stalls>,
@@ -987,6 +1003,8 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         pins: Default::default(),
         skip: Default::default(),
         uncounted_since: Default::default(),
+        // It may have been told otherwise just before it stopped.
+        keeper_until: Mutex::new(Instant::now() + NOT_COUNTED_AFTER),
         pressure: Default::default(),
         stalls: Default::default(),
         inflight: Default::default(),
@@ -1101,6 +1119,11 @@ impl Core {
         self.members.read().unwrap().view.keep()
     }
 
+    /// Whether others count on this device to hold copies. A phone never does.
+    fn keeps_copies(&self) -> bool {
+        !self.set.transient && self.members.read().unwrap().view.keeps_copies(&self.ep.id())
+    }
+
     fn copies_target(&self) -> Option<u8> {
         self.members.read().unwrap().view.copies()
     }
@@ -1191,7 +1214,8 @@ impl Core {
             let members: HashSet<EndpointId> = m.view.members.keys().copied().collect();
             (members, m.role, m.view.removed.contains(&self.ep.id()), (m.role == Some(Role::Storage)).then(|| m.view.clone()))
         };
-        self.set.storage.store(role == Some(Role::Storage), Ordering::Relaxed);
+        self.set.storage.store(self.keeps_copies(), Ordering::Relaxed);
+        self.set.keeps_all.store(self.keeps_copies() && self.members.read().unwrap().view.governed.is_some(), Ordering::Relaxed);
         let save_departed = {
             let mut st_guard = self.state.write().unwrap();
             let st = &mut *st_guard;
@@ -1891,7 +1915,7 @@ impl Core {
         }
         ann.transient = uncounted;
         ann.free = self.free();
-        if self.role() == Some(Role::Storage) {
+        if self.keeps_copies() {
             ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
         }
         ann.cancelled = Some(self.cancelled());
@@ -1935,6 +1959,16 @@ impl Core {
     /// drop one because another member has it. A phone's copies never counted.
     fn may_rely_on_others(&self) -> bool {
         self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > NOT_COUNTED_AFTER)
+    }
+
+    /// Whether the console told this device to stop keeping everything so recently that others
+    /// may not know. They choose what to drop by other rules than this device then would, and
+    /// both could drop the last copy.
+    fn was_keeper(&self) -> bool {
+        if self.members.read().unwrap().view.governed.is_none() { return false }
+        let mut until = self.keeper_until.lock().unwrap();
+        if self.keeps_copies() { *until = Instant::now() + NOT_COUNTED_AFTER; return false }
+        Instant::now() < *until
     }
 
     pub(crate) fn set_offload(&self, on: bool) -> Result<()> {
@@ -2185,9 +2219,10 @@ impl Core {
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
         let copies = m.view.copies().map(|target| {
-            let boxes: Vec<(EndpointId, u64)> = m.view.members.iter().filter_map(|(&id, member)| {
-                if member.role != Role::Storage { return None }
-                if id == self.ep.id() && m.role == Some(Role::Storage) {
+            let here = !self.set.transient && m.view.keeps_copies(&self.ep.id());
+            let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
+                if !m.view.keeps_copies(&id) { return None }
+                if id == self.ep.id() && here {
                     return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
                 }
                 let peer = st.peers.get(&id)?;
@@ -2200,7 +2235,7 @@ impl Core {
             let mut short_blobs = 0usize;
             let mut least = usize::MAX;
             for (hash, &size) in &st.wanted {
-                let mut n = usize::from(m.role == Some(Role::Storage)
+                let mut n = usize::from(here
                     && st.blobs.get(hash).is_some_and(|b| b.complete) && !st.damaged.contains(hash));
                 for (id, _) in &boxes {
                     if *id != self.ep.id() && let Some(p) = st.peers.get(id)
@@ -2473,7 +2508,8 @@ impl Core {
             unavailable: tree.unavailable,
             damaged: counts.damaged,
             cached: counts.cached,
-            cache_limit: self.set.cache_limit(),
+            // Without a limit, the size of the disk is one that every reader of this can hold.
+            cache_limit: if self.set.whole_disk() { self.volume().1 } else { self.set.cache_limit() },
             cache_limited: self.set.cache_limited(),
             replicas: self.set.replicas(),
             copies,
@@ -2516,6 +2552,9 @@ impl Core {
             offload: self.set.offload(),
             transient: self.set.transient,
             complete: counts.complete,
+            capacity: self.keeps_copies().then(|| self.room_for_pool(counts.holds_bytes)),
+            copies: self.copies_target(),
+            recovery_unsaved: self.set.home.join("recovery.key").exists(),
         }
     }
 
@@ -2856,6 +2895,11 @@ mod tests {
         let storage = Settings::new(home.clone(), home.clone(), RelayMode::Disabled, Discovery::default(), recent);
         storage.storage.store(true, Ordering::Relaxed);
         assert_eq!((storage.offload(), storage.recent()), (false, false), "a storage device ignores offload");
+        assert_eq!((storage.cache_limit(), storage.cache_limited()), (settings::DEFAULT_CACHE, true));
+        storage.keeps_all.store(true, Ordering::Relaxed);
+        assert_eq!((storage.cache_limit(), storage.cache_limited()), (u64::MAX, false), "no limit was set in the console");
+        storage.saved.write().unwrap().cache = Some(1 << 20);
+        assert_eq!((storage.cache_limit(), storage.cache_limited()), (1 << 20, true));
         std::fs::remove_dir_all(&home).ok();
     }
 

@@ -382,6 +382,21 @@ fn owed(st: &State, flight: &HashMap<Hash, u64>) -> u64 {
     flight.iter().map(|(h, &size)| remaining(st, h, size)).sum()
 }
 
+/// Below this many free bytes a volume of `total` bytes is low.
+fn low_disk(total: u64) -> u64 {
+    (total / 20).clamp(LOW_DISK_MIN, LOW_DISK_MAX)
+}
+
+/// How many more bytes of copies fit, given what they use now. Without a limit, the disk is
+/// left the free space below which it counts as low.
+fn copy_room(limit: Option<u64>, used: u64, available: u64, total: u64) -> u64 {
+    let disk = disk_budget(available);
+    match limit {
+        Some(limit) => limit.saturating_sub(used).min(disk),
+        None => disk.min(available.saturating_sub(low_disk(total))),
+    }
+}
+
 pub(super) fn disk_budget(available: u64) -> u64 {
     let room = available.saturating_sub(256 << 20);
     room - room / 100
@@ -453,8 +468,7 @@ impl Pressure {
             return 0;
         }
         self.hold = None;
-        let low = (total / 20).clamp(LOW_DISK_MIN, LOW_DISK_MAX);
-        low.saturating_sub(available)
+        low_disk(total).saturating_sub(available)
     }
 
     /// Count a copy dropped in the round that started with `before` free bytes.
@@ -620,13 +634,11 @@ impl Core {
             .map_or((0, 0), |v| (v.f_bavail.saturating_mul(v.f_frsize), v.f_blocks.saturating_mul(v.f_frsize)))
     }
 
-    /// The members with the storage role, from the member log. Read before the state lock,
-    /// since members come first.
+    /// The members that are there to hold copies, from the member log. Read before the state
+    /// lock, since members come first.
     fn storage_ids(&self) -> HashSet<EndpointId> {
-        self.members.read().unwrap().view.members.iter()
-            .filter(|(_, m)| m.role == Role::Storage)
-            .map(|(id, _)| *id)
-            .collect()
+        let m = self.members.read().unwrap();
+        m.view.members.keys().copied().filter(|id| m.view.keeps_copies(id)).collect()
     }
 
     /// Who must hold a copy before a computer's copy may leave: the online storage devices.
@@ -986,7 +998,7 @@ impl Core {
             wanted.keys().filter(|h| !current.contains(*h)).copied().collect()
         };
         st.past = past;
-        st.storage = m.view.members.iter().filter(|(_, m)| m.role == Role::Storage).map(|(id, _)| *id).collect();
+        st.storage = m.view.members.keys().copied().filter(|id| m.view.keeps_copies(id)).collect();
         let me = self.ep.id();
         let mut mine = HashSet::new();
         for h in st.index.records.values().flat_map(|r| &r.heads).filter(|h| h.author == me) {
@@ -2132,8 +2144,27 @@ impl Core {
         }
         let st = self.state.read().unwrap();
         let flight = self.inflight.lock().unwrap();
-        self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight))
-            .min(self.disk_room(&st, &flight))
+        self.copy_room(&st).saturating_sub(owed(&st, &flight))
+    }
+
+    /// Room for more copies of what others added, before what is on its way here.
+    fn copy_room(&self, st: &TrackedRead<'_, State>) -> u64 {
+        let limit = (!self.set.whole_disk()).then(|| self.set.cache_limit());
+        copy_room(limit, self.cache_used(st), self.disk_available(), self.volume().1)
+    }
+
+    /// How much of the pool this device could hold in all, now that it holds `holds`. Free
+    /// space moves all the time, so the room is rounded down to 100 MB unless a limit sets it.
+    #[cfg(feature = "service")]
+    pub(super) fn room_for_pool(&self, holds: u64) -> u64 {
+        const STEP: u64 = 100_000_000;
+        let st = self.state.read().unwrap();
+        let used = self.cache_used(&st);
+        let room = self.copy_room(&st);
+        if !self.set.whole_disk() && room == self.set.cache_limit().saturating_sub(used) {
+            return holds.saturating_add(room);
+        }
+        (holds.saturating_add(room) / STEP * STEP).max(holds)
     }
 
     /// Keep up to `BUDGET` units of copies running. A finished copy frees its units
@@ -2232,10 +2263,11 @@ impl Core {
         let offload = self.set.offload();
         let recent = self.set.recent();
         let copies_target = self.copies_target();
-        let storage_member = self.role() == Some(Role::Storage);
+        let storage_member = self.keeps_copies();
         let storage_set = if storage_member && copies_target.is_some() { storage() } else { HashSet::new() };
         // Others may still be counting on the copies here, and dropping theirs.
-        let relied_on = uncounted && !self.may_rely_on_others();
+        let was_keeper = self.was_keeper();
+        let relied_on = was_keeper || uncounted && !self.may_rely_on_others();
         let trusted = self.role().is_some_and(Role::trusted);
         let keepers = if uncounted { self.keepers(storage) } else { None };
         let quiet = quiet_for();
@@ -2345,7 +2377,7 @@ impl Core {
                     let offload_safe = if uncounted {
                         copies_target.is_none_or(|n| keepers.as_ref().is_none_or(|ids| st.backed_up_by_n(h, ids, n as usize)))
                     } else { true };
-                    let old_fallback = !(storage_member && copies_target.is_some())
+                    let old_fallback = !was_keeper && !(storage_member && copies_target.is_some())
                         && freed < room.short && st.old_and_elsewhere(h);
                     let go = ((normal || old_fallback) && offload_safe)
                         && !trusted_lists.contains(*h);
@@ -2411,7 +2443,8 @@ impl Core {
         // setting once: it can change while this runs.
         let replicas = self.set.replicas();
         let Some(role) = self.role() else { return vec![] };
-        let target = if role == Role::Storage { self.copies_target() } else { None };
+        let keeper = self.keeps_copies();
+        let target = if keeper { self.copies_target() } else { None };
         let storage = if target.is_some() { self.storage_ids() } else { HashSet::new() };
         let capacity = self.set.cache_limit().min(self.volume().1).max(1);
         let automatic = (replicas != 0 || target.is_some()) && self.started.elapsed() >= Duration::from_secs(8);
@@ -2429,7 +2462,7 @@ impl Core {
         let marked = if role.trusted() && marks.current(st.generation) { &marks.blobs } else { &empty };
         if !automatic && marked.is_empty() { return vec![] }
         let mut disk = self.disk_room(&st, &flight);
-        let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
+        let mut free = self.copy_room(&st).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
         let held: HashMap<EndpointId, usize> = if target.is_some() {
             online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
@@ -2497,7 +2530,7 @@ impl Core {
         }
         if target.is_some() { stalls.passed(Instant::now(), &held, owed_blobs, batch.is_empty()) }
         drop(stalls);
-        if role == Role::Storage {
+        if keeper {
             let mut room = self.room.lock().unwrap();
             (room.blobs, room.short) = (blocked, bytes.saturating_sub(free));
         }
@@ -3254,6 +3287,74 @@ mod tests {
         Ok(())
     }
 
+    /// Others go by another rule for a device that keeps everything. Until they know that this
+    /// one no longer does, both could drop the last copy.
+    #[cfg(feature = "service")]
+    #[tokio::test]
+    async fn a_device_told_to_keep_less_waits_until_others_know() -> Result<()> {
+        use crate::orders::{Action, DeviceSettings, Founding, Hex32, KeepMode, Order, OrderMember, SignedOrder, service_pool_id, testing::{assertion, passkey}};
+        let home = std::env::temp_dir().join(format!("puddle-keeper-{}", rand::random::<u64>()));
+        let root = SecretKey::generate();
+        let cfg = Config::new(root.public(), "test".into(), "a".into());
+        let me = cfg.key().public();
+        let (key, signing) = passkey(7);
+        let sign = |pool_id: String, action| {
+            let order = Order { version: 1, org_id: key.org_id.clone(), pool_id, executor: me, action, id: Hex32(rand::random()),
+                issued_ms: now_ms(), expires_ms: now_ms() + 60_000 };
+            SignedOrder { assertion: assertion(&order, &key, &signing), order }
+        };
+        let settings = |keep| DeviceSettings { keep, limit: None, mount: false };
+        let create = sign("00".repeat(32), Action::CreatePool { name: "test".into(), copies: Some(1), members: vec![
+            OrderMember { device: me, seal_key: Hex32(cfg.seal().public()), settings: settings(KeepMode::All) }] });
+        let (log, _) = Log::found(&root, &cfg.as_device(), Founding { passkeys: vec![key.clone()], create }, now_ms())?;
+        cfg.init(&home, &log)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        assert!(core.keeps_copies());
+        std::fs::write(work.join("file"), "file")?;
+        core.import_now().await;
+        let generation = core.state.read().unwrap().generation;
+        assert!(core.wait_for_import(generation).await);
+        core.refresh_wanted().await;
+        core.settle_on_stop().await;
+        core.rebuild();
+        let h = {
+            let mut st = core.state.write().unwrap();
+            let Body::File(f) = &st.index.records["file"].heads[0].body else { panic!("not a file") };
+            let h = f.hash;
+            st.mine.clear();
+            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT * 2;
+            h
+        };
+        // Not members here, so they are soon forgotten again.
+        let others = || {
+            let mut st = core.state.write().unwrap();
+            for mut p in [holder(h, false), holder(h, false)] {
+                p.last_seen = Some(Instant::now());
+                st.peers.insert(p.ann.addr.id, p);
+            }
+        };
+        let limit = |n| { settings::save(&home, settings::Saved { cache: Some(n), ..Default::default() }).unwrap(); core.set.reload(); };
+        let present = || core.state.read().unwrap().blobs.contains_key(&h);
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
+        core.change_members(|log, ring| log.carry_out(&cfg.key(), sign(service_pool_id(&root.public()),
+            Action::SetDevice { device: me, settings: settings(KeepMode::Used) }), ring, now_ms()))?;
+        limit(1);
+        assert!(!core.keeps_copies());
+        others();
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
+        assert!(present(), "others may still go by the old rule");
+        *core.keeper_until.lock().unwrap() = Instant::now();
+        others();
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
+        assert!(!present(), "two others have it");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn recent_offload_gives_up_the_least_recently_used_copy() -> Result<()> {
         let home = std::env::temp_dir().join(format!("puddle-recent-{}", rand::random::<u64>()));
@@ -3472,6 +3573,12 @@ mod tests {
 
     #[test]
     fn background_copies_leave_disk_space() {
+        const G: u64 = 1 << 30;
+        assert_eq!(copy_room(Some(5 * G), 2 * G, 100 * G, 200 * G), 3 * G);
+        assert_eq!(copy_room(Some(5 * G), 6 * G, 100 * G, 200 * G), 0);
+        assert_eq!(copy_room(Some(500 * G), 0, 100 * G, 200 * G), disk_budget(100 * G));
+        assert_eq!(copy_room(None, 60 * G, 100 * G, 200 * G), 90 * G, "a disk without a limit keeps a reserve");
+        assert_eq!(copy_room(None, 0, G, 30 * G), 0);
         assert_eq!(disk_budget(0), 0);
         assert_eq!(disk_budget(256 << 20), 0);
         assert_eq!(disk_budget(356 << 20), 99 << 20);

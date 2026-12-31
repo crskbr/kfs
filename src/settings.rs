@@ -99,6 +99,14 @@ pub fn save(home: &Path, changes: Saved) -> Result<()> {
     update(home, changes, false)
 }
 
+/// Take over what the console says for this device. That it keeps everything is in the member
+/// log, where others can see it.
+#[cfg(feature = "service")]
+pub fn apply(home: &Path, new: &crate::orders::DeviceSettings) -> Result<()> {
+    let mode = if new.keep == crate::orders::KeepMode::Recent { Offload::Recent } else { Offload::Off };
+    update(home, Saved { cache: new.limit, mount: Some(new.mount), ..mode.saved() }, new.limit.is_none())
+}
+
 /// Apply a whole `puddle set` command in one rename, including a cache reset.
 pub fn update(home: &Path, changes: Saved, reset_cache: bool) -> Result<()> {
     // Lock the directory because write_private replaces the settings file.
