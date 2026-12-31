@@ -6,11 +6,13 @@ import Vision
 @main
 struct InviteCodeTests {
     static func main() {
-        precondition(InviteCode.inputKind(" PUDDLE2abc ") == .ticket)
-        precondition(InviteCode.inputKind("example.org") == .domain)
-        precondition(InviteCode.inputKind("example.org pool admin") == .domain)
-        precondition(InviteCode.inputKind("puddle2.example.org") == .domain)
-        precondition(InviteCode.inputKind("puddle2.example.org pool admin") == .domain)
+        precondition(InviteCode.address(from: " PUDDLE2abc234 ") == "puddle2abc234")
+        precondition(InviteCode.address(from: "\npuddle2" + String(repeating: "a", count: 16377) + "\t") == "puddle2" + String(repeating: "a", count: 16377))
+        for bad in ["example.org", "kmbr.io", "example.org pool admin", "puddle2.example.org",
+                    "puddle2.example.org pool admin", "puddle2", "puddle2abc1", "puddle2 abc",
+                    "puddle2" + String(repeating: "a", count: 16378)] {
+            precondition(InviteCode.address(from: bad) == nil, "Accepted invalid address: \(bad)")
+        }
         precondition(InviteCode.invite(from: "PUDDLE2ABC234") == "puddle2abc234")
         precondition(InviteCode.invite(from: " \nPUDDLE2ABC234\t") == "puddle2abc234")
         precondition(InviteCode.invite(from: "nopeabc") == nil)

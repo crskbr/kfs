@@ -1,4 +1,4 @@
-// Run with swiftc -import-objc-header macos/FinderFavorite.h ios/Shared/IdentityKeychain.swift ios/Shared/TrustedDomains.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/AlertTests.swift -o target/alerts && target/alerts
+// Run with swiftc -import-objc-header macos/FinderFavorite.h ios/Shared/IdentityKeychain.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/AlertTests.swift -o target/alerts && target/alerts
 import Foundation
 
 @main

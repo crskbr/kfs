@@ -172,8 +172,8 @@ private struct SharedRootRow: View {
         if root.mounted {
             let count = root.entries.count
             return count == 0
-                ? "Mounted in Finder · no pools or saved domains yet"
-                : "Mounted in Finder · \(count == 1 ? "1 entry" : "\(count) entries")"
+                ? "Mounted in Finder · no mounted pools yet"
+                : "Mounted in Finder · \(count == 1 ? "1 pool" : "\(count) pools")"
         }
         if root.enabled {
             return root.waitsForExtension ? "Waiting for Puddle file system extension" : "Mounting in Finder…"
@@ -780,7 +780,6 @@ struct AddSheet: View {
     @LocalState private var busy = false
     @LocalState private var scanning = false
     @LocalState private var addressInput: String?
-    @LocalState private var domainInput: String?
     @LocalState private var showingIdentity = false
     @LocalState private var localName = ""
 
@@ -791,10 +790,10 @@ struct AddSheet: View {
             Text(mode == .create ? "New Pool" : "Join a Pool").font(.title3.bold())
             Text(mode == .create
                 ? "Choose a name. The pool appears as a folder in Finder, and you can invite others to it."
-                : "Choose what the pool admin shared with you.")
+                : "Paste or scan the invitation or admin address the pool admin shared with you.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            TextField(mode == .create ? "Family photos" : "Domain, verification details, address or invitation", text: $text)
+            TextField(mode == .create ? "Family photos" : "Invitation or admin address", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(submit)
             if mode == .join {
@@ -802,9 +801,7 @@ struct AddSheet: View {
                     Button("Paste") { text = NSPasteboard.general.string(forType: .string) ?? text }
                     Button("Scan QR Code…") { scanning = true }
                 }
-                if InviteCode.inputKind(trimmed) == .ticket {
-                    TextField("Local pool name for private joins (optional)", text: $localName)
-                }
+                TextField("Local pool name (optional)", text: $localName)
             }
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -824,7 +821,6 @@ struct AddSheet: View {
         .sheet(isPresented: $scanning) { InviteScanner { text = $0 } }
         .sheet(isPresented: $showingIdentity) {
             IdentitySheet(initialAddress: addressInput ?? "",
-                          initialDomainDetails: domainInput,
                           initialLocalName: localName.trimmingCharacters(in: .whitespacesAndNewlines),
                           joined: { dismiss() })
         }
@@ -837,23 +833,20 @@ struct AddSheet: View {
             do {
                 if mode == .create {
                     onCreated(try await engine.create(trimmed))
-                } else if InviteCode.inputKind(trimmed) == .domain {
-                    domainInput = trimmed
-                    addressInput = nil
-                    busy = false
-                    showingIdentity = true
-                    return
                 } else {
-                    let ticket = InviteCode.invite(from: trimmed) ?? trimmed
-                    let kind = try await engine.inspectTicket(ticket)
-                    if kind == "address" {
+                    guard let ticket = InviteCode.address(from: trimmed) else {
+                        throw CommandError(message: "Paste an invitation or an admin’s public address (starting with puddle2).")
+                    }
+                    let inspected = try await engine.inspectTicket(ticket)
+                    if inspected.kind == "address" {
                         addressInput = ticket
-                        domainInput = nil
                         busy = false
                         showingIdentity = true
                         return
                     }
-                    guard kind == "invite" else { throw CommandError(message: "Could not identify that address or invitation.") }
+                    guard inspected.kind == "invite" else {
+                        throw CommandError(message: "Could not identify that address or invitation.")
+                    }
                     try await engine.join(ticket, localName: localName.trimmingCharacters(in: .whitespacesAndNewlines))
                 }
                 dismiss()
@@ -1280,6 +1273,47 @@ private struct PendingEnrollmentCard: View {
 }
 
 private struct IdentitySheet: View {
+    private struct AddressConfirmation: Identifiable {
+        let id = UUID()
+        let ticket: InspectedTicket
+        let address: String
+        let mode: EnrollMode
+        let viaStorage: String?
+        let identity: PersonalIdentity
+
+        var title: String {
+            switch mode {
+            case .enroll: return "Enroll this Mac in \(ticket.name)?"
+            case .request: return viaStorage == nil ? "Request approval for \(ticket.name)?" : "Request approval via storage for \(ticket.name)?"
+            case .withdraw: return "Withdraw request for \(ticket.name)?"
+            }
+        }
+
+        var confirmTitle: String {
+            switch mode {
+            case .enroll: return "Enroll This Mac"
+            case .request: return viaStorage == nil ? "Request Approval" : "Request via Storage"
+            case .withdraw: return "Withdraw Request"
+            }
+        }
+
+        var message: String {
+            let admin = ticket.admin ?? ""
+            let detail: String
+            switch mode {
+            case .enroll:
+                detail = "Compare both IDs with the admin before enrolling."
+            case .request:
+                detail = viaStorage == nil
+                    ? "Compare both IDs with the admin before requesting one-device approval."
+                    : "Compare both IDs with the admin and verify the storage address independently. Storage cannot approve or read files, but can delay or drop requests."
+            case .withdraw:
+                detail = "Withdraws the pending approval request from this admin and discards local pending keys."
+            }
+            return "Pool\n\(ticket.pool)\n\nAdmin device\n\(admin)\n\n\(detail)"
+        }
+    }
+
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
     @LocalState private var identity: PersonalIdentity?
@@ -1289,6 +1323,7 @@ private struct IdentitySheet: View {
     @LocalState private var address = ""
     @LocalState private var useStorage = false
     @LocalState private var storageAddress = ""
+    @LocalState private var scanningAddress = false
     @LocalState private var note: String?
     @LocalState private var pending: PendingEnrollmentState?
     @LocalState private var pendingAddress: String?
@@ -1296,20 +1331,16 @@ private struct IdentitySheet: View {
     @LocalState private var pendingLocalName: String?
     @LocalState private var savedPending: [PendingEnrollment] = []
     @LocalState private var discardingPending: PendingEnrollment?
-    @LocalState private var showDomains = false
+    @LocalState private var confirmingAction: AddressConfirmation?
     @LocalState private var forgetting = false
     @LocalState private var cloud = false
     @LocalState private var localName: String
-    @LocalState private var openInitialDomain: Bool
-    private let initialDomainDetails: String?
     private let joined: () -> Void
 
-    init(initialAddress: String = "", initialDomainDetails: String? = nil,
+    init(initialAddress: String = "",
          initialLocalName: String = "", joined: @escaping () -> Void = {}) {
         _address = LocalState(initialValue: initialAddress)
         _localName = LocalState(initialValue: initialLocalName)
-        _openInitialDomain = LocalState(initialValue: initialDomainDetails != nil)
-        self.initialDomainDetails = initialDomainDetails
         self.joined = joined
     }
 
@@ -1330,20 +1361,14 @@ private struct IdentitySheet: View {
                     Button("Forget…", role: .destructive) { forgetting = true }
                 }
                 Divider()
-                HStack {
-                    Text("Join a pool").font(.headline)
-                    Spacer()
-                    Button("Join by Domain…") { showDomains = true }
-                        .sheet(isPresented: $showDomains, onDismiss: { reloadPending() }) {
-                            TrustedDomainsSheet(identity: identity, initialDetails: initialDomainDetails ?? "") {
-                                dismiss()
-                                joined()
-                            }
-                        }
-                }
+                Text("Join a pool").font(.headline)
                 Text("Share your public ID with the admin and ask for the address from their admin device. Use Enroll if they already allowed you, or Request Approval to ask for one-device approval.")
                     .fixedSize(horizontal: false, vertical: true)
-                TextField("Pool address", text: $address)
+                HStack {
+                    TextField("Admin public address", text: $address)
+                    Button("Paste") { address = NSPasteboard.general.string(forType: .string) ?? address }
+                    Button("Scan…") { scanningAddress = true }
+                }
                 TextField("Local pool name (optional)", text: $localName)
                 Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
                 if useStorage {
@@ -1355,15 +1380,15 @@ private struct IdentitySheet: View {
                 }
                 HStack {
                     Button("Enroll This Mac") {
-                        enrollDirect(mode: .enroll, value: trimmedAddress, viaStorage: nil, identity: identity)
+                        reviewDirect(mode: .enroll, value: trimmedAddress, viaStorage: nil, identity: identity)
                     }
                     .disabled(trimmedAddress.isEmpty || useStorage)
                     Button(useStorage ? "Request via Storage" : "Request Approval") {
-                        enrollDirect(mode: .request, value: trimmedAddress, viaStorage: useStorage ? trimmedStorage : nil, identity: identity)
+                        reviewDirect(mode: .request, value: trimmedAddress, viaStorage: useStorage ? trimmedStorage : nil, identity: identity)
                     }
                     .disabled(trimmedAddress.isEmpty || (useStorage && trimmedStorage.isEmpty))
                     Button("Withdraw Request") {
-                        enrollDirect(mode: .withdraw, value: trimmedAddress, viaStorage: nil, identity: identity)
+                        reviewDirect(mode: .withdraw, value: trimmedAddress, viaStorage: nil, identity: identity)
                     }
                     .disabled(trimmedAddress.isEmpty)
                 }
@@ -1424,11 +1449,16 @@ private struct IdentitySheet: View {
         .font(.callout).padding(22).frame(width: 480)
         .disabled(busy).interactiveDismissDisabled(busy)
         .onAppear { load() }
-        .onChange(of: identity?.id) { _, id in
-            if id != nil && openInitialDomain {
-                openInitialDomain = false
-                showDomains = true
+        .sheet(isPresented: $scanningAddress) { InviteScanner { address = $0 } }
+        .alert(confirmingAction?.title ?? "",
+               isPresented: Binding(get: { confirmingAction != nil }, set: { if !$0 { confirmingAction = nil } }),
+               presenting: confirmingAction) { item in
+            Button("Cancel", role: .cancel) {}
+            Button(item.confirmTitle, role: item.mode == .withdraw ? .destructive : nil) {
+                enrollDirect(mode: item.mode, value: item.address, viaStorage: item.viaStorage, identity: item.identity)
             }
+        } message: { item in
+            Text(item.message)
         }
         .alert("Forget this identity on this Mac?", isPresented: $forgetting) {
             Button("Cancel", role: .cancel) {}
@@ -1466,6 +1496,21 @@ private struct IdentitySheet: View {
             }
         } message: { item in
             Text("Pool: \(item.pool)\nPending Device ID:\n\(item.device)\n\nThis only discards local keys on this Mac. It does not withdraw an approval request from the admin, revoke membership, or remove your personal identity.")
+        }
+    }
+
+    private func reviewDirect(mode: EnrollMode, value: String, viaStorage: String?, identity: PersonalIdentity) {
+        perform {
+            let normalized = try EnrollMode.validatedAddress(value)
+            let storage = try EnrollMode.validatedStorage(viaStorage)
+            if let storage, storage == normalized {
+                throw CommandError(message: "Use a separate storage device address, not the admin address.")
+            }
+            let inspected = try await engine.inspectTicket(normalized)
+            guard inspected.kind == "address", inspected.admin != nil else {
+                throw CommandError(message: "Use a public address from Copy Address or puddle address, not an invitation.")
+            }
+            confirmingAction = AddressConfirmation(ticket: inspected, address: normalized, mode: mode, viaStorage: storage, identity: identity)
         }
     }
 
@@ -1513,10 +1558,6 @@ private struct IdentitySheet: View {
         }
     }
 
-    private func reloadPending() {
-        Task { savedPending = (try? await engine.pendingEnrollments()) ?? [] }
-    }
-
     private func load() {
         perform {
             identity = try await engine.personalIdentity()
@@ -1549,13 +1590,7 @@ private struct IdentitySheet: View {
         note = nil
         Task {
             defer { busy = false }
-            do {
-                try await work()
-                if identity != nil && openInitialDomain {
-                    openInitialDomain = false
-                    showDomains = true
-                }
-            } catch { note = error.localizedDescription }
+            do { try await work() } catch { note = error.localizedDescription }
         }
     }
 }
@@ -1602,7 +1637,6 @@ private struct EnrollmentSheet: View {
     @LocalState private var role = DeviceRole.reader
     @LocalState private var busy = false
     @LocalState private var note: String?
-    @LocalState private var domainSetup = false
     @LocalState private var showDevices = false
     @LocalState private var confirming = false
 
@@ -1629,18 +1663,15 @@ private struct EnrollmentSheet: View {
             HStack {
                 if tab == .permissions {
                     Button("Copy Address") { copyAddress() }
-                    Button("Domain Setup…") { domainSetup = true }
                     Button("Refresh") { refresh() }
                     if busy { ProgressView().controlSize(.small) }
                 } else if tab == .requests {
                     Button("Copy Address") { copyAddress() }
-                    Button("Domain Setup…") { domainSetup = true }
                     Button("Refresh") { refreshRequests() }
                         .disabled(requestsBusy)
                     if requestsBusy { ProgressView().controlSize(.small) }
                 } else if tab == .users {
                     Button("Copy Address") { copyAddress() }
-                    Button("Domain Setup…") { domainSetup = true }
                     Button("Refresh") { refreshUsers() }
                         .disabled(usersBusy)
                     if usersBusy { ProgressView().controlSize(.small) }
@@ -1672,7 +1703,6 @@ private struct EnrollmentSheet: View {
                 if users == nil { refreshUsers(silent: true) }
             }
         }
-        .sheet(isPresented: $domainSetup) { DomainSetupSheet(pool: pool) }
         .sheet(isPresented: $showDevices, onDismiss: {
             refreshRoster()
             refreshUsers(silent: true)
@@ -2431,271 +2461,6 @@ private struct NameUserSheet: View {
     }
 }
 
-private struct DomainSetupSheet: View {
-    @EnvironmentObject private var engine: Engine
-    @Environment(\.dismiss) private var dismiss
-    let pool: Pool
-    @LocalState private var domain = ""
-    @LocalState private var record: PoolDNSRecord?
-    @LocalState private var busy = false
-    @LocalState private var note: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Domain Setup").font(.title2.bold())
-            Text("Create a public DNS record for \(pool.name). It reveals the pool ID, this Mac’s device ID and its relay. Puddle won’t publish it for you.")
-            HStack {
-                TextField("example.org", text: $domain)
-                    .onChange(of: domain) { _, _ in record = nil; note = nil }
-                Button("Generate") {
-                    busy = true
-                    note = nil
-                    Task {
-                        defer { busy = false }
-                        do {
-                            let name = domain.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard name.utf8.count <= 64 else {
-                                throw CommandError(message: "Use a domain of 64 bytes or fewer for enrollment.")
-                            }
-                            record = try await engine.dnsRecord(pool, domain: name)
-                        }
-                        catch { record = nil; note = error.localizedDescription }
-                    }
-                }.disabled(domain.isEmpty)
-            }
-            if let record {
-                Text("1. Add this TXT record at your DNS provider.").font(.headline)
-                Text(record.line).font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                Button("Copy DNS Record") { copyToClipboard(record.line); note = "DNS record copied." }
-                Text("2. Send the verification details directly.").font(.headline)
-                Text("Use a trusted channel to send the domain and both public IDs to the person you approved. Keep this Mac online during enrollment.")
-                Button("Copy Verification Details") { copyToClipboard(record.verification); note = "Verification details copied." }
-            }
-            HStack {
-                if let note { Text(note).foregroundStyle(.secondary) }
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-        }.padding(22).frame(width: 490).disabled(busy).interactiveDismissDisabled(busy)
-    }
-}
-
-private struct TrustedDomainsSheet: View {
-    private struct PendingDomainRequest {
-        let domain: PoolDomain
-        let viaStorage: String?
-        let state: PendingEnrollmentState
-    }
-
-    @EnvironmentObject private var engine: Engine
-    @Environment(\.dismiss) private var dismiss
-    let identity: PersonalIdentity
-    var initialDetails: String = ""
-    let joined: () -> Void
-    @LocalState private var domains: [PoolDomain] = []
-    @LocalState private var details = ""
-    @LocalState private var poolID = ""
-    @LocalState private var adminID = ""
-    @LocalState private var useStorage = false
-    @LocalState private var storageAddress = ""
-    @LocalState private var proposed: PoolDomain?
-    @LocalState private var pendingDomain: PendingDomainRequest?
-    @LocalState private var savedPending: [PendingEnrollment] = []
-    @LocalState private var discardingPending: PendingEnrollment?
-    @LocalState private var cloudDomains = false
-    @LocalState private var note: String?
-    @LocalState private var busy = false
-
-    private var trimmedStorage: String { storageAddress.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Join by Domain").font(.title2.bold())
-            Text("Use verification details sent directly by the admin. Never use IDs from a DNS lookup alone.")
-            HStack {
-                TextField("Domain, pool ID and admin device ID", text: $details)
-                Button("Verify…") {
-                    let value = details.split(whereSeparator: { $0.isWhitespace }).count == 1
-                        ? "\(details) \(poolID) \(adminID)" : details
-                    do { proposed = try PoolDomain(verification: value) }
-                    catch { note = error.localizedDescription }
-                }.disabled(details.isEmpty)
-            }
-            if details.split(whereSeparator: { $0.isWhitespace }).count == 1 && !details.isEmpty {
-                Text("If this domain is saved below, use its Enroll or Request Approval button. Otherwise, enter both IDs from the admin.")
-                    .font(.callout).foregroundStyle(.secondary)
-                TextField("Pool ID", text: $poolID)
-                TextField("Admin device ID", text: $adminID)
-            }
-            Divider()
-            Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
-            if useStorage {
-                TextField("Trusted storage address", text: $storageAddress)
-                Text("Use the storage device’s public address from puddle address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
-                Text("Saved on this Mac").font(.headline)
-                Spacer()
-                if !IdentityKeychain.sharedGroup.isEmpty {
-                    Button("iCloud Keychain…") { cloudDomains = true }
-                        .sheet(isPresented: $cloudDomains) {
-                            SyncedDomainsSheet(identity: identity, local: $domains)
-                        }
-                }
-            }
-            if domains.isEmpty {
-                Text("No saved domains").foregroundStyle(.secondary)
-            } else {
-                ScrollView {
-                    VStack(spacing: 10) {
-                        ForEach(domains) { item in
-                            let savedItem = savedPending.first(where: { $0.pool == item.id })
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(item.id).fontWeight(.medium).textSelection(.enabled)
-                                    Spacer()
-                                    Button("Enroll") { enrollDomain(item, mode: .enroll) }
-                                        .disabled(useStorage)
-                                    Button(useStorage ? "Request via Storage" : "Request Approval") {
-                                        enrollDomain(item, mode: .request, viaStorage: useStorage ? trimmedStorage : nil)
-                                    }
-                                    .disabled(useStorage && trimmedStorage.isEmpty)
-                                }
-                                if let savedItem {
-                                    IDLine(title: "Pending Device ID", value: savedItem.device)
-                                }
-                                HStack {
-                                    if pendingDomain?.domain.id == item.id || savedItem != nil {
-                                        Label("Pending approval", systemImage: "hourglass")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    if let savedItem {
-                                        Button("Copy ID") { copyToClipboard(savedItem.device) }
-                                        Button("Discard Keys…", role: .destructive) { discardingPending = savedItem }
-                                    }
-                                    Button("Withdraw Request") { enrollDomain(item, mode: .withdraw) }
-                                    Button("Forget") { update(item, forgetting: true) }
-                                }
-                                .controlSize(.small)
-                            }
-                            .padding(8)
-                            .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }.frame(maxHeight: 200)
-            }
-            if let pendingDomain {
-                PendingEnrollmentCard(
-                    pending: pendingDomain.state,
-                    onRetry: { enrollDomain(pendingDomain.domain, mode: .request, viaStorage: pendingDomain.viaStorage) },
-                    onWithdraw: { enrollDomain(pendingDomain.domain, mode: .withdraw) }
-                )
-            }
-            Text("Enroll or Request Approval contacts the saved admin as \(identity.name). Request Approval asks for one-device approval. Repeat it to finish, or use Withdraw Request to cancel. Forget removes only the saved domain.")
-                .font(.callout).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
-            HStack {
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-        }
-        .padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
-        .onAppear {
-            details = initialDetails
-            perform {
-                domains = try await engine.domains()
-                savedPending = (try? await engine.pendingEnrollments()) ?? []
-            }
-        }
-        .alert(item: $proposed) { item in
-            Alert(title: Text("Trust \(item.id)?"),
-                  message: Text("Check both IDs with the admin before saving.\n\nPool\n\(item.ids.pool)\n\nAdmin device\n\(item.ids.admin)"),
-                  primaryButton: .default(Text("Trust and Save")) { update(item, forgetting: false) },
-                  secondaryButton: .cancel())
-        }
-        .alert("Discard local pending keys?",
-               isPresented: Binding(get: { discardingPending != nil }, set: { if !$0 { discardingPending = nil } }),
-               presenting: discardingPending) { item in
-            Button("Cancel", role: .cancel) {}
-            Button("Discard Local Keys", role: .destructive) {
-                perform {
-                    note = try await engine.cancelPendingEnrollment(device: item.device)
-                    if pendingDomain?.domain.id == item.pool { pendingDomain = nil }
-                    savedPending = (try? await engine.pendingEnrollments()) ?? []
-                }
-            }
-        } message: { item in
-            Text("Domain: \(item.pool)\nPending Device ID:\n\(item.device)\n\nThis only discards local keys on this Mac. It does not withdraw an approval request from the admin, revoke membership, or remove your personal identity.")
-        }
-    }
-
-    private func enrollDomain(_ item: PoolDomain, mode: EnrollMode, viaStorage: String? = nil) {
-        perform {
-            let result = try await engine.enroll(domain: item, identity: identity, mode: mode, viaStorage: viaStorage)
-            if mode == .withdraw {
-                if pendingDomain?.domain.id == item.id {
-                    pendingDomain = nil
-                }
-                note = result.message.isEmpty ? "Request withdrawn." : result.message
-                return
-            }
-            switch result {
-            case let .pending(device, message):
-                pendingDomain = PendingDomainRequest(
-                    domain: item,
-                    viaStorage: viaStorage,
-                    state: PendingEnrollmentState(targetLabel: item.id, device: device, message: message, viaStorage: viaStorage != nil)
-                )
-                note = nil
-            case let .enrolled(message):
-                if pendingDomain?.domain.id == item.id {
-                    pendingDomain = nil
-                }
-                if mode == .enroll {
-                    dismiss()
-                    joined()
-                } else {
-                    note = message
-                }
-            case let .other(message):
-                if pendingDomain?.domain.id == item.id {
-                    pendingDomain = nil
-                }
-                note = message
-            }
-            savedPending = (try? await engine.pendingEnrollments()) ?? []
-        }
-    }
-
-    private func update(_ item: PoolDomain, forgetting: Bool) {
-        perform {
-            try await engine.saveDomain(item, forgetting: forgetting)
-            if !forgetting { details = "" }
-            if forgetting && pendingDomain?.domain.id == item.id { pendingDomain = nil }
-            domains = try await engine.domains()
-        }
-    }
-
-    private func perform(_ work: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
-        busy = true
-        note = nil
-        Task {
-            defer { busy = false }
-            do { try await work() } catch { note = error.localizedDescription }
-        }
-    }
-}
-
 private struct CloudIdentitySheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var identity: PersonalIdentity?
@@ -2780,104 +2545,6 @@ private struct CloudIdentitySheet: View {
                     return
                 }
                 ids = try await Task.detached { try client.store.accounts() }.value
-            } catch { note = error.localizedDescription }
-        }
-    }
-}
-
-private struct SyncedDomainsSheet: View {
-    @EnvironmentObject private var engine: Engine
-    @Environment(\.dismiss) private var dismiss
-    let identity: PersonalIdentity
-    @Binding var local: [PoolDomain]
-    @LocalState private var remote: [TrustedDomain] = []
-    @LocalState private var note: String?
-    @LocalState private var busy = false
-    @LocalState private var selected: TrustedDomain?
-    @LocalState private var operation = Operation.upload
-    enum Operation: String { case upload = "Save to iCloud", download = "Trust on This Mac", remove = "Remove from iCloud" }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Trusted Domains").font(.title2.bold())
-            Text("Sync verified IDs for \(identity.name). A saved domain does not grant membership.")
-            Text(identity.id).font(.caption.monospaced()).textSelection(.enabled)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    ForEach(local) { domain in
-                        if !remote.contains(where: { $0.verification == domain.verification }) {
-                            HStack {
-                                Text(domain.id)
-                                Spacer()
-                                Button("Save to iCloud…") {
-                                    do {
-                                        operation = .upload
-                                        selected = try TrustedDomain(domain.verification)
-                                    } catch { note = error.localizedDescription }
-                                }
-                            }
-                        }
-                    }
-                    ForEach(remote) { item in
-                        VStack(alignment: .leading) {
-                            Text(item.name).font(.headline)
-                            Text("Pool \(item.pool)\nAdmin \(item.admin)").font(.caption.monospaced()).textSelection(.enabled)
-                            HStack {
-                                if remote.contains(where: { $0.name == item.name && $0 != item }) ||
-                                    local.contains(where: { $0.id == item.name && $0.verification != item.verification }) {
-                                    Text("Conflicting IDs. Check with the admin.")
-                                } else if local.contains(where: { $0.verification == item.verification }) {
-                                    Text("Saved here and in Keychain")
-                                } else {
-                                    Button("Trust on This Mac…") { operation = .download; selected = item }
-                                }
-                                Spacer()
-                                Button("Remove…", role: .destructive) { operation = .remove; selected = item }
-                            }
-                        }
-                    }
-                }
-            }.frame(height: 240)
-            if let note { Text(note) }
-            HStack {
-                Button("Refresh") { refresh() }
-                if busy { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-            }
-        }
-        .font(.callout).padding(22).frame(width: 520).disabled(busy).interactiveDismissDisabled(busy)
-        .onAppear { refresh() }
-        .alert(operation.rawValue, isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
-               presenting: selected) { entry in
-            Button("Cancel", role: .cancel) {}
-            Button(operation.rawValue, role: operation == .remove ? .destructive : nil) { refresh(entry, operation) }
-        } message: { entry in
-            Text("\(entry.name)\nPool\n\(entry.pool)\nAdmin\n\(entry.admin)\n\n\(operation == .remove ? "Removes only the synced binding across devices. Local Mac bindings remain." : "Check both IDs with the admin.")")
-        }
-    }
-
-    private func refresh(_ entry: TrustedDomain? = nil, _ action: Operation? = nil) {
-        guard !busy else { return }
-        busy = true
-        note = nil
-        let store = DomainStore(user: identity.id)
-        Task {
-            defer { busy = false }
-            do {
-                local = try await engine.domains()
-                if let entry, action == .upload {
-                    guard local.contains(where: { $0.verification == entry.verification }) else { throw DomainStore.Failure.changed }
-                    try await Task.detached { try store.save(entry) }.value
-                } else if let entry, action == .download {
-                    try await Task.detached { try store.require(entry) }.value
-                    try await engine.saveDomain(PoolDomain(verification: entry.verification), forgetting: false)
-                    local = try await engine.domains()
-                } else if let entry, action == .remove {
-                    try await Task.detached { try store.remove(entry) }.value
-                }
-                remote = try await Task.detached { try store.list() }.value
-                if remote.isEmpty { note = "No synced domains visible yet. Allow time for sync and refresh." }
             } catch { note = error.localizedDescription }
         }
     }
