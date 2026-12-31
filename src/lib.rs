@@ -17,6 +17,8 @@ mod members;
 mod mount;
 mod node;
 mod report;
+#[cfg(feature = "service")]
+pub mod service;
 mod settings;
 mod share;
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
@@ -70,6 +72,8 @@ pub mod cli {
         pub mod control { pub use crate::node::control::{Request, request}; }
     }
     pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update}; }
+    #[cfg(feature = "service")]
+    pub use crate::service;
     pub mod share { pub use crate::share::Link; }
 }
 
@@ -176,6 +180,8 @@ pub enum Event<'a> {
     RootMounted { dir: &'a Path },
     RootError { error: &'a str },
     UnmountError(&'a anyhow::Error),
+    #[cfg(feature = "service")]
+    ServiceSnapshot(service::PoolSnapshot),
 }
 
 /// Run one pool until stopped or left. Desktop callers can request a mount.
@@ -262,6 +268,8 @@ async fn run(
         mount::clear_dead(dir).await;
     }
     let mut reporter = report::Reporter::default();
+    #[cfg(feature = "service")]
+    let mut last_service_snapshot: Option<service::PoolSnapshot> = None;
     let result = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
@@ -326,6 +334,14 @@ async fn run(
                         ..core.status()
                     };
                     reporter.update(&status);
+                    #[cfg(feature = "service")]
+                    {
+                        let snap = core.service_snapshot();
+                        if last_service_snapshot.as_ref() != Some(&snap) {
+                            last_service_snapshot = Some(snap.clone());
+                            report(Event::ServiceSnapshot(snap));
+                        }
+                    }
                     // Kept in memory, since a file would be written each second even in an idle pool.
                     *core.latest.lock().unwrap() = Some(serde_json::to_value(&status)?);
                 }

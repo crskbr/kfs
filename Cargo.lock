@@ -2209,14 +2209,17 @@ dependencies = [
  "objc2-foundation",
  "postcard",
  "rand",
+ "reqwest",
  "ring",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "unicode-normalization",
+ "url",
  "zeroize",
 ]
 

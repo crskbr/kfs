@@ -21,6 +21,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept, remove devices that are not admins, and remove admins it brought in | Remove other admins |
 | Holder of the recovery code | Read everything, make any device an admin, remove any device | |
+| Optional hosted service (only in `service` builds, after `kfs up`) | See IP addresses, when linked devices are online, device names, platforms, kfs versions, storage use, limits, offload state, and per-pool derived IDs, names, sizes, roles, held bytes and completeness | Read file or folder names, contents, pool keys, member lists, invites or recovery codes, or change any pool, setting or file |
 
 ## Threats
 
@@ -46,6 +47,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Files opened from the Files app on an iPhone or iPad | No. iOS keeps a readable copy of each file opened there, and its list of names, protected by the device's passcode. Turning off "Show in Files app" removes them. Edits made there wait for the app encrypted. kfs's own list for the Files app is encrypted under a key in the Keychain, and shows only how many files there are and when they change |
 | An editor puts a symbolic link in the pool that leads to a file elsewhere on another member's computer | Yes. kfs neither makes nor follows a link that leads out of the pool. An older kfs shows it as a file |
 | Files being edited, on disk | No. They are in plain form in the pool's `work` folder until about a minute after the last change |
+| An optional hosted service is linked or compromised | Partly. It only runs in builds with the `service` feature and after `kfs up`. It sees device names, IP addresses, online status, pool names, derived pool IDs, sizes, roles and storage use. It never receives file names, contents, member lists, addresses, keys, invites or recovery codes, and its responses cannot change any pool, setting or file. `kfs down` unlinks locally and stops reporting |
 
 ## Access requests
 

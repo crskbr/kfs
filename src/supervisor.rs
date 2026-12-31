@@ -130,6 +130,14 @@ pub async fn run(
     }
     let mut pools = BTreeMap::<PathBuf, Pool>::new();
     let mut idle = false;
+    #[cfg(feature = "service")]
+    let service_registry = crate::service::PoolRegistry::new();
+    #[cfg(feature = "service")]
+    let service_task = tokio::spawn(crate::service::run_reporter(
+        base.clone(),
+        service_registry.clone(),
+        stop.clone(),
+    ));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let registry = RootRegistry::new();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -155,6 +163,8 @@ pub async fn run(
                 pool.reap(home, report);
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 registry.clear_mounted(home);
+                #[cfg(feature = "service")]
+                service_registry.remove(home);
             }
         }
         // Forget pools whose home is gone (left), so joining them again starts at once.
@@ -163,6 +173,10 @@ pub async fn run(
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             if !keep {
                 registry.clear_mounted(home);
+            }
+            #[cfg(feature = "service")]
+            if !keep {
+                service_registry.remove(home);
             }
             keep
         });
@@ -180,6 +194,8 @@ pub async fn run(
             if pool.task.is_none() && pool.retry.is_none_or(|t| t <= Instant::now()) {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let reg = registry.clone();
+                #[cfg(feature = "service")]
+                let sreg = service_registry.clone();
                 pool.task = Some(spawn(
                     home.clone(),
                     options.clone(),
@@ -187,6 +203,8 @@ pub async fn run(
                     report,
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     reg,
+                    #[cfg(feature = "service")]
+                    sreg,
                 )?);
             }
         }
@@ -342,6 +360,8 @@ pub async fn run(
     }
 
     tokio::task::spawn_blocking(move || pools.iter_mut().for_each(|(home, pool)| pool.reap(home, report))).await?;
+    #[cfg(feature = "service")]
+    let _ = service_task.await;
     Ok(())
 }
 
@@ -353,12 +373,15 @@ fn spawn(
     stop: watch::Receiver<bool>,
     report: fn(Event<'_>),
     #[cfg(any(target_os = "macos", target_os = "linux"))] registry: Arc<RootRegistry>,
+    #[cfg(feature = "service")] service_registry: Arc<crate::service::PoolRegistry>,
 ) -> Result<JoinHandle<Result<()>>> {
     Ok(std::thread::Builder::new().name("pool".into()).spawn(move || {
         let runtime = tokio::runtime::Runtime::new()?;
         let pool_home = home.clone();
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let event_registry = registry.clone();
+        #[cfg(feature = "service")]
+        let event_service_registry = service_registry.clone();
         let result = runtime.block_on(start_pool(
             &home,
             options,
@@ -377,12 +400,18 @@ fn spawn(
                     }
                     _ => {}
                 }
+                #[cfg(feature = "service")]
+                if let Event::ServiceSnapshot(snap) = &event {
+                    event_service_registry.update(pool_home.clone(), snap.clone());
+                }
                 report(event);
             },
             None,
         ));
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         registry.clear_mounted(&home);
+        #[cfg(feature = "service")]
+        service_registry.remove(&home);
         runtime.shutdown_timeout(Duration::from_secs(5));
         result
     })?)

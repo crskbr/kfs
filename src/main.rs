@@ -192,6 +192,25 @@ enum Cmd {
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Link this device to a kfs service, or show the link status
+    #[cfg(feature = "service")]
+    Up {
+        /// Base URL of the kfs service (https://, or http:// on loopback)
+        #[arg(long, required_unless_present = "status", conflicts_with = "status")]
+        service: Option<String>,
+        /// Name for this device in the service [default: the computer's name]
+        #[arg(long, conflicts_with = "status")]
+        name: Option<String>,
+        /// Show whether this device is linked and when it last reported
+        #[arg(long)]
+        status: bool,
+        /// Print status as JSON
+        #[arg(long, requires = "status")]
+        json: bool,
+    },
+    /// Unlink this device from the kfs service and stop reporting
+    #[cfg(feature = "service")]
+    Down,
     /// Create a new pool and print its recovery code
     ///
     /// Write the code down and keep it offline. It is the only way back in if you lose
@@ -676,6 +695,21 @@ async fn main() -> Result<()> {
         ensure!(cli.pool.is_none(), "a personal identity applies to the whole home, omit --pool");
         return identity(&base, action.unwrap_or(IdentityAction::Show), json);
     }
+    #[cfg(feature = "service")]
+    if let Cmd::Up { service, name, status, json } = cli.cmd {
+        ensure!(cli.pool.is_none(), "linking applies to the whole home, omit --pool");
+        return run_up(&base, service, name, status, json).await;
+    }
+    #[cfg(feature = "service")]
+    if let Cmd::Down = cli.cmd {
+        ensure!(cli.pool.is_none(), "unlinking applies to the whole home, omit --pool");
+        if kfs::cli::service::unlink(&base)? {
+            println!("Unlinked from the service. This device will stop reporting.");
+        } else {
+            println!("This device is not linked to a service.");
+        }
+        return Ok(());
+    }
     // Without a selection, start and status cover every pool.
     let all = cli.pool.is_none();
     let home = if let Some(name) = &cli.pool {
@@ -692,6 +726,8 @@ async fn main() -> Result<()> {
     };
     match cli.cmd {
         Cmd::InspectTicket | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
+        #[cfg(feature = "service")]
+        Cmd::Up { .. } | Cmd::Down => unreachable!(),
         Cmd::Users { action } => {
             let home = if all { only_pool(&base)? } else { home };
             let command = match action {
@@ -1256,7 +1292,67 @@ fn print_event(event: Event<'_>) {
         Event::RootMounted { dir } => println!("Shared KFS root is mounted at {}", dir.display()),
         Event::RootError { error } => eprintln!("Shared KFS root failed: {error}"),
         Event::UnmountError(e) => eprintln!("{e:#}"),
+        #[cfg(feature = "service")]
+        Event::ServiceSnapshot(_) => {}
     }
+}
+
+#[cfg(feature = "service")]
+async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool) -> Result<()> {
+    use kfs::cli::service;
+    if show_status {
+        let st = service::status(base)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&st)?);
+            return Ok(());
+        }
+        if st.linked {
+            println!("Linked to {}", st.url.as_deref().unwrap_or_default());
+            println!("Machine ID: {}", st.machine_id.as_deref().unwrap_or_default());
+            match st.last_report {
+                Some(ms) => println!("Last report: {}", ago(ms)),
+                None => println!("Last report: none yet"),
+            }
+        } else if st.ended {
+            println!("Link ended for {}", st.url.as_deref().unwrap_or_default());
+            if let Some(id) = &st.machine_id {
+                println!("Machine ID: {id}");
+            }
+            if let Some(ms) = st.last_report {
+                println!("Last report: {}", ago(ms));
+            }
+            println!("Run `kfs up --service <URL>` to link again, or `kfs down` to clear it.");
+        } else {
+            println!("Not linked to a service.");
+        }
+        return Ok(());
+    }
+    let url = service_url.context("give --service URL")?;
+    let device = device_name(name)?;
+    let stop = stop_signal(false)?;
+    match service::link_machine(
+        base,
+        &url,
+        &device,
+        stop,
+        |msg| println!("{msg}"),
+        |link_url| {
+            println!("\nOpen this URL to link this device:\n  {link_url}\n\nWaiting for confirmation... Press Ctrl-C to cancel.");
+        },
+    )
+    .await?
+    {
+        service::LinkOutcome::AlreadyLinked { url, machine_id } => {
+            println!("Already linked to {url} (machine {machine_id}). Run `kfs down` first to unlink.");
+        }
+        service::LinkOutcome::Linked { url, machine_id } => {
+            println!("Linked to {url} as {machine_id}.");
+        }
+        service::LinkOutcome::Cancelled => {
+            println!("Linking cancelled.");
+        }
+    }
+    Ok(())
 }
 
 fn say(reply: Value) {

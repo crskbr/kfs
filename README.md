@@ -839,6 +839,25 @@ Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.kfs`.
 
+## Hosted service (optional feature)
+
+Only available in builds with the `service` feature (`cargo build --features service`).
+There is no public service yet.
+
+    kfs up --service https://service.example --name laptop
+    kfs up --status
+    kfs down
+
+`kfs up` prints what the service will see and a URL to open in your browser. Once you
+confirm there, it saves the link in `service.json` (mode `0600`). While `kfs start` runs,
+it reports this device's kfs version, storage use, limit, offload setting, and each
+pool's derived ID, name, size, role, held bytes and completeness. It never sends file
+names, paths, contents, member lists, addresses, keys, invites or recovery codes.
+
+`kfs up --status` shows whether this device is linked and when it last reported, without
+printing the token. `kfs down` removes `service.json` offline and stops reporting without
+touching any pool.
+
 ## How it works
 
 | Part | Approach |
