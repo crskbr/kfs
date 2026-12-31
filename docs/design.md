@@ -511,7 +511,8 @@ For each blob, storage devices use a rendezvous score `-ln(U) / capacity`, where
 from the blob hash and device ID. The N lowest eligible scores win. A complete holder is
 eligible; a missing holder must announce enough free space. This spreads equal-sized boxes
 roughly evenly and gives a larger box proportionally more blobs. A full box falls out of the
-missing candidates, so the next box takes its place. The copy loop launches at most eight
+missing candidates, so the next box takes its place. Free space is only a claim: a box that
+has completed nothing for 15 minutes while copies are owed is passed over until it does. The copy loop launches at most eight
 placement moves per two-second pass, with the existing transfer budget, and checks disk space
 again before each transfer. Joining, removal and a changed limit alter the candidate set.
 Extra copies may remain while there is room; they are removed only to free needed space.
@@ -523,7 +524,8 @@ no online storage device has a complete copy, the grace period is bypassed so an
 computer can supply it. A partition can therefore produce extra copies; reconnection does
 not force a deletion. It cannot make an unavailable file readable without a source.
 
-A storage device drops a wanted surplus copy only under space pressure and only after it
+Until a storage device knows the wanted list, for example after a restart, it treats every
+complete blob as wanted. A storage device drops a wanted surplus copy only under space pressure and only after it
 still sees N other online, confirmed, complete storage holders ranking ahead in a fixed
 hash-and-ID order. Capacity can change while announcements are delayed, so the weighted
 placement order is unsuitable for deciding deletion. Every deletion therefore points to N holders

@@ -117,6 +117,8 @@ const BATCH: usize = 64;
 /// Moves caused by a changed placement are paced by the two-second storage loop.
 const PLACEMENT_BATCH: usize = 8;
 const STORAGE_OFFLINE_WAIT: Duration = Duration::from_secs(15 * 60);
+/// A device that completes nothing for this long while copies are owed is passed over.
+const STALLED_AFTER: Duration = Duration::from_secs(15 * 60);
 
 fn offline_wait() -> Duration {
     #[cfg(debug_assertions)]
@@ -124,6 +126,37 @@ fn offline_wait() -> Duration {
         return Duration::from_secs(secs.min(15 * 60));
     }
     STORAGE_OFFLINE_WAIT
+}
+
+/// What a storage device does with a blob that it does not hold.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    Take,
+    Leave,
+    /// Too few copies, and the devices that come first have not made theirs yet.
+    Owed,
+}
+
+/// Storage devices that hold nothing new while the pool is short of copies. Free space is only
+/// a claim, so a device that never uses it must not keep the others from making the copy.
+#[derive(Default)]
+pub struct Stalls(HashMap<EndpointId, (Instant, usize)>);
+
+impl Stalls {
+    /// `held` is each online storage device with the number of blobs it holds in full.
+    fn stalled(&mut self, now: Instant, held: &HashMap<EndpointId, usize>) -> HashSet<EndpointId> {
+        self.0.retain(|id, _| held.contains_key(id));
+        self.0.iter_mut().filter_map(|(id, (since, had))| {
+            if held[id] != *had { (*since, *had) = (now, held[id]) }
+            (now.duration_since(*since) >= STALLED_AFTER).then_some(*id)
+        }).collect()
+    }
+
+    /// After a full pass: start timing the others while copies are owed, stop once none are.
+    fn passed(&mut self, now: Instant, held: &HashMap<EndpointId, usize>, owed: bool) {
+        if !owed { return self.0.clear() }
+        for (&id, &n) in held { self.0.entry(id).or_insert((now, n)); }
+    }
 }
 
 /// A smaller exponential-race score ranks first. The capacity is stable between
@@ -424,13 +457,19 @@ impl State {
             .take(target).count() >= target
     }
 
+    /// On a storage device: whether a blob here must keep the pool's number of copies. Until the
+    /// wanted list is known, that is every full copy: this one may be wanted.
+    fn counts_as_copy(&self, hash: &Hash) -> bool {
+        self.blobs[hash].complete && (!self.wanted_known || self.wanted.contains_key(hash))
+    }
+
     fn storage_place(&self, hash: &Hash, size: u64, me: EndpointId, capacity: u64,
-                     storage: &HashSet<EndpointId>, target: usize, started: Instant, allow_move: bool) -> bool {
+                     storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>, target: usize, started: Instant, allow_move: bool) -> Place {
         if !self.peers.values().any(|p| p.online() && p.complete.contains(hash) && !self.unconfirmed.contains_key(&p.ann.addr.id)) {
-            return false;
+            return Place::Leave;
         }
         let live = self.storage_holders(hash, storage);
-        if live >= target && !allow_move { return false }
+        if live >= target && !allow_move { return Place::Leave }
         // Wait for an offline box only while another online box holds the blob.
         // A restart starts its own monotonic grace period for previously known peers.
         if live > 0 && live < target {
@@ -440,17 +479,17 @@ impl State {
                     && !self.pending.contains_key(&id)
                     && p.last_seen.map_or(started.elapsed() < offline_wait(), |t| t.elapsed() < offline_wait())
             }), hash).count();
-            if live + waiting >= target { return false }
+            if live + waiting >= target { return Place::Leave }
         }
         let mine = (me, capacity);
         let ahead = self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
             p.online() && storage.contains(&id) && p.ann.capacity.is_some()
                 && !self.unconfirmed.contains_key(&id) && !self.pending.contains_key(&id)
-                && (p.complete.contains(hash) || p.ann.free >= size)
+                && (p.complete.contains(hash) || p.ann.free >= size && !stalled.contains(&id))
                 && ahead(hash, (id, p.ann.capacity.unwrap()), mine)
         }).count();
-        ahead < target
+        if ahead < target { Place::Take } else if live < target { Place::Owed } else { Place::Leave }
     }
     fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
         if !online.iter().any(|p| p.complete.contains(hash)) {
@@ -2253,7 +2292,7 @@ impl Core {
             let mut room = self.room.lock().unwrap();
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
-                    let normal = if let Some(target) = copies_target.filter(|_| storage_member && b.complete && st.wanted.contains_key(*h)) {
+                    let normal = if let Some(target) = copies_target.filter(|_| storage_member && st.counts_as_copy(h)) {
                         freed < need && st.safe_storage_surplus(h, me, &storage_set, target as usize)
                     } else {
                         st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
@@ -2302,7 +2341,7 @@ impl Core {
                 if uncounted && let (Some(n), Some(ids)) = (copies_target, keepers.as_ref())
                     && !st.backed_up_by_n(&h, ids, n as usize) { continue }
                 if storage_member && let Some(n) = copies_target
-                    && st.blobs[&h].complete && st.wanted.contains_key(&h) && !st.safe_storage_surplus(&h, me, &latest_storage, n as usize)
+                    && st.counts_as_copy(&h) && !st.safe_storage_surplus(&h, me, &latest_storage, n as usize)
                     { continue }
                 let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
                 // Before the deletion, which can fail: a pass cut short must count as a round too,
@@ -2350,6 +2389,11 @@ impl Core {
         // Moving a blob that has enough copies only helps when another box is running out of room.
         let crowded = target.is_some() && online.iter().any(|p| storage.contains(&p.ann.addr.id)
             && p.ann.capacity.is_some_and(|c| p.ann.free < c / 10));
+        let held: HashMap<EndpointId, usize> = if target.is_some() {
+            online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
+        } else { HashMap::new() };
+        let stalled = self.stalls.lock().unwrap().stalled(Instant::now(), &held);
+        let mut owed_copies = false;
         let mut batch = Vec::new();
         // Explicit requests go first, even when automatic replication is off.
         for hash in marked {
@@ -2385,8 +2429,10 @@ impl Core {
                 continue;
             }
             let chosen = if let Some(target) = target {
-                st.storage_place(hash, size, me, capacity, &storage, target as usize, self.started,
-                    crowded && free >= size.saturating_mul(3))
+                let place = st.storage_place(hash, size, me, capacity, &storage, &stalled, target as usize, self.started,
+                    crowded && free >= size.saturating_mul(3));
+                owed_copies |= place == Place::Owed;
+                place == Place::Take
             } else {
                 let needed = st.needs_replica(&online, hash, replicas);
                 let score = |id: &EndpointId| *blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
@@ -2403,6 +2449,9 @@ impl Core {
                 batch.push(Candidate { hash: *hash, size, marked: false });
                 if target.is_some() && batch.len() >= PLACEMENT_BATCH { break }
             }
+        }
+        if owed_copies || batch.is_empty() {
+            self.stalls.lock().unwrap().passed(Instant::now(), &held, owed_copies);
         }
         if role == Role::Storage {
             let mut room = self.room.lock().unwrap();
@@ -2669,15 +2718,91 @@ mod tests {
         offline_peer.ann.capacity = Some(1);
         offline_peer.last_seen = Some(Instant::now() - wire::OFFLINE_AFTER - Duration::from_secs(1));
         st.peers.insert(offline, offline_peer);
-        assert!(!st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true));
+        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave);
         st.peers.get_mut(&offline).unwrap().last_seen = Some(Instant::now() - offline_wait() - Duration::from_secs(1));
-        assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true));
+        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take);
         st.peers.get_mut(&live).unwrap().last_seen = None;
-        assert!(!st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "no online source");
+        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave, "no online source");
         let mut computer = holder(h, false);
         computer.ann.capacity = None;
         st.peers.insert(computer.ann.addr.id, computer);
-        assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "an online computer can supply the only surviving copy");
+        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take, "an online computer can supply the only surviving copy");
+    }
+
+    #[test]
+    fn a_device_that_never_uses_the_space_it_claims_is_passed_over() {
+        let ids: Vec<_> = (0..3).map(|_| SecretKey::generate().public()).collect();
+        let (holds, idle, me) = (ids[0], ids[1], ids[2]);
+        let storage: HashSet<_> = ids.iter().copied().collect();
+        let h = (0u64..1000).map(|n| Hash::new(&n.to_le_bytes()))
+            .find(|h| ahead(h, (holds, 1), (me, 1)) && ahead(h, (idle, 1), (me, 1))).unwrap();
+        let mut st = State::default();
+        for (id, has) in [(holds, true), (idle, false)] {
+            let mut p = holder(h, false);
+            p.ann.addr.id = id;
+            p.ann.capacity = Some(1);
+            p.ann.free = 100;
+            if !has { p.complete = Default::default() }
+            st.peers.insert(id, p);
+        }
+        let place = |stalled: &HashSet<_>| st.storage_place(&h, 10, me, 1, &storage, stalled, 2, Instant::now(), false);
+        let begun = Instant::now();
+        let mut stalls = Stalls::default();
+        let mut held = HashMap::from([(holds, 1), (idle, 0)]);
+        assert_eq!(place(&stalls.stalled(begun, &held)), Place::Owed);
+        stalls.passed(begun, &held, true);
+        // The holder made progress just before the wait was over, the other one did not.
+        held.insert(holds, 2);
+        let nearly = begun + STALLED_AFTER - Duration::from_secs(1);
+        assert!(stalls.stalled(nearly, &held).is_empty());
+        let stalled = stalls.stalled(begun + STALLED_AFTER, &held);
+        assert_eq!(stalled, HashSet::from([idle]));
+        assert_eq!(place(&stalled), Place::Take);
+        // Its first copy counts again, and so does its free space.
+        held.insert(idle, 1);
+        assert!(stalls.stalled(begun + STALLED_AFTER, &held).is_empty());
+        stalls.passed(begun, &held, false);
+        assert!(stalls.0.is_empty(), "nothing is owed, so nobody is timed");
+    }
+
+    #[tokio::test]
+    async fn storage_keeps_its_share_after_a_restart_without_a_wanted_list() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-share-{:016x}", rand::random::<u64>()));
+        let root = SecretKey::generate();
+        let admin = Config::new(root.public(), "Archive".into(), "mac".into());
+        let me = Config::new(root.public(), "Archive".into(), "tank".into());
+        let (mut log, _) = Log::create(&root, admin.as_device(), now_ms())?;
+        log.add(&root, me.as_device(), Role::Storage, now_ms())?;
+        log.set_copies(&root, Some(2), now_ms())?;
+        me.init(&home, &log)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        assert_eq!(core.copies_target(), Some(2));
+        let id = core.ep.id();
+        let h = Hash::new("its only other copy is here");
+        core.store.tags().set(blob_tag(&h), raw(h)).await?;
+        // The one other holder ranks after us in the old rule for two, which let us delete ours.
+        let other = std::iter::repeat_with(|| holder(h, false)).find(|p| p.ann.addr.id > id).map(|mut p| {
+            p.ann.capacity = Some(1 << 30);
+            p
+        }).unwrap();
+        let storage = HashSet::from([id, other.ann.addr.id]);
+        {
+            let mut st = core.state.write().unwrap();
+            st.blobs.insert(h, Item { bytes: 100, complete: true, used: Instant::now() - RECENT - Duration::from_secs(10) });
+            st.peers.insert(other.ann.addr.id, other);
+        }
+        core.rebuild();
+        settings::save(&home, settings::Saved { cache: Some(1), ..Default::default() })?;
+        core.set.reload();
+        assert!(!core.state.read().unwrap().wanted_known);
+        core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+        assert!(core.state.read().unwrap().blobs.contains_key(&h), "deleted one of the two copies");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
     }
 
     #[test]
@@ -2693,8 +2818,8 @@ mod tests {
             p.ann.capacity = Some(1);
             st.peers.insert(id, p);
         }
-        assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "a new box takes its share");
-        assert!(!st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), false), "nothing moves while there is room");
+        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take, "a new box takes its share");
+        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), false), Place::Leave, "nothing moves while there is room");
     }
 
     #[test]

@@ -516,6 +516,7 @@ pub struct Core {
     uncounted_since: Mutex<Option<Instant>>,
     /// Pace of the rounds that free space when the disk runs low in recent mode.
     pressure: Mutex<storage::Pressure>,
+    stalls: Mutex<storage::Stalls>,
     dirty: Notify,
     publish: Notify,
     /// Wakes `check_loop` when reading a copy failed.
@@ -983,6 +984,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         skip: Default::default(),
         uncounted_since: Default::default(),
         pressure: Default::default(),
+        stalls: Default::default(),
         inflight: Default::default(),
         dirty: Notify::new(),
         publish: Notify::new(),
