@@ -11,8 +11,11 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{config::write_durable, service::service_pool_id};
+use crate::config::write_durable;
 
+/// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
+/// same opaque ID without sending the raw pool public key.
+pub const POOL_ID_CONTEXT: &str = "puddle service pool id v1";
 pub const CHALLENGE_CONTEXT: &str = "puddle console order challenge v1";
 const CHECK_CONTEXT: &str = "puddle console passkey check v1";
 const DOMAIN: &[u8] = b"puddle-console-order\0";
@@ -20,6 +23,11 @@ const MAX_ORDER_AGE: u64 = 60 * 60 * 1000;
 const MAX_FUTURE: u64 = 5 * 60 * 1000;
 const MAX_JOURNAL: usize = 32 * 1024 * 1024;
 const RECORD_LEN: usize = 73;
+
+/// Derive the opaque pool ID sent in reports from the pool's public key.
+pub fn service_pool_id(pool: &EndpointId) -> String {
+    HEXLOWER.encode(&blake3::derive_key(POOL_ID_CONTEXT, pool.as_bytes()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hex32(pub [u8; 32]);
@@ -246,7 +254,7 @@ impl Order {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Assertion {
     pub credential_id: String,
@@ -255,7 +263,7 @@ pub struct Assertion {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Passkey {
     pub org_id: String,
@@ -266,6 +274,44 @@ pub struct Passkey {
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_key: Option<String>,
+}
+
+/// An order with the passkey's signature, as a pool's member log keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedOrder {
+    pub order: Order,
+    pub assertion: Assertion,
+}
+
+/// What a pool made in the console starts from: the passkeys that decide who is in it, and
+/// the order one of them signed to make it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Founding {
+    pub passkeys: Vec<Passkey>,
+    pub create: SignedOrder,
+}
+
+impl Founding {
+    pub fn validate(&self) -> Result<()> {
+        self.create.order.validate()?;
+        ensure!(matches!(self.create.order.action, Action::CreatePool { .. }), "not a create order");
+        ensure!((1..=16).contains(&self.passkeys.len()), "a pool needs 1 to 16 passkeys");
+        for (i, key) in self.passkeys.iter().enumerate() {
+            key.validate()?;
+            ensure!(key.org_id == self.create.order.org_id, "passkey belongs to another organization");
+            ensure!(!self.passkeys[..i].iter().any(|p| p.credential_id == key.credential_id), "passkey listed twice");
+        }
+        self.approves(&self.create)
+    }
+
+    /// Whether one of this pool's passkeys signed the order.
+    pub fn approves(&self, signed: &SignedOrder) -> Result<()> {
+        let key = self.passkeys.iter().find(|p| p.credential_id == signed.assertion.credential_id)
+            .context("the order is signed by a passkey this pool does not know")?;
+        verify(&signed.order, &signed.assertion, key)
+    }
 }
 
 fn base64(field: &str, value: &str, max: usize) -> Result<Vec<u8>> {
@@ -304,7 +350,7 @@ impl Passkey {
     pub fn check_code(&self, pool: &EndpointId) -> Result<String> {
         self.validate()?;
         // The derived ID, so the console can show the same code without learning the real one.
-        let pool = crate::service::service_pool_id(pool);
+        let pool = service_pool_id(pool);
         let mut bytes = Vec::new();
         for part in [self.org_id.as_bytes(), pool.as_bytes(), self.credential_id.as_bytes(),
             self.public_key.as_bytes(), self.rp_id.as_bytes(), self.origin.as_bytes()] {
@@ -449,25 +495,20 @@ pub fn authorized_key<'a>(registry: &'a Registry, assertion: &Assertion) -> Resu
         .context("passkey is not registered on this admin device")
 }
 
+/// A passkey in software, for tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
     use p256::ecdsa::{SigningKey, signature::Signer};
 
-    fn sample() -> (Order, Passkey, SigningKey) {
-        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
-        let me = iroh::SecretKey::from_bytes(&[2; 32]).public();
-        let signing = SigningKey::from_slice(&[7; 32]).unwrap();
-        let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
+    pub fn passkey(seed: u8) -> (Passkey, SigningKey) {
+        let signing = SigningKey::from_slice(&[seed; 32]).unwrap();
+        (Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[seed; 16]),
             public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
-            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None };
-        let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: service_pool_id(&pool),
-            executor: me, action: Action::SetStorageLimit { device: me, bytes: 500_000_000 },
-            id: Hex32([9; 32]), issued_ms: 1_700_000_000_000, expires_ms: 1_700_000_060_000 };
-        (order, key, signing)
+            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None }, signing)
     }
 
-    fn assertion(order: &Order, key: &Passkey, signing: &SigningKey) -> Assertion {
+    pub fn assertion(order: &Order, key: &Passkey, signing: &SigningKey) -> Assertion {
         let client = serde_json::json!({"type":"webauthn.get",
             "challenge":BASE64URL_NOPAD.encode(&order.challenge().unwrap()),
             "origin":key.origin,"crossOrigin":false});
@@ -481,6 +522,25 @@ mod tests {
             client_data_json: BASE64URL_NOPAD.encode(&client),
             authenticator_data: BASE64URL_NOPAD.encode(&auth),
             signature: BASE64URL_NOPAD.encode(signature.to_der().as_bytes()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{*, testing::assertion};
+    use p256::ecdsa::SigningKey;
+
+    fn sample() -> (Order, Passkey, SigningKey) {
+        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let me = iroh::SecretKey::from_bytes(&[2; 32]).public();
+        let signing = SigningKey::from_slice(&[7; 32]).unwrap();
+        let key = Passkey { org_id: "01".repeat(16), credential_id: BASE64URL_NOPAD.encode(&[3; 16]),
+            public_key: BASE64URL_NOPAD.encode(signing.verifying_key().to_encoded_point(false).as_bytes()),
+            rp_id: "console.example".into(), origin: "https://console.example".into(), backup_key: None };
+        let order = Order { version: 1, org_id: key.org_id.clone(), pool_id: service_pool_id(&pool),
+            executor: me, action: Action::SetStorageLimit { device: me, bytes: 500_000_000 },
+            id: Hex32([9; 32]), issued_ms: 1_700_000_000_000, expires_ms: 1_700_000_060_000 };
+        (order, key, signing)
     }
 
     fn replace_client(a: &mut Assertion, f: impl FnOnce(&mut serde_json::Value)) {

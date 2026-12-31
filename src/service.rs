@@ -26,9 +26,7 @@ use crate::{config::write_durable, crypto::SealKey, members::Role, node::now_ms}
 #[cfg(feature = "cli")]
 pub mod orders_client;
 
-/// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
-/// same opaque ID without sending the raw pool public key.
-pub const POOL_ID_CONTEXT: &str = "puddle service pool id v1";
+pub use crate::orders::{POOL_ID_CONTEXT, service_pool_id};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_URL_LEN: usize = 2048;
@@ -70,12 +68,6 @@ pub fn disclosure(service_url: &str) -> String {
          An approved console order also reveals its target public keys, value and passkey assertion.\n\
          It never sees file names, contents or private keys."
     )
-}
-
-/// Derive the opaque pool ID sent in reports from the pool's public key.
-pub fn service_pool_id(pool: &EndpointId) -> String {
-    let derived = blake3::derive_key(POOL_ID_CONTEXT, pool.as_bytes());
-    data_encoding::HEXLOWER.encode(&derived)
 }
 
 fn platform_name() -> &'static str {

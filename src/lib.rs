@@ -15,7 +15,6 @@ mod members;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod mount;
 mod node;
-#[cfg(feature = "service")]
 pub mod orders;
 mod report;
 #[cfg(feature = "service")]
