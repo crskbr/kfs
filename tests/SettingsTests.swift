@@ -28,8 +28,8 @@ struct SettingsTests {
         }
         let poolID = String(repeating: "cd", count: 32)
         let adminID = String(repeating: "ef", count: 32)
-        let record = PoolDNSRecord(name: "_kfs.team.example.org.", value: "public", pool: poolID, peer: adminID)
-        precondition(record.line == "_kfs.team.example.org. 300 IN TXT \"public\"")
+        let record = PoolDNSRecord(name: "_puddle.team.example.org.", value: "public", pool: poolID, peer: adminID)
+        precondition(record.line == "_puddle.team.example.org. 300 IN TXT \"public\"")
         let saved = try PoolDomain(verification: record.verification)
         precondition(saved.id == "team.example.org" && saved.ids.pool == poolID && saved.ids.admin == adminID)
         let normalized = try PoolDomain(verification: "Team.Example.ORG. \(poolID) \(adminID)")
@@ -45,7 +45,7 @@ struct SettingsTests {
         let domainWithdraw = try saved.enrollment(identity: identity, mode: .withdraw)
         precondition(domainWithdraw == ["enroll", "--withdraw", "--identity-id", user, "--require-saved",
             "--expect", poolID, "--admin", adminID, "--", saved.id])
-        let storageAddress = "kfs2storageaddress"
+        let storageAddress = "puddle2storageaddress"
         let domainViaStorage = try saved.enrollment(identity: identity, mode: .request, viaStorage: "  \(storageAddress)\n")
         precondition(domainViaStorage == [
             "enroll", "--request", "--via-storage", storageAddress, "--identity-id", user, "--require-saved",
@@ -53,7 +53,7 @@ struct SettingsTests {
         ])
         precondition((try? saved.enrollment(identity: identity, mode: .enroll, viaStorage: storageAddress)) == nil)
         precondition((try? saved.enrollment(identity: identity, mode: .withdraw, viaStorage: storageAddress)) == nil)
-        let directAddress = "kfs2exampleaddress"
+        let directAddress = "puddle2exampleaddress"
         let directEnroll = try EnrollMode.enroll.directArguments(address: directAddress, identity: identity)
         precondition(directEnroll == ["enroll", "--identity-id", user, "--", "-"])
         let directRequest = try EnrollMode.request.directArguments(address: directAddress, identity: identity)
@@ -65,11 +65,11 @@ struct SettingsTests {
         precondition((try? EnrollMode.enroll.directArguments(address: directAddress, identity: identity, viaStorage: storageAddress)) == nil)
         precondition((try? EnrollMode.withdraw.directArguments(address: directAddress, identity: identity, viaStorage: storageAddress)) == nil)
         precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: directAddress)) == nil)
-        for badStorage in ["", "   ", "http://example.org", "kfs1old", "kfs2 bad", "kfs2" + String(repeating: "a", count: 16381)] {
+        for badStorage in ["", "   ", "http://example.org", "puddle1old", "puddle2 bad", "puddle2" + String(repeating: "a", count: 16378)] {
             precondition((try? EnrollMode.request.directArguments(address: directAddress, identity: identity, viaStorage: badStorage)) == nil)
             precondition((try? saved.enrollment(identity: identity, mode: .request, viaStorage: badStorage)) == nil)
         }
-        for badAddress in ["", "http://example.org", "kfs1old", "kfs2 bad", "kfs2" + String(repeating: "a", count: 16381)] {
+        for badAddress in ["", "http://example.org", "puddle1old", "puddle2 bad", "puddle2" + String(repeating: "a", count: 16378)] {
             precondition((try? EnrollMode.request.directArguments(address: badAddress, identity: identity)) == nil)
         }
         let badIdentity = try decoder.decode(PersonalIdentity.self, from: Data(#"{"name":"Bad","id":"--help"}"#.utf8))
@@ -150,7 +150,7 @@ struct SettingsTests {
         precondition(badCaseID == .pending(device: nil, message: "Pending approval for device \(devC.uppercased())") && badCaseID.isPending)
         let genericPending = EnrollmentResult.parse("Pending approval on admin")
         precondition(genericPending == .pending(device: nil, message: "Pending approval on admin") && genericPending.isPending)
-        let enrolledText = "Enrolled in \"work\" as reader. Start kfs to mount it."
+        let enrolledText = "Enrolled in \"work\" as reader. Start puddle to mount it."
         let parsedEnrolled = EnrollmentResult.parse(enrolledText)
         precondition(parsedEnrolled == .enrolled(message: enrolledText) && !parsedEnrolled.isPending && parsedEnrolled.pendingDevice == nil)
         let withdrawnText = "Withdrew pending request for device \(devA)."
@@ -253,32 +253,32 @@ struct SettingsTests {
         precondition(resetArgs == ["--pool=work", "users", "role", user, "--role", "reader", "--reset-devices"])
         precondition(!PoolUser.validName("spoof\u{202e}"))
 
-        // Shared KFS root volume status JSON and CLI arguments.
+        // Shared Puddle root volume status JSON and CLI arguments.
         let rootJSON = """
         {
           "enabled": true,
           "mounted": true,
-          "path": "/Users/me/Library/KFS-Root/KFS",
+          "path": "/Users/me/Library/Puddle-Root/Puddle",
           "error": null,
           "entries": [
-            {"name": "family", "kind": "pool", "target": "/Users/me/Library/KFS/family", "pool": "family"},
-            {"name": "kmbr.io", "kind": "domain", "target": "/Users/me/Library/KFS/family", "pool": "family"},
+            {"name": "family", "kind": "pool", "target": "/Users/me/Library/Puddle/family", "pool": "family"},
+            {"name": "kmbr.io", "kind": "domain", "target": "/Users/me/Library/Puddle/family", "pool": "family"},
             {"name": "photos.example.org", "kind": "not_joined", "target": null, "pool": null}
           ]
         }
         """
         let rootStatus = try decoder.decode(RootStatus.self, from: Data(rootJSON.utf8))
-        precondition(rootStatus.enabled && rootStatus.mounted && rootStatus.folder?.path == "/Users/me/Library/KFS-Root/KFS")
+        precondition(rootStatus.enabled && rootStatus.mounted && rootStatus.folder?.path == "/Users/me/Library/Puddle-Root/Puddle")
         precondition(!rootStatus.waitsForExtension && rootStatus.entries.count == 3)
-        precondition(rootStatus.entries[1] == RootEntry(name: "kmbr.io", kind: "domain", target: "/Users/me/Library/KFS/family", pool: "family"))
+        precondition(rootStatus.entries[1] == RootEntry(name: "kmbr.io", kind: "domain", target: "/Users/me/Library/Puddle/family", pool: "family"))
         precondition(rootStatus.entries[2].kind == "not_joined" && rootStatus.entries[2].target == nil)
         let rootWaitingJSON = """
-        {"enabled":true,"mounted":false,"path":"/Users/me/Library/KFS-Root/KFS","error":"turn on the KFS file system extension in System Settings","entries":[]}
+        {"enabled":true,"mounted":false,"path":"/Users/me/Library/Puddle-Root/Puddle","error":"turn on the Puddle file system extension in System Settings","entries":[]}
         """
         let rootWaiting = try decoder.decode(RootStatus.self, from: Data(rootWaitingJSON.utf8))
         precondition(rootWaiting.waitsForExtension && rootWaiting.folder == nil)
         // Simulate Finder without changing the real sidebar or app preferences.
-        let suite = "kfs.tests." + UUID().uuidString
+        let suite = "puddle.tests." + UUID().uuidString
         defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
         let unavailable = FinderFavorite(suite: suite) { _ in false }
         let failed = await unavailable.add(mount)
@@ -335,7 +335,7 @@ struct SettingsTests {
             return try decoder.decode(PoolStatus.self, from: Data(json.utf8))
         }
 
-        // Older kfs omits recent and cache_limited (and even older ones omit offload).
+        // Older puddle omits recent and cache_limited (and even older ones omit offload).
         let oldest = try decodeStatus("")
         precondition(oldest.offloadMode == .off)
         precondition(oldest.cacheLimited == nil)
@@ -349,7 +349,7 @@ struct SettingsTests {
         precondition(olderOn.offloadMode == .on)
         precondition(!PoolSettings(status: olderOn).limitSpace)
 
-        // Unmounting is offered only by a kfs that reports it.
+        // Unmounting is offered only by a puddle that reports it.
         precondition(oldest.mountOn == nil)
         for (value, unmounted) in [("true", false), ("false", true), ("null", false)] {
             let status = try decodeStatus("\"mount_on\":\(value),")
@@ -439,21 +439,21 @@ struct SettingsTests {
         precondition(!off.sendsCacheBytes(from: recentOn))
         precondition(off25.sendsCacheBytes(from: recentOn))
 
-        // The optional /kfs manifest plans without touching system files, and its exact
+        // The optional /puddle manifest plans without touching system files, and its exact
         // privileged shell operation is exercised only in this temporary fixture.
         let target = scratch.appendingPathComponent("user's shared root", isDirectory: true)
         let manifest = try RootShortcutManifest.data(target: target)
         let firstInstall = try RootShortcutManifest.checkInstall(target: target, syntheticConf: nil, otherManifests: [], managed: nil)
         let repeatedInstall = try RootShortcutManifest.checkInstall(target: target, syntheticConf: nil, otherManifests: [], managed: manifest)
         precondition(!firstInstall && repeatedInstall)
-        for other in [Data("kfs\t/other/root\n".utf8), Data("kfs\n".utf8)] {
+        for other in [Data("puddle\t/other/root\n".utf8), Data("puddle\n".utf8)] {
             precondition((try? RootShortcutManifest.checkInstall(target: target, syntheticConf: other, otherManifests: [], managed: nil)) == nil)
             precondition((try? RootShortcutManifest.checkInstall(target: target, syntheticConf: nil, otherManifests: [other], managed: nil)) == nil)
             precondition((try? RootShortcutManifest.checkInstall(target: target, syntheticConf: other, otherManifests: [], managed: manifest)) == nil)
         }
         let removable = try RootShortcutManifest.checkRemoval(target: target, managed: manifest)
         precondition(removable)
-        precondition((try? RootShortcutManifest.checkRemoval(target: target, managed: Data("kfs\t/other/root\n".utf8))) == nil)
+        precondition((try? RootShortcutManifest.checkRemoval(target: target, managed: Data("puddle\t/other/root\n".utf8))) == nil)
 
         let fixtureDir = scratch.appendingPathComponent("synthetic.d ' $(touch injected)", isDirectory: true)
         let fixtureFile = fixtureDir.appendingPathComponent(RootShortcutManifest.managedName)

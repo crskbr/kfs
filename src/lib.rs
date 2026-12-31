@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The kfs pool engine.
+//! The puddle pool engine.
 mod chunks;
 mod config;
 pub mod embedded;
@@ -36,7 +36,7 @@ pub use files::Files;
 #[cfg(feature = "cli")]
 pub use leave::leave;
 pub use members::Role;
-pub use node::{Discovery, KfsStatus, PeerStatus, Status};
+pub use node::{Discovery, PuddleStatus, PeerStatus, Status};
 pub use settings::Saved;
 pub use swarm::TransferSample;
 
@@ -68,7 +68,7 @@ pub mod cli {
     pub mod members { pub use crate::members::{Log, Role}; }
     pub mod node {
         pub use crate::node::{
-            ApprovalResult, Discovery, KfsStatus, PeerStatus, PendingSummary, Status,
+            ApprovalResult, Discovery, PuddleStatus, PeerStatus, PendingSummary, Status,
             all_pending_enrollments, cancel_pending_enrollment, enroll, get, now_ms, pending_enrollment, recover,
             request_approval,
         };
@@ -112,9 +112,9 @@ pub fn pool_name(home: &Path) -> Result<String> {
 /// Homes of pools under a base directory, including a pool directly in the base.
 pub use layout::private_homes as pool_homes;
 
-/// The name given, or the one in KFS_NAME, or what this computer is called.
+/// The name given, or the one in PUDDLE_NAME, or what this computer is called.
 pub fn device_name(given: Option<String>) -> Result<String> {
-    let set = || std::env::var("KFS_NAME").ok().filter(|n| !n.trim().is_empty());
+    let set = || std::env::var("PUDDLE_NAME").ok().filter(|n| !n.trim().is_empty());
     let name = given.or_else(set).unwrap_or_else(|| {
         let ask = |program: &str, args: &[&str]| {
             let out = std::process::Command::new(program).args(args).output().ok().filter(|o| o.status.success())?;
@@ -139,14 +139,14 @@ pub fn read_status(home: &Path) -> Result<node::Status> {
     use anyhow::Context;
     let s = match node::control::latest_status(home) {
         Ok(s) => s,
-        // An older running kfs writes it to a file each second instead.
+        // An older running puddle writes it to a file each second instead.
         Err(_) => {
-            let raw = std::fs::read(home.join("status.json")).context("kfs is not running")?;
+            let raw = std::fs::read(home.join("status.json")).context("puddle is not running")?;
             serde_json::from_slice(&raw)?
         }
     };
     if node::now_ms().saturating_sub(s.updated) > 10_000 {
-        bail!("kfs is not running");
+        bail!("puddle is not running");
     }
     Ok(s)
 }
@@ -192,14 +192,14 @@ pub enum Event<'a> {
 /// Run one pool until stopped or left. Desktop callers can request a mount.
 pub async fn start_pool(home: &Path, options: StartOptions, stop: watch::Receiver<bool>, report: impl Fn(Event<'_>), store: Option<Arc<dyn KeyStore>>) -> Result<()> {
     let pool = pool_name(home)?;
-    // Held until this pool has fully stopped, so that `kfs leave` can wait for it.
+    // Held until this pool has fully stopped, so that `puddle leave` can wait for it.
     let Some(_lock) = leave::try_lock(home)? else {
         bail!("{pool:?} is already running");
     };
     if leave::is_leaving(home) {
-        bail!("leaving this pool was interrupted; run `kfs --pool {pool:?} leave --force` to finish");
+        bail!("leaving this pool was interrupted; run `puddle --pool {pool:?} leave --force` to finish");
     }
-    // An older kfs that was killed leaves it behind. Nothing here keeps it up to date.
+    // An older puddle that was killed leaves it behind. Nothing here keeps it up to date.
     std::fs::remove_file(home.join("status.json")).ok();
     let cfg = Config::load_with(home, store)?;
     layout::validate(&cfg.name)?;
@@ -253,7 +253,7 @@ fn resolve(p: &Path) -> Result<PathBuf> {
 async fn run(
     cfg: Config, set: node::Settings, pool: &str, mut stop: watch::Receiver<bool>,
     #[cfg(any(target_os = "macos", target_os = "linux"))] mount: Option<PathBuf>,
-    // Whether it is the usual place, where `kfs set --mount` applies.
+    // Whether it is the usual place, where `puddle set --mount` applies.
     #[cfg(any(target_os = "macos", target_os = "linux"))] own: bool,
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_variables))]
     report: &impl Fn(Event<'_>),
@@ -267,7 +267,7 @@ async fn run(
     let mut mounted: Option<mount::Mounted> = None;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut next_try = std::time::Instant::now();
-    // A kfs that crashed leaves a dead mount, which mounting would have cleared away.
+    // A puddle that crashed leaves a dead mount, which mounting would have cleared away.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(dir) = mount.as_ref().filter(|_| own && !core.set.mount()) {
         mount::clear_dead(dir).await;
@@ -282,9 +282,9 @@ async fn run(
                 biased;
                 _ = stop.wait_for(|s| *s) => break,
                 _ = tick.tick() => {
-                    // Stop the same way as on Ctrl-C, so `kfs leave` can finish.
+                    // Stop the same way as on Ctrl-C, so `puddle leave` can finish.
                     if leave::is_leaving(&home) {
-                        tracing::info!(target: "kfs", "{pool:?} is being left; stopping");
+                        tracing::info!(target: "puddle", "{pool:?} is being left; stopping");
                         core.farewell().await;
                         break;
                     }
@@ -296,7 +296,7 @@ async fn run(
                         && !m.is_live().await
                     {
                         if wanted {
-                            tracing::warn!(target: "kfs", "{pool:?} was unmounted; mounting it again");
+                            tracing::warn!(target: "puddle", "{pool:?} was unmounted; mounting it again");
                         }
                         mounted = None;
                         report(Event::Unmounted { pool });
@@ -308,13 +308,13 @@ async fn run(
                         && next_try <= std::time::Instant::now()
                     {
                         let released = m.release().await.unwrap_or_else(|e| {
-                            tracing::warn!(target: "kfs", "unmounting {pool:?}: {e:#}");
+                            tracing::warn!(target: "puddle", "unmounting {pool:?}: {e:#}");
                             false
                         });
                         if released {
                             mounted = None;
                             report(Event::Unmounted { pool });
-                            tracing::info!(target: "kfs", "{pool:?} is no longer mounted");
+                            tracing::info!(target: "puddle", "{pool:?} is no longer mounted");
                         } else {
                             next_try = std::time::Instant::now() + std::time::Duration::from_secs(3);
                         }
@@ -372,12 +372,12 @@ mod tests {
     #[test]
     fn status_before_devices_reported_versions() {
         let mut old = serde_json::to_value(crate::Status { history_days: Some(90), ..Default::default() }).unwrap();
-        old.as_object_mut().unwrap().remove("kfs");
+        old.as_object_mut().unwrap().remove("puddle");
         old["peers"] = serde_json::json!([{
             "id": "ab", "name": "box", "role": "storage", "online": false,
             "removable": false, "files": 0, "downloaded": 0
         }]);
         let s: crate::Status = serde_json::from_value(old).unwrap();
-        assert!(s.kfs.is_none() && s.peers[0].kfs.is_none());
+        assert!(s.puddle.is_none() && s.peers[0].puddle.is_none());
     }
 }

@@ -10,7 +10,7 @@ enum InviteCode {
 
     static func inputKind(_ value: String) -> InputKind {
         let text = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return text.hasPrefix("kfs2") && !text.contains(".") && !text.contains(where: { $0.isWhitespace }) ? .ticket : .domain
+        return text.hasPrefix("puddle2") && !text.contains(".") && !text.contains(where: { $0.isWhitespace }) ? .ticket : .domain
     }
     /// Fits the invite sheet.
     private static let width: CGFloat = 380
@@ -45,8 +45,8 @@ enum InviteCode {
     /// The invite in a scanned or pasted code, or nil if it is not one. 4296 is the most a QR code holds.
     static func invite(from scanned: String) -> String? {
         let invite = scanned.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard invite.count <= 4296, invite.hasPrefix("kfs2") else { return nil }
-        let body = invite.dropFirst(4)
+        guard invite.count <= 4296, invite.hasPrefix("puddle2") else { return nil }
+        let body = invite.dropFirst("puddle2".count)
         guard !body.isEmpty, body.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "2" && $0 <= "7") }) else { return nil }
         return invite
     }

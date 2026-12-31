@@ -36,7 +36,7 @@ class Trial:
         self.dirs = set()
         self.live = {}  # path -> current contents, both required for conflicts
         self.past = defaultdict(list)
-        self.ids = {}  # bytes -> kfs short version id, learned while current
+        self.ids = {}  # bytes -> puddle short version id, learned while current
         self.changed = set()
 
     def log(self, msg):
@@ -124,7 +124,7 @@ class Trial:
 
     def data(self, path, prefix=b"", size=0):
         # Distinct sizes per path let us identify both heads without relying on
-        # order or on a Python implementation of kfs's content hash.
+        # order or on a Python implementation of puddle's content hash.
         used = {len(b) for b in self.past[path] + list(self.live.get(path, ()))}
         n = len(prefix) + (size or self.rng.randint(128, 8192))
         while n in used:
@@ -175,7 +175,7 @@ class Trial:
             self.restart(n, signal.SIGKILL)
             # No promise about an in-flight index generation. This closed,
             # untouched input is still in work and must be scanned on restart
-            # unless kfs already committed it and retired the readable copy.
+            # unless puddle already committed it and retired the readable copy.
         else:
             a = self.editors[0]
 
@@ -322,7 +322,7 @@ def random_pool():
     if not VOLUME:
         # Every trial mounts pools, and a skip is not a pass, so exit non-zero.
         shutil.rmtree(TMP, ignore_errors=True)
-        sys.exit("skipped: needs the KFS file system extension")
+        sys.exit("skipped: needs the Puddle file system extension")
     (TMP / "bin").mkdir()
     shutil.copy2(BUILT, BIN)
     end = time.monotonic() + 60 * (args.minutes or 0)

@@ -19,7 +19,7 @@ version = os.environ["RELEASE_VERSION"]
 requested = version_tuple(version)
 package = tomllib.loads(Path("Cargo.toml").read_text())["package"]
 if version != package["version"]:
-    sys.exit("The release version must match the kfs version in Cargo.toml.")
+    sys.exit("The release version must match the puddle version in Cargo.toml.")
 
 current = json.loads(Path(sys.argv[1]).read_text())
 build = int(subprocess.check_output(["git", "log", "-1", "--format=%ct"], text=True))

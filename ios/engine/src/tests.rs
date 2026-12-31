@@ -146,8 +146,8 @@ fn keys_and_secret_errors() {
     assert_eq!(app.memory.loads.load(SeqCst), 0);
     assert!(matches!(app.engine.start("test".into(), None), Err(KeysMissing)));
     assert!(matches!(app.engine.join("secret".into(), "two".into()), Err(BadInvite)));
-    assert_eq!(EngineError::from(kfs::files::Error::NoSpace), NoSpace);
-    assert_eq!(EngineError::from(kfs::files::Error::Unavailable), Unavailable);
+    assert_eq!(EngineError::from(puddle::files::Error::NoSpace), NoSpace);
+    assert_eq!(EngineError::from(puddle::files::Error::Unavailable), Unavailable);
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn storage_invite_writes_nothing() {
     expired.extend([1, b'x', 1]);
     expired.extend([0; 32]);
     expired.extend([1, 1, 0]);
-    let ticket = format!("kfs2{}", data_encoding::BASE32_NOPAD.encode(&expired));
+    let ticket = format!("puddle2{}", data_encoding::BASE32_NOPAD.encode(&expired));
     assert!(matches!(app.engine.join(ticket, "two".into()), Err(ExpiredInvite)));
 }
 
@@ -204,7 +204,7 @@ fn leave_order_and_resume() {
     assert!(matches!(leave(false), Err(UnsafeLeave { only_here: 1, .. })));
     assert!(pool.status().is_ok());
     let home = app.home();
-    let saved = root.join("test (left kfs)/photo");
+    let saved = root.join("test (left puddle)/photo");
     *app.memory.on_delete.lock().unwrap() = Some(Box::new(move || {
         assert_eq!(fs::read(&saved).unwrap(), b"only copy");
         assert!(!home.join("config.json").exists(), "active config at key deletion");
@@ -214,7 +214,7 @@ fn leave_order_and_resume() {
     app.memory.fail_delete.store(true, SeqCst);
     assert!(matches!(leave(true), Err(Other { .. })));
     assert!(app.home().join("leaving-config.json").is_file());
-    assert!(kfs::pool_homes(&root).unwrap().is_empty());
+    assert!(puddle::pool_homes(&root).unwrap().is_empty());
     assert_eq!(app.engine.pools().unwrap()[0].state, PoolState::Leaving);
     app.memory.fail_delete.store(false, SeqCst);
     let folder = leave(true).unwrap().unwrap();
@@ -380,13 +380,13 @@ fn stop_during_import_and_export() {
 fn on_loopback(invite: String) -> String {
     type Ticket = ([u8; 32], String, Option<([u8; 32], u32, u64)>, Vec<iroh::EndpointAddr>);
     let encoding = data_encoding::BASE32_NOPAD;
-    let raw = encoding.decode(invite[4..].to_ascii_uppercase().as_bytes()).unwrap();
+    let raw = encoding.decode(invite.strip_prefix("puddle2").unwrap().to_ascii_uppercase().as_bytes()).unwrap();
     let mut t: Ticket = postcard::from_bytes(&raw).unwrap();
     for peer in &mut t.3 {
         let port = peer.ip_addrs().find(|a| a.is_ipv4()).unwrap().port();
         *peer = iroh::EndpointAddr::new(peer.id).with_ip_addr(([127, 0, 0, 1], port).into());
     }
-    format!("kfs2{}", encoding.encode(&postcard::to_stdvec(&t).unwrap()))
+    format!("puddle2{}", encoding.encode(&postcard::to_stdvec(&t).unwrap()))
 }
 
 #[test]
@@ -492,10 +492,10 @@ fn leaving_continues_after_the_folders_moved() {
         drop(pool);
         app.stop();
         let marker = app.home().join("leaving");
-        fs::write(&marker, "/gone/Documents/test (left kfs) 2").unwrap();
+        fs::write(&marker, "/gone/Documents/test (left puddle) 2").unwrap();
         let now = app.dir.path().join("Documents");
         fs::create_dir(&now).unwrap();
-        let dest = now.join("test (left kfs) 2");
+        let dest = now.join("test (left puddle) 2");
         if made {
             fs::create_dir(&dest).unwrap();
             fs::write(dest.join("moved before"), b"kept").unwrap();
@@ -520,7 +520,7 @@ fn a_damaged_pool_does_not_stop_joining_another() {
 }
 
 /// A computer with files, and a phone that knows of them and has stopped its engine.
-fn phone_and_files(files: &[(&str, &[u8])]) -> (App, App, Vec<kfs::embedded::FileBody>) {
+fn phone_and_files(files: &[(&str, &[u8])]) -> (App, App, Vec<puddle::embedded::FileBody>) {
     let (mac, phone) = (App::new(), App::new());
     mac.create();
     let p = mac.start();
@@ -568,7 +568,7 @@ fn light_fetch_shares_the_store_with_the_engine() {
     let (mut key, mut plain, orig) = (bodies[0].clone(), bodies[0].clone(), bodies[0].clone());
     key.key[0] ^= 1;
     plain.plain[0] ^= 1;
-    let size = kfs::embedded::FileBody::new(orig.hash, u64::MAX, orig.key, orig.plain, orig.exec);
+    let size = puddle::embedded::FileBody::new(orig.hash, u64::MAX, orig.key, orig.plain, orig.exec);
     for wrong in [key, plain, size] {
         assert_eq!(light.fetch_body(&wrong, &dir.path().join("wrong"), &transfer()), Err(Damaged));
     }
@@ -649,23 +649,23 @@ fn light_fetch_is_refused_after_removal() {
 }
 
 /// Prints the peak memory of a process that only fetches. An iOS extension may use 20 MiB.
-/// KFS_LIGHT_MB=2048 cargo test --release -p kfs-engine light_memory -- --ignored --nocapture
+/// PUDDLE_LIGHT_MB=2048 cargo test --release -p puddle-engine light_memory -- --ignored --nocapture
 #[test]
 #[ignore = "measures, on macOS"]
 fn light_memory() {
     const ME: &str = "tests::light_memory";
-    if let Ok(dir) = std::env::var("KFS_LIGHT_CHILD") {
+    if let Ok(dir) = std::env::var("PUDDLE_LIGHT_CHILD") {
         let dir = Path::new(&dir);
-        let (records, body): (HashMap<String, Vec<u8>>, kfs::embedded::FileBody) =
+        let (records, body): (HashMap<String, Vec<u8>>, puddle::embedded::FileBody) =
             postcard::from_bytes(&fs::read(dir.join("child")).unwrap()).unwrap();
         let memory = Arc::new(Memory { records: Mutex::new(records), ..Default::default() });
         let light = LightPool::open(text(dir), "test".into(), Box::new(memory), "none".into()).unwrap();
-        if std::env::var("KFS_LIGHT_IDLE").is_err() {
+        if std::env::var("PUDDLE_LIGHT_IDLE").is_err() {
             light.fetch_body(&body, &dir.join("fetched"), &transfer()).unwrap();
         }
         return light.close().unwrap();
     }
-    let mb: usize = std::env::var("KFS_LIGHT_MB").map_or(64, |v| v.parse().unwrap());
+    let mb: usize = std::env::var("PUDDLE_LIGHT_MB").map_or(64, |v| v.parse().unwrap());
     let data = noise(mb << 20);
     let (_mac, phone, bodies) = phone_and_files(&[("large", &data)]);
     let child = (phone.memory.records.lock().unwrap().clone(), bodies[0].clone());
@@ -673,8 +673,8 @@ fn light_memory() {
     for idle in [true, false] {
         let mut run = std::process::Command::new("/usr/bin/time");
         run.arg("-l").arg(std::env::current_exe().unwrap()).args([ME, "--exact", "--ignored"])
-            .env("KFS_LIGHT_CHILD", phone.dir.path());
-        if idle { run.env("KFS_LIGHT_IDLE", "1"); }
+            .env("PUDDLE_LIGHT_CHILD", phone.dir.path());
+        if idle { run.env("PUDDLE_LIGHT_IDLE", "1"); }
         let start = Instant::now();
         let out = run.output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

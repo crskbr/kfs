@@ -116,7 +116,7 @@ pub struct Settings {
     pub work: PathBuf,
     pub relay: RelayMode,
     pub discovery: Discovery,
-    /// Given as flags to `kfs start`. They win over settings.json until restart.
+    /// Given as flags to `puddle start`. They win over settings.json until restart.
     flags: settings::Saved,
     saved: RwLock<settings::Saved>,
     storage: AtomicBool,
@@ -175,7 +175,7 @@ impl Settings {
         !self.recent() || self.flags.cache.or(self.saved.read().unwrap().cache).is_some()
     }
 
-    /// Whether the pool should be mounted, where `kfs start` does not decide that.
+    /// Whether the pool should be mounted, where `puddle start` does not decide that.
     pub fn mount(&self) -> bool {
         self.saved.read().unwrap().mount.unwrap_or(true)
     }
@@ -185,7 +185,7 @@ impl Settings {
         self.transient || self.offload()
     }
 
-    /// Pick up changes made by `kfs set`. A missing file means the defaults. A damaged
+    /// Pick up changes made by `puddle set`. A missing file means the defaults. A damaged
     /// one keeps the current values, and is reported once until it is fixed.
     pub fn reload(&self) {
         match settings::load(&self.home) {
@@ -542,7 +542,7 @@ pub fn now_ms() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     // Lets tests run a device whose clock is wrong.
     #[cfg(debug_assertions)]
-    if let Some(ahead) = std::env::var("KFS_TEST_CLOCK_AHEAD_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(ahead) = std::env::var("PUDDLE_TEST_CLOCK_AHEAD_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
         return now + ahead;
     }
     now
@@ -623,7 +623,7 @@ pub async fn open_store(home: &std::path::Path, collect: bool) -> Result<Store> 
     opts.gc = collect.then(|| collect_every(Duration::from_secs(30)));
     let store = FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await
-        .context("opening the blob store (is another kfs using this --home?)")?;
+        .context("opening the blob store (is another puddle using this --home?)")?;
     // The database and data directory, and the blobs directory itself, may be new.
     let store: Store = store.into();
     for path in [dir.as_path(), home] {
@@ -639,7 +639,7 @@ async fn save_index(store: &Store, home: &std::path::Path, id: KeyId, hash: Hash
     // Acknowledged imports and tags can still be in an open transaction. Commit
     // them before even exposing the new root, outside the mount and state locks.
     store.sync_db().await.context("committing the blob store")?;
-    // Has a file of its own, since an older kfs cannot read more in index.json. It goes
+    // Has a file of its own, since an older puddle cannot read more in index.json. It goes
     // first: after a crash in between, both hold versions the other also knows.
     if let Some(older) = older {
         write_durable(&home.join("history.json"), &serde_json::to_vec(&(id, older))?)?;
@@ -807,7 +807,7 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
         seen.insert(hash);
     }
     let Some((key, root)) = saved_root(home, "history.json")? else { return Ok((index, seen)) };
-    // An older kfs that ran here meanwhile does not know this listing, and drops it.
+    // An older puddle that ran here meanwhile does not know this listing, and drops it.
     let gone = || tracing::warn!("part of the list of older versions is gone; other devices may still have it");
     let Some(key) = ring.get(&key).map(listing_key) else {
         gone();
@@ -919,7 +919,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     }
     boot.retain(|id| *id != ep.id() && view.role(id).is_some());
     gate.set(view.members.keys().copied().collect());
-    let topic = TopicId::from_bytes(blake3::derive_key("kfs 2026 v2 topic", pool.as_bytes()));
+    let topic = TopicId::from_bytes(blake3::derive_key("puddle 2026 v2 topic", pool.as_bytes()));
     let subscription = gossip.subscribe(topic, boot.into_iter().collect()).await;
     let (sender, mut events) = match subscription {
         Ok(topic) => topic.split(),
@@ -1814,7 +1814,7 @@ impl Core {
                 None => None,
             };
             #[cfg(test)]
-            if std::env::var_os("KFS_TEST_IMPORT_CRASH").as_deref() == Some(self.set.home.as_os_str())
+            if std::env::var_os("PUDDLE_TEST_IMPORT_CRASH").as_deref() == Some(self.set.home.as_os_str())
                 && self.set.home.join("crash-before-index").is_file()
             {
                 std::process::exit(79);
@@ -2171,9 +2171,9 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
-        let local = wire::Kfs::local();
+        let local = wire::Puddle::local();
         let newest = m.view.members.keys()
-            .filter_map(|id| st.peers.get(id)?.ann.kfs.as_ref().map(|k| k.build))
+            .filter_map(|id| st.peers.get(id)?.ann.puddle.as_ref().map(|k| k.build))
             .fold(local.build, u64::max);
         // Leave uses these same counts. On a phone only a live holder is
         // evidence of backup. Desktops keep their usual 30-day window.
@@ -2384,7 +2384,7 @@ impl Core {
                 id: id.fmt_short().to_string(),
                 name: member.device.name.clone(),
                 role: member.role.to_string(),
-                kfs: st.peers.get(id).map(|p| KfsStatus::new(p.ann.kfs.as_ref(), newest)),
+                puddle: st.peers.get(id).map(|p| PuddleStatus::new(p.ann.puddle.as_ref(), newest)),
                 online: st.peers.get(id).is_some_and(Peer::online),
                 connection: self.gate.connection(id),
                 removable: m.view.may_remove(&self.ep.id(), id),
@@ -2395,7 +2395,7 @@ impl Core {
             .collect();
         peers.sort_by(|a, b| (!a.online, &a.name, &a.id).cmp(&(!b.online, &b.name, &b.id)));
         Status {
-            kfs: Some(KfsStatus::new(Some(&local), newest)),
+            puddle: Some(PuddleStatus::new(Some(&local), newest)),
             pid: std::process::id(),
             updated: now,
             transfer: Some(crate::swarm::TransferSample {
@@ -2532,21 +2532,21 @@ struct Published {
 }
 
 /// No status until we hear from a device. A missing version inside it means
-/// we heard an announcement from before kfs reported its build.
+/// we heard an announcement from before puddle reported its build.
 #[derive(Serialize, Deserialize)]
-pub struct KfsStatus {
+pub struct PuddleStatus {
     pub version: Option<String>,
     pub build: u64,
     pub older: bool,
 }
 
-impl KfsStatus {
-    fn new(kfs: Option<&wire::Kfs>, newest: u64) -> Self {
-        let build = kfs.map_or(0, |k| k.build);
+impl PuddleStatus {
+    fn new(puddle: Option<&wire::Puddle>, newest: u64) -> Self {
+        let build = puddle.map_or(0, |k| k.build);
         Self {
-            version: kfs.map(|k| k.version.clone()),
+            version: puddle.map(|k| k.version.clone()),
             build,
-            older: kfs.is_none() || (build != 0 && build < newest),
+            older: puddle.is_none() || (build != 0 && build < newest),
         }
     }
 }
@@ -2554,7 +2554,7 @@ impl KfsStatus {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Status {
     #[serde(default)]
-    pub kfs: Option<KfsStatus>,
+    pub puddle: Option<PuddleStatus>,
     pub pid: u32,
     pub updated: u64,
     #[serde(default)]
@@ -2571,8 +2571,8 @@ pub struct Status {
     pub waiting: Option<String>,
     /// Where the pool is mounted, if it is.
     pub mount: Option<PathBuf>,
-    /// Whether `kfs set --mount` has it mounted. It can differ from `mount` for a while, as a
-    /// pool in use stays until its files are closed. None if `kfs start` decides, or if this
+    /// Whether `puddle set --mount` has it mounted. It can differ from `mount` for a while, as a
+    /// pool in use stays until its files are closed. None if `puddle start` decides, or if this
     /// device cannot read the pool.
     #[serde(default)]
     pub mount_on: Option<bool>,
@@ -2610,9 +2610,9 @@ pub struct Status {
     pub cache_limited: bool,
     /// Days the pool keeps old versions. None means forever.
     pub history_days: Option<u32>,
-    /// How many files were deleted here before kfs stopped to ask. None if it did not.
+    /// How many files were deleted here before puddle stopped to ask. None if it did not.
     pub deletes_paused: Option<usize>,
-    /// How many files were changed here before kfs stopped to ask. None if it did not.
+    /// How many files were changed here before puddle stopped to ask. None if it did not.
     #[serde(default)]
     pub overwrites_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
@@ -2621,7 +2621,7 @@ pub struct Status {
 #[derive(Serialize, Deserialize)]
 pub struct PeerStatus {
     #[serde(default)]
-    pub kfs: Option<KfsStatus>,
+    pub puddle: Option<PuddleStatus>,
     pub id: String,
     pub name: String,
     pub role: String,
@@ -2697,13 +2697,13 @@ mod tests {
 
     #[test]
     fn compare_known_builds_even_when_the_version_is_the_same() {
-        let mut kfs = wire::Kfs::local();
-        kfs.build = 123;
-        assert!(KfsStatus::new(Some(&kfs), 124).older);
-        assert!(!KfsStatus::new(Some(&kfs), 123).older);
-        kfs.build = 0;
-        assert!(!KfsStatus::new(Some(&kfs), 124).older);
-        assert!(KfsStatus::new(None, 0).older);
+        let mut puddle = wire::Puddle::local();
+        puddle.build = 123;
+        assert!(PuddleStatus::new(Some(&puddle), 124).older);
+        assert!(!PuddleStatus::new(Some(&puddle), 123).older);
+        puddle.build = 0;
+        assert!(!PuddleStatus::new(Some(&puddle), 124).older);
+        assert!(PuddleStatus::new(None, 0).older);
     }
 
     #[test]
@@ -2723,7 +2723,7 @@ mod tests {
 
     #[test]
     fn a_restored_copy_counts_its_writes_under_a_new_name() {
-        let dir = std::env::temp_dir().join(format!("kfs-test-life-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-test-life-{:016x}", rand::random::<u64>()));
         let (home, backup) = (dir.join("home"), dir.join("backup"));
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir(&backup).unwrap();
@@ -2745,7 +2745,7 @@ mod tests {
 
     #[test]
     fn offload_modes_decide_what_recent_and_limits_mean() {
-        let home = std::env::temp_dir().join(format!("kfs-test-modes-{:016x}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-test-modes-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&home).unwrap();
         // (offload, recent, cache limited, uncounted) for a computer; a phone ignores recent.
         let mode = |saved: settings::Saved, transient: bool| {
@@ -2768,7 +2768,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_counts_update_on_state_write_and_peer_timeout() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-status-cache-{:016x}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-status-cache-{:016x}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
         let work = crate::layout::work(&home)?;
         let mut set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
@@ -2836,7 +2836,7 @@ mod tests {
     /// The Mac app reads these numbers, so their meaning must not change silently.
     #[tokio::test(flavor = "multi_thread")]
     async fn storage_status_counts_blobs() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-status-storage-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-status-storage-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let root = SecretKey::generate();
         let alice_cfg = Config::new(root.public(), "test".into(), "alice".into());
@@ -2895,7 +2895,7 @@ mod tests {
 
     #[tokio::test]
     async fn collecting_nothing_writes_nothing() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-collect-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-collect-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let db = dir.join("blobs.db");
         let mut opts = Options::new(&dir);
@@ -2925,7 +2925,7 @@ mod tests {
     #[tokio::test]
     async fn heartbeats_do_not_rewrite_the_list_of_peers() -> Result<()> {
         use std::os::unix::fs::MetadataExt;
-        let home = std::env::temp_dir().join(format!("kfs-peers-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-peers-{}", rand::random::<u64>()));
         let work = crate::layout::work(&home)?;
         crate::create_pool(&home, None, "test", Some("one".into()), None)?;
         let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
@@ -2967,7 +2967,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_waits_for_every_known_list_after_a_restart() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-awaited-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-awaited-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&home)?;
         let root = SecretKey::generate();
         let [alice, bob, box_cfg] = ["alice", "bob", "box"].map(|n| Config::new(root.public(), "test".into(), n.into()));
@@ -3056,7 +3056,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_keeps_departed_editor_wanted_while_older_editor_remains() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-4b-storage-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-4b-storage-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&home)?;
         let root = SecretKey::generate();
         let alice = Config::new(root.public(), "test".into(), "alice".into());
@@ -3116,7 +3116,7 @@ mod tests {
         core.refresh_wanted().await;
         assert_eq!(core.state.read().unwrap().wanted, alice_wanted);
 
-        // Alice leaves/is removed while Bob (older v2 kfs) remains.
+        // Alice leaves/is removed while Bob (older v2 puddle) remains.
         core.change_members(|log, _| {
             let root_ring = join::root_ring(&log.view(), &root);
             log.remove(&root, alice.key().public(), &root_ring, now_ms())
@@ -3218,7 +3218,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_keeps_damaged_departed_file_until_cleared() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-4b-damaged-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-4b-damaged-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&home)?;
         let root = SecretKey::generate();
         let alice = Config::new(root.public(), "test".into(), "alice".into());

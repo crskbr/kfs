@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Linux: a FUSE filesystem, which an ordinary user can mount with `fusermount3`.
-//! Every request is passed on to the same `Kfs` that macOS reaches through FSKit.
+//! Every request is passed on to the same `Puddle` that macOS reaches through FSKit.
 //! Which files are open is tracked in `open`.
 use std::{
     collections::HashMap,
@@ -30,14 +30,14 @@ use nfsstat3::*;
 use tokio::{process::Command, runtime::Handle, sync::oneshot};
 
 use super::{
-    Kfs, Res, error,
+    Puddle, Res, error,
     open::{Changes, Files, Opened, id},
     root::{RootAttr, RootFs, RootKind},
 };
 
 /// How long the kernel may reuse names and attributes before asking again.
 const TTL: Duration = Duration::from_secs(1);
-const FS_TYPE: &str = "kfs";
+const FS_TYPE: &str = "puddle";
 /// Handle of every open file. Directory handles count up from here.
 const FILE: FileHandle = FileHandle(0);
 
@@ -507,14 +507,14 @@ impl Mounted {
         let Mounted(session, _state, _) = self;
         match tokio::task::spawn_blocking(move || session.umount_and_join()).await? {
             // Detached, but a program still has a file open. The kernel lets go of
-            // it when kfs exits.
+            // it when puddle exits.
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => Ok(()),
             r => r.context("unmounting"),
         }
     }
 }
 
-pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
+pub(super) async fn attach(fs: Puddle, dir: &Path) -> Result<Mounted> {
     let tasks = fs.core.tasks.clone();
     let state = Arc::new(State {
         files: Files::new(fs),
@@ -748,7 +748,7 @@ pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {
     Ok(listed(&std::fs::read("/proc/self/mountinfo")?, dir))
 }
 
-/// Whether mountinfo has a kfs volume at `dir`, which is already canonical.
+/// Whether mountinfo has a puddle volume at `dir`, which is already canonical.
 fn listed(mountinfo: &[u8], dir: &Path) -> bool {
     // The kernel writes these characters as octal escapes.
     let mut escaped = Vec::new();
@@ -761,7 +761,7 @@ fn listed(mountinfo: &[u8], dir: &Path) -> bool {
     mountinfo.split(|b| *b == b'\n').any(|line| {
         let mut fields = line.split(|b| *b == b' ');
         // A variable number of optional fields ends with "-", then comes the type.
-        fields.nth(4) == Some(&escaped) && fields.skip_while(|f| *f != b"-").nth(1) == Some(b"fuse.kfs")
+        fields.nth(4) == Some(&escaped) && fields.skip_while(|f| *f != b"-").nth(1) == Some(b"fuse.puddle")
     })
 }
 
@@ -781,13 +781,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_only_kfs_mounts() {
-        let info = b"36 25 0:50 / /home/me/kfs/family\\040photos rw,nosuid shared:7 master:1 - fuse.kfs kfs rw\n\
-                     37 25 0:51 / /home/me/kfs/other rw - ext4 /dev/sda rw\n\
-                     38 25 0:52 / /home/me/kfs/plain rw - fuse.kfs kfs rw\n";
-        assert!(listed(info, Path::new("/home/me/kfs/family photos")));
-        assert!(listed(info, Path::new("/home/me/kfs/plain")));
-        assert!(!listed(info, Path::new("/home/me/kfs/other")));
-        assert!(!listed(info, Path::new("/home/me/kfs")));
+    fn finds_only_puddle_mounts() {
+        let info = b"36 25 0:50 / /home/me/puddle/family\\040photos rw,nosuid shared:7 master:1 - fuse.puddle puddle rw\n\
+                     37 25 0:51 / /home/me/puddle/other rw - ext4 /dev/sda rw\n\
+                     38 25 0:52 / /home/me/puddle/plain rw - fuse.puddle puddle rw\n";
+        assert!(listed(info, Path::new("/home/me/puddle/family photos")));
+        assert!(listed(info, Path::new("/home/me/puddle/plain")));
+        assert!(!listed(info, Path::new("/home/me/puddle/other")));
+        assert!(!listed(info, Path::new("/home/me/puddle")));
     }
 }

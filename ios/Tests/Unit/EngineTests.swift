@@ -2,7 +2,7 @@
 #if targetEnvironment(simulator)
 import XCTest
 import Synchronization
-@testable import KFS
+@testable import Puddle
 
 private final class MemoryKeys: KeyStore, Sendable {
     let data = Mutex<[String: Data]>([:])
@@ -73,7 +73,7 @@ private final class MemoryKeys: KeyStore, Sendable {
         let pool = try personalIdentityId(record: newPersonalIdentity(name: "Pool"))
         let admin = try personalIdentityId(record: newPersonalIdentity(name: "Admin"))
         let other = try personalIdentityId(record: newPersonalIdentity(name: "Other"))
-        let validTXT = ["v=kfs1;pool=\(pool);peer=\(admin);relay=\(relay)"]
+        let validTXT = ["v=puddle1;pool=\(pool);peer=\(admin);relay=\(relay)"]
 
         for withdraw in [false, true] {
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
@@ -109,21 +109,21 @@ private final class MemoryKeys: KeyStore, Sendable {
                                                            txt: [], withdraw: withdraw, storage: nil))
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                            device: "Phone", user: user, record: record,
-                                                           txt: ["v=kfs1;pool=\(pool);peer=\(admin);relay=https://other.example.org/"],
+                                                           txt: ["v=puddle1;pool=\(pool);peer=\(admin);relay=https://other.example.org/"],
                                                            withdraw: withdraw, storage: nil))
         }
 
         XCTAssertNil(try EngineOwner.validatedStorage(nil))
-        XCTAssertEqual(try EngineOwner.validatedStorage("  kfs2storage  "), "kfs2storage")
-        XCTAssertThrowsError(try EngineOwner.validatedStorage("kfs2storage", withdraw: true)) { error in
+        XCTAssertEqual(try EngineOwner.validatedStorage("  puddle2storage  "), "puddle2storage")
+        XCTAssertThrowsError(try EngineOwner.validatedStorage("puddle2storage", withdraw: true)) { error in
             guard case EngineError.BadInvite = error else { return XCTFail("Storage withdrawal was not rejected") }
         }
-        for badStorage in ["", "   \n", "not-a-ticket", "kfs1old", "kfs2 bad", "kfs2" + String(repeating: "a", count: 16381)] {
+        for badStorage in ["", "   \n", "not-a-ticket", "puddle1old", "puddle2 bad", "puddle2" + String(repeating: "a", count: 16378)] {
             XCTAssertThrowsError(try EngineOwner.validatedStorage(badStorage)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Bad storage address was not rejected") }
             }
         }
-        for badStorage in ["", "   ", "not-a-ticket", "kfs2invalid!"] {
+        for badStorage in ["", "   ", "not-a-ticket", "puddle2invalid!"] {
             XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                            device: "Phone", user: user, record: record,
                                                            txt: validTXT, withdraw: false, storage: badStorage)) { error in
@@ -132,7 +132,7 @@ private final class MemoryKeys: KeyStore, Sendable {
         }
         XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                        device: "Phone", user: user, record: record,
-                                                       txt: validTXT, withdraw: true, storage: "kfs2storage")) { error in
+                                                       txt: validTXT, withdraw: true, storage: "puddle2storage")) { error in
             guard case EngineError.BadInvite = error else { return XCTFail("Engine did not reject withdraw with storage") }
         }
 
@@ -152,7 +152,7 @@ private final class MemoryKeys: KeyStore, Sendable {
         let user = try personalIdentityId(record: record)
         let pool = try personalIdentityId(record: newPersonalIdentity(name: "Pool"))
         let admin = try personalIdentityId(record: newPersonalIdentity(name: "Admin"))
-        let txt = ["v=kfs1;pool=\(pool);peer=\(admin);relay=\(relay)"]
+        let txt = ["v=puddle1;pool=\(pool);peer=\(admin);relay=\(relay)"]
 
         XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
                                                        device: "Phone", user: user, record: record,

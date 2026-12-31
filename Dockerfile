@@ -10,20 +10,20 @@ RUN mkdir -p ios/engine/src && touch ios/engine/src/lib.rs ios/engine/src/bindge
 RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked && rm -r src
 COPY src src
 COPY build.rs ./
-ARG KFS_BUILD=0
+ARG PUDDLE_BUILD=0
 # The copied file can be older than the placeholder, and cargo compares times.
 RUN touch src/main.rs && cargo build --release --locked
 
 FROM debian:trixie-slim
-LABEL org.opencontainers.image.licenses="MPL-2.0" org.opencontainers.image.source="https://github.com/crskbr/kfs"
-COPY LICENSE SOURCE.txt /usr/share/doc/kfs/
+LABEL org.opencontainers.image.licenses="MPL-2.0" org.opencontainers.image.source="https://github.com/puddlefs/puddle"
+COPY LICENSE SOURCE.txt /usr/share/doc/puddle/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates fuse3 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/target/release/kfs /usr/local/libexec/kfs
-COPY docker/kfs /usr/local/bin/kfs
-# Pools and identities live in /data/.kfs, mounted pools in /data/kfs.
+COPY --from=build /src/target/release/puddle /usr/local/libexec/puddle
+COPY docker/puddle /usr/local/bin/puddle
+# Pools and identities live in /data/.puddle, mounted pools in /data/puddle.
 ENV HOME=/data
 VOLUME /data
-ENTRYPOINT ["kfs"]
+ENTRYPOINT ["puddle"]
 CMD ["start", "--no-mount"]

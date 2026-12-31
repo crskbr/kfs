@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// The messages between this extension and kfs. All integers are big endian.
+// The messages between this extension and puddle. All integers are big endian.
 import Foundation
 
 let wireVersion: UInt32 = 2

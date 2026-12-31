@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Runs every known pool in one process and picks up new ones as they appear.
-//! `kfs join` and `kfs create` write a pool's config atomically, so watching for
+//! `puddle join` and `puddle create` write a pool's config atomically, so watching for
 //! config files is all the coordination needed.
 use std::{
     collections::BTreeMap,
@@ -36,7 +36,7 @@ impl Pool {
     fn reap(&mut self, home: &Path, report: impl Fn(Event<'_>)) {
         let Some(task) = self.task.take() else { return };
         match task.join().unwrap_or_else(|_| Err(anyhow!("the pool crashed"))) {
-            // A clean stop was asked for (`kfs leave`), so it can start again at once.
+            // A clean stop was asked for (`puddle leave`), so it can start again at once.
             Ok(()) => {}
             Err(e) => {
                 // Stopping a pool that is being left is not a failure.
@@ -67,7 +67,7 @@ pub fn last_error(home: &Path) -> Option<String> {
     std::fs::read_to_string(error_path(home)).ok()
 }
 
-/// Whether a `kfs start` covering all pools is running. The kernel drops the
+/// Whether a `puddle start` covering all pools is running. The kernel drops the
 /// lock with its process, so a crash cannot leave a stale answer.
 pub fn running(base: &Path) -> bool {
     File::open(lock_path(base)).is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
@@ -114,8 +114,8 @@ pub async fn run(
     let mut lock = File::options().write(true).create(true).truncate(false).open(lock_path(&base))?;
     match lock.try_lock() {
         Ok(()) => {}
-        Err(TryLockError::WouldBlock) => bail!("kfs is already running; new pools are picked up automatically"),
-        Err(TryLockError::Error(e)) => return Err(e).context("locking the kfs home"),
+        Err(TryLockError::WouldBlock) => bail!("puddle is already running; new pools are picked up automatically"),
+        Err(TryLockError::Error(e)) => return Err(e).context("locking the puddle home"),
     }
     lock.set_len(0)?;
     if options.mount.is_some() && options.control {
@@ -124,7 +124,7 @@ pub async fn run(
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     root::clear_runtime(&base);
-    // Only now that no other kfs can be running these pools.
+    // Only now that no other puddle can be running these pools.
     if let Some(tickets) = tickets {
         enroll::join_all(&base, None, tickets, report);
     }
@@ -155,7 +155,7 @@ pub async fn run(
             vec![]
         });
         if homes.is_empty() && !idle {
-            tracing::info!("no pools on this device yet; add one with `kfs join <ticket>`, or start kfs with an invite in KFS_JOIN");
+            tracing::info!("no pools on this device yet; add one with `puddle join <ticket>`, or start puddle with an invite in PUDDLE_JOIN");
         }
         idle = homes.is_empty();
         for (home, pool) in &mut pools {
@@ -230,7 +230,7 @@ pub async fn run(
                                 && !active.mounted.is_live().await
                             {
                                 if wanted {
-                                    tracing::warn!(target: "kfs", "shared root volume was unmounted; mounting it again");
+                                    tracing::warn!(target: "puddle", "shared root volume was unmounted; mounting it again");
                                 }
                                 let old = active_root.take().unwrap();
                                 old.stop.send(true).ok();
@@ -239,7 +239,7 @@ pub async fn run(
                             let need_release = active_root.as_ref().is_some_and(|a| !wanted || a.dir != dir);
                             if need_release && root_release_retry <= Instant::now() {
                                 let released = active_root.as_ref().unwrap().mounted.release().await.unwrap_or_else(|e| {
-                                    tracing::warn!(target: "kfs", "unmounting shared root: {e:#}");
+                                    tracing::warn!(target: "puddle", "unmounting shared root: {e:#}");
                                     false
                                 });
                                 if released {
@@ -249,7 +249,7 @@ pub async fn run(
                                     remove_empty_root(&old.dir, user);
                                     root::clear_runtime(&base);
                                     root_error.clear();
-                                    tracing::info!(target: "kfs", "shared root volume is no longer mounted");
+                                    tracing::info!(target: "puddle", "shared root volume is no longer mounted");
                                 } else {
                                     root_release_retry = Instant::now() + Duration::from_secs(3);
                                 }

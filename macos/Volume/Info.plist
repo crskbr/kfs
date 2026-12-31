@@ -5,15 +5,15 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>KFS</string>
+	<string>Puddle</string>
 	<key>CFBundleExecutable</key>
-	<string>KFSVolume</string>
+	<string>PuddleVolume</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.kmbr.kfs.fs</string>
+	<string>com.puddlefs.fs</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>KFSVolume</string>
+	<string>PuddleVolume</string>
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
@@ -26,7 +26,7 @@
 	<string>@VERSION@</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>27.0</string>
-	<key>KFSAppGroup</key>
+	<key>PuddleAppGroup</key>
 	<string>@APP_GROUP@</string>
 	<key>EXAppExtensionAttributes</key>
 	<dict>
@@ -44,7 +44,7 @@
 		<key>FSRequiresSecurityScopedPathURLResources</key>
 		<false/>
 		<key>FSShortName</key>
-		<string>kfs</string>
+		<string>puddle</string>
 		<key>FSSupportsBlockResources</key>
 		<false/>
 		<key>FSSupportsGenericURLResources</key>

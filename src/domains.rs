@@ -30,7 +30,7 @@ type Domains = BTreeMap<String, Binding>;
 pub fn canonical(domain: &str) -> Result<String> {
     crate::discovery::owner(domain)?;
     let name = domain.trim_end_matches('.').to_ascii_lowercase();
-    kfs::cli::layout::validate(&name)?;
+    puddle::cli::layout::validate(&name)?;
     Ok(name)
 }
 
@@ -55,7 +55,7 @@ fn read(base: &Path) -> Result<Domains> {
 pub fn binding(base: &Path, domain: &str, pool: Option<EndpointId>, admin: Option<EndpointId>) -> Result<Option<Binding>> {
     let Some(saved) = read(base)?.get(&canonical(domain)?).copied() else { return Ok(None) };
     ensure!(pool.is_none_or(|id| id == saved.pool) && admin.is_none_or(|id| id == saved.admin),
-        "the supplied IDs conflict with the saved domain, check kfs domain list");
+        "the supplied IDs conflict with the saved domain, check puddle domain list");
     Ok(Some(saved))
 }
 
@@ -64,7 +64,7 @@ pub fn check_local_name(base: &Path, name: &str, pool: EndpointId, admin: Option
     let name = name.trim_end_matches('.').to_ascii_lowercase();
     if let Some(saved) = read(base)?.get(&name) {
         ensure!(saved.pool == pool && admin.is_none_or(|id| id == saved.admin),
-            "local name conflicts with a saved domain, check kfs domain list");
+            "local name conflicts with a saved domain, check puddle domain list");
     }
     Ok(())
 }
@@ -93,11 +93,11 @@ pub fn run(base: &Path, action: Action) -> Result<()> {
         ensure!(map.get(&name) == Some(&ids), "the saved domain and both IDs must match");
         map.remove(&name);
     } else {
-        ensure!(!map.contains_key(&name), "domain already saved, check kfs domain list");
+        ensure!(!map.contains_key(&name), "domain already saved, check puddle domain list");
         ensure!(map.len() < MAX, "too many saved domains");
         map.insert(name.clone(), ids);
     }
-    kfs::cli::config::write_durable(&base.join(FILE), &serde_json::to_vec(&map)?)?;
+    puddle::cli::config::write_durable(&base.join(FILE), &serde_json::to_vec(&map)?)?;
     println!("{} {name}", if remove { "Forgot" } else { "Saved" });
     Ok(())
 }
@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn trust_is_explicit_and_never_replaced() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("kfs-bindings-{:032x}", rand::random::<u128>()));
+        let path = std::env::temp_dir().join(format!("puddle-bindings-{:032x}", rand::random::<u128>()));
         let pool_id = SecretKey::generate().public();
         let admin_id = SecretKey::generate().public();
         let domain = "Work.Example.org.";

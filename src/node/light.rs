@@ -147,7 +147,7 @@ impl Light {
         let list = if f.is_chunked() { Some(self.list(f).await?) } else { None };
         ensure!(room(&self.home, self.missing(f, list.as_ref()).await?)?, Problem::NoSpace);
 
-        let (tmp, mut file) = Temp::create(dir.join(format!(".kfs-export-{:032x}", rand::random::<u128>())))
+        let (tmp, mut file) = Temp::create(dir.join(format!(".puddle-export-{:032x}", rand::random::<u128>())))
             .map_err(anyhow::Error::from)?;
         if f.exec {
             file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
@@ -328,7 +328,7 @@ mod tests {
     /// Files a temporary file of the fetch left behind in `dir`.
     fn leftovers(dir: &Path) -> usize {
         std::fs::read_dir(dir).unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".kfs-export"))
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".puddle-export"))
             .count()
     }
 
@@ -374,7 +374,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn fetches_a_chunked_file_byte_for_byte() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-light-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-light-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let data = noise(12 << 20);
         let (alice, light, body) = pool(&dir, &data).await?;
@@ -391,7 +391,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn chunks_already_here_are_not_fetched_again() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-light-again-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-light-again-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let data = noise(12 << 20);
         let (alice, light, body) = pool(&dir, &data).await?;
@@ -407,7 +407,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn interrupted_fetch_continues_where_it_stopped() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-light-stop-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-light-stop-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let data = noise(24 << 20);
         let total = data.len() as u64;
@@ -434,7 +434,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn damaged_chunk_is_refused_and_leaves_no_file() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-light-bad-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-light-bad-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let data = noise(12 << 20);
         let (alice, light, body) = pool(&dir, &data).await?;
@@ -456,7 +456,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn chunk_list_over_the_budget_is_refused_before_anything_is_fetched() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-light-big-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-light-big-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let (alice, light, _) = pool(&dir, &noise(5 << 20)).await?;
         // A file of 100 GiB whose list is one byte over the budget.
@@ -473,18 +473,18 @@ mod tests {
 
     /// Peak memory of reading a chunk list at the budget: its plaintext, then its entries.
     /// The test runs itself as a child that only decodes, and prints the peak.
-    /// cargo test -p kfs --lib list_at_budget_memory -- --ignored --nocapture
+    /// cargo test -p puddle --lib list_at_budget_memory -- --ignored --nocapture
     #[test]
     #[ignore = "measures"]
     fn list_at_budget_memory() {
         const ME: &str = "node::light::tests::list_at_budget_memory";
-        let dir = std::env::temp_dir().join("kfs-light-list-memory");
+        let dir = std::env::temp_dir().join("puddle-light-list-memory");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("list");
         // About 68 bytes per entry, so this many entries make a list of the whole budget.
         let n = ((LIST_BUDGET - chunks::NOTICE.len() as u64) / 68) as usize;
         let total_size = n as u64 * (16 << 20);
-        if let Ok(path) = std::env::var("KFS_LIST_CHILD") {
+        if let Ok(path) = std::env::var("PUDDLE_LIST_CHILD") {
             let plain = std::fs::read(&path).unwrap();
             let list = chunks::decode(&plain, total_size).unwrap();
             return println!("entries {}", list.chunks().len());
@@ -498,7 +498,7 @@ mod tests {
         drop((plain, chunks));
         let out = std::process::Command::new("/usr/bin/time").arg("-l")
             .arg(std::env::current_exe().unwrap()).args([ME, "--exact", "--ignored", "--nocapture"])
-            .env("KFS_LIST_CHILD", &file).output().unwrap();
+            .env("PUDDLE_LIST_CHILD", &file).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let err = String::from_utf8_lossy(&out.stderr);
         let peak: f64 = err.lines().find(|l| l.contains("peak memory footprint")).unwrap()

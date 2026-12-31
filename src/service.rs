@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Optional client for linking this machine to a hosted kfs-service and sending
+//! Optional client for linking this machine to a hosted puddle-service and sending
 //! periodic pool summaries. The service is untrusted: every response is size-bounded
 //! and validated, redirects are refused, HTTPS is required outside loopback, and
 //! nothing in a response can change a pool, setting or file.
@@ -26,7 +26,7 @@ pub mod mailbox;
 
 /// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
 /// same opaque ID without sending the raw pool public key.
-pub const POOL_ID_CONTEXT: &str = "kfs service pool id v1";
+pub const POOL_ID_CONTEXT: &str = "puddle service pool id v1";
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_URL_LEN: usize = 2048;
@@ -205,7 +205,7 @@ impl StoredLink {
     }
 }
 
-/// Public link status shown by `kfs up --status [--json]`. Never contains the token.
+/// Public link status shown by `puddle up --status [--json]`. Never contains the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkStatus {
     pub linked: bool,
@@ -224,7 +224,7 @@ fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
         Ok(raw) => {
             let raw = zeroize::Zeroizing::new(raw);
             let link: StoredLink = serde_json::from_slice(&raw)
-                .map_err(|_| anyhow!("service.json is damaged; run `kfs down` to clear it"))?;
+                .map_err(|_| anyhow!("service.json is damaged; run `puddle down` to clear it"))?;
             Ok(Some(link))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -310,7 +310,7 @@ pub fn unlink(base: &Path) -> Result<bool> {
 }
 
 /// Update `last_report` only if `service.json` still holds the same active link.
-/// Prevents resurrecting `service.json` if `kfs down` ran while a report was in flight.
+/// Prevents resurrecting `service.json` if `puddle down` ran while a report was in flight.
 fn record_report(base: &Path, url: &str, machine_id: &str, token: &str, at: u64) -> Result<bool> {
     let _lock = lock_home(base)?;
     let Some(mut link) = load_unlocked(base)? else {
@@ -391,7 +391,7 @@ fn format_service_error(status: reqwest::StatusCode, body: &[u8]) -> String {
     format!("service returned {status}")
 }
 
-// ---- linking (`kfs up`) ----
+// ---- linking (`puddle up`) ----
 
 #[derive(Serialize)]
 struct LinkStartRequest<'a> {
@@ -526,7 +526,7 @@ async fn link_machine_with(
         }
         next_wait = poll_interval;
         if Instant::now() >= deadline {
-            bail!("link expired; run `kfs up` again");
+            bail!("link expired; run `puddle up` again");
         }
 
         let poll_body = zeroize::Zeroizing::new(serde_json::to_vec(&LinkPollRequest {
@@ -555,7 +555,7 @@ async fn link_machine_with(
             bail!("service returned a redirect, which is refused");
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            bail!("link expired; run `kfs up` again");
+            bail!("link expired; run `puddle up` again");
         }
         if status == reqwest::StatusCode::GONE {
             bail!("link was already completed");
@@ -810,7 +810,7 @@ impl Default for ReporterConfig {
     }
 }
 
-/// Runs in the supervisor for the lifetime of `kfs start`. Never delays or stops a pool.
+/// Runs in the supervisor for the lifetime of `puddle start`. Never delays or stops a pool.
 pub async fn run_reporter(base: PathBuf, registry: Arc<PoolRegistry>, stop: watch::Receiver<bool>) {
     run_reporter_with(base, registry, stop, ReporterConfig::default()).await;
 }
@@ -831,7 +831,7 @@ async fn run_reporter_with(
 
     let started = Instant::now();
     let mut active_key: Option<(String, String, Zeroizing<String>)> = None;
-    // Saved for `kfs up --status`, at most once per report interval to spare the disk.
+    // Saved for `puddle up --status`, at most once per report interval to spare the disk.
     let mut last_saved_at: Option<Instant> = None;
     let mut last_sent: Option<ReportRequest> = None;
     let mut last_sent_at: Option<Instant> = None;
@@ -919,7 +919,7 @@ async fn run_reporter_with(
                     }
                 }
                 Ok(ReportOutcome::Unauthorized) => {
-                    tracing::warn!("service link ended (unauthorized); run `kfs up` to link again");
+                    tracing::warn!("service link ended (unauthorized); run `puddle up` to link again");
                     if let Err(e) = record_ended(&base, &url, &machine_id, &token) {
                         tracing::debug!("marking service link ended: {e:#}");
                     }
@@ -972,7 +972,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "kfs-svc-{name}-{:016x}",
+            "puddle-svc-{name}-{:016x}",
             rand::random::<u64>()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1539,7 +1539,7 @@ mod tests {
 
         // Wait until the report request is in flight on the server.
         entered.notified().await;
-        // Run `kfs down` while the request is in flight.
+        // Run `puddle down` while the request is in flight.
         assert!(unlink(&base).unwrap());
         assert!(!file_path(&base).exists());
         // Let the server reply 204.
@@ -1807,7 +1807,7 @@ mod tests {
         save_linked(&dir, "http://127.0.0.1:9".into(), "m-old".into(), "tok-old".into()).unwrap();
         write_durable(&counters, b"{\"old\":true}").unwrap();
         assert!(unlink(&dir).unwrap());
-        assert!(!counters.exists(), "kfs down (unlink) must clear pair-counters.json");
+        assert!(!counters.exists(), "puddle down (unlink) must clear pair-counters.json");
 
         // Now relink through the real link flow with counters already present.
         write_durable(&counters, b"{\"stale\":true}").unwrap();

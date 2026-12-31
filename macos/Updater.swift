@@ -10,11 +10,11 @@ import SwiftUI
 final class Updater: ObservableObject {
     static let shared = Updater()
 
-    /// `KFS.json`, published beside `KFS.dmg` for each numbered release.
+    /// `Puddle.json`, published beside `Puddle.dmg` for each numbered release.
     private struct Release: Decodable {
         /// The time of the commit it was built from, in seconds since 1970.
         let build: Int
-        /// Of KFS.dmg, in lowercase hex.
+        /// Of Puddle.dmg, in lowercase hex.
         let sha256: String
     }
 
@@ -48,10 +48,10 @@ final class Updater: ObservableObject {
         #endif
     }()
 
-    private static let feed = (Bundle.main.infoDictionary?["KFSUpdates"] as? String).flatMap(URL.init(string:))
+    private static let feed = (Bundle.main.infoDictionary?["PuddleUpdates"] as? String).flatMap(URL.init(string:))
 
     nonisolated private static func build(of bundle: Bundle) -> Int {
-        bundle.infoDictionary?["KFSBuild"] as? Int ?? 0
+        bundle.infoDictionary?["PuddleBuild"] as? Int ?? 0
     }
 
     func start() {
@@ -81,11 +81,11 @@ final class Updater: ObservableObject {
             defer { checking = false }
             try await look()
         } catch {
-            return await Self.alert("KFS could not check for updates", error.localizedDescription)
+            return await Self.alert("Puddle could not check for updates", error.localizedDescription)
         }
-        guard available else { return await Self.alert("KFS is up to date", "You have the newest version.") }
-        let alert = Self.makeAlert("A new version of KFS is available",
-                                   "KFS will restart. Your pools close for a moment, so save open files first.")
+        guard available else { return await Self.alert("Puddle is up to date", "You have the newest version.") }
+        let alert = Self.makeAlert("A new version of Puddle is available",
+                                   "Puddle will restart. Your pools close for a moment, so save open files first.")
         alert.addButton(withTitle: "Update and Restart")
         alert.addButton(withTitle: "Later")
         if await Self.onRunLoop({ alert.runModal() }) == .alertFirstButtonReturn { await install() }
@@ -103,10 +103,10 @@ final class Updater: ObservableObject {
             try Self.expectSuccess(response)
             let newest = try JSONDecoder().decode(Release.self, from: data)
             guard newest.build > Self.build(of: .main) else { return release = nil }
-            staged = try await Self.stage(newest, from: feed.deletingLastPathComponent().appendingPathComponent("KFS.dmg"))
+            staged = try await Self.stage(newest, from: feed.deletingLastPathComponent().appendingPathComponent("Puddle.dmg"))
             await Self.onRunLoop { NSApp.terminate(nil) }
         } catch {
-            await Self.alert("KFS was not updated", error.localizedDescription)
+            await Self.alert("Puddle was not updated", error.localizedDescription)
         }
     }
 
@@ -117,7 +117,7 @@ final class Updater: ObservableObject {
         self.staged = nil
         let installed = Bundle.main.bundleURL
         if renamex_np(staged.app.path, installed.path, UInt32(RENAME_SWAP)) != 0 {
-            Self.makeAlert("KFS was not updated", String(cString: strerror(errno))).runModal()
+            Self.makeAlert("Puddle was not updated", String(cString: strerror(errno))).runModal()
         }
         try? FileManager.default.removeItem(at: staged.folder)
         let opener = Process()
@@ -133,7 +133,7 @@ final class Updater: ObservableObject {
         // Also the case when it runs from the disk image, or from the read-only copy macOS makes of a new download.
         guard files.isWritableFile(atPath: installed.path),
               files.isWritableFile(atPath: installed.deletingLastPathComponent().path)
-        else { throw CommandError(message: "KFS cannot replace itself here. Move it to Applications, or install the new version by hand.") }
+        else { throw CommandError(message: "Puddle cannot replace itself here. Move it to Applications, or install the new version by hand.") }
 
         let (image, response) = try await URLSession.shared.download(for: request(address))
         defer { try? files.removeItem(at: image) }
@@ -146,12 +146,12 @@ final class Updater: ObservableObject {
 
         let folder = try files.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: installed, create: true)
         do {
-            let (disk, app) = (folder.appendingPathComponent("disk"), folder.appendingPathComponent("KFS.app"))
+            let (disk, app) = (folder.appendingPathComponent("disk"), folder.appendingPathComponent("Puddle.app"))
             try files.createDirectory(at: disk, withIntermediateDirectories: false)
             try run("/usr/bin/hdiutil", "attach", "-quiet", "-readonly", "-nobrowse", "-noautoopen",
                     "-mountpoint", disk.path, image.path)
             defer { try? run("/usr/bin/hdiutil", "detach", "-quiet", "-force", disk.path) }
-            try run("/usr/bin/ditto", disk.appendingPathComponent("KFS.app").path, app.path)
+            try run("/usr/bin/ditto", disk.appendingPathComponent("Puddle.app").path, app.path)
             try verify(app, release)
             return Staged(app: app, folder: folder)
         } catch {
@@ -237,7 +237,7 @@ final class Updater: ObservableObject {
     }
 
     /// For calls that wait in a run loop of their own, as alerts and quitting do. Made straight from
-    /// a task, they would block every other task, including the one that notices kfs has stopped.
+    /// a task, they would block every other task, including the one that notices puddle has stopped.
     static func onRunLoop<T>(_ action: @escaping @MainActor () -> T) async -> T {
         await withCheckedContinuation { done in
             RunLoop.main.perform { done.resume(returning: MainActor.assumeIsolated(action)) }
@@ -245,13 +245,13 @@ final class Updater: ObservableObject {
     }
 }
 
-/// In the window, the KFS menu and the menu bar icon's menu.
+/// In the window, the Puddle menu and the menu bar icon's menu.
 struct UpdateButton: View {
     @ObservedObject private var updater = Updater.shared
 
     var body: some View {
         Button(updater.busy ? "Updating…" : updater.checking ? "Checking for Updates…"
-               : updater.available ? "Update KFS…" : "Check for Updates…") {
+               : updater.available ? "Update Puddle…" : "Check for Updates…") {
             Task { await updater.check() }
         }
         .disabled(updater.busy || updater.checking)

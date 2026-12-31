@@ -186,7 +186,7 @@ pub fn canonicalize_prefix(path: &Path) -> PathBuf {
     out
 }
 
-/// Check that a shared root mount path is valid and never overlaps `$KFS_HOME`
+/// Check that a shared root mount path is valid and never overlaps `$PUDDLE_HOME`
 /// or the per-pool mount directories.
 pub fn validate_path(base: &Path, user: &Path, path: &Path) -> Result<PathBuf> {
     ensure!(
@@ -275,9 +275,9 @@ fn not_joined_body(domain: &str) -> String {
          \n\
          To join explicitly:\n\
          - Mac app: Personal Identity -> Join by Domain\n\
-         - Automatic enrollment: kfs enroll {domain}\n\
-         - Request one-device approval: kfs enroll --request {domain}\n\
-         - Request while admin is offline: kfs enroll --request {domain} --via-storage STORAGE_ADDRESS\n"
+         - Automatic enrollment: puddle enroll {domain}\n\
+         - Request one-device approval: puddle enroll --request {domain}\n\
+         - Request while admin is offline: puddle enroll --request {domain} --via-storage STORAGE_ADDRESS\n"
     )
 }
 
@@ -287,9 +287,9 @@ fn not_mounted_body(domain: &str, local_name: &str) -> String {
          \n\
          No network request was made by opening this folder.\n\
          Storage devices do not mount pools. If this pool was unmounted, run:\n\
-         - kfs --pool {local_name:?} set --mount on\n\
+         - puddle --pool {local_name:?} set --mount on\n\
          Or inspect its status with:\n\
-         - kfs --pool {local_name:?} status\n"
+         - puddle --pool {local_name:?} status\n"
     )
 }
 
@@ -297,7 +297,7 @@ fn conflict_body(domain: &str) -> String {
     format!(
         "{domain} matches multiple local copies of this pool on this device.\n\
          \n\
-         Check `kfs pools` and `kfs domain list` to resolve the ambiguity.\n"
+         Check `puddle pools` and `puddle domain list` to resolve the ambiguity.\n"
     )
 }
 
@@ -735,7 +735,7 @@ mod tests {
     use iroh::SecretKey;
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kfs-root-test-{tag}-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-root-test-{tag}-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -754,7 +754,7 @@ mod tests {
         assert_eq!(load_config(&base)?, RootConfig { enabled: true, path: Some(validated) });
         assert!(validate_path(&base, &user, &base.join("sub")).is_err());
         assert!(validate_path(&base, &user, &dir.join("nonexistent/../shared")).is_err());
-        assert!(validate_path(&base, &user, &layout::mount_root(&user).join("KFS")).is_err());
+        assert!(validate_path(&base, &user, &layout::mount_root(&user).join("Puddle")).is_err());
         assert!(validate_path(&base, &user, &layout::old_mount_root(&user)).is_err());
         fs::remove_dir_all(&dir)?;
         Ok(())
@@ -828,7 +828,7 @@ mod tests {
         assert!(root.open(notice.id).is_ok());
         let (_, body) = root.read(notice.id, 0, 4096).unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains("kfs enroll kmbr.io") && text.contains("No network request"));
+        assert!(text.contains("puddle enroll kmbr.io") && text.contains("No network request"));
 
         // Mounting pool_a under local name "family" exposes both "family" and "kmbr.io" as symlinks,
         // and allocates a fresh inode for "kmbr.io" so its type never mutates in place.

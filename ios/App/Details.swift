@@ -84,7 +84,7 @@ struct PoolDetails: View {
 
 #if DEBUG && targetEnvironment(simulator)
 /// What other apps do with files: through the file system, which iOS passes on to the extension.
-/// Waits until KFS is not in front, as it is then.
+/// Waits until Puddle is not in front, as it is then.
 @MainActor private func editAsAnotherApp(_ name: String) async throws {
     while UIApplication.shared.applicationState != .background { try await Task.sleep(for: .milliseconds(100)) }
     try await Task.sleep(for: .seconds(1))
@@ -141,7 +141,7 @@ struct FilesToggle: View {
             }
             #endif
         } footer: {
-            Text("Use this pool’s files in the Files app and in other apps. Changes you make there reach your other devices when you open KFS, or when iOS lets it sync in the background. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
+            Text("Use this pool’s files in the Files app and in other apps. Changes you make there reach your other devices when you open Puddle, or when iOS lets it sync in the background. iOS keeps readable copies of files you open there on this \(deviceKind), and removes them when it needs space. Turning this off removes them.")
         }
     }
 
@@ -172,7 +172,7 @@ struct FilesWaitingView: View {
                     act {
                         let saved = try await model.owner.saveFilesWaiting(pool)
                         model.notice = saved == 0 ? "There are no new contents to save."
-                            : "Saved \(fileCount(saved)). Find \(saved == 1 ? "it" : "them") in Files under On My \(deviceKind) → KFS."
+                            : "Saved \(fileCount(saved)). Find \(saved == 1 ? "it" : "them") in Files under On My \(deviceKind) → Puddle."
                     }
                 }
                 Button("Discard these changes", role: .destructive) { confirm = true }
@@ -180,7 +180,7 @@ struct FilesWaitingView: View {
         } header: {
             Text("Changes from the Files app")
         } footer: {
-            if waiting.problem == nil { Text("Being added to the pool. Keep KFS open until they are.") }
+            if waiting.problem == nil { Text("Being added to the pool. Keep Puddle open until they are.") }
         }
         .disabled(busy || !model.ready)
         .alert("Discard these changes?", isPresented: $confirm) {
@@ -212,7 +212,7 @@ struct OffloadToggle: View {
             Toggle("Remove files once synced", isOn: Binding(get: { on }, set: { set($0) }))
                 .disabled(busy || !model.ready)
         } footer: {
-            Text("While KFS is open, files leave this \(deviceKind) about a minute after another device has them. They download again when you open them, which needs that device online. Phones, and devices with this setting on, don’t count.")
+            Text("While Puddle is open, files leave this \(deviceKind) about a minute after another device has them. They download again when you open them, which needs that device online. Phones, and devices with this setting on, don’t count.")
         }
     }
 
@@ -245,7 +245,7 @@ struct LeaveButton: View {
             Button("Leave pool", role: .destructive) { leave(force: false) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This device will stop sharing and remove its pool data. Files saved when you leave will be readable in Files under On My \(deviceKind) → KFS. You’ll need a new invite to return.")
+            Text("This device will stop sharing and remove its pool data. Files saved when you leave will be readable in Files under On My \(deviceKind) → Puddle. You’ll need a new invite to return.")
         }
         .alert("Files are at risk", isPresented: Binding(
             get: { risks != nil }, set: { if !$0 { risks = nil } }
@@ -266,7 +266,7 @@ struct LeaveButton: View {
                 let saved = try await model.owner.leave(row.id, force: force)
                 await model.refresh()
                 await model.matchFiles()
-                if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → KFS." }
+                if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
             } catch let error as EngineError {
                 if case .UnsafeLeave = error { risks = message(error) }
                 else { problem = message(error); model.invalidate() }
@@ -292,7 +292,7 @@ struct ForgetButton: View {
                             let saved = try await model.owner.forget(pool)
                             await model.refresh()
                             await model.matchFiles()
-                            if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → KFS." }
+                            if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
                         } catch EngineError.NotRunning {
                             model.notice = "The keys are available again, so the pool wasn’t removed."
                             model.invalidate()

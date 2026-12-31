@@ -1,25 +1,25 @@
 # Publishing an alpha
 
 1. Choose a three-part number such as `0.1.0`. For a new package version, update
-   `Cargo.toml` and the kfs entry in `Cargo.lock` in a PR. Wait for the PR to merge.
+   `Cargo.toml` and the `puddle` entry in `Cargo.lock` in a PR. Wait for the PR to merge.
 2. In GitHub Actions, open **Build**, select **Run workflow**, choose the `main` branch,
    and enter the exact package version. The workflow checks that the version increases
    and that the commit is newer than the build currently offered to installed apps.
 3. After the tests and notarization pass, the workflow publishes the GitHub prerelease
    as `vVERSION` and updates the Mac download and updater at `releases/download/latest/`.
-   It then publishes the Docker image as `ghcr.io/crskbr/kfs:vVERSION`,
+   It then publishes the Docker image as `ghcr.io/puddlefs/puddle:vVERSION`,
    `:sha-<short-commit>`, and `:latest`. Share the numbered prerelease link to point
    someone at that specific version.
 
 Push CI builds the Docker image and a locally signed Mac artifact. Publishing uses the
 protected `release` environment, which must allow deployments only from the `main`
 branch. Its `VOLUME_PROFILE_B64` secret is the base64 of a Developer ID provisioning profile
-for `io.kmbr.kfs.fs` with the FSKit Module capability. It lets the file system extension
+for `com.puddlefs.fs` with the FSKit Module capability. It lets the file system extension
 mount pools. The release fails without it, so the app is never published unable to mount.
 
 For personal identity sync, set `IDENTITY_PROFILE_B64` to the base64 of the main
-Mac app’s Developer ID profile for `io.kmbr.kfs`. It must authorize the Keychain
-group `TEAM_ID.io.kmbr.kfs.identity` on the same team as iOS. For a local signed
+Mac app's Developer ID profile for `com.puddlefs`. It must authorize the Keychain
+group `TEAM_ID.com.puddlefs.identity` on the same team as iOS. For a local signed
 build, pass its file path as `IDENTITY_PROFILE` to `macos/build.sh`. Without that
 profile the app omits the iCloud controls. The FSKit profile is separate.
 
@@ -27,7 +27,7 @@ Before shipping sync, save a test identity on a signed Mac, compare its ID on
 another device and restore it on a fresh Mac. Verify that the local ID still
 works offline and that deleting the synced test item leaves local copies intact.
 
-Keep the existing `latest` prerelease and its `KFS.json` asset. Older Mac apps
+Keep the existing `latest` prerelease and its `Puddle.json` asset. Installed Mac apps
 read that asset and compare its commit timestamp with their bundled build number. The
 release version comes from Cargo for both the app bundle and engine. Device build
 timestamps can coexist with the numbered version.

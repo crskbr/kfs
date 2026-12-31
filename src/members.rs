@@ -32,8 +32,8 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A device let in just before its invite expired still gets the key this much later.
 const LATE_MS: u64 = 7 * DAY_MS;
 const NO_KEY_YET: &str = "this device does not have the pool's key yet; wait until another member has given it";
-const SIG_PREFIX: &[u8] = b"kfs-member-v2";
-const JOIN_PREFIX: &[u8] = b"kfs-member-join-v2";
+const SIG_PREFIX: &[u8] = b"puddle-member-v2";
+const JOIN_PREFIX: &[u8] = b"puddle-member-join-v2";
 
 pub fn key_id(key: &Key) -> KeyId {
     let h = blake3::hash(&derive_id(key));
@@ -124,7 +124,7 @@ pub enum Body {
     /// Names the previous grant hash so every updated peer can trace the permission
     /// back to its human-approved origin epoch.
     RenewEnrollment { user: EndpointId, previous: OpHash },
-    /// From a newer kfs. It is kept and passed on, and changes nothing here. Always the
+    /// From a newer puddle. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
     Unknown,
@@ -244,7 +244,7 @@ struct UserName {
 }
 
 fn name_context(pool: EndpointId, user: EndpointId) -> Vec<u8> {
-    [b"kfs-user-name-v1".as_slice(), pool.as_bytes(), user.as_bytes()].concat()
+    [b"puddle-user-name-v1".as_slice(), pool.as_bytes(), user.as_bytes()].concat()
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -297,15 +297,15 @@ fn join_message(pool: &EndpointId, device: &Device) -> Result<Vec<u8>> {
 
 // Each sealed item is bound to the pool and the key it belongs to, so it cannot be moved.
 fn envelope_ctx(pool: &EndpointId, key: &KeyId, to: &EndpointId) -> Vec<u8> {
-    [b"kfs-member-envelope".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
+    [b"puddle-member-envelope".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
 }
 
 fn ring_ctx(pool: &EndpointId, key: &KeyId) -> Vec<u8> {
-    [b"kfs-member-ring".as_slice(), pool.as_bytes(), key].concat()
+    [b"puddle-member-ring".as_slice(), pool.as_bytes(), key].concat()
 }
 
 fn grant_ctx(pool: &EndpointId, key: &KeyId, to: &EndpointId) -> Vec<u8> {
-    [b"kfs-member-grant".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
+    [b"puddle-member-grant".as_slice(), pool.as_bytes(), key, to.as_bytes()].concat()
 }
 
 pub(crate) fn check_device(device: &Device) -> Result<()> {
@@ -319,7 +319,7 @@ pub(crate) fn check_device(device: &Device) -> Result<()> {
 }
 
 pub(crate) fn approval_message(pool: EndpointId, admin: EndpointId, device: &Device, withdraw: bool) -> Result<Vec<u8>> {
-    Ok(postcard::to_stdvec(&("kfs-approval-v1", pool, admin, device, withdraw))?)
+    Ok(postcard::to_stdvec(&("puddle-approval-v1", pool, admin, device, withdraw))?)
 }
 
 pub(crate) fn check_approval(pool: EndpointId, admin: EndpointId, user: EndpointId,
@@ -331,7 +331,7 @@ pub(crate) fn check_approval(pool: EndpointId, admin: EndpointId, user: Endpoint
 }
 
 pub(crate) fn enrollment_message(pool: EndpointId, admin: EndpointId, device: &Device, grant: Option<[u8; 32]>) -> Result<Vec<u8>> {
-    Ok(postcard::to_stdvec(&("kfs-device-enrollment-v1", pool, admin, device, grant))?)
+    Ok(postcard::to_stdvec(&("puddle-device-enrollment-v1", pool, admin, device, grant))?)
 }
 
 pub(crate) fn check_enrollment(pool: EndpointId, admin: EndpointId, user: EndpointId, device: &Device,
@@ -374,7 +374,7 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
 /// Checks everything that does not depend on other operations. Returns the body.
 ///
 /// Every version must accept the same operations, or one refuses the log of another. So a
-/// kind added after `FIRST_KINDS` is never refused for its contents, which an older kfs
+/// kind added after `FIRST_KINDS` is never refused for its contents, which an older puddle
 /// cannot check: what cannot be used is `Unknown` here too.
 fn verify(pool: &EndpointId, s: &SignedOp) -> Result<Op> {
     ensure!(s.body.len() <= MAX_OP_BYTES, "operation too large");
@@ -400,7 +400,7 @@ fn read_head(body: &[u8]) -> Result<(Op, u32)> {
 }
 
 fn read_known(pool: &EndpointId, body: &[u8], kind: u32) -> Result<Op> {
-    ensure!(kind < KINDS, "an operation from a newer kfs");
+    ensure!(kind < KINDS, "an operation from a newer puddle");
     let op: Op = postcard::from_bytes(body).context("damaged operation")?;
     // One byte form per operation, so its hash identifies it.
     ensure!(postcard::to_stdvec(&op)? == body, "operation is not in canonical form");
@@ -2314,7 +2314,7 @@ mod tests {
     }
 
     #[test]
-    fn operations_from_a_newer_kfs_are_passed_on_and_change_nothing() {
+    fn operations_from_a_newer_puddle_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
         let last = Op { author: who("x").device.id, n: 1, prev: [0; 32], time: NOW, body: Body::RenewEnrollment { user: who("user").device.id, previous: [0; 32] } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
@@ -2795,7 +2795,7 @@ mod tests {
     }
 
     #[test]
-    fn older_kfs_keeps_and_forwards_renew_enrollment_without_breaking_prev_chains() {
+    fn older_puddle_keeps_and_forwards_renew_enrollment_without_breaking_prev_chains() {
         // Simulate 7322265 (KINDS = 12): verify decodes kind 12 (RenewEnrollment) as Unknown,
         // preserves its bytes and hash in the log, keeps prev-chain rules intact, and forwards it.
         const OLD_KINDS: u32 = 12;
@@ -2815,7 +2815,7 @@ mod tests {
         let (upto, last) = log.last(&admin_a.device.id);
         raw(&mut log, &root, Body::Remove { device: admin_a.device.id, upto, last });
 
-        // Decode every op as an older kfs (OLD_KINDS = 12) would: kind >= OLD_KINDS becomes Body::Unknown.
+        // Decode every op as an older puddle (OLD_KINDS = 12) would: kind >= OLD_KINDS becomes Body::Unknown.
         let mut old_ops = BTreeMap::new();
         let mut saw_unknown_renewal = false;
         for signed in log.ops() {
@@ -2834,7 +2834,7 @@ mod tests {
         }
         assert!(saw_unknown_renewal);
 
-        // Older kfs evaluates the same membership, enrolled device, and RevokeEnrollment directly after Epoch,
+        // Older puddle evaluates the same membership, enrolled device, and RevokeEnrollment directly after Epoch,
         // even across an admin removal cut that walks prev-pointers through RenewEnrollment!
         let old_view = evaluate(log.pool, &old_ops);
         let new_view = log.view();
@@ -2843,7 +2843,7 @@ mod tests {
         assert!(old_view.enrolled.contains_key(&dev.device.id));
         assert!(old_view.revocations.iter().any(|r| r.user == bob.device.id));
 
-        // Forwarding the older kfs's preserved SignedOps back to a newer kfs restores full RenewEnrollment lineage!
+        // Forwarding the older puddle's preserved SignedOps back to a newer puddle restores full RenewEnrollment lineage!
         let mut forwarded = Log::new(log.pool);
         forwarded.merge(old_ops.into_values().map(|s| s.signed).collect());
         assert_eq!(forwarded.encode(), log.encode());
@@ -3023,7 +3023,7 @@ mod tests {
         let (_root, creator, mut log, _) = pool();
         let admin = join(&mut log, &creator.key, Role::Admin, "admin");
         assert!(log.invite(&admin.key, Role::Editor, 1, NOW + DAY_MS, NOW).is_err());
-        // An older kfs lets it invite already. The guest gets the key after the admin has.
+        // An older puddle lets it invite already. The guest gets the key after the admin has.
         let seed = [9; 32];
         let id = SecretKey::from_bytes(&seed).public();
         raw(&mut log, &admin.key, Body::Invite { id, role: Role::Editor, expires: NOW + DAY_MS, uses: 1, epoch: 1 });

@@ -123,7 +123,7 @@ fn config_json<T: serde::de::DeserializeOwned>(home: &Path, raw: &[u8]) -> Resul
 }
 
 impl Ticket {
-    const PREFIX: &'static str = "kfs2";
+    const PREFIX: &'static str = "puddle2";
 
     pub fn encode(&self) -> String {
         let bytes = Zeroizing::new(postcard::to_stdvec(self).expect("ticket serializes"));
@@ -133,10 +133,10 @@ impl Ticket {
     pub fn decode(s: &str) -> Result<Self> {
         let s = s.trim();
         if s.starts_with("pool") {
-            bail!("this invite is from an older kfs; ask for a new one from kfs 2");
+            bail!("this invite is from an older puddle; ask for a new one from puddle 2");
         }
         let Some(body) = s.strip_prefix(Self::PREFIX) else {
-            bail!("not a kfs invite (it should start with \"kfs2\")");
+            bail!("not a puddle invite (it should start with \"puddle2\")");
         };
         let upper = Zeroizing::new(body.to_ascii_uppercase());
         let bytes = Zeroizing::new(data_encoding::BASE32_NOPAD
@@ -147,7 +147,7 @@ impl Ticket {
 
     #[cfg(feature = "pairing")]
     pub(crate) fn decode_exact(s: &str) -> Result<Self> {
-        let body = s.strip_prefix(Self::PREFIX).context("not a kfs invite")?;
+        let body = s.strip_prefix(Self::PREFIX).context("not a puddle invite")?;
         let upper = Zeroizing::new(body.to_ascii_uppercase());
         let encoding = data_encoding::BASE32_NOPAD;
         let len = encoding.decode_len(upper.len())?;
@@ -161,8 +161,8 @@ impl Ticket {
 
 /// Protocol name for one pool. The pool's id is public, so this reveals nothing secret.
 pub fn alpn(pool: &EndpointId, proto: &str) -> Vec<u8> {
-    let id = blake3::derive_key("kfs 2026 v2 protocol", pool.as_bytes());
-    format!("kfs/2/{proto}/{}", data_encoding::HEXLOWER.encode(&id[..16])).into_bytes()
+    let id = blake3::derive_key("puddle 2026 v2 protocol", pool.as_bytes());
+    format!("puddle/2/{proto}/{}", data_encoding::HEXLOWER.encode(&id[..16])).into_bytes()
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +248,7 @@ impl Config {
         };
         anyhow::ensure!(!home.join("pending-enrollment.json").try_exists()?
             && !home.join("enrolling/config.json").try_exists()?,
-            "a device enrollment is pending here, retry it or see kfs enrollment pending");
+            "a device enrollment is pending here, retry it or see puddle enrollment pending");
         self.init_locked(home, log)
     }
 
@@ -377,7 +377,7 @@ pub(crate) fn staged_device(dir: &Path, store: Arc<dyn KeyStore>, cancel: Option
 
 fn read_config(home: &Path) -> Result<Zeroizing<Vec<u8>>> {
     fs::read(path(home)).map(Zeroizing::new).with_context(|| {
-        format!("no pool in {}; run `kfs create` or `kfs join` first", home.display())
+        format!("no pool in {}; run `puddle create` or `puddle join` first", home.display())
     })
 }
 
@@ -456,7 +456,7 @@ fn write_private_with(
 ) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     // A concurrent writer must never unlink or publish our partially written file.
-    let tmp = path.with_file_name(format!(".kfs-{:032x}.tmp", rand::random::<u128>()));
+    let tmp = path.with_file_name(format!(".puddle-{:032x}.tmp", rand::random::<u128>()));
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     let result = (|| {
         write(&mut f)?;
@@ -620,7 +620,7 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("kfs-keys-{:032x}", rand::random::<u128>()));
+            let dir = std::env::temp_dir().join(format!("puddle-keys-{:032x}", rand::random::<u128>()));
             fs::create_dir(&dir).unwrap();
             Self(dir)
         }
@@ -1116,7 +1116,7 @@ mod tests {
     #[test]
     fn disk_full_after_short_write_preserves_the_previous_index() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("kfs-full-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-full-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("index.json");
         fs::write(&path, b"old contents").unwrap();
@@ -1131,7 +1131,7 @@ mod tests {
 
     #[test]
     fn failed_directory_sync_is_reported_and_can_be_retried() {
-        let dir = std::env::temp_dir().join(format!("kfs-sync-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-sync-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("index.json");
         write_durable(&path, b"first").unwrap();
@@ -1148,7 +1148,7 @@ mod tests {
     #[test]
     fn interrupted_write_resumes_after_the_written_prefix() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("kfs-interrupt-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-interrupt-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("work.json");
         inject(&path, io::ErrorKind::Interrupted).unwrap();
@@ -1161,7 +1161,7 @@ mod tests {
     fn concurrent_private_writes_publish_whole_files() {
         use std::{fs, os::unix::fs::PermissionsExt, sync::Barrier, thread};
 
-        let dir = std::env::temp_dir().join(format!("kfs-race-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-race-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("work.json");
         let start = Barrier::new(4);
@@ -1191,7 +1191,7 @@ mod tests {
     #[test]
     fn private_writes_leave_other_files_alone() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("kfs-write-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-write-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("work.json");
         let sibling = dir.join("work.tmp");
@@ -1217,8 +1217,8 @@ mod tests {
         let d = Ticket::decode(&t.encode()).unwrap();
         assert_eq!((d.pool, d.name, d.peers), (t.pool, t.name, t.peers));
         assert_eq!(d.invite.unwrap().seed, [7; 32]);
-        assert!(Ticket::decode("kfs2123!").is_err());
+        assert!(Ticket::decode("puddle2123!").is_err());
         assert!(Ticket::decode("nope").is_err());
-        assert!(Ticket::decode("poolabc").unwrap_err().to_string().contains("older kfs"));
+        assert!(Ticket::decode("poolabc").unwrap_err().to_string().contains("older puddle"));
     }
 }

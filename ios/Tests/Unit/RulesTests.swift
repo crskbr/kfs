@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 import XCTest
-@testable import KFS
+@testable import Puddle
 
 final class RulesTests: XCTestCase {
     func testNoDoubleStart() {
@@ -97,7 +97,7 @@ final class RulesTests: XCTestCase {
             .UnsafeLeave(onlyHere: 1, lastCopies: 2, unindexed: 3), .Other(message: "private")]
         for error in errors {
             let text = message(error)
-            XCTAssertFalse(text.isEmpty || text.contains("private") || text.contains("EngineError") || text.contains("kfs"))
+            XCTAssertFalse(text.isEmpty || text.contains("private") || text.contains("EngineError") || text.contains("puddle"))
         }
         XCTAssertEqual(Set(errors.map(message)).count, errors.count)
     }

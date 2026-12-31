@@ -3,11 +3,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use iroh::EndpointId;
-use kfs::cli::{config::Ticket, node::control::{request, Request}};
+use puddle::cli::{config::Ticket, node::control::{request, Request}};
 use serde_json::json;
 
-use kfs::discovery::{owner, record, lookup};
-pub use kfs::discovery::address;
+use puddle::discovery::{owner, record, lookup};
+pub use puddle::discovery::address;
 
 pub async fn dns(home: PathBuf, domain: &str, json: bool) -> Result<()> {
     let name = owner(domain)?;

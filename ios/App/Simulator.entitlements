@@ -2,15 +2,15 @@
 <plist version="1.0">
 <dict>
     <key>application-identifier</key>
-    <string>XLMQR95K98.io.kmbr.kfs.ios</string>
+    <string>XLMQR95K98.com.puddlefs.ios</string>
     <key>keychain-access-groups</key>
     <array>
-        <string>XLMQR95K98.io.kmbr.kfs.ios</string>
-        <string>XLMQR95K98.io.kmbr.kfs.identity</string>
+        <string>XLMQR95K98.com.puddlefs.ios</string>
+        <string>XLMQR95K98.com.puddlefs.identity</string>
     </array>
     <key>com.apple.security.application-groups</key>
     <array>
-        <string>group.io.kmbr.kfs</string>
+        <string>group.com.puddlefs</string>
     </array>
 </dict>
 </plist>

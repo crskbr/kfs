@@ -73,7 +73,7 @@ import XCTest
         XCTAssertTrue(file.waitForExistence(timeout: 5))
     }
 
-    /// Reads a pool's file in the Files app, while KFS is in the background.
+    /// Reads a pool's file in the Files app, while Puddle is in the background.
     func testFilesApp() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -122,12 +122,12 @@ import XCTest
         XCTAssertTrue(places.waitForExistence(timeout: 5), "the list of places")
         // iOS gives an app's only place the name of the app.
         let pool = labelled(files, name)
-        tap(pool.waitForExistence(timeout: 5) ? pool : files.cells["DOC.sidebar.item.KFS"], "the pool in Files")
+        tap(pool.waitForExistence(timeout: 5) ? pool : files.cells["DOC.sidebar.item.Puddle"], "the pool in Files")
         // iOS asks once for each place.
         let turnOn = files.buttons["Turn On"]
         if turnOn.waitForExistence(timeout: 5) { turnOn.tap() }
         tap(labelled(files, "Welcome"), "the file in Files")
-        XCTAssertTrue(files.staticTexts["Welcome to KFS."].waitForExistence(timeout: 20)
+        XCTAssertTrue(files.staticTexts["Welcome to Puddle."].waitForExistence(timeout: 20)
             || files.buttons["Welcome, Actions Menu"].waitForExistence(timeout: 5))
 
         app.activate()

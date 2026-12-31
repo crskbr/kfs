@@ -4,7 +4,7 @@
 //! Unlike the catalog this cannot be made again: nothing here is dropped without a trace.
 use super::*;
 use catalog::{Id, Placed, ROOT, folder, random, Writer};
-use kfs::embedded::{open_bytes, open_file, seal_bytes, seal_file};
+use puddle::embedded::{open_bytes, open_file, seal_bytes, seal_file};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use std::{collections::HashSet, fs};
 
@@ -321,7 +321,7 @@ impl Journal {
 
     pub fn drop_contents(&self, contents: &Contents) { let _ = fs::remove_file(self.file(&contents.file)); }
 
-    fn room(&self) -> Result<u64> { Ok(kfs::embedded::free_space(&self.dir)?.saturating_sub(SPARE)) }
+    fn room(&self) -> Result<u64> { Ok(puddle::embedded::free_space(&self.dir)?.saturating_sub(SPARE)) }
 
     /// `destination` must not exist.
     pub fn export(&self, contents: &Contents, destination: &Path, stop: impl Fn() -> bool) -> Result<()> {
@@ -638,10 +638,10 @@ impl Target<'_> {
         }
     }
 
-    fn stat(&self, path: &str) -> Result<Option<kfs::files::Entry>> {
+    fn stat(&self, path: &str) -> Result<Option<puddle::files::Entry>> {
         match self.pool.wait(self.session.files().stat(path))? {
             Ok(entry) => Ok(Some(entry)),
-            Err(kfs::files::Error::NotFound) => Ok(None),
+            Err(puddle::files::Error::NotFound) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

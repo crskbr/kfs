@@ -5,13 +5,13 @@ import Darwin
 import Foundation
 import SwiftUI
 
-struct KfsStatus: Decodable {
+struct PuddleStatus: Decodable {
     let version: String?
     let build: UInt64?
     let older: Bool?
 
     var description: String {
-        guard let version else { return "Older than the first kfs that reports its version" }
+        guard let version else { return "Older than the first Puddle version that reports its build" }
         let detail: String
         if let build, build > 0, build < 253_402_300_800 { // Before year 10000.
             let date = Date(timeIntervalSince1970: TimeInterval(build))
@@ -19,13 +19,13 @@ struct KfsStatus: Decodable {
         } else {
             detail = "unknown build"
         }
-        return "kfs \(version) (\(detail))" + (older == true ? ", older kfs" : "")
+        return "Puddle \(version) (\(detail))" + (older == true ? ", older version" : "")
     }
 }
 
 struct Peer: Decodable, Identifiable {
     let id: String
-    let kfs: KfsStatus?
+    let puddle: PuddleStatus?
     let name: String
     /// "admin", "editor", "reader" or "storage".
     let role: String
@@ -34,7 +34,7 @@ struct Peer: Decodable, Identifiable {
     /// Whether this device may remove it.
     let removable: Bool
     /// Its invite was no longer valid when it joined, so it cannot read the files.
-    /// Missing from older versions of kfs.
+    /// Missing from older versions of puddle.
     let withheld: Bool?
     let files: Int
 }
@@ -89,7 +89,7 @@ struct PoolStatus: Decodable {
     let updated: UInt64?
     /// This device, as other members see it.
     let id: String
-    let kfs: KfsStatus?
+    let puddle: PuddleStatus?
     let device: String
     /// Nil until an admin has let this device into the pool.
     let role: String?
@@ -99,11 +99,11 @@ struct PoolStatus: Decodable {
     let uptime: Int
     let shared: Int
     let mount: String?
-    /// Whether kfs is set to mount the pool. Nil when that cannot be changed here: the kfs in
+    /// Whether puddle is set to mount the pool. Nil when that cannot be changed here: the puddle in
     /// Terminal decides or is older, or this Mac cannot read the pool.
     let mountOn: Bool?
     let peers: [Peer]
-    // Missing from older versions of kfs, so optional.
+    // Missing from older versions of puddle, so optional.
     let conflicts: Int?
     let onlyHere: Int?
     let lastCopies: Int?
@@ -112,16 +112,16 @@ struct PoolStatus: Decodable {
     let damaged: Int?
     let replicas: Int?
     let cacheLimit: Int?
-    /// Whether the user set a space limit. Missing from older versions of kfs.
+    /// Whether the user set a space limit. Missing from older versions of puddle.
     let cacheLimited: Bool?
     /// Files leave this Mac once a storage device has them.
     let offload: Bool?
     /// Whether files leave only when space is needed, least recently used first.
-    /// Missing from older versions of kfs.
+    /// Missing from older versions of puddle.
     let recent: Bool?
     /// Days old versions are kept in this pool. Nil means forever.
     let historyDays: Int?
-    /// Files deleted on this Mac before kfs stopped to ask. Nil while it has not.
+    /// Files deleted on this Mac before puddle stopped to ask. Nil while it has not.
     let deletesPaused: Int?
     let overwritesPaused: Int?
 
@@ -131,7 +131,7 @@ struct PoolStatus: Decodable {
     }
 }
 
-/// One entry of `kfs pools --json`.
+/// One entry of `puddle pools --json`.
 struct Pool: Decodable, Identifiable {
     let name: String
     /// Missing while the pool is starting or has failed.
@@ -142,11 +142,11 @@ struct Pool: Decodable, Identifiable {
     var folder: URL? { status?.mount.map { URL(fileURLWithPath: $0, isDirectory: true) } }
     /// The user unmounted it. It keeps running, and may still be mounted while files in it are open.
     var unmounted: Bool { status?.mountOn == false }
-    /// The KFS file system extension is off, so kfs cannot mount the pool yet. kfs retries by itself.
-    var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
+    /// The Puddle file system extension is off, so puddle cannot mount the pool yet. puddle retries by itself.
+    var waitsForExtension: Bool { error?.contains("turn on the Puddle file system extension") == true }
 }
 
-/// One entry exposed in the shared read-only KFS root volume (`kfs root status --json`).
+/// One entry exposed in the shared read-only Puddle root volume (`puddle root status --json`).
 struct RootEntry: Decodable, Identifiable, Equatable {
     let name: String
     let kind: String
@@ -184,11 +184,11 @@ actor FinderFavorite {
             if let url = LSSharedFileListItemCopyResolvedURL(item, flags, nil)?.takeRetainedValue() as URL?,
                url.standardizedFileURL.path == folder.standardizedFileURL.path { return true }
         }
-        return KFSAppendFavorite(list, folder as CFURL)
+        return PuddleAppendFavorite(list, folder as CFURL)
     }
 }
 
-/// Live status of the shared KFS root volume (`kfs root status --json`).
+/// Live status of the shared Puddle root volume (`puddle root status --json`).
 struct RootStatus: Decodable, Equatable {
     let enabled: Bool
     let mounted: Bool
@@ -197,21 +197,21 @@ struct RootStatus: Decodable, Equatable {
     let entries: [RootEntry]
 
     var folder: URL? { mounted ? URL(fileURLWithPath: path, isDirectory: true) : nil }
-    var waitsForExtension: Bool { error?.contains("turn on the KFS file system extension") == true }
+    var waitsForExtension: Bool { error?.contains("turn on the Puddle file system extension") == true }
 
     static func toggleArguments(enabled: Bool) -> [String] {
         ["root", enabled ? "on" : "off"]
     }
 }
 
-/// What `kfs create --json` prints. The code is shown once and never kept.
+/// What `puddle create --json` prints. The code is shown once and never kept.
 struct NewPool: Decodable, Identifiable {
     let name: String
     let recovery: String
     var id: String { name }
 }
 
-/// One file in `kfs history --json`: a version replaced, or a file deleted.
+/// One file in `puddle history --json`: a version replaced, or a file deleted.
 struct FileChange: Decodable, Identifiable {
     let path: String
     let deleted: Bool
@@ -249,7 +249,7 @@ enum DeviceRole: String, CaseIterable, Identifiable, Decodable {
     }
 }
 
-/// How files on this Mac are kept or removed. Raw values match `kfs set --offload`.
+/// How files on this Mac are kept or removed. Raw values match `puddle set --offload`.
 enum OffloadMode: String, CaseIterable, Identifiable {
     case off, recent, on
     var id: String { rawValue }
@@ -276,7 +276,7 @@ enum OffloadMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// How `--cache` is passed to `kfs set`.
+/// How `--cache` is passed to `puddle set`.
 enum CacheSetting: Equatable {
     case bytes(Int)
     case `default`
@@ -327,7 +327,7 @@ extension PoolSettings {
     }
 }
 
-/// Arguments of `kfs set` that change `original` into `updated`. Empty when nothing changed.
+/// Arguments of `puddle set` that change `original` into `updated`. Empty when nothing changed.
 func settingsArguments(pool: String, from original: PoolSettings, to updated: PoolSettings) -> [String] {
     var changes: [String] = []
     if let cache = updated.cacheChange(from: original) { changes += ["--cache", cache.argument] }
@@ -366,19 +366,19 @@ func copyToClipboard(_ text: String) {
     NSPasteboard.general.setString(text, forType: .string)
 }
 
-/// The /kfs synthetic link is a system-wide manifest entry, but its destination is
+/// The /puddle synthetic link is a system-wide manifest entry, but its destination is
 /// deliberately the current user's default shared root. Keep planning separate from
 /// authorization so tests can exercise conflicts without touching /etc.
 enum RootShortcutManifest {
-    static let linkName = "kfs"
-    static let managedName = "com.kfs.root"
+    static let linkName = "puddle"
+    static let managedName = "com.puddlefs.root"
 
     static func data(target: URL) throws -> Data {
         let path = target.standardizedFileURL.path
         guard path.hasPrefix("/"), !path.contains("\n"), !path.contains("\r"), !path.contains("\t") else {
             throw CommandError(message: "The shared root path cannot be represented safely in macOS synthetic.d.")
         }
-        return Data("kfs\t\(path)\n".utf8)
+        return Data("puddle\t\(path)\n".utf8)
     }
 
     /// True means this exact dedicated file already owns the requested link.
@@ -387,18 +387,18 @@ enum RootShortcutManifest {
         let sources = [syntheticConf].compactMap { $0 } + otherManifests
         for bytes in sources {
             guard let text = String(data: bytes, encoding: .utf8) else {
-                throw CommandError(message: "A macOS synthetic link manifest is not UTF-8. KFS left it untouched.")
+                throw CommandError(message: "A macOS synthetic link manifest is not UTF-8. Puddle left it untouched.")
             }
             for line in text.split(whereSeparator: \.isNewline) {
                 let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
                 if fields.first == Substring(linkName) {
-                    throw CommandError(message: "Another macOS synthetic link already claims /kfs. KFS left it untouched.")
+                    throw CommandError(message: "Another macOS synthetic link already claims /puddle. Puddle left it untouched.")
                 }
             }
         }
         if let managed {
             guard managed == wanted else {
-                throw CommandError(message: "KFS's synthetic.d entry exists but does not exactly match this user's shared root. It was left untouched.")
+                throw CommandError(message: "Puddle's synthetic.d entry exists but does not exactly match this user's shared root. It was left untouched.")
             }
             return true
         }
@@ -408,7 +408,7 @@ enum RootShortcutManifest {
     static func checkRemoval(target: URL, managed: Data?) throws -> Bool {
         guard let managed else { return false }
         guard managed == (try data(target: target)) else {
-            throw CommandError(message: "The /kfs manifest no longer exactly matches the entry installed by KFS. It was left untouched.")
+            throw CommandError(message: "The /puddle manifest no longer exactly matches the entry installed by Puddle. It was left untouched.")
         }
         return true
     }
@@ -430,13 +430,13 @@ enum RootShortcutShell {
     }
 }
 
-/// Settings row for the optional system-level /kfs shortcut. The admin prompt is
+/// Settings row for the optional system-level /puddle shortcut. The admin prompt is
 /// shown only after the user accepts the explanation; the manifest contains one
 /// exact, app-owned file and removal checks that same exact content.
 struct RootShortcutSettings: View {
     let root: RootStatus?
     private let target = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/KFS-Root/KFS", isDirectory: true)
+        .appendingPathComponent("Library/Puddle-Root/Puddle", isDirectory: true)
     @LocalState private var installed = false
     @LocalState private var message: String?
     @LocalState private var busy = false
@@ -445,10 +445,10 @@ struct RootShortcutSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("Use /kfs shortcut", isOn: Binding(get: { installed }, set: { enabled in
+            Toggle("Use /puddle shortcut", isOn: Binding(get: { installed }, set: { enabled in
                 Task { await change(enabled) }
             })).disabled(busy || (!installed && (root?.enabled != true || root?.path != target.path)))
-            Text("Creates the system-wide /kfs link to this Mac user's read-only shared KFS root. Administrator authorization is required. Restart your Mac to add or remove the link.")
+            Text("Creates the system-wide /puddle link to this Mac user's read-only shared Puddle root. Administrator authorization is required. Restart your Mac to add or remove the link.")
                 .font(.caption).foregroundStyle(.secondary)
             if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
         }
@@ -472,7 +472,7 @@ struct RootShortcutSettings: View {
         var info = stat()
         guard lstat(url.path, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         guard (info.st_mode & S_IFMT) == S_IFREG else {
-            throw CommandError(message: "A synthetic link manifest is not a regular file. KFS left it untouched.")
+            throw CommandError(message: "A synthetic link manifest is not a regular file. Puddle left it untouched.")
         }
         return try Data(contentsOf: url)
     }
@@ -484,22 +484,22 @@ struct RootShortcutSettings: View {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         guard (info.st_mode & S_IFMT) == S_IFDIR else {
-            throw CommandError(message: "The macOS synthetic.d path is not a real directory. KFS left it untouched.")
+            throw CommandError(message: "The macOS synthetic.d path is not a real directory. Puddle left it untouched.")
         }
         return try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
     }
 
     private static func checkRootNameAvailable(target: URL, managedOwned: Bool) throws {
         var info = stat()
-        if lstat("/kfs", &info) == 0 {
+        if lstat("/puddle", &info) == 0 {
             guard (info.st_mode & S_IFMT) == S_IFLNK else {
-                throw CommandError(message: "/kfs already exists and is not a symbolic link. KFS left it untouched.")
+                throw CommandError(message: "/puddle already exists and is not a symbolic link. Puddle left it untouched.")
             }
             var bytes = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
-            let n = readlink("/kfs", &bytes, bytes.count - 1)
+            let n = readlink("/puddle", &bytes, bytes.count - 1)
             guard n >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
             guard managedOwned, String(cString: bytes) == target.path else {
-                throw CommandError(message: "/kfs already exists without KFS's exact matching manifest. KFS left it untouched.")
+                throw CommandError(message: "/puddle already exists without Puddle's exact matching manifest. Puddle left it untouched.")
             }
         } else if errno != ENOENT {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -520,7 +520,7 @@ struct RootShortcutSettings: View {
             let managed = try Self.readOptional(Self.managedFile)
             if enabled {
                 guard root?.enabled == true, root?.path == target.path else {
-                    throw CommandError(message: "Enable the default Shared KFS Volume first. The /kfs shortcut cannot point to a disabled or custom root.")
+                    throw CommandError(message: "Enable the default Shared Puddle Volume first. The /puddle shortcut cannot point to a disabled or custom root.")
                 }
                 let conf = try Self.readOptional(Self.syntheticConf)
                 let others = try Self.directoryEntries(Self.manifestDirectory)
@@ -538,17 +538,17 @@ struct RootShortcutSettings: View {
 
             let verb = enabled ? "add" : "remove"
             let explanation = enabled
-                ? "KFS will add a single /kfs synthetic link for your account at:\n\n\(target.path)\n\nThis requires administrator authorization. The link is global, points to this user's read-only KFS root, and takes effect after a Mac restart."
-                : "KFS will remove only its exact /etc/synthetic.d/\(RootShortcutManifest.managedName) entry for this user's /kfs link. Administrator authorization is required. Restart your Mac to remove /kfs."
+                ? "Puddle will add a single /puddle synthetic link for your account at:\n\n\(target.path)\n\nThis requires administrator authorization. The link is global, points to this user's read-only Puddle root, and takes effect after a Mac restart."
+                : "Puddle will remove only its exact /etc/synthetic.d/\(RootShortcutManifest.managedName) entry for this user's /puddle link. Administrator authorization is required. Restart your Mac to remove /puddle."
             let alert = NSAlert()
-            alert.messageText = "\(verb.capitalized) the /kfs shortcut?"
+            alert.messageText = "\(verb.capitalized) the /puddle shortcut?"
             alert.informativeText = explanation
             alert.addButton(withTitle: enabled ? "Continue to Administrator Authorization" : "Continue to Administrator Authorization")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
             try Self.authorizedChange(enabled: enabled, target: target)
             installed = enabled
-            message = "Restart your Mac for /kfs to \(enabled ? "appear" : "be removed")."
+            message = "Restart your Mac for /puddle to \(enabled ? "appear" : "be removed")."
         } catch {
             installed = Self.ownedEntryMatches(target: target)
             message = error.localizedDescription
@@ -575,12 +575,12 @@ struct RootShortcutSettings: View {
         try process.run()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw CommandError(message: "Administrator authorization did not install the KFS /kfs shortcut (status \(process.terminationStatus)).")
+            throw CommandError(message: "Administrator authorization did not install the Puddle /puddle shortcut (status \(process.terminationStatus)).")
         }
     }
 }
 
-/// Runs the bundled `kfs` and talks to it through its command line, so the app
+/// Runs the bundled `puddle` and talks to it through its command line, so the app
 /// and the terminal always agree about which pools exist.
 @MainActor
 final class Engine: ObservableObject {
@@ -593,17 +593,17 @@ final class Engine: ObservableObject {
     @Published private(set) var loaded = false
     @Published private(set) var problem: String?
 
-    /// True while a pool or the shared root waits for the user to turn on the KFS file system extension.
+    /// True while a pool or the shared root waits for the user to turn on the Puddle file system extension.
     var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) || root?.waitsForExtension == true }
 
-    private static let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/kfs")
-    static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/KFS.log")
+    private static let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/puddle")
+    static let log = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Puddle.log")
 
     private var transferSamples: [String: PoolStatus] = [:]
     private var refreshSequence = 0
     private var appliedRefresh = 0
     private var daemon: Process?
-    /// kfs stops when this pipe closes, so it cannot outlive a crashed app.
+    /// puddle stops when this pipe closes, so it cannot outlive a crashed app.
     private var lifeline: Pipe?
     private var onExit: (() -> Void)?
     private var quitting = false
@@ -618,7 +618,7 @@ final class Engine: ObservableObject {
             do {
                 _ = try await run("root", "default")
             } catch {
-                problem = "KFS could not set up its default Finder volume: \(error.localizedDescription)"
+                problem = "Puddle could not set up its default Finder volume: \(error.localizedDescription)"
             }
             while !quitting {
                 await refresh(checkAlerts: true)
@@ -646,7 +646,7 @@ final class Engine: ObservableObject {
             daemon = process
             lifeline = input
         } catch {
-            problem = "KFS could not start: \(error.localizedDescription)"
+            problem = "Puddle could not start: \(error.localizedDescription)"
             relaunchLater()
         }
     }
@@ -658,8 +658,8 @@ final class Engine: ObservableObject {
         let text = (try? String(contentsOf: Self.log, encoding: .utf8)) ?? ""
         let last = text.split(separator: "\n").last.map(String.init) ?? "no details"
         problem = last.contains("already running")
-            ? "KFS is also running in Terminal. This app shows its pools and takes over when it stops."
-            : "KFS stopped and will restart. \(last)"
+            ? "Puddle is also running in Terminal. This app shows its pools and takes over when it stops."
+            : "Puddle stopped and will restart. \(last)"
         relaunchLater()
     }
 
@@ -743,7 +743,7 @@ final class Engine: ObservableObject {
     private func askAboutDeletes(_ pool: Pool) async {
         guard let files = pool.status?.deletesPaused else { return }
         let alert = Updater.makeAlert("Delete more files from \(pool.name)?",
-                                      "\(files) files were deleted on this Mac in a short time, so KFS stopped there. Every device in the pool loses them. You can bring them back.")
+                                      "\(files) files were deleted on this Mac in a short time, so Puddle stopped there. Every device in the pool loses them. You can bring them back.")
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Bring Them Back")
         alert.addButton(withTitle: "Allow Deleting")
@@ -754,14 +754,14 @@ final class Engine: ObservableObject {
             let text = try await answerDeletes(pool, undo: answer == .alertFirstButtonReturn)
             await Updater.alert(pool.name, text)
         } catch {
-            await Updater.alert("KFS could not do that", error.localizedDescription)
+            await Updater.alert("Puddle could not do that", error.localizedDescription)
         }
     }
 
     private func askAboutOverwrites(_ pool: Pool) async {
         guard let files = pool.status?.overwritesPaused else { return }
         let alert = Updater.makeAlert("Change more files in \(pool.name)?",
-                                      "\(files) files were changed on this Mac in a short time, so KFS stopped there. If you did not expect this, a program may be damaging your files. You can put back what they held before.")
+                                      "\(files) files were changed on this Mac in a short time, so Puddle stopped there. If you did not expect this, a program may be damaging your files. You can put back what they held before.")
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Put Them Back")
         alert.addButton(withTitle: "Allow Changes")
@@ -772,7 +772,7 @@ final class Engine: ObservableObject {
             let text = try await answerOverwrites(pool, undo: answer == .alertFirstButtonReturn)
             await Updater.alert(pool.name, text)
         } catch {
-            await Updater.alert("KFS could not do that", error.localizedDescription)
+            await Updater.alert("Puddle could not do that", error.localizedDescription)
         }
     }
 
@@ -790,7 +790,7 @@ final class Engine: ObservableObject {
         return text
     }
 
-    /// kfs writes its JSON with snake_case keys.
+    /// puddle writes its JSON with snake_case keys.
     private func decode<T: Decodable>(_ type: T.Type, _ text: String) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -817,7 +817,7 @@ final class Engine: ObservableObject {
         try await run(["inspect-ticket"], input: value).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Adds this Mac to a pool as an admin. The code goes to kfs on standard input, never as an argument.
+    /// Adds this Mac to a pool as an admin. The code goes to puddle on standard input, never as an argument.
     func recover(from address: String, code: String) async throws -> String {
         let text = try await run(["recover", "--from", address], input: code)
         await refresh()
@@ -840,7 +840,7 @@ final class Engine: ObservableObject {
         return try decode(HistoryReply.self, text).files
     }
 
-    /// Brings back the version listed by `history`. Returns kfs's line saying what was restored.
+    /// Brings back the version listed by `history`. Returns puddle's line saying what was restored.
     func restore(_ pool: Pool, _ change: FileChange) async throws -> String {
         try await restore(pool: pool.name, path: change.path, version: change.version)
     }
@@ -880,7 +880,7 @@ final class Engine: ObservableObject {
         await refresh()
     }
 
-    /// Leaves the pool and returns kfs's line saying where the files went.
+    /// Leaves the pool and returns puddle's line saying where the files went.
     func leave(_ pool: Pool, force: Bool) async throws -> String {
         let text = try await run(["--pool=\(pool.name)", "leave"] + (force ? ["--force"] : []))
         await refresh()
@@ -891,7 +891,7 @@ final class Engine: ObservableObject {
         try await run(arguments)
     }
 
-    /// `input`, if given, is written to kfs's standard input and then closed.
+    /// `input`, if given, is written to puddle's standard input and then closed.
     private func run(_ arguments: [String], input: String? = nil) async throws -> String {
         let binary = Self.binary
         return try await Task.detached {
@@ -904,7 +904,7 @@ final class Engine: ObservableObject {
             process.standardError = err
             try process.run()
             if let input {
-                // kfs reads this line first. If it has already exited, the write simply fails.
+                // puddle reads this line first. If it has already exited, the write simply fails.
                 try? feed.fileHandleForWriting.write(contentsOf: Data((input + "\n").utf8))
                 try? feed.fileHandleForWriting.close()
             }
@@ -916,7 +916,7 @@ final class Engine: ObservableObject {
                 // The first line is the message; technical causes follow it.
                 var message = failure.split(separator: "\n").first.map(String.init) ?? ""
                 if message.hasPrefix("Error: ") { message.removeFirst(7) }
-                throw CommandError(message: message.isEmpty ? "kfs failed" : message)
+                throw CommandError(message: message.isEmpty ? "puddle failed" : message)
             }
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }.value
@@ -928,7 +928,7 @@ func diagnostics(_ pools: [Pool]) -> String {
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "development"
     let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
     let os = ProcessInfo.processInfo.operatingSystemVersion
-    var lines = ["KFS \(version) (build \(build))", "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+    var lines = ["Puddle \(version) (build \(build))", "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
                  "Pools: \(pools.count)"]
     for (index, pool) in pools.enumerated() {
         lines.append("\nPool \(index + 1)")
@@ -962,7 +962,7 @@ struct PersonalIdentity: Decodable, Identifiable {
         for folder in folders {
             let root = folder.resolvingSymlinksInPath().standardizedFileURL
             if components.starts(with: root.pathComponents.map { $0.lowercased() }) {
-                throw CommandError(message: "Choose a private backup location outside KFS.")
+                throw CommandError(message: "Choose a private backup location outside Puddle.")
             }
         }
     }
@@ -987,7 +987,7 @@ struct EnrollmentPermission: Decodable, Identifiable {
     }
 }
 
-/// One active personally enrolled device from `kfs --pool NAME enrollment devices --json`.
+/// One active personally enrolled device from `puddle --pool NAME enrollment devices --json`.
 struct EnrolledDevice: Decodable, Identifiable, Equatable {
     let user: String
     let device: String
@@ -1027,7 +1027,7 @@ struct EnrolledDevice: Decodable, Identifiable, Equatable {
     }
 }
 
-/// One persistent user entry from `kfs --pool=NAME users list --json`.
+/// One persistent user entry from `puddle --pool=NAME users list --json`.
 struct PoolUser: Decodable, Identifiable, Equatable {
     let id: String
     let name: String?
@@ -1164,7 +1164,7 @@ struct PoolUser: Decodable, Identifiable, Equatable {
     }
 }
 
-/// One pending explicit-approval request from `kfs --pool=NAME enrollment requests --json`.
+/// One pending explicit-approval request from `puddle --pool=NAME enrollment requests --json`.
 struct EnrollmentRequest: Decodable, Identifiable, Equatable {
     let user: String
     let device: String
@@ -1248,8 +1248,8 @@ enum EnrollMode: Equatable {
     static func validatedStorage(_ storage: String?) throws -> String? {
         guard let storage else { return nil }
         let raw = storage.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, raw.hasPrefix("kfs2"), raw.utf8.count <= 16384, !raw.contains(where: \.isWhitespace) else {
-            throw CommandError(message: "Ask for the storage device’s public address from kfs address.")
+        guard !raw.isEmpty, raw.hasPrefix("puddle2"), raw.utf8.count <= 16384, !raw.contains(where: \.isWhitespace) else {
+            throw CommandError(message: "Ask for the storage device’s public address from puddle address.")
         }
         return raw
     }
@@ -1258,7 +1258,7 @@ enum EnrollMode: Equatable {
         guard PersonalIdentity.validID(identity.id) else {
             throw CommandError(message: "Check the full personal ID.")
         }
-        guard address.hasPrefix("kfs2"), address.utf8.count <= 16384, !address.contains(where: \.isWhitespace) else {
+        guard address.hasPrefix("puddle2"), address.utf8.count <= 16384, !address.contains(where: \.isWhitespace) else {
             throw CommandError(message: "Ask the admin for the address from Copy Address.")
         }
         var args = ["enroll"] + flags
@@ -1349,10 +1349,10 @@ extension Engine {
     func backupIdentity(to url: URL) async throws {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let folders = pools.compactMap(\.folder) + [root?.folder].compactMap { $0 } + [
-            home.appendingPathComponent("Library/KFS"),
-            home.appendingPathComponent("Library/KFS-Root"),
-            home.appendingPathComponent(".kfs"),
-            home.appendingPathComponent("kfs"),
+            home.appendingPathComponent("Library/Puddle"),
+            home.appendingPathComponent("Library/Puddle-Root"),
+            home.appendingPathComponent(".puddle"),
+            home.appendingPathComponent("puddle"),
         ]
         try await Task.detached { try PersonalIdentity.checkBackup(url, outside: folders) }.value
         _ = try await run("identity", "backup", "--", url.path)
@@ -1372,8 +1372,8 @@ extension Engine {
             defer { try? file.close() }
             guard let data = try file.read(upToCount: 257), data.count <= 256,
                   let line = String(data: data, encoding: .ascii)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  line.hasPrefix("kfs-user-1-"), !line.contains(where: { $0.isWhitespace }) else {
-                throw CommandError(message: "Choose a KFS personal identity backup.")
+                  line.hasPrefix("puddle-user-1-"), !line.contains(where: { $0.isWhitespace }) else {
+                throw CommandError(message: "Choose a Puddle personal identity backup.")
             }
             return line
         }.value
@@ -1515,7 +1515,7 @@ struct PoolDNSRecord: Decodable {
     let pool: String
     let peer: String
     var line: String { "\(name) 300 IN TXT \"\(value)\"" }
-    var verification: String { "\(name.dropFirst(5).dropLast()) \(pool) \(peer)" }
+    var verification: String { "\(name.dropFirst("_puddle.".count).dropLast()) \(pool) \(peer)" }
 }
 
 extension Engine {

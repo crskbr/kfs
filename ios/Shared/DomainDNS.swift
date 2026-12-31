@@ -41,7 +41,7 @@ final class DomainDNS {
     static func lookup(_ entry: TrustedDomain) throws -> [String] {
         let result = DomainDNS()
         var query: DNSServiceRef?
-        let status = DNSServiceQueryRecord(&query, 0, 0, "_kfs.\(entry.name).", 16, 1,
+        let status = DNSServiceQueryRecord(&query, 0, 0, "_puddle.\(entry.name).", 16, 1,
             { _, flags, _, error, _, type, rrclass, length, data, _, context in
                 guard let context else { return }
                 let state = Unmanaged<DomainDNS>.fromOpaque(context).takeUnretainedValue()

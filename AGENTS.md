@@ -1,6 +1,6 @@
-# Working on kfs
+# Working on Puddle
 
-kfs is a peer-to-peer encrypted file pool in Rust, with a Mac app in `macos/`. People keep
+Puddle is a peer-to-peer encrypted file pool in Rust, with a Mac app in `macos/`. People keep
 their only copy of a file in it, so losing or leaking data is the worst thing a change can do.
 [README.md](README.md) is the user's guide.
 
@@ -17,18 +17,18 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
   conflict name.
 - **Everything from another device is untrusted:** sizes, counts, names and paths. Check the
   signature and the limits before using it. Join requests come from strangers.
-- **Pools mix kfs versions.** For any change to what devices send or store, work out what an
-  older kfs does with it, and say so in the pull request. Fields can be added at the end of
+- **Pools mix Puddle versions.** For any change to what devices send or store, work out what an
+  older Puddle build does with it, and say so in the pull request. Fields can be added at the end of
   an `Announcement`. A new kind of member operation must be safe to ignore: older versions
-  keep it without acting on it. Builds from before that rule reject the whole member log.
+  keep it without acting on it.
 
 ## Ways to do damage
 
-- **Killing by name.** Never `pkill kfs` or `pkill -f e2e.py`. Other sessions run test suites
+- **Killing by name.** Never `pkill puddle` or `pkill -f e2e.py`. Other sessions run test suites
   on the same machine, and a real pool may be mounted. Kill only a process you started.
-- **Using real pools.** Never run a test build against `~/.kfs`, `~/Library/KFS` or `~/kfs`. By hand, give it a
-  temporary `HOME` and `--home`, and `--relay none --no-discovery`. The e2e suite does this.
-- **Touching puddle's data.** See below. It holds a live pool.
+- **Using real pools.** Never run a test build against `~/.puddle`, `~/Library/Puddle` or `~/puddle`.
+  By hand, give it a temporary `HOME` and `--home`, and `--relay none --no-discovery`. The e2e suite does this.
+- **Touching the server puddle's data.** See below. It holds a live pool.
 - **Formatting everything.** The code is not formatted with `cargo fmt`, which would rewrite
   most files. Match the code around your change.
 - **Working over another session.** If `git status` shows changes you did not make, leave them
@@ -49,7 +49,7 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
 A change often works in one place and is missing in another. Check each of these:
 
 - **Both mounts.** FSKit on macOS (`macos/Volume/` and `src/mount/fskit.rs`) and FUSE on Linux (`src/mount/fuse.rs`).
-- **The command line and the Mac app.** The app runs `kfs` and reads its `--json` output
+- **The command line and the Mac app.** The app runs `puddle` and reads its `--json` output
   (`macos/Engine.swift`), so changing that output can break it.
 - **Every role.** Decide what admins, editors, readers and storage devices each get.
 - **Docker.** Storage devices run from `compose.yaml` without a mount.
@@ -64,7 +64,7 @@ A change often works in one place and is missing in another. Check each of these
     python3 tests/random_pool.py --seed 1 --steps 10  # one random pool after cargo build
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
     python3 tests/scale.py --files 10000              # CPU, memory and disk after cargo build --release
-    macos/build.sh                                    # dist/KFS.app and dist/KFS.dmg
+    macos/build.sh                                    # dist/Puddle.app and dist/Puddle.dmg
     scripts/check-apple.sh                            # type-check for macOS and iOS, also on Linux
 
 - For a longer local run use `python3 tests/random_pool.py --minutes 20`. Run it separately
@@ -76,7 +76,7 @@ A change often works in one place and is missing in another. Check each of these
 - The suite mostly waits on timers, so it picks how many scenarios to run at once from the
   cores and memory. Do not split it into parallel runs yourself.
 - Test with the debug build. Rebuilding the release build after an edit costs more CPU
-  than it saves. If `macos/build.sh` has just run, `KFS_BIN=target/release/kfs` is cheaper.
+  than it saves. If `macos/build.sh` has just run, `PUDDLE_BIN=target/release/puddle` is cheaper.
 - Logic gets a unit test beside it. What needs real processes or mounts goes into an existing
   e2e scenario where one fits. A fix for lost data, leaked data or devices that disagree
   always comes with a test that fails without it.
@@ -91,11 +91,11 @@ build output instead, before the first build. In the new worktree, run:
 Use a worktree when another session is working in the main checkout. Otherwise work there.
 Put worktrees next to the main checkout, and remove them when done.
 
-## The server, puddle
+## The server puddle
 
-It has 2 GB of memory and runs a live kfs container. Do not compile or build Docker images
-there: push, and let it pull `ghcr.io/crskbr/kfs`. Its `/tmp` is held in memory, so put large
-files in `/var/tmp`. Tests that have to run there run alone, with `KFS_E2E_JOBS` at 4 or less.
+The server puddle has 2 GB of memory and runs a live Puddle container. Do not compile or build Docker images
+on the server puddle: push, and let it pull `ghcr.io/puddlefs/puddle`. Its `/tmp` is held in memory, so put large
+files in `/var/tmp`. Tests that have to run on the server puddle run alone, with `PUDDLE_E2E_JOBS` at 4 or less.
 
 ## Making changes
 

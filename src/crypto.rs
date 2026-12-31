@@ -39,7 +39,7 @@ const ENC_LEN: usize = 32;
 const RECOVERY_LETTERS: usize = 56;
 
 pub fn derive(key: &Key, purpose: &str) -> Key {
-    blake3::derive_key(&format!("kfs 2026 v2 {purpose}"), key)
+    blake3::derive_key(&format!("puddle 2026 v2 {purpose}"), key)
 }
 
 /// Number of segments: an empty file still has one (empty, final) segment.
@@ -97,7 +97,7 @@ fn file_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
 }
 
 /// The key of a symbolic link, whose contents are its target. Its last bytes mark it as one,
-/// so that whoever has the file list can tell without fetching anything. An older kfs uses
+/// so that whoever has the file list can tell without fetching anything. An older puddle uses
 /// the key like any other and shows a file with the target in it.
 fn link_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
     let mut key = file_key(&derive(secret, "links"), plain, size);
@@ -107,7 +107,7 @@ fn link_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
 }
 
 fn link_mark(key: &Key, plain: &[u8; 32]) -> [u8; 8] {
-    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 symbolic link");
+    let mut h = blake3::Hasher::new_derive_key("puddle 2026 v2 symbolic link");
     h.update(&key[..24]).update(plain);
     h.finalize().as_bytes()[..8].try_into().expect("8 bytes")
 }
@@ -122,7 +122,7 @@ pub fn chunk_key(secret: &Key, plain: &[u8; 32], size: u64) -> Key {
 }
 
 /// The key of a chunk list, which also carries the chunked mark and the real file size
-/// so a reader can tell from the index without fetching the list. An older kfs uses it
+/// so a reader can tell from the index without fetching the list. An older puddle uses it
 /// like any other key and opens the list's readable notice.
 pub fn chunk_list_key(
     secret: &Key,
@@ -146,13 +146,13 @@ pub fn chunk_list_key(
 }
 
 fn chunk_size_mask(key: &Key, plain: &[u8; 32]) -> [u8; 8] {
-    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 chunked size");
+    let mut h = blake3::Hasher::new_derive_key("puddle 2026 v2 chunked size");
     h.update(&key[..16]).update(plain);
     h.finalize().as_bytes()[..8].try_into().expect("8 bytes")
 }
 
 fn chunk_list_mark(key: &Key, plain: &[u8; 32]) -> [u8; 8] {
-    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 chunk list");
+    let mut h = blake3::Hasher::new_derive_key("puddle 2026 v2 chunk list");
     h.update(&key[..24]).update(plain);
     h.finalize().as_bytes()[..8].try_into().expect("8 bytes")
 }
@@ -589,7 +589,7 @@ mod tests {
     impl Scratch {
         fn new(name: &str) -> Self {
             let dir =
-                std::env::temp_dir().join(format!("kfs-crypto-{}-{name}", std::process::id()));
+                std::env::temp_dir().join(format!("puddle-crypto-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -788,7 +788,7 @@ mod tests {
         assert!(is_link_key(&link.key, &link.plain) && !is_link_key(&file.key, &file.plain));
         assert_eq!(link.plain, file.plain);
         assert_ne!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
-        // As an older kfs does.
+        // As an older puddle does.
         open_file(&link.key, link.size, &a, &out, || false).unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"../docs/plan.txt");
         // The mark is of no use with other contents.
@@ -831,7 +831,7 @@ mod tests {
         seal_file(&src, &dst, &[6; 32], || false).unwrap();
     }
 
-    /// Pools mix kfs versions, and older ones seal segments with RustCrypto.
+    /// Pools mix puddle versions, and older ones seal segments with RustCrypto.
     #[test]
     fn segments_match_rustcrypto() {
         use chacha20poly1305::ChaCha20Poly1305;

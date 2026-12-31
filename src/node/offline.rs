@@ -86,7 +86,7 @@ impl Core {
             if stop {
                 return Ok(json!(format!("Removed the mark at {:?}", display(&path))));
             }
-            return Ok(json!(format!("Keeping {:?} on this device. Run `kfs keep` to see progress.", display(&path))));
+            return Ok(json!(format!("Keeping {:?} on this device. Run `puddle keep` to see progress.", display(&path))));
         }
         let mut rows: BTreeMap<_, _> = self.marks.read().unwrap().paths.iter().cloned()
             .map(|p| (p, Progress::default())).collect();
@@ -104,9 +104,9 @@ impl Core {
         let path = if path == "." { String::new() } else { path };
         let mut marks = self.marks.read().unwrap().paths.clone();
         if stop {
-            ensure!(marks.remove(&path), "no mark at {:?}; run `kfs keep` to see marked paths", display(&path));
+            ensure!(marks.remove(&path), "no mark at {:?}; run `puddle keep` to see marked paths", display(&path));
         } else {
-            ensure!(self.checkout().is_none(), "run `kfs checkout HEAD` to keep files from the live pool");
+            ensure!(self.checkout().is_none(), "run `puddle checkout HEAD` to keep files from the live pool");
             ensure!(path.is_empty() || crate::index::path_ok(&path) && !storage::hidden(&path), "invalid pool path");
             let spelled = self.spelled(&path);
             if !self.with_tree(|t| t.find(&spelled).is_some()) {

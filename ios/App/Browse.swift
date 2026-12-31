@@ -135,7 +135,7 @@ struct Browser: View {
             Button("Don’t add", role: .destructive) { Task { await model.discard(item) } }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text("KFS will delete its copy of \(item.name). It isn’t in the pool yet, so check that you still have the original.")
+            Text("Puddle will delete its copy of \(item.name). It isn’t in the pool yet, so check that you still have the original.")
         }
     }
 

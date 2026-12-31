@@ -6,7 +6,7 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 ios/build-engine.sh --host
 host=ios/build/host
 xcrun swiftc -swift-version 6 -parse-as-library -I "$host/Headers" \
-    "$host/kfs_engine.swift" ios/tests/Smoke.swift "${CARGO_TARGET_DIR:-target}/debug/libkfs_engine.a" \
+    "$host/puddle_engine.swift" ios/tests/Smoke.swift "${CARGO_TARGET_DIR:-target}/debug/libpuddle_engine.a" \
     -lresolv -lsqlite3 -framework Network -framework SystemConfiguration -o "$host/smoke"
 HOME=$(mktemp -d)
 export HOME

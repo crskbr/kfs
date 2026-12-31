@@ -2,7 +2,7 @@
 import AppKit
 import SwiftUI
 
-/// What `kfs info --json` prints for a file or a folder.
+/// What `puddle info --json` prints for a file or a folder.
 struct FileInfo: Decodable {
     struct Device: Decodable {
         let name: String
@@ -59,9 +59,9 @@ enum InfoWindow {
         }
     }
 
-    /// Handles `kfs://info?path=…`, which the Finder extension opens.
+    /// Handles `puddle://info?path=…`, which the Finder extension opens.
     static func show(link: URL) {
-        guard link.scheme == "kfs", link.host() == "info",
+        guard link.scheme == "puddle", link.host() == "info",
               let query = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems
         else { return }
         for case let path? in query.filter({ $0.name == "path" }).prefix(10).map(\.value) where path.hasPrefix("/") {

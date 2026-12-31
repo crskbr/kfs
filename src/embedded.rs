@@ -419,7 +419,7 @@ mod tests {
         assert!(storage_peer(&invite, pool, admin).is_err());
 
         assert!(storage_peer("", pool, admin).is_err());
-        assert!(storage_peer("kfs2 bad", pool, admin).is_err());
-        assert!(storage_peer(&format!("kfs2{}", "a".repeat(16381)), pool, admin).is_err());
+        assert!(storage_peer("puddle2 bad", pool, admin).is_err());
+        assert!(storage_peer(&format!("puddle2{}", "a".repeat(16378)), pool, admin).is_err());
     }
 }

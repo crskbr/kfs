@@ -18,7 +18,7 @@ use nfs3_server::{
 };
 use nfsstat3::*;
 
-use super::{Item, Kfs, Res, Type, error, read_at};
+use super::{Item, Puddle, Res, Type, error, read_at};
 use crate::index::FileBody;
 
 struct Open {
@@ -45,7 +45,7 @@ pub(super) struct Changes {
 }
 
 pub(super) struct Files {
-    pub fs: Kfs,
+    pub fs: Puddle,
     /// Open files by inode.
     open: Mutex<HashMap<u64, Open>>,
 }
@@ -55,7 +55,7 @@ pub(super) fn id(ino: u64) -> FileHandleU64 {
 }
 
 impl Files {
-    pub fn new(fs: Kfs) -> Self {
+    pub fn new(fs: Puddle) -> Self {
         Self { fs, open: Default::default() }
     }
 
@@ -320,7 +320,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn changing_much_of_the_pool_pauses_and_can_be_undone() {
-        let home = std::env::temp_dir().join(format!("kfs-overwrites-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-overwrites-{}", rand::random::<u64>()));
         std::fs::create_dir_all(home.join("work")).unwrap();
         let names: Vec<String> = (0..POOL).map(|i| format!("{i:03}")).collect();
         for name in &names {
@@ -335,7 +335,7 @@ mod tests {
             Discovery::default(), crate::settings::Saved::default());
         let (_tx, mut stop) = tokio::sync::watch::channel(false);
         let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();
-        let files = Files::new(Kfs::new(core.clone(), 501, 20));
+        let files = Files::new(Puddle::new(core.clone(), 501, 20));
         let shared = async || core.unshared().await.unwrap() == 0 && core.saved().await;
         eventually("all files are shared", async || core.with_tree(|t| t.file_count()) == POOL && shared().await).await;
         // Half of them are only in the pool by now, and half still in the work folder.

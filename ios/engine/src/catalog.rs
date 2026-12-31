@@ -3,7 +3,7 @@
 //! engine's own. The engine writes it, and it can always be made again from the index.
 //! Names, sizes and keys are sealed; only random IDs and counters are readable.
 use super::*;
-use kfs::embedded::{FileBody, Place, open_bytes, seal_bytes};
+use puddle::embedded::{FileBody, Place, open_bytes, seal_bytes};
 use journal::{Change, Journal, Over, Overlay};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{collections::hash_map::Entry as Slot, fs};
@@ -155,7 +155,7 @@ impl View for embedded::View<'_> {
 impl Source for Session {
     fn view(&self, look: &mut dyn FnMut(&dyn View)) { Session::view(self, |v| look(v)) }
     fn about(&self) -> About {
-        About { name: self.status().pool, can_edit: self.role().is_some_and(kfs::Role::edits) }
+        About { name: self.status().pool, can_edit: self.role().is_some_and(puddle::Role::edits) }
     }
 }
 
@@ -709,7 +709,7 @@ impl Catalog {
             names.reverse();
             Ok(Ok(names.join("/")))
         })??;
-        Ok(kfs::files::check_path(&path)?)
+        Ok(puddle::files::check_path(&path)?)
     }
 
     /// For the light client. Never leaves Rust, since it holds the file's key.

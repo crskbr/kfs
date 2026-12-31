@@ -4,6 +4,6 @@
 !Cargo.toml
 !Cargo.lock
 !src
-!docker/kfs
+!docker/puddle
 !build.rs
 !ios/engine/Cargo.toml

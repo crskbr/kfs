@@ -64,7 +64,7 @@ pub fn new_home(base: &Path, name: &str, selected: Option<&str>) -> Result<PathB
     }
 }
 
-/// Files being written or edited. The only readable copies kfs keeps.
+/// Files being written or edited. The only readable copies puddle keeps.
 pub fn work(home: &Path) -> Result<PathBuf> {
     let dir = home.join("work");
     if dir.is_symlink() {
@@ -87,13 +87,13 @@ pub fn work(home: &Path) -> Result<PathBuf> {
 /// folder is out of the way. Linux file managers do not, so there it is in plain sight.
 #[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn mount_root(user: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") { user.join("Library/KFS") } else { old_mount_root(user) }
+    if cfg!(target_os = "macos") { user.join("Library/Puddle") } else { old_mount_root(user) }
 }
 
-/// Where every kfs mounted pools before macOS got its own place.
+/// Where every puddle mounted pools before macOS got its own place.
 #[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn old_mount_root(user: &Path) -> PathBuf {
-    user.join("kfs")
+    user.join("puddle")
 }
 
 /// Default mount point of the shared root volume that lists local pools and
@@ -101,7 +101,7 @@ pub fn old_mount_root(user: &Path) -> PathBuf {
 /// collides with a pool's own name.
 #[cfg(any(target_os = "macos", target_os = "linux", feature = "cli", test))]
 pub fn shared_root(user: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") { user.join("Library/KFS-Root/KFS") } else { user.join("kfs-root") }
+    if cfg!(target_os = "macos") { user.join("Library/Puddle-Root/Puddle") } else { user.join("puddle-root") }
 }
 
 #[cfg(test)]
@@ -109,9 +109,9 @@ mod tests {
     use super::*;
     #[test]
     fn mounts_under_home() {
-        let root = if cfg!(target_os = "macos") { "/home/me/Library/KFS" } else { "/home/me/kfs" };
+        let root = if cfg!(target_os = "macos") { "/home/me/Library/Puddle" } else { "/home/me/puddle" };
         assert_eq!(mount_root(Path::new("/home/me")), Path::new(root));
-        let shared = if cfg!(target_os = "macos") { "/home/me/Library/KFS-Root/KFS" } else { "/home/me/kfs-root" };
+        let shared = if cfg!(target_os = "macos") { "/home/me/Library/Puddle-Root/Puddle" } else { "/home/me/puddle-root" };
         assert_eq!(shared_root(Path::new("/home/me")), Path::new(shared));
     }
 

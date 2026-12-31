@@ -63,7 +63,7 @@ struct IdentityKeychain: Sendable {
         var q: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
             kSecAttrAccessGroup: group,
-            kSecAttrService: scope == .iCloud ? "io.kmbr.kfs.identity.sync" : "io.kmbr.kfs.identity.local",
+            kSecAttrService: scope == .iCloud ? "com.puddlefs.identity.sync" : "com.puddlefs.identity.local",
             kSecAttrSynchronizable: scope == .iCloud
         ]
         #if os(macOS)
@@ -155,7 +155,7 @@ extension IdentityKeychain {
 extension IdentityKeychain.Failure: LocalizedError {
     var errorDescription: String? {
         switch self {
-        case .unavailable(errSecMissingEntitlement): "This build is missing the shared KFS Keychain entitlement."
+        case .unavailable(errSecMissingEntitlement): "This build is missing the shared Puddle Keychain entitlement."
         case .unavailable(let code): "Keychain is unavailable (\(code)). Unlock this device and try again."
         case .invalidRecord: "The identity could not be verified. No replacement was made."
         case .alreadyExists, .chooseIdentity: "An identity already exists in Keychain. Refresh to see the available IDs."
@@ -165,6 +165,6 @@ extension IdentityKeychain.Failure: LocalizedError {
 
 extension IdentityKeychain {
     static var sharedGroup: String {
-        Bundle.main.object(forInfoDictionaryKey: "KFSIdentityGroup") as? String ?? ""
+        Bundle.main.object(forInfoDictionaryKey: "PuddleIdentityGroup") as? String ?? ""
     }
 }

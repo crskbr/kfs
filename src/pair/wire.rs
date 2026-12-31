@@ -8,9 +8,9 @@ use zeroize::Zeroizing;
 use crate::crypto::{self, Key};
 use super::{AttemptId, Error, Flow, MAX_MESSAGE, Outgoing, RequestId, Result};
 
-const LABEL: &str = "kfs-code-join-v2";
-const ID_A: &[u8] = b"kfs-code-join-v2 approver";
-const ID_N: &[u8] = b"kfs-code-join-v2 new device";
+const LABEL: &str = "puddle-code-join-v2";
+const ID_A: &[u8] = b"puddle-code-join-v2 approver";
+const ID_N: &[u8] = b"puddle-code-join-v2 new device";
 const HEADER: usize = 34;
 const OVERHEAD: usize = 40; // seal_bytes nonce and authentication tag
 const BUCKETS: [usize; 5] = [256, 1024, 4096, 8192, 16240];
@@ -171,5 +171,5 @@ pub(super) struct SignedDevice {
 }
 
 pub(super) fn device_message(transcript: &Key, pool: iroh::EndpointId, device: &super::Device) -> Result<Vec<u8>> {
-    postcard::to_stdvec(&("kfs-code-join-v2 device", transcript, pool, device)).map_err(|_| Error::Rejected)
+    postcard::to_stdvec(&("puddle-code-join-v2 device", transcript, pool, device)).map_err(|_| Error::Rejected)
 }

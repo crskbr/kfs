@@ -72,7 +72,7 @@ impl App {
         let _ = fs::remove_file(&out);
         bytes
     }
-    fn body(&self, p: &Pool, path: &str) -> kfs::embedded::FileBody {
+    fn body(&self, p: &Pool, path: &str) -> puddle::embedded::FileBody {
         p.call(|s| Ok(p.wait(s.body(path))??)).unwrap()
     }
 }
@@ -233,7 +233,7 @@ fn crash_after(crash: usize) -> bool {
 
     fs::remove_file(app.folder().join("on")).unwrap();
     let p = app.start();
-    let id = kfs::embedded::pool_id(app.dir.path(), "test").unwrap();
+    let id = puddle::embedded::pool_id(app.dir.path(), "test").unwrap();
     let run = |crash| {
         CRASH.set(crash);
         let keys = Arc::new(Keys(Box::new(app.memory.clone())));

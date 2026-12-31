@@ -62,7 +62,7 @@ struct InviteScanner: View {
                     start()
                 } else {
                     denied = true
-                    problem = "KFS may not use the camera. Allow it in System Settings, or paste the invite instead."
+                    problem = "Puddle may not use the camera. Allow it in System Settings, or paste the invite instead."
                 }
             }
         }
@@ -73,7 +73,7 @@ struct InviteScanner: View {
         scanner.onCode = { code in
             guard open else { return }
             guard let invite = InviteCode.invite(from: code) else {
-                note = "That is not a kfs invite."
+                note = "That is not a Puddle invite."
                 return
             }
             end()
@@ -118,7 +118,7 @@ private final class CameraScanner: NSObject, AVCaptureVideoDataOutputSampleBuffe
     let session = AVCaptureSession()
     var onCode: ((String) -> Void)?
     var onFailure: (() -> Void)?
-    private let queue = DispatchQueue(label: "io.kmbr.kfs.invite-camera")
+    private let queue = DispatchQueue(label: "com.puddlefs.invite-camera")
     private var stopped = false
     private var observers: [NSObjectProtocol] = []
 

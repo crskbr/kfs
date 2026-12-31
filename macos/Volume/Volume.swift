@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-// The file system macOS loads for the socket of a running kfs. It only forwards: the pool logic is in kfs.
+// The file system macOS loads for the socket of a running puddle. It only forwards: the pool logic is in puddle.
 import FSKit
 import Foundation
 import os
 
-private let log = Logger(subsystem: "io.kmbr.kfs.fs", category: "volume")
+private let log = Logger(subsystem: "com.puddlefs.fs", category: "volume")
 
 @main struct Module: UnaryFileSystemExtension {
     var fileSystem: FileSystem { FileSystem() }
@@ -13,10 +13,10 @@ private let log = Logger(subsystem: "io.kmbr.kfs.fs", category: "volume")
 private func posix(_ code: Int32) -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
 private func posix(_ failure: Failure) -> NSError { posix(failure.errno) }
 
-/// The socket of a running kfs, which is what gets mounted. Only one in the group container counts.
+/// The socket of a running puddle, which is what gets mounted. Only one in the group container counts.
 private func socket(_ resource: FSResource) -> (path: String, id: UUID)? {
     guard let url = (resource as? FSPathURLResource)?.url,
-          let group = Bundle.main.object(forInfoDictionaryKey: "KFSAppGroup") as? String,
+          let group = Bundle.main.object(forInfoDictionaryKey: "PuddleAppGroup") as? String,
           let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return nil }
     let name = url.lastPathComponent
     guard url.deletingLastPathComponent().resolvingSymlinksInPath().path == container.resolvingSymlinksInPath().path,
@@ -31,7 +31,7 @@ final class FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
     func probeResource(resource: FSResource, replyHandler reply: @escaping (FSProbeResult?, (any Error)?) -> Void) {
         guard let (_, uuid) = socket(resource) else { return reply(.notRecognized, nil) }
-        reply(.usable(name: "kfs", containerID: FSContainerIdentifier(uuid: uuid)), nil)
+        reply(.usable(name: "puddle", containerID: FSContainerIdentifier(uuid: uuid)), nil)
     }
 
     func loadResource(resource: FSResource, options: FSTaskOptions, replyHandler reply: @escaping (FSVolume?, (any Error)?) -> Void) {
@@ -41,7 +41,7 @@ final class FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
             client = try Client(path: path)
         } catch {
             let code = (error as? Failure)?.errno ?? EIO
-            log.error("cannot connect to kfs: \(code)")
+            log.error("cannot connect to puddle: \(code)")
             return reply(nil, posix(code))
         }
         client.send(.hello) { result in
@@ -52,7 +52,7 @@ final class FileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
                 reply(nil, posix(failure))
             case .success(let hello):
                 guard hello.version == wireVersion, hello.root.id == wireRoot, hello.root.dir else {
-                    log.error("kfs speaks another version: \(hello.version)")
+                    log.error("puddle speaks another version: \(hello.version)")
                     client.close()
                     return reply(nil, posix(EPROTONOSUPPORT))
                 }
@@ -84,7 +84,7 @@ final class Item: FSItem {
     var isDir: Bool { kind == .folder }
     var attr: Attr
     var removed = false
-    /// OPENs that kfs has answered and no CLOSE has undone.
+    /// OPENs that puddle has answered and no CLOSE has undone.
     var opens = 0
     var cacheMode = FSVolume.DataCacheMode.none
     var coherency = FSVolume.KernelCacheCoherencyType.noCache
@@ -243,7 +243,7 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
     var volumeStatistics: FSStatFSResult {
         let (s, stale) = locked { (statistics, !refreshing && DispatchTime.now() > statisticsAt + 2) }
         if stale { refreshStatistics {} }
-        let out = FSStatFSResult(fileSystemTypeName: "kfs")
+        let out = FSStatFSResult(fileSystemTypeName: "puddle")
         out.blockSize = s.blockSize == 0 ? 4096 : Int(s.blockSize)
         out.ioSize = maxData
         out.totalBlocks = s.blocks
@@ -559,7 +559,7 @@ final class Volume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler, FSVol
         }
     }
 
-    /// Never write-back: a write must reach kfs before it returns, or a remote change could be overwritten.
+    /// Never write-back: a write must reach puddle before it returns, or a remote change could be overwritten.
     private func grant(_ item: Item, _ mode: FSVolume.DataCacheMode) -> FSVolume.KernelCacheCoherencyType {
         item.cacheMode = mode
         switch mode {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! `kfs leave`: stop a pool, save the files stored here in a normal folder, and delete
+//! `puddle leave`: stop a pool, save the files stored here in a normal folder, and delete
 //! the pool's data from this device.
 //! Other members keep their copies, and learn that this device holds none any more.
 use std::{
@@ -16,7 +16,7 @@ use crate::{config::{self, Config, KeyStore}, node::Status};
 use crate::layout;
 
 /// Present while a pool is being left. A running pool stops when it sees this file,
-/// and no kfs starts a pool that has it.
+/// and no puddle starts a pool that has it.
 pub const MARKER: &str = "leaving";
 #[cfg(feature = "cli")]
 const WAIT: Duration = Duration::from_secs(30);
@@ -24,7 +24,7 @@ const WAIT: Duration = Duration::from_secs(30);
 #[cfg(feature = "cli")]
 const SETTLED: u64 = 12;
 
-/// Names kfs creates inside a pool home: the only things `leave` deletes, besides the
+/// Names puddle creates inside a pool home: the only things `leave` deletes, besides the
 /// mount folder. `config.json` comes first on purpose.
 pub const OWN_FILES: &[&str] = &[
     "config.json",
@@ -107,7 +107,7 @@ pub fn clear_pairing_stage(stage: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The lock a running pool holds for its whole life. None if another kfs holds it.
+/// The lock a running pool holds for its whole life. None if another puddle holds it.
 pub fn try_lock(home: &Path) -> Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
     let path = lock_path(home);
@@ -119,7 +119,7 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
     }
 }
 
-/// Leave the pool in `home`. `base` is the kfs home, which may itself be this pool;
+/// Leave the pool in `home`. `base` is the puddle home, which may itself be this pool;
 /// `user` is the user's home folder, where the files go unless `files_to` says otherwise.
 /// Returns the one line to print. Call from a multithreaded Tokio runtime.
 #[cfg(feature = "cli")]
@@ -153,7 +153,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     let outside = running.as_ref().is_some_and(|s| s.role.is_none());
     if !force && !outside {
         match &running {
-            None => bail!("start kfs first so it can check that your files are safe, or use --force"),
+            None => bail!("start puddle first so it can check that your files are safe, or use --force"),
             Some(s) => {
                 if let Some(risk) = risks(s) {
                     let risks = risk.describe(s.role.as_deref() == Some("storage"));
@@ -253,7 +253,7 @@ pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::
                 0
             }
             cfg => save_files(home, &dest, &cfg?).with_context(|| {
-                format!("nothing was deleted; run `kfs --pool {name:?} leave --force` to try again")
+                format!("nothing was deleted; run `puddle --pool {name:?} leave --force` to try again")
             })?,
         }
     };
@@ -363,10 +363,10 @@ fn move_files(files: &Path, dest: &Path) -> Result<()> {
     std::fs::remove_dir(files).context("removing the empty work folder")
 }
 
-/// Create a new empty folder `<name> (left kfs)`, or the same with " 2", " 3"... after it.
+/// Create a new empty folder `<name> (left puddle)`, or the same with " 2", " 3"... after it.
 /// An existing entry is never reused.
 fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
-    let base = format!("{name} (left kfs)");
+    let base = format!("{name} (left puddle)");
     for n in 1..10_000 {
         let dir = parent.join(if n == 1 { base.clone() } else { format!("{base} {n}") });
         match std::fs::create_dir(&dir) {
@@ -378,7 +378,7 @@ fn create_destination(parent: &Path, name: &str) -> Result<PathBuf> {
     bail!("no free folder name starting with {base:?} in {}", parent.display())
 }
 
-/// Delete what kfs created in the pool home, `config.json` first. Never the home itself.
+/// Delete what puddle created in the pool home, `config.json` first. Never the home itself.
 fn delete_own(home: &Path) -> Result<()> {
     for name in OWN_FILES {
         let path = home.join(name);
@@ -404,18 +404,18 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kfs-test-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("puddle-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
     #[test]
-    fn deletes_only_kfs_names() {
+    fn deletes_only_puddle_names() {
         assert_eq!(OWN_FILES[0], "config.json");
         for name in OWN_FILES.iter().chain(OWN_DIRS) {
             assert!(!name.contains('/'), "{name}");
-            assert!(!matches!(*name, "pools" | "start.lock" | "work" | "kfs"), "{name}");
+            assert!(!matches!(*name, "pools" | "start.lock" | "work" | "puddle"), "{name}");
         }
         let mut sorted = OWN_FILES.to_vec();
         sorted.sort();
@@ -427,13 +427,13 @@ mod tests {
     fn destinations_never_reuse_an_entry() {
         let parent = scratch("leave-dest");
         let first = create_destination(&parent, "family").unwrap();
-        assert_eq!(first, parent.join("family (left kfs)"));
+        assert_eq!(first, parent.join("family (left puddle)"));
         let second = create_destination(&parent, "family").unwrap();
-        assert_eq!(second, parent.join("family (left kfs) 2"));
-        std::fs::write(parent.join("family (left kfs) 3"), b"someone's file").unwrap();
+        assert_eq!(second, parent.join("family (left puddle) 2"));
+        std::fs::write(parent.join("family (left puddle) 3"), b"someone's file").unwrap();
         let fourth = create_destination(&parent, "family").unwrap();
-        assert_eq!(fourth, parent.join("family (left kfs) 4"));
-        assert_eq!(std::fs::read(parent.join("family (left kfs) 3")).unwrap(), b"someone's file");
+        assert_eq!(fourth, parent.join("family (left puddle) 4"));
+        assert_eq!(std::fs::read(parent.join("family (left puddle) 3")).unwrap(), b"someone's file");
         std::fs::remove_dir_all(&parent).ok();
     }
 

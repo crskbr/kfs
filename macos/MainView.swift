@@ -41,8 +41,8 @@ struct MainView: View {
             if engine.needsFileSystemExtension {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Turn on the KFS file system").font(.headline)
-                        Text("In System Settings, under Login Items & Extensions, choose By Category, open File System Extensions and turn on KFS. The switch under By App does not work.")
+                        Text("Turn on the Puddle file system").font(.headline)
+                        Text("In System Settings, under Login Items & Extensions, choose By Category, open File System Extensions and turn on Puddle. The switch under By App does not work.")
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
@@ -54,7 +54,7 @@ struct MainView: View {
             }
             if updater.available {
                 HStack {
-                    Label("A new version of KFS is available.", systemImage: "arrow.down.circle.fill")
+                    Label("A new version of Puddle is available.", systemImage: "arrow.down.circle.fill")
                     Spacer()
                     Button(updater.busy ? "Updating…" : "Update and Restart") { Task { await updater.install() } }
                         .disabled(updater.busy)
@@ -118,7 +118,7 @@ struct MainView: View {
                 Divider()
                 SettingsLink { Text("Advanced Settings…") }
             } label: {
-                Label("Manage KFS", systemImage: "ellipsis")
+                Label("Manage Puddle", systemImage: "ellipsis")
             }
             .menuIndicator(.hidden)
             .help("Identity, recovery and settings")
@@ -136,7 +136,7 @@ struct MainView: View {
                 Image(nsImage: mascot).resizable().scaledToFit().frame(height: 112).accessibilityHidden(true)
             }
             Text("Your files, together in Finder").font(.title2.bold())
-            Text("Create a pool or join one to open its files from Finder. KFS keeps encrypted copies on your devices and syncs directly between them.")
+            Text("Create a pool or join one to open its files from Finder. Puddle keeps encrypted copies on your devices and syncs directly between them.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
             HStack(spacing: 10) {
                 Button("Join Pool…") { adding = .join }
@@ -176,7 +176,7 @@ private struct SharedRootRow: View {
                 : "Mounted in Finder · \(count == 1 ? "1 entry" : "\(count) entries")"
         }
         if root.enabled {
-            return root.waitsForExtension ? "Waiting for KFS file system extension" : "Mounting in Finder…"
+            return root.waitsForExtension ? "Waiting for Puddle file system extension" : "Mounting in Finder…"
         }
         return "Shared Finder volume is off · change it in Advanced Settings"
     }
@@ -186,7 +186,7 @@ private struct SharedRootRow: View {
             HStack {
                 Image(systemName: "externaldrive.connected.to.line.below").font(.title2).foregroundStyle(.teal)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Shared KFS Volume").font(.headline)
+                    Text("Shared Puddle Volume").font(.headline)
                     Text(summary)
                         .font(.callout)
                         .foregroundStyle(root.error == nil || root.waitsForExtension ? Color.secondary : Color.red)
@@ -212,7 +212,7 @@ struct PoolRow: View {
     @LocalState private var showSettings = false
     @LocalState private var showInvite = false
     @LocalState private var showHistory = false
-    /// Set while kfs is told to mount or unmount the pool.
+    /// Set while puddle is told to mount or unmount the pool.
     @LocalState private var switching = false
 
     private var role: String? { pool.status?.role }
@@ -380,7 +380,7 @@ struct PoolRow: View {
         return "\(count(status.files, "file")) · \(online) of \(count(status.peers.count, "other device")) online"
     }
 
-    /// Nil when there is nothing to say, or when kfs is too old to report it.
+    /// Nil when there is nothing to say, or when puddle is too old to report it.
     private var safety: (text: String, symbol: String, color: Color)? {
         guard let status = pool.status, let onlyHere = status.onlyHere, let unindexed = status.unindexed,
               status.shared > 0 || unindexed > 0
@@ -492,17 +492,17 @@ struct DevicesSheet: View {
 
     private func list(_ status: PoolStatus) -> some View {
         VStack(spacing: 0) {
-            deviceLine(status.device, thisDevice: true, kfs: status.kfs, role: status.role, online: true, files: nil, remove: nil)
+            deviceLine(status.device, thisDevice: true, puddle: status.puddle, role: status.role, online: true, files: nil, remove: nil)
             ForEach(status.peers) { peer in
                 Divider().padding(.leading, 26)
-                deviceLine(peer.name, withheld: peer.withheld == true, kfs: peer.kfs, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
+                deviceLine(peer.name, withheld: peer.withheld == true, puddle: peer.puddle, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
                            remove: peer.removable ? { removing = peer } : nil)
             }
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, kfs: KfsStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
+    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
         var facts = [roleTitle(role)]
         if role != nil { facts.append(online ? "Online" : "Offline") }
         switch connection {
@@ -522,8 +522,8 @@ struct DevicesSheet: View {
                     if withheld {
                         Text("No access: remove it and invite it again").foregroundStyle(.orange)
                     }
-                    if let kfs {
-                        Text(kfs.description).font(.caption).foregroundStyle(.secondary)
+                    if let puddle {
+                        Text(puddle.description).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -599,7 +599,7 @@ struct SettingsSheet: View {
         return days + [0]
     }
 
-    /// kfs makes no automatic copies while files are being removed.
+    /// puddle makes no automatic copies while files are being removed.
     private var copiesOff: Bool { offload.removesFiles || original.offload.removesFiles }
 
     private var copiesText: String {
@@ -715,7 +715,7 @@ struct LeaveSheet: View {
     @Environment(\.dismiss) private var dismiss
     let pool: Pool
     @LocalState private var error: String?
-    /// kfs's line saying where the files went. Set only on success.
+    /// puddle's line saying where the files went. Set only on success.
     @LocalState private var result: String?
     @LocalState private var busy = false
 
@@ -727,7 +727,7 @@ struct LeaveSheet: View {
             } else {
                 Text(pool.status?.role == "storage"
                     ? "This Mac only holds encrypted copies, which it cannot read, so nothing is saved. Other members keep their copies, and this Mac stops syncing \(pool.name)."
-                    : "Files stored on this Mac are saved first to a folder called “\(pool.name) (left kfs)” in your home folder. Then this Mac stops syncing \(pool.name). Copies other members already have stay with them.")
+                    : "Files stored on this Mac are saved first to a folder called “\(pool.name) (left puddle)” in your home folder. Then this Mac stops syncing \(pool.name). Copies other members already have stay with them.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -944,7 +944,7 @@ struct RecoveryCodeSheet: View {
 
     private func save() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "KFS recovery code for \(pool.name).txt"
+        panel.nameFieldStringValue = "Puddle recovery code for \(pool.name).txt"
         panel.allowedContentTypes = [.plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let text = """
@@ -1348,7 +1348,7 @@ private struct IdentitySheet: View {
                 Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
                 if useStorage {
                     TextField("Trusted storage address", text: $storageAddress)
-                    Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                    Text("Use the storage device’s public address from puddle address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1411,7 +1411,7 @@ private struct IdentitySheet: View {
                 Button("iCloud Keychain…") { cloud = true }
                     .sheet(isPresented: $cloud) { CloudIdentitySheet(identity: $identity) }
             }
-            Text("KFS stores the local identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
+            Text("Puddle stores the local identity and its backup unencrypted. Keep the backup offline and outside shared folders. Anyone with it can enroll as you.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let note { Text(note).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
@@ -1527,7 +1527,7 @@ private struct IdentitySheet: View {
 
     private func backup() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "KFS personal identity.kfsbackup"
+        panel.nameFieldStringValue = "Puddle personal identity.puddlebackup"
         panel.message = "Choose a new file on private, offline storage. Existing files cannot be replaced."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         perform {
@@ -2443,7 +2443,7 @@ private struct DomainSetupSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Domain Setup").font(.title2.bold())
-            Text("Create a public DNS record for \(pool.name). It reveals the pool ID, this Mac’s device ID and its relay. KFS won’t publish it for you.")
+            Text("Create a public DNS record for \(pool.name). It reveals the pool ID, this Mac’s device ID and its relay. Puddle won’t publish it for you.")
             HStack {
                 TextField("example.org", text: $domain)
                     .onChange(of: domain) { _, _ in record = nil; note = nil }
@@ -2533,7 +2533,7 @@ private struct TrustedDomainsSheet: View {
             Toggle("Queue via storage device (admin offline)", isOn: $useStorage)
             if useStorage {
                 TextField("Trusted storage address", text: $storageAddress)
-                Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                Text("Use the storage device’s public address from puddle address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

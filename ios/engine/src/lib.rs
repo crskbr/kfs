@@ -13,7 +13,7 @@ pub use journal::FilesWaiting;
 pub use light::LightPool;
 pub use operations::Transfer;
 
-use kfs::embedded::{self, Session};
+use puddle::embedded::{self, Session};
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -30,17 +30,17 @@ uniffi::setup_scaffolding!();
 /// The returned private bytes go straight to the personal Keychain item.
 #[uniffi::export]
 pub fn new_personal_identity(name: String) -> Result<Vec<u8>> {
-    guarded(|| Ok(kfs::identity::Identity::generate(&name)?.encode().to_vec()))
+    guarded(|| Ok(puddle::identity::Identity::generate(&name)?.encode().to_vec()))
 }
 
 #[uniffi::export]
 pub fn personal_identity_id(record: Vec<u8>) -> Result<String> {
     let record = Zeroizing::new(record);
-    guarded(|| Ok(kfs::identity::Identity::decode(&record)?.id().to_string()))
+    guarded(|| Ok(puddle::identity::Identity::decode(&record)?.id().to_string()))
 }
 
 /// Atomic replacement. Deleting an absent id succeeds. Called on arbitrary
-/// threads, including during startup and shutdown. Do not call back into kfs.
+/// threads, including during startup and shutdown. Do not call back into puddle.
 #[uniffi::export(callback_interface)]
 pub trait KeyStore: Send + Sync {
     fn load(&self, id: String) -> Result<Option<Vec<u8>>>;
@@ -57,7 +57,7 @@ const LAST_LIST: Duration = Duration::from_millis(300);
 
 struct Keys(Box<dyn KeyStore>);
 
-impl kfs::KeyStore for Keys {
+impl puddle::KeyStore for Keys {
     fn load(&self, id: &str) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(self.0.load(id.into())?)
     }
@@ -161,7 +161,7 @@ impl Engine {
         let record = Zeroizing::new(record);
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
-            let identity = kfs::identity::Identity::decode(&record)?;
+            let identity = puddle::identity::Identity::decode(&record)?;
             if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
             Ok(self.runtime.block_on(embedded::enroll_domain(&self.base, &domain, &pool, &admin,
                 txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone()))?)
@@ -174,7 +174,7 @@ impl Engine {
         let record = Zeroizing::new(record);
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
-            let identity = kfs::identity::Identity::decode(&record)?;
+            let identity = puddle::identity::Identity::decode(&record)?;
             if identity.id().to_string() != user { return Err(EngineError::BadInvite) }
             Ok(self.runtime.block_on(embedded::approval_domain(&self.base, &domain, &pool, &admin,
                 txt, device, &identity, embedded::relay(&self.relay)?, self.keys.clone(), withdraw,
@@ -468,7 +468,7 @@ impl Pool {
         let applier = Arc::new(journal::Applier::new(journal::Journal::create(base, id, keys)?, self.held.clone()));
         let apply = applier.clone();
         let mut changes = self.call(|s| Ok(s.changes()))?;
-        let thread = thread::Builder::new().name("kfs-files".into()).spawn(move || {
+        let thread = thread::Builder::new().name("puddle-files".into()).spawn(move || {
             loop {
                 changes.borrow_and_update();
                 let Some(pool) = weak.upgrade() else { return };

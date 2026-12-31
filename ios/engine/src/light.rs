@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The Files extension's way to a file while the engine is stopped.
 use super::*;
-use kfs::embedded::{FileBody, Light};
+use puddle::embedded::{FileBody, Light};
 
 /// Takes the pool lock from `open` to `close`; `AlreadyRunning` means the app has it.
 #[derive(uniffi::Object)]

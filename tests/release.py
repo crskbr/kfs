@@ -13,7 +13,7 @@ build = int(subprocess.check_output(["git", "log", "-1", "--format=%ct"]))
 
 def check(allowed, current, requested=version):
     with tempfile.TemporaryDirectory() as directory:
-        feed = Path(directory) / "KFS.json"
+        feed = Path(directory) / "Puddle.json"
         feed.write_text(json.dumps(current))
         result = subprocess.run([sys.executable, "scripts/check-release.py", feed],
                                 env=dict(os.environ, RELEASE_VERSION=requested),

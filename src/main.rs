@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use kfs::discovery;
+use puddle::discovery;
 mod discovery_cli;
 mod domains;
 #[cfg(all(feature = "service", feature = "pairing"))]
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use iroh::{RelayMode, SecretKey};
-use kfs::{
+use puddle::{
     Event, MountOptions, StartOptions, device_name, read_status, start_pool,
     cli::{
         ago, crypto, human, layout, node, settings, supervisor, join_all,
@@ -28,9 +28,9 @@ use tokio::sync::watch;
 enum RootAction {
     /// Show shared root status, mount path and exposed entries
     Status { #[arg(long)] json: bool },
-    /// Mount a shared read-only KFS root volume listing pools and trusted domains
+    /// Mount a shared read-only Puddle root volume listing pools and trusted domains
     On {
-        /// Optional custom mount point outside ~/.kfs and per-pool mount folders
+        /// Optional custom mount point outside ~/.puddle and per-pool mount folders
         #[arg(long)]
         path: Option<PathBuf>,
     },
@@ -104,9 +104,9 @@ enum IdentityAction {
 
 /// A peer-to-peer pool of files, encrypted and mounted as one folder.
 #[derive(Parser)]
-#[command(version, after_help = "Mozilla Public License 2.0. Source code: https://github.com/crskbr/kfs")]
+#[command(version, after_help = "Mozilla Public License 2.0. Source code: https://github.com/puddlefs/puddle")]
 struct Cli {
-    /// Where this device keeps its identity and encrypted data [default: ~/.kfs]
+    /// Where this device keeps its identity and encrypted data [default: ~/.puddle]
     #[arg(long, global = true)]
     home: Option<PathBuf>,
     /// Select a named pool
@@ -197,9 +197,9 @@ enum Cmd {
         #[command(flatten)]
         discovery: node::Discovery,
     },
-    /// Print a Bash/Zsh function for cd /kfs/DOMAIN
+    /// Print a Bash/Zsh function for cd /puddle/DOMAIN
     Shell,
-    /// Manage the shared KFS root volume listing mounted pools and trusted domains
+    /// Manage the shared Puddle root volume listing mounted pools and trusted domains
     Root {
         #[command(subcommand)]
         action: Option<RootAction>,
@@ -215,10 +215,10 @@ enum Cmd {
         #[arg(long, global = true)]
         json: bool,
     },
-    /// Link this device to a kfs service, or show the link status
+    /// Link this device to a puddle service, or show the link status
     #[cfg(feature = "service")]
     Up {
-        /// Base URL of the kfs service (https://, or http:// on loopback)
+        /// Base URL of the puddle service (https://, or http:// on loopback)
         #[arg(long, conflicts_with = "status")]
         service: Option<String>,
         /// Name for this device in the service [default: the computer's name]
@@ -263,7 +263,7 @@ enum Cmd {
         #[arg(long)]
         storage: bool,
     },
-    /// Unlink this device from the kfs service and stop reporting
+    /// Unlink this device from the puddle service and stop reporting
     #[cfg(feature = "service")]
     Down,
     /// Create a new pool and print its recovery code
@@ -290,7 +290,7 @@ enum Cmd {
     },
     /// Get back into a pool with its recovery code, as an admin
     ///
-    /// One device of the pool must be online. Run `kfs address` there and pass its output
+    /// One device of the pool must be online. Run `puddle address` there and pass its output
     /// to --from. The code is read from standard input.
     Recover {
         #[arg(long)]
@@ -326,7 +326,7 @@ enum Cmd {
     Checkout { version: String },
     /// List older versions of a file, or what was changed and deleted in a folder
     ///
-    /// Replaced and deleted versions are kept for 90 days, or as `kfs set --history` says.
+    /// Replaced and deleted versions are kept for 90 days, or as `puddle set --history` says.
     History {
         /// A path inside the pool, e.g. photos/cat.jpg [default: the whole pool]
         #[arg(default_value = "")]
@@ -360,7 +360,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Make a link to one file, for somebody outside the pool to download with `kfs get`
+    /// Make a link to one file, for somebody outside the pool to download with `puddle get`
     ///
     /// The link is for the version shown now. Later edits are not shared. Send it over
     /// something private: whoever has it can download the file until it expires. With no
@@ -371,7 +371,7 @@ enum Cmd {
         /// Days until it expires, 1 to 30
         #[arg(long, default_value_t = 7)]
         days: u32,
-        /// Stop a link made on this device, by the id `kfs share` lists
+        /// Stop a link made on this device, by the id `puddle share` lists
         #[arg(long, value_name = "ID", conflicts_with = "path")]
         cancel: Option<String>,
         #[arg(long, conflicts_with = "cancel")]
@@ -394,7 +394,7 @@ enum Cmd {
     Restore {
         /// A path inside the pool
         path: String,
-        /// Which version, as listed by `kfs history` [default: the latest one replaced]
+        /// Which version, as listed by `puddle history` [default: the latest one replaced]
         version: Option<String>,
     },
     /// Show how many files were deleted on this device lately, bring them back, or allow more
@@ -427,7 +427,7 @@ enum Cmd {
         #[arg(long, default_value_t = 7)]
         days: u32,
     },
-    /// Print where to find this pool, for `kfs recover --from` (lets nobody in by itself)
+    /// Print where to find this pool, for `puddle recover --from` (lets nobody in by itself)
     Address,
     /// Print a public TXT record for this device and its HTTPS relay
     ///
@@ -453,7 +453,7 @@ enum Cmd {
     },
     /// Remove a device from a pool and change the pool's key
     Remove {
-        /// Its name or id, as listed by `kfs members`
+        /// Its name or id, as listed by `puddle members`
         device: String,
         /// Use the recovery code, read from standard input, to remove any device
         #[arg(long)]
@@ -472,8 +472,8 @@ enum Cmd {
     /// Show or change a pool's settings; a running pool applies them within seconds
     ///
     /// With no options, prints the current values. --cache, --replicas, --offload and --mount
-    /// are for this device. A --cache or --replicas given to `kfs start` takes precedence until that
-    /// kfs stops.
+    /// are for this device. A --cache or --replicas given to `puddle start` takes precedence until that
+    /// puddle stops.
     /// --history is for the whole pool.
     Set {
         /// Disk space for other members' files, e.g. 500M or 20G, or "default" [default: 5G]
@@ -489,7 +489,7 @@ enum Cmd {
         /// "on" removes files from this device once a storage device has them, "recent" removes
         /// only the least recently used ones, and only when space is needed [default: off]
         ///
-        /// They are downloaded again when opened. Files marked with `kfs keep` stay. Copies here
+        /// They are downloaded again when opened. Files marked with `puddle keep` stay. Copies here
         /// do not count for other members while this is on, and phones never count. While it is
         /// on, this device makes no automatic copies of other members' files. A pool without a
         /// storage device removes nothing.
@@ -499,11 +499,11 @@ enum Cmd {
         /// [default: on]
         ///
         /// A pool in use is unmounted once no program has a file or folder in it open. --mount
-        /// and --no-mount given to `kfs start` take precedence.
+        /// and --no-mount given to `puddle start` take precedence.
         #[arg(long, value_name = "on|off", value_parser = clap::builder::BoolishValueParser::new())]
         mount: Option<bool>,
         /// Days every device in the pool keeps replaced and deleted versions, 1 to 3650, or
-        /// "forever" [default: 90]. Admins only, while kfs is running
+        /// "forever" [default: 90]. Admins only, while puddle is running
         ///
         /// Older versions are removed for good. The current version of a file always stays.
         #[arg(long, value_name = "DAYS")]
@@ -511,7 +511,7 @@ enum Cmd {
     },
     /// Leave a pool and delete its data from this device
     ///
-    /// Every file stored on this device is saved to ~/<pool> (left kfs) first. Refuses
+    /// Every file stored on this device is saved to ~/<pool> (left puddle) first. Refuses
     /// while files exist only on this device, unless --force is given.
     Leave {
         /// Leave even if files would be lost or stop being available
@@ -543,23 +543,23 @@ enum OverwriteAnswer {
 struct StartArgs {
     #[arg(long, hide = true)]
     transient: bool,
-    /// Override the mount point of a single pool [default: ~/Library/KFS/<pool> on macOS, ~/kfs/<pool> on Linux]
+    /// Override the mount point of a single pool [default: ~/Library/Puddle/<pool> on macOS, ~/puddle/<pool> on Linux]
     #[arg(long)]
     mount: Option<PathBuf>,
     /// Take part without mounting anything
     #[arg(long, conflicts_with = "mount")]
     no_mount: bool,
-    /// Mount the shared read-only KFS root volume for this session [default: ~/Library/KFS-Root/KFS on macOS, ~/kfs-root on Linux]
+    /// Mount the shared read-only Puddle root volume for this session [default: ~/Library/Puddle-Root/Puddle on macOS, ~/puddle-root on Linux]
     #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with = "no_mount")]
     root: Option<Option<PathBuf>>,
-    /// Disk space per pool for other members' files, e.g. 500M or 20G [default: 5G, or `kfs set`]
+    /// Disk space per pool for other members' files, e.g. 500M or 20G [default: 5G, or `puddle set`]
     ///
-    /// A value given here takes precedence over `kfs set` until this kfs stops.
+    /// A value given here takes precedence over `puddle set` until this puddle stops.
     #[arg(long, value_parser = parse_size)]
     cache: Option<u64>,
-    /// Copies to keep of every file across a pool [default: 2, storage devices: all, or `kfs set`]
+    /// Copies to keep of every file across a pool [default: 2, storage devices: all, or `puddle set`]
     ///
-    /// A value given here takes precedence over `kfs set` until this kfs stops.
+    /// A value given here takes precedence over `puddle set` until this puddle stops.
     #[arg(long)]
     replicas: Option<usize>,
     /// "default", "none", or the URL of your own iroh relay
@@ -571,14 +571,14 @@ struct StartArgs {
     ///
     /// Pools this device is already in are left alone, so the same value can be given at
     /// every start. Set it in the environment to keep it out of the process list.
-    #[arg(long, value_name = "TICKETS", env = "KFS_JOIN", hide_env_values = true)]
+    #[arg(long, value_name = "TICKETS", env = "PUDDLE_JOIN", hide_env_values = true)]
     join: Option<String>,
-    /// Stop when standard input closes, so that kfs cannot outlive the app running it
+    /// Stop when standard input closes, so that puddle cannot outlive the app running it
     #[arg(long, hide = true)]
     exit_with_stdin: bool,
 }
 
-/// One line of `kfs pools`.
+/// One line of `puddle pools`.
 #[derive(serde::Serialize)]
 struct PoolInfo {
     name: String,
@@ -586,12 +586,12 @@ struct PoolInfo {
     low_disk: Option<bool>,
     /// Absent unless the pool is running.
     status: Option<node::Status>,
-    /// Why the running kfs could not start this pool; it keeps retrying.
+    /// Why the running puddle could not start this pool; it keeps retrying.
     error: Option<String>,
 }
 
 fn pool_info(base: &Path, home: &Path) -> Result<PoolInfo> {
-    let name = kfs::pool_name(home)?;
+    let name = puddle::pool_name(home)?;
     let status = read_status(home).ok();
     let failed = status.is_none() && supervisor::running(base);
     let error = failed.then(|| supervisor::last_error(home)).flatten();
@@ -608,7 +608,7 @@ fn parse_relay(s: &str) -> Result<RelayMode, String> {
     })
 }
 
-/// What `kfs set --cache` takes: a size, or "default" to forget the saved one.
+/// What `puddle set --cache` takes: a size, or "default" to forget the saved one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheArg {
     Bytes(u64),
@@ -638,10 +638,10 @@ fn parse_size(s: &str) -> Result<u64, String> {
 }
 
 async fn enroll_device(
-    home: &Path, identity: &kfs::identity::Identity, t: Ticket, device: Option<String>,
+    home: &Path, identity: &puddle::identity::Identity, t: Ticket, device: Option<String>,
     relay: RelayMode, discovery: node::Discovery,
 ) -> Result<Role> {
-    ensure!(t.invite.is_none(), "use a public address from kfs address");
+    ensure!(t.invite.is_none(), "use a public address from puddle address");
     let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
     cfg.peers = t.peers;
     node::enroll(home, identity, cfg, relay, discovery).await
@@ -651,10 +651,10 @@ async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, 
     use tokio::time::{Duration, sleep, timeout};
 
     let name = domains::canonical(domain)?;
-    let pin = domains::binding(base, &name, None, None)?.context("verify both IDs and use kfs domain trust first")?;
+    let pin = domains::binding(base, &name, None, None)?.context("verify both IDs and use puddle domain trust first")?;
     let mut found = None;
     for home in layout::private_homes(base)? {
-        let (pool, local) = kfs::cli::pool_metadata(&home)?;
+        let (pool, local) = puddle::cli::pool_metadata(&home)?;
         if pool == pin.pool {
             ensure!(found.is_none(), "multiple local copies of this pool");
             found = Some(home);
@@ -665,9 +665,9 @@ async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, 
     let home = if let Some(home) = found {
         home
     } else {
-        ensure!(enroll, "pool is not joined, use kfs enroll {name}");
-        ensure!(supervisor::mounting(base), "start kfs with mounting enabled before enrolling");
-        let identity = kfs::identity::Identity::load(base)?;
+        ensure!(enroll, "pool is not joined, use puddle enroll {name}");
+        ensure!(supervisor::mounting(base), "start puddle with mounting enabled before enrolling");
+        let identity = puddle::identity::Identity::load(base)?;
         let t = discovery_cli::address(&name, pin.pool, pin.admin, &relay).await?;
         let home = layout::new_home(base, &name, None)?;
         enroll_device(&home, &identity, t, None, relay, discovery).await?;
@@ -682,7 +682,7 @@ async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, 
                 Ok(Value::String(path)) => {
                     let dir = Path::new(&path);
                     ensure!(dir.is_absolute() && !path.contains(char::is_control), "invalid mount path");
-                    ensure!(kfs::cli::is_mounted(dir).await?, "pool mount is no longer active");
+                    ensure!(puddle::cli::is_mounted(dir).await?, "pool mount is no longer active");
                     println!("{path}");
                     return Ok(());
                 }
@@ -693,13 +693,13 @@ async fn domain_path(base: &Path, domain: &str, enroll: bool, relay: RelayMode, 
             }
             sleep(Duration::from_millis(250)).await;
         }
-    }).await.context("pool is joined but the mount is not ready, check kfs status")?
+    }).await.context("pool is joined but the mount is not ready, check puddle status")?
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
-        .unwrap_or_else(|_| "error,kfs=info".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("PUDDLE_LOG")
+        .unwrap_or_else(|_| "error,puddle=info".into());
     let cli = Cli::parse();
     #[cfg(all(feature = "service", feature = "pairing"))]
     if !matches!(cli.cmd, Cmd::Approve { .. }) {
@@ -724,16 +724,16 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let user = std::env::home_dir().context("no home directory")?;
-    let base = cli.home.clone().unwrap_or_else(|| user.join(".kfs"));
+    let base = cli.home.clone().unwrap_or_else(|| user.join(".puddle"));
     if let Cmd::Shell = cli.cmd {
-        // Keep using this executable even when kfs is an alias or PATH changes.
+        // Keep using this executable even when puddle is an alias or PATH changes.
         ensure!(pool_empty, "shell selects pools by domain, omit --pool");
         let quote = |path: PathBuf| -> Result<String> {
             let path = path.to_str().context("shell integration requires UTF-8 paths")?;
             Ok(format!("'{}'", path.replace('\'', "'\\''")))
         };
         let quoted = format!("{} --home {}", quote(std::env::current_exe()?)?, quote(std::path::absolute(base)?)?);
-        print!("{}", include_str!("kfs-cd.sh.in").replace("__KFS_COMMAND__", &quoted));
+        print!("{}", include_str!("puddle-cd.sh.in").replace("__PUDDLE_COMMAND__", &quoted));
         return Ok(());
     }
     if let Cmd::Path { domain, enroll, relay, discovery } = cli.cmd {
@@ -781,7 +781,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "service")]
     if let Cmd::Down = cli.cmd {
         ensure!(pool_empty, "unlinking applies to the whole home, omit --pool");
-        if kfs::cli::service::unlink(&base)? {
+        if puddle::cli::service::unlink(&base)? {
             println!("Unlinked from the service. This device will stop reporting.");
         } else {
             println!("This device is not linked to a service.");
@@ -893,7 +893,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Enroll { address, expect, admin, device, relay, discovery, identity_id, require_saved, request, withdraw, via_storage, local_name } => {
-            let identity = kfs::identity::Identity::load(&base)?;
+            let identity = puddle::identity::Identity::load(&base)?;
             ensure!(identity_id.is_none_or(|id| id == identity.id()), "the local identity changed, check its ID before enrolling");
             let stdin = address == "-" && expect.is_none();
             let address = if stdin {
@@ -908,7 +908,7 @@ async fn main() -> Result<()> {
                 let saved = domains::binding(&base, &address, expect, admin)?;
                 ensure!(!require_saved || saved.is_some(), "domain is no longer saved, refresh the list");
                 let (pool, admin) = expect.zip(admin).or_else(|| saved.map(|s| (s.pool, s.admin)))
-                    .context("verify both IDs with the admin, then use kfs domain trust or --expect and --admin")?;
+                    .context("verify both IDs with the admin, then use puddle domain trust or --expect and --admin")?;
                 discovery_cli::address(&address, pool, admin, &relay).await?
             } else {
                 Ticket::decode(&address)?
@@ -922,7 +922,7 @@ async fn main() -> Result<()> {
             let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let name = t.name.clone();
             let role = if request || withdraw {
-                ensure!(t.invite.is_none(), "use a public address from kfs address");
+                ensure!(t.invite.is_none(), "use a public address from puddle address");
                 let mut cfg = Config::new(t.pool, t.name, device_name(device)?);
                 cfg.peers = t.peers;
                 let storage = if let Some(address) = via_storage {
@@ -950,7 +950,7 @@ async fn main() -> Result<()> {
             println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Create { name, device, json } => {
-            let (name, code) = kfs::create_pool(&home, selected_pool.as_deref(), &name, device, None)?;
+            let (name, code) = puddle::create_pool(&home, selected_pool.as_deref(), &name, device, None)?;
             if json {
                 println!("{}", serde_json::json!({ "name": name, "recovery": code }));
                 return Ok(());
@@ -976,7 +976,7 @@ async fn main() -> Result<()> {
                 layout::validate(&t.name)?;
                 domains::check_local_name(&base, local, t.pool, None)?;
             }
-            let (name, role) = kfs::join_local(&home, selected_pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
+            let (name, role) = puddle::join_local(&home, selected_pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Recover { from, device, relay, discovery } => {
@@ -991,7 +991,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Snapshot { name, delete } | Cmd::Tag { name, delete } => {
             if tag_alias {
-                eprintln!("Use `kfs snapshot` instead of `kfs tag`.");
+                eprintln!("Use `puddle snapshot` instead of `puddle tag`.");
             }
             if let Some(name) = name {
                 if delete {
@@ -1041,7 +1041,7 @@ async fn main() -> Result<()> {
         Cmd::Info { path, json } => {
             let (home, path) = if Path::new(&path).is_absolute() { find_mounted(&base, &path)? } else { (first, path) };
             let mut reply = request(&home, &Request::Info { path }).await?;
-            reply["pool"] = kfs::pool_name(&home)?.into();
+            reply["pool"] = puddle::pool_name(&home)?.into();
             if json { println!("{}", serde_json::to_string_pretty(&reply)?) } else { print_info(&reply) }
         }
         Cmd::Share { cancel: Some(id), .. } => say(request(&first, &Request::CancelShare { id }).await?),
@@ -1059,7 +1059,7 @@ async fn main() -> Result<()> {
             println!("{}", reply["link"].as_str().unwrap_or_default());
             // Apart from the link, so that the output can be passed on as it is.
             eprintln!(
-                "\nAnyone with this link can download the file with `kfs get` for {days} day{}. To stop it: kfs share --cancel {}",
+                "\nAnyone with this link can download the file with `puddle get` for {days} day{}. To stop it: puddle share --cancel {}",
                 if days == 1 { "" } else { "s" },
                 reply["id"].as_str().unwrap_or_default()
             );
@@ -1120,16 +1120,16 @@ async fn main() -> Result<()> {
             if json {
                 reply.as_array_mut().context("expected a member list")?.push(serde_json::json!({
                     "id": s.id, "name": s.device, "role": s.role, "online": true,
-                    "this_device": true, "removable": false, "kfs": s.kfs,
+                    "this_device": true, "removable": false, "puddle": s.puddle,
                 }));
                 println!("{}", serde_json::to_string_pretty(&reply)?);
                 return Ok(());
             }
-            println!("{}  {} ({}), this device{}", s.id, s.device, s.role.as_deref().unwrap_or("waiting"), kfs_note(&s.kfs));
+            println!("{}  {} ({}), this device{}", s.id, s.device, s.role.as_deref().unwrap_or("waiting"), puddle_note(&s.puddle));
             for p in serde_json::from_value::<Vec<node::PeerStatus>>(reply)? {
                 let online = if p.online { "online" } else { "offline" };
                 let note = if p.withheld { "; no access, because its invite was no longer valid: remove it and invite it again" } else { "" };
-                println!("{}  {} ({}), {online}{}{}{note}", p.id, p.name, p.role, connection_note(&p), kfs_note(&p.kfs));
+                println!("{}  {} ({}), {online}{}{}{note}", p.id, p.name, p.role, connection_note(&p), puddle_note(&p.puddle));
             }
         }
         Cmd::Remove { device, recovery } => {
@@ -1168,7 +1168,7 @@ async fn main() -> Result<()> {
             let homes = layout::private_homes(&base)?;
             let running: Vec<_> = homes.iter().filter_map(|h| read_status(h).ok()).collect();
             if running.is_empty() {
-                bail!("kfs is not running");
+                bail!("puddle is not running");
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&running)?);
@@ -1230,7 +1230,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Leave { force, files_to } => {
             let home = if all { only_pool(&base)? } else { home };
-            println!("{}", kfs::leave(&base, &home, &user, force, files_to.as_deref(), None)?);
+            println!("{}", puddle::leave(&base, &home, &user, force, files_to.as_deref(), None)?);
         }
         Cmd::Start(args) => {
             if all && args.mount.is_some() {
@@ -1241,7 +1241,7 @@ async fn main() -> Result<()> {
             }
             let stop = stop_signal(args.exit_with_stdin)?;
             println!("Press Ctrl-C to stop.");
-            tracing::info!("kfs {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
+            tracing::info!("puddle {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
             let options = StartOptions {
                 transient: args.transient,
                 control: true,
@@ -1271,7 +1271,7 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use kfs::cli::root;
+        use puddle::cli::root;
         match action {
             RootAction::On { path } => {
                 let path = match path {
@@ -1284,9 +1284,9 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                 let shown = path.clone().unwrap_or_else(|| layout::shared_root(user));
                 root::save_config(base, &root::RootConfig { enabled: true, path })?;
                 if supervisor::running(base) {
-                    println!("Shared KFS root enabled at {}. The running kfs will mount it in a few seconds.", shown.display());
+                    println!("Shared Puddle root enabled at {}. The running puddle will mount it in a few seconds.", shown.display());
                 } else {
-                    println!("Shared KFS root enabled at {}. Run `kfs start` to mount it.", shown.display());
+                    println!("Shared Puddle root enabled at {}. Run `puddle start` to mount it.", shown.display());
                 }
             }
             RootAction::Off => {
@@ -1294,15 +1294,15 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                 cfg.enabled = false;
                 root::save_config(base, &cfg)?;
                 if supervisor::running(base) {
-                    println!("Shared KFS root disabled. The running kfs will unmount it once no program is using it.");
+                    println!("Shared Puddle root disabled. The running puddle will unmount it once no program is using it.");
                 } else {
-                    println!("Shared KFS root disabled.");
+                    println!("Shared Puddle root disabled.");
                 }
             }
             RootAction::Default => {
                 let enabled = root::enable_default_if_unconfigured(base)?;
                 if enabled {
-                    println!("Enabled the default shared KFS root volume.");
+                    println!("Enabled the default shared Puddle root volume.");
                 }
             }
             RootAction::Status { json: sub_json } => {
@@ -1315,13 +1315,13 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                     .map(|r| r.path.clone())
                     .or(cfg.path)
                     .unwrap_or_else(|| layout::shared_root(user));
-                let no_attach = std::env::var("KFS_TEST_NO_ATTACH").as_deref() == Ok("1");
+                let no_attach = std::env::var("PUDDLE_TEST_NO_ATTACH").as_deref() == Ok("1");
                 let mounted = match &rt {
                     Some(r) if r.mounted => {
                         if no_attach {
                             true
                         } else {
-                            kfs::cli::is_mounted(&r.path).await.unwrap_or(false)
+                            puddle::cli::is_mounted(&r.path).await.unwrap_or(false)
                         }
                     }
                     _ => false,
@@ -1339,7 +1339,7 @@ async fn run_root(base: &Path, user: &Path, action: RootAction, json: bool) -> R
                     } else {
                         format!("disabled ({})", status.path.display())
                     };
-                    println!("Shared KFS root: {state}");
+                    println!("Shared Puddle root: {state}");
                     if let Some(err) = &status.error {
                         println!("Error: {err}");
                     }
@@ -1364,13 +1364,13 @@ fn print_event(event: Event<'_>) {
     match event {
         Event::FilesReady(_) => {}
         Event::Joining { name, role } => println!("Joining {name:?} as {role}."),
-        Event::InviteError(e) => eprintln!("Could not use an invite given to `kfs start`: {e:#}"),
+        Event::InviteError(e) => eprintln!("Could not use an invite given to `puddle start`: {e:#}"),
         Event::PoolError { home, error } => eprintln!("Pool in {} failed: {error}", home.display()),
         Event::OldMountHasFiles(dir) => eprintln!("{} holds files that are not in the pool. Move them into it", dir.display()),
         Event::Mounted { pool, dir, .. } => println!("Pool {pool:?} is mounted at {}", dir.display()),
         Event::Unmounted { pool } => println!("Pool {pool:?} was unmounted"),
-        Event::RootMounted { dir } => println!("Shared KFS root is mounted at {}", dir.display()),
-        Event::RootError { error } => eprintln!("Shared KFS root failed: {error}"),
+        Event::RootMounted { dir } => println!("Shared Puddle root is mounted at {}", dir.display()),
+        Event::RootError { error } => eprintln!("Shared Puddle root failed: {error}"),
         Event::UnmountError(e) => eprintln!("{e:#}"),
         #[cfg(feature = "service")]
         Event::ServiceSnapshot(_) => {}
@@ -1379,7 +1379,7 @@ fn print_event(event: Event<'_>) {
 
 #[cfg(feature = "service")]
 fn format_up_status(
-    st: &kfs::cli::service::LinkStatus,
+    st: &puddle::cli::service::LinkStatus,
     #[cfg(feature = "pairing")] pending: &[String],
     json: bool,
 ) -> Result<String> {
@@ -1413,14 +1413,14 @@ fn format_up_status(
         if let Some(ms) = st.last_report {
             lines.push(format!("Last report: {}", ago(ms)));
         }
-        lines.push("Run `kfs up --service <URL>` to link again, or `kfs down` to clear it.".to_owned());
+        lines.push("Run `puddle up --service <URL>` to link again, or `puddle down` to clear it.".to_owned());
     } else {
         lines.push("Not linked to a service.".to_owned());
     }
     #[cfg(feature = "pairing")]
     if !pending.is_empty() {
         lines.push(format!(
-            "Pending pairings: {} (run `kfs up --retry` to finish or `kfs up --cancel` to discard)",
+            "Pending pairings: {} (run `puddle up --retry` to finish or `puddle up --cancel` to discard)",
             pending.join(", ")
         ));
     }
@@ -1435,7 +1435,7 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
     #[cfg(feature = "pairing")] cancel: bool,
     #[cfg(feature = "pairing")] relay: RelayMode,
     #[cfg(feature = "pairing")] discovery: node::Discovery) -> Result<()> {
-    use kfs::cli::service;
+    use puddle::cli::service;
     if show_status {
         let st = service::status(base)?;
         #[cfg(feature = "pairing")]
@@ -1471,7 +1471,7 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
     .await?
     {
         service::LinkOutcome::AlreadyLinked { url, machine_id } => {
-            println!("Already linked to {url} (machine {machine_id}). Run `kfs down` first to unlink.");
+            println!("Already linked to {url} (machine {machine_id}). Run `puddle down` first to unlink.");
         }
         service::LinkOutcome::Linked { url, machine_id } => {
             println!("Linked to {url} as {machine_id}.");
@@ -1492,7 +1492,7 @@ fn say(reply: Value) {
 }
 
 fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
-    use kfs::identity::Identity;
+    use puddle::identity::Identity;
     let identity = match action {
         IdentityAction::Status => match Identity::load_optional(base)? {
             Some(identity) => identity,
@@ -1523,7 +1523,7 @@ fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
             let identity = Identity::generate(&name)?;
             identity.save(base)?;
             if !json {
-                println!("Save a private copy with `kfs identity backup FILE` and keep it offline.");
+                println!("Save a private copy with `puddle identity backup FILE` and keep it offline.");
             }
             identity
         }
@@ -1558,7 +1558,7 @@ fn identity(base: &Path, action: IdentityAction, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn public_identity(identity: &kfs::identity::Identity) -> Value {
+fn public_identity(identity: &puddle::identity::Identity) -> Value {
     serde_json::json!({ "name": identity.name(), "id": identity.id().to_string() })
 }
 
@@ -1698,13 +1698,13 @@ fn find_mounted(base: &Path, path: &str) -> Result<(PathBuf, String)> {
     bail!("{path:?} is not in a pool that is mounted now")
 }
 
-/// Without --pool, require an unambiguous selection for `kfs leave` and `kfs dns`.
+/// Without --pool, require an unambiguous selection for `puddle leave` and `puddle dns`.
 fn only_pool(base: &Path) -> Result<PathBuf> {
     let mut homes = layout::private_homes(base)?;
     match homes.len() {
         1 => Ok(homes.remove(0)),
         0 => bail!("you have no pools"),
-        n => bail!("you have {n} pools; choose one with --pool NAME (see `kfs pools`)"),
+        n => bail!("you have {n} pools; choose one with --pool NAME (see `puddle pools`)"),
     }
 }
 
@@ -1734,9 +1734,9 @@ fn describe(saved: settings::Saved) -> String {
 
 fn next_step(base: &Path, name: &str) -> String {
     if supervisor::running(base) {
-        "The running kfs will mount it in a few seconds.".into()
+        "The running puddle will mount it in a few seconds.".into()
     } else {
-        format!("Run `kfs start` to mount all your pools, or `kfs start --pool {name:?}` for just this one.")
+        format!("Run `puddle start` to mount all your pools, or `puddle start --pool {name:?}` for just this one.")
     }
 }
 
@@ -1758,14 +1758,14 @@ fn copies_line(s: &node::Status) -> Option<String> {
     Some(line)
 }
 
-fn kfs_note(kfs: &Option<node::KfsStatus>) -> String {
-    let Some(k) = kfs else { return String::new() };
+fn puddle_note(puddle: &Option<node::PuddleStatus>) -> String {
+    let Some(k) = puddle else { return String::new() };
     let Some(version) = &k.version else {
-        return ", older than the first kfs that reports its version".into();
+        return ", older than the first puddle that reports its version".into();
     };
     let build = if k.build == 0 { "unknown build".into() } else { format!("build {}", k.build) };
-    let older = if k.older { ", older kfs" } else { "" };
-    format!(", kfs {version} ({build}){older}")
+    let older = if k.older { ", older puddle" } else { "" };
+    format!(", puddle {version} ({build}){older}")
 }
 
 fn connection_note(p: &node::PeerStatus) -> &'static str {
@@ -1780,15 +1780,15 @@ fn connection_note(p: &node::PeerStatus) -> &'static str {
 fn print_status(s: &node::Status) {
     let storage = s.role.as_deref() == Some("storage");
     let items = if storage { "blobs" } else { "files" };
-    println!("Pool {:?}: {} {items}, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), kfs_note(&s.kfs));
+    println!("Pool {:?}: {} {items}, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), puddle_note(&s.puddle));
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
     if let Some(n) = s.deletes_paused {
-        println!("Deleting is paused after {n} files. Run `kfs deletes undo` to bring them back or `kfs deletes allow` to go on");
+        println!("Deleting is paused after {n} files. Run `puddle deletes undo` to bring them back or `puddle deletes allow` to go on");
     }
     if let Some(n) = s.overwrites_paused {
-        println!("Changing files is paused after {n} files. Run `kfs overwrites undo` to put back what they held or `kfs overwrites allow` to go on");
+        println!("Changing files is paused after {n} files. Run `puddle overwrites undo` to put back what they held or `puddle overwrites allow` to go on");
     }
     if !storage {
         println!("Added {} files", s.shared);
@@ -1810,8 +1810,8 @@ fn print_status(s: &node::Status) {
     }
     match s.damaged {
         0 => {}
-        1 => println!("1 copy stored here is damaged. kfs replaces it once a device with a good copy is online"),
-        n => println!("{n} copies stored here are damaged. kfs replaces them once devices with good copies are online"),
+        1 => println!("1 copy stored here is damaged. puddle replaces it once a device with a good copy is online"),
+        n => println!("{n} copies stored here are damaged. puddle replaces them once devices with good copies are online"),
     }
     match s.unavailable {
         0 => {}
@@ -1833,7 +1833,7 @@ fn print_status(s: &node::Status) {
     }
     for p in &s.peers {
         let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}, {}{}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, connection_note(p), p.files, human(p.downloaded), kfs_note(&p.kfs));
+        println!("  {state} {} ({}, {}{}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, connection_note(p), p.files, human(p.downloaded), puddle_note(&p.puddle));
     }
 }
 
@@ -1866,11 +1866,11 @@ mod tests {
     fn personal_identity_json_only_contains_public_fields() {
         use super::{Cli, Cmd, Parser, public_identity};
         for command in ["identity", "identity show", "identity create Chris", "identity backup copy", "identity recover"] {
-            let args = format!("kfs {command} --json");
+            let args = format!("puddle {command} --json");
             let cli = Cli::try_parse_from(args.split_whitespace()).unwrap();
             assert!(matches!(cli.cmd, Cmd::Identity { json: true, .. }));
         }
-        let identity = kfs::identity::Identity::generate("Chris").unwrap();
+        let identity = puddle::identity::Identity::generate("Chris").unwrap();
         assert_eq!(public_identity(&identity), serde_json::json!({
             "name": "Chris", "id": identity.id().to_string()
         }));
@@ -1881,7 +1881,7 @@ mod tests {
         use super::{Cli, Cmd, Parser};
         for command in ["start", "get link", "recover --from address", "enroll address", "path example.org --enroll"] {
             let parse = |flags: &str| {
-                let args = format!("kfs {command} {flags}");
+                let args = format!("puddle {command} {flags}");
                 Cli::try_parse_from(args.split_whitespace()).map(|cli| match cli.cmd {
                     Cmd::Start(args) => args.discovery,
                     Cmd::Get { discovery, .. } | Cmd::Recover { discovery, .. } | Cmd::Enroll { discovery, .. } | Cmd::Path { discovery, .. } => discovery,
@@ -1908,31 +1908,31 @@ mod tests {
     fn up_inherits_enroll_relay_and_discovery_defaults() {
         use super::{Cli, Cmd, Parser, RelayMode};
         for command in ["up --code", "up --retry", "up --status", "up --cancel"] {
-            let cli = Cli::try_parse_from(format!("kfs {command}").split_whitespace()).unwrap();
+            let cli = Cli::try_parse_from(format!("puddle {command}").split_whitespace()).unwrap();
             let Cmd::Up { relay, discovery, .. } = cli.cmd else { unreachable!() };
             assert!(matches!(relay, RelayMode::Default), "{command}");
             assert_eq!((discovery.local_discovery, discovery.dht), (false, false), "{command}");
         }
-        let cli = Cli::try_parse_from(["kfs", "up", "--code", "--relay", "none", "--no-discovery"]).unwrap();
+        let cli = Cli::try_parse_from(["puddle", "up", "--code", "--relay", "none", "--no-discovery"]).unwrap();
         let Cmd::Up { relay, discovery, code, .. } = cli.cmd else { unreachable!() };
         assert!(code && matches!(relay, RelayMode::Disabled));
         assert_eq!((discovery.local_discovery, discovery.dht), (false, false));
 
-        let cli = Cli::try_parse_from(["kfs", "up", "--retry", "--relay", "none", "--local-discovery", "--dht"]).unwrap();
+        let cli = Cli::try_parse_from(["puddle", "up", "--retry", "--relay", "none", "--local-discovery", "--dht"]).unwrap();
         let Cmd::Up { relay, discovery, retry, .. } = cli.cmd else { unreachable!() };
         assert!(retry && matches!(relay, RelayMode::Disabled));
         assert_eq!((discovery.local_discovery, discovery.dht), (true, true));
 
-        assert!(Cli::try_parse_from(["kfs", "up", "--code", "--service", "https://example.com"]).is_err());
-        assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--service", "https://example.com"]).is_err());
-        assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--code"]).is_err());
-        assert!(Cli::try_parse_from(["kfs", "up", "--cancel", "--retry"]).is_err());
+        assert!(Cli::try_parse_from(["puddle", "up", "--code", "--service", "https://example.com"]).is_err());
+        assert!(Cli::try_parse_from(["puddle", "up", "--cancel", "--service", "https://example.com"]).is_err());
+        assert!(Cli::try_parse_from(["puddle", "up", "--cancel", "--code"]).is_err());
+        assert!(Cli::try_parse_from(["puddle", "up", "--cancel", "--retry"]).is_err());
     }
 
     #[cfg(all(feature = "service", feature = "pairing"))]
     #[test]
     fn up_status_lists_pending_pairings_in_text_and_json() {
-        let st = kfs::cli::service::LinkStatus {
+        let st = puddle::cli::service::LinkStatus {
             linked: true,
             ended: false,
             url: Some("https://service.example".into()),
@@ -1941,10 +1941,10 @@ mod tests {
         };
         let pending = vec![
             "family".to_owned(),
-            "work (run `kfs up --code` or `kfs up --cancel`)".to_owned(),
+            "work (run `puddle up --code` or `puddle up --cancel`)".to_owned(),
         ];
         let text = super::format_up_status(&st, &pending, false).unwrap();
-        assert!(text.contains("Pending pairings: family, work (run `kfs up --code` or `kfs up --cancel`)"), "{text}");
+        assert!(text.contains("Pending pairings: family, work (run `puddle up --code` or `puddle up --cancel`)"), "{text}");
         let json_out = super::format_up_status(&st, &pending, true).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
         assert_eq!(parsed["pending_pairings"], serde_json::json!(pending));

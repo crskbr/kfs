@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! macOS: a server on a private socket for the file system extension in KFS.app. The
+//! macOS: a server on a private socket for the file system extension in Puddle.app. The
 //! system mounts the socket's path, which starts the extension; it passes every file
 //! operation on to here. The path holds neither a key nor the pool's folder. Mounting a
 //! path makes the volume a local one.
@@ -37,7 +37,7 @@ use tokio::{
 };
 
 use super::{
-    Item, Kfs, MAX_TRANSFER, Type,
+    Item, Puddle, MAX_TRANSFER, Type,
     open::{Changes, Files, Opened, id},
     root::{RootAttr, RootFs, RootKind},
 };
@@ -936,7 +936,7 @@ impl Mounted {
 /// volume's id from it.
 fn socket_name(home: &Path) -> String {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"kfs volume").update(home.as_os_str().as_bytes());
+    hash.update(b"puddle volume").update(home.as_os_str().as_bytes());
     format!("{}.sock", &hash.finalize().to_hex()[..16])
 }
 
@@ -950,11 +950,11 @@ fn group_folder(group: &str) -> Option<PathBuf> {
 
 /// Where the server listens. The extension accepts no other folder.
 fn socket_path(name: &str) -> Result<PathBuf> {
-    let dir = match std::env::var_os("KFS_SOCKET_DIR") {
+    let dir = match std::env::var_os("PUDDLE_SOCKET_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => option_env!("KFS_APP_GROUP")
+        None => option_env!("PUDDLE_APP_GROUP")
             .and_then(group_folder)
-            .context("this kfs has no file system extension; use the one inside KFS.app")?,
+            .context("this puddle has no file system extension; use the one inside Puddle.app")?,
     };
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let path = dir.join(name);
@@ -999,7 +999,7 @@ fn serve(server: Arc<Server>, socket: &Path) -> Result<JoinHandle<()>> {
 /// Follows from where the shared root lives. Distinct domain from per-pool sockets.
 fn root_socket_name(base: &Path) -> String {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"kfs root volume").update(base.as_os_str().as_bytes());
+    hash.update(b"puddle root volume").update(base.as_os_str().as_bytes());
     format!("{}.sock", &hash.finalize().to_hex()[..16])
 }
 
@@ -1212,14 +1212,14 @@ pub(super) async fn attach_root(
     let base = root.base().canonicalize().unwrap_or_else(|_| root.base().to_owned());
     let socket = socket_path(&root_socket_name(&base))?;
     let live: Arc<Live> = Default::default();
-    let server = Arc::new(RootServer { root, name: "KFS".into(), live: live.clone() });
+    let server = Arc::new(RootServer { root, name: "Puddle".into(), live: live.clone() });
     let server = serve_root(server, &socket, stop)?;
-    let attached = std::env::var("KFS_TEST_NO_ATTACH").as_deref() != Ok("1");
+    let attached = std::env::var("PUDDLE_TEST_NO_ATTACH").as_deref() != Ok("1");
     let mounted = Mounted { dir: dir.to_owned(), socket, server, live, attached };
     finish_mount(mounted, true).await
 }
 
-/// Remove the trash an older kfs let macOS make, once the user has emptied it. Until then it
+/// Remove the trash an older puddle let macOS make, once the user has emptied it. Until then it
 /// stays in use, so that what is in it can be put back.
 fn clear_trash(work: &Path) {
     let trash = work.join(TRASH);
@@ -1235,11 +1235,11 @@ fn clear_trash(work: &Path) {
     std::fs::remove_dir(trash).ok();
 }
 
-pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
+pub(super) async fn attach(fs: Puddle, dir: &Path) -> Result<Mounted> {
     clear_trash(&fs.core.set.work);
     let socket = socket_path(&socket_name(&fs.core.set.home.canonicalize()?))?;
     let live: Arc<Live> = Default::default();
-    let name = dir.file_name().map_or_else(|| "kfs".into(), |n| n.to_string_lossy().into_owned());
+    let name = dir.file_name().map_or_else(|| "puddle".into(), |n| n.to_string_lossy().into_owned());
     let server = Arc::new(Server {
         files: Arc::new(Files::new(fs)),
         name,
@@ -1249,7 +1249,7 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
     });
     let server = serve(server, &socket)?;
     // For tests only: serve the protocol without mounting, which needs the extension.
-    let attached = std::env::var("KFS_TEST_NO_ATTACH").as_deref() != Ok("1");
+    let attached = std::env::var("PUDDLE_TEST_NO_ATTACH").as_deref() != Ok("1");
     let mounted = Mounted { dir: dir.to_owned(), socket, server, live, attached };
     finish_mount(mounted, false).await
 }
@@ -1258,7 +1258,7 @@ pub(super) async fn attach(fs: Kfs, dir: &Path) -> Result<Mounted> {
 fn mount_command(socket: &Path, dir: &Path, read_only: bool) -> Command {
     let mut mount = Command::new("/sbin/mount");
     let options = if read_only { "nosuid,nodev,noexec,nobrowse,rdonly" } else { "nosuid,nodev,noexec,nobrowse" };
-    mount.args(["-F", "-t", "kfs", "-o", options, "--"]).arg(socket).arg(dir);
+    mount.args(["-F", "-t", "puddle", "-o", options, "--"]).arg(socket).arg(dir);
     mount
 }
 
@@ -1272,7 +1272,7 @@ async fn finish_mount(mounted: Mounted, read_only: bool) -> Result<Mounted> {
             let said = [out.stdout, out.stderr].concat();
             let said = String::from_utf8_lossy(&said);
             if said.contains("is disabled") {
-                bail!("turn on the KFS file system extension in System Settings > General > Login Items & Extensions > By Category > File System Extensions");
+                bail!("turn on the Puddle file system extension in System Settings > General > Login Items & Extensions > By Category > File System Extensions");
             }
             bail!("mount failed: {}", said.trim());
         }
@@ -1287,19 +1287,19 @@ pub(super) async fn is_mounted(dir: &Path) -> Result<bool> {
     Ok(listed(&String::from_utf8_lossy(&out.stdout), resolved.as_deref().unwrap_or(dir)))
 }
 
-/// Whether the output of `mount` has a kfs volume at `dir`.
+/// Whether the output of `mount` has a puddle volume at `dir`.
 fn listed(mounts: &str, dir: &Path) -> bool {
     let needle = format!(" on {} (", dir.display());
     mounts.lines().any(|line| {
         line.split_once(&needle).is_some_and(|(from, what)| {
-            // An older kfs that was killed leaves an NFS mount behind.
-            what.starts_with("kfs,") || from == "127.0.0.1:/" || from.ends_with("nfs.sock>:/")
+            // An older puddle that was killed leaves an NFS mount behind.
+            what.starts_with("puddle,") || from == "127.0.0.1:/" || from.ends_with("nfs.sock>:/")
         })
     })
 }
 
 pub(super) async fn unmount(dir: &Path) -> Result<()> {
-    // When kfs was killed, macOS can wait forever for a request that nobody will answer.
+    // When puddle was killed, macOS can wait forever for a request that nobody will answer.
     // Nothing is lost by force: a write is in the work folder before it is answered.
     for (args, patience) in [(&[][..], 5), (&["-f"][..], 40)] {
         let mut umount = Command::new("/sbin/umount");
@@ -1404,8 +1404,8 @@ mod tests {
 
     #[test]
     fn socket_names_are_as_the_extension_expects() {
-        let name = socket_name(Path::new("/Users/me/Library/KFS/family"));
-        let hash = blake3::hash(b"kfs volume/Users/me/Library/KFS/family").to_hex();
+        let name = socket_name(Path::new("/Users/me/Library/Puddle/family"));
+        let hash = blake3::hash(b"puddle volume/Users/me/Library/Puddle/family").to_hex();
         assert_eq!(name, format!("{}.sock", &hash[..16]));
     }
 
@@ -1422,13 +1422,13 @@ mod tests {
     }
 
     #[test]
-    fn finds_only_kfs_mounts() {
-        let mounts = "file:///Users/me/Group%20Containers/T.kfs/1234.sock on /Users/me/kfs/a b (kfs, local)\n\
-                      127.0.0.1:/ on /Users/me/kfs/old (nfs)\n\
-                      <\\/Users/me/nfs.sock>:/ on /Users/me/kfs/older (nfs)\n\
-                      server:/ on /Users/me/kfs/other (nfs)\n\
-                      /dev/disk1 on /Users/me/kfs/disk (apfs)\n";
-        let found = |name: &str| listed(mounts, &Path::new("/Users/me/kfs").join(name));
+    fn finds_only_puddle_mounts() {
+        let mounts = "file:///Users/me/Group%20Containers/T.puddle/1234.sock on /Users/me/puddle/a b (puddle, local)\n\
+                      127.0.0.1:/ on /Users/me/puddle/old (nfs)\n\
+                      <\\/Users/me/nfs.sock>:/ on /Users/me/puddle/older (nfs)\n\
+                      server:/ on /Users/me/puddle/other (nfs)\n\
+                      /dev/disk1 on /Users/me/puddle/disk (apfs)\n";
+        let found = |name: &str| listed(mounts, &Path::new("/Users/me/puddle").join(name));
         assert!(found("a b") && found("old") && found("older"));
         assert!(!found("other") && !found("disk") && !found("a"));
     }
@@ -1495,13 +1495,13 @@ mod tests {
         })
         .await
         .unwrap();
-        let files = Arc::new(Files::new(Kfs::new(core, 501, 20)));
+        let files = Arc::new(Files::new(Puddle::new(core, 501, 20)));
         Arc::new(Server { files, name: "test".into(), live: Default::default(), conns: Default::default() })
     }
 
     #[test]
     fn an_old_trash_goes_only_when_it_is_empty() {
-        let work = std::env::temp_dir().join(format!("kfs-trash-{}", rand::random::<u64>()));
+        let work = std::env::temp_dir().join(format!("puddle-trash-{}", rand::random::<u64>()));
         let mine = work.join(".Trashes/501");
         std::fs::create_dir_all(mine.join("folder")).unwrap();
         std::fs::write(mine.join(".DS_Store"), "").unwrap();
@@ -1516,7 +1516,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn serves_the_pool() {
-        let home = std::env::temp_dir().join(format!("kfs-fskit-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-fskit-{}", rand::random::<u64>()));
         std::fs::create_dir(&home).unwrap();
         let server = pool(&home).await;
         let core = server.files.fs.core.clone();
@@ -1613,7 +1613,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_big_folder_is_not_read_for_each_change() {
         use std::sync::atomic::Ordering;
-        let home = std::env::temp_dir().join(format!("kfs-fskit-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-fskit-{}", rand::random::<u64>()));
         std::fs::create_dir(&home).unwrap();
         let server = pool(&home).await;
         let core = server.files.fs.core.clone();
@@ -1672,7 +1672,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn serves_the_shared_root() {
         use super::super::root::{MountedPool, RootRegistry};
-        let home = std::env::temp_dir().join(format!("kfs-fskit-root-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-fskit-root-{}", rand::random::<u64>()));
         let base = home.join("home");
         std::fs::create_dir_all(&base).unwrap();
         let pool_id = iroh::SecretKey::generate().public();
@@ -1682,14 +1682,14 @@ mod tests {
 
         let reg = RootRegistry::new();
         let root = RootFs::new(base.clone(), 501, 20, reg.clone());
-        let server = Arc::new(RootServer { root: root.clone(), name: "KFS".into(), live: Default::default() });
+        let server = Arc::new(RootServer { root: root.clone(), name: "Puddle".into(), live: Default::default() });
         let (tx, stop) = tokio::sync::watch::channel(false);
         let (a, b) = UnixStream::pair().unwrap();
         tokio::spawn(root_connection(server, a, stop));
         let mut c = Client { stream: b, tag: 0, pushes: Vec::new() };
 
         let mut hello = c.call(HELLO, &VERSION.to_be_bytes()).await.ok().unwrap();
-        assert_eq!((hello.u32(), hello.str().as_deref()), (Some(VERSION), Some("KFS")));
+        assert_eq!((hello.u32(), hello.str().as_deref()), (Some(VERSION), Some("Puddle")));
         let r = attr_from(&mut hello);
         assert_eq!((r.id, r.parent, r.dir), (1, 1, true));
 
@@ -1709,7 +1709,7 @@ mod tests {
         let mut data = c.call(READ, &[&n(notice_attr.id)[..], &n(0), &4096u32.to_be_bytes()].concat()).await.ok().unwrap();
         attr_from(&mut data);
         let text = String::from_utf8(data.bytes().unwrap().to_vec()).unwrap();
-        assert!(text.contains("kfs enroll kmbr.io"));
+        assert!(text.contains("puddle enroll kmbr.io"));
         c.call(CLOSE, &n(notice_attr.id)).await.ok().unwrap();
 
         // Mounting the pool transitions kmbr.io to a symlink and pushes GONE + CHANGED.

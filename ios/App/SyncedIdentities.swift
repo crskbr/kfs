@@ -137,7 +137,7 @@ private struct DomainEnrollment: View {
                 if useStorage {
                     TextField("Trusted storage address", text: $storageAddress, axis: .vertical)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Text("Use the storage device’s public address from kfs address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
+                    Text("Use the storage device’s public address from puddle address and verify it independently. Storage cannot approve or read files, but can delay or drop requests. Withdraw Request contacts the admin directly.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -318,7 +318,7 @@ private struct DomainEnrollment: View {
             } catch EngineError.BadInvite {
                 await reloadPending()
                 issue = viaStorage != nil
-                    ? "Check the storage address. Use a public address from kfs address on a separate storage device for this pool."
+                    ? "Check the storage address. Use a public address from puddle address on a separate storage device for this pool."
                     : "Check the domain verification details and selected identity."
             } catch is EngineError {
                 await reloadPending()

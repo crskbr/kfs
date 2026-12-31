@@ -15,7 +15,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, RelayMode};
-use kfs::{
+use puddle::{
     cli::{
         config::{Config, write_durable},
         layout,
@@ -102,7 +102,7 @@ impl fmt::Display for PairingError {
             Self::Cancelled => f.write_str("pairing cancelled"),
             Self::Expired => f.write_str("pairing request expired; start a new one"),
             Self::AttemptLimit => f.write_str("pairing attempt limit reached; start a new request"),
-            Self::RequestMissing => f.write_str("pairing request is no longer open on the service; run `kfs up --code` again"),
+            Self::RequestMissing => f.write_str("pairing request is no longer open on the service; run `puddle up --code` again"),
             Self::Mailbox(e) => fmt::Display::fmt(e, f),
             Self::Protocol(e) => fmt::Display::fmt(e, f),
             Self::Other(e) => write!(f, "{e:#}"),
@@ -376,7 +376,7 @@ fn hello(name: String) -> Hello {
 fn existing_pools(base: &Path) -> Result<Vec<(PathBuf, EndpointId, String)>> {
     let mut out = Vec::new();
     for home in layout::private_homes(base)? {
-        let (pool, name) = kfs::cli::pool_metadata(&home)?;
+        let (pool, name) = puddle::cli::pool_metadata(&home)?;
         out.push((home, pool, name));
     }
     Ok(out)
@@ -413,16 +413,16 @@ fn pending_home_cfg(home: &Path) -> Result<Option<Config>> {
 }
 
 fn stage_home(base: &Path, pool: EndpointId) -> Result<PathBuf> {
-    kfs::cli::leave::pairing_stage(base, pool)
+    puddle::cli::leave::pairing_stage(base, pool)
 }
 
 fn clear_stage(stage: &Path) -> Result<()> {
-    kfs::cli::leave::clear_pairing_stage(stage)
+    puddle::cli::leave::clear_pairing_stage(stage)
 }
 
-/// A file `write_durable` had not finished when kfs stopped.
+/// A file `write_durable` had not finished when puddle stopped.
 fn is_unfinished(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.starts_with(".kfs-") && n.ends_with(".tmp"))
+    name.to_str().is_some_and(|n| n.starts_with(".puddle-") && n.ends_with(".tmp"))
 }
 
 fn final_pair_home(base: &Path, cfg: &Config) -> Result<PathBuf> {
@@ -606,7 +606,7 @@ fn plan_offer_home(
             ensure!(home.is_dir(), "path for pool {pool_name:?} already exists and is not a directory");
         }
         if home.join("config.json").try_exists()? {
-            if let Ok((id, _)) = kfs::cli::pool_metadata(&home) && id == pool_id {
+            if let Ok((id, _)) = puddle::cli::pool_metadata(&home) && id == pool_id {
                 bail!("pool {pool_name:?} is already joined on this device");
             }
             bail!("a different pool already uses the name {pool_name:?}");
@@ -655,7 +655,7 @@ pub async fn new_device(
             Box::pin(async move { enroll_and_publish(&base, home, cfg, proofs, relay, discovery).await })
         }).await;
     }
-    let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
+    let link = service::load(base)?.context("link this device first with `puddle up --service URL`")?;
     let mail = Mailbox::new(&link)?;
     new_device_with(
         base,
@@ -669,7 +669,7 @@ pub async fn new_device(
             if replaced {
                 println!("Code replaced: {code}");
             } else {
-                println!("Code on this device: {code}\nEnter it in `kfs approve` on a device you already use. Waiting…");
+                println!("Code on this device: {code}\nEnter it in `puddle approve` on a device you already use. Waiting…");
             }
         },
         |home, cfg, proofs| {
@@ -702,7 +702,7 @@ where
     let flow = if storage { Flow::Storage } else { Flow::Personal };
     let expected_link = service::load(base)?;
     if let Some(link) = &expected_link {
-        ensure!(link.is_active(), "the service link has ended; run `kfs up` again");
+        ensure!(link.is_active(), "the service link has ended; run `puddle up` again");
     }
     let save = |record: &SavedCounters| save_counters(base, record, expected_link.as_ref());
     let mut saved = if base.join(COUNT_FILE).try_exists()? {
@@ -1009,7 +1009,7 @@ fn apply_storage_offer(base: &Path, pools: Vec<StoragePool>, device_name: &str) 
                 continue;
             }
         };
-        match kfs::join_local(&home, Some(&pool.name), &pool.ticket, Some(device_name.to_owned()), None, None) {
+        match puddle::join_local(&home, Some(&pool.name), &pool.ticket, Some(device_name.to_owned()), None, None) {
             Ok((name, _)) => {
                 println!("Joining {name:?} as storage.");
                 joined += 1;
@@ -1021,7 +1021,7 @@ fn apply_storage_offer(base: &Path, pools: Vec<StoragePool>, device_name: &str) 
         }
     }
     if joined > 0 {
-        println!("Run `kfs start` to connect to these pools.");
+        println!("Run `puddle start` to connect to these pools.");
     }
     if failed > 0 {
         bail!("{failed} pool(s) could not be joined");
@@ -1076,7 +1076,7 @@ where
     }
 
     if joined > 0 {
-        println!("Run `kfs start` to mount joined pools.");
+        println!("Run `puddle start` to mount joined pools.");
     }
     finish_pool_summary(pending, failed)
 }
@@ -1084,9 +1084,9 @@ where
 fn finish_pool_summary(pending: usize, failed: usize) -> Result<()> {
     match (pending, failed) {
         (0, 0) => Ok(()),
-        (p, 0) => bail!("{p} enrollment(s) are pending; retry with `kfs up --retry`"),
+        (p, 0) => bail!("{p} enrollment(s) are pending; retry with `puddle up --retry`"),
         (0, f) => bail!("{f} pool(s) could not be joined"),
-        (p, f) => bail!("{f} pool(s) could not be joined and {p} enrollment(s) are pending; retry pending enrollments with `kfs up --retry`"),
+        (p, f) => bail!("{f} pool(s) could not be joined and {p} enrollment(s) are pending; retry pending enrollments with `puddle up --retry`"),
     }
 }
 
@@ -1123,7 +1123,7 @@ pub fn pending_pairings(base: &Path) -> Vec<String> {
         let name = pending_home_cfg(&home).ok().flatten().map(|cfg| cfg.name)
             .unwrap_or_else(|| home.file_name().unwrap_or_default().to_string_lossy().into_owned());
         if home.join(PENDING_FILE).exists() { name }
-        else { format!("{name} (run `kfs up --code` or `kfs up --cancel`)") }
+        else { format!("{name} (run `puddle up --code` or `puddle up --cancel`)") }
     }).collect()
 }
 
@@ -1139,9 +1139,9 @@ fn remove_half_made_home(base: &Path, cfg: &Config) -> Result<()> {
                 let own = matches!(name.to_str(), Some("members.bin" | "pool.lock"));
                 if home == base {
                     let other_pool_file = name.to_str().is_some_and(|n|
-                        kfs::cli::leave::OWN_FILES.contains(&n) && !own);
+                        puddle::cli::leave::OWN_FILES.contains(&n) && !own);
                     let other_pool_dir = name.to_str().is_some_and(|n|
-                        kfs::cli::leave::OWN_DIRS.contains(&n) || matches!(n, "work" | "leaving"));
+                        puddle::cli::leave::OWN_DIRS.contains(&n) || matches!(n, "work" | "leaving"));
                     if other_pool_file || other_pool_dir || (own && entry.file_type()?.is_symlink()) { return Ok(false); }
                 } else if !(own || is_unfinished(&name)) || entry.file_type()?.is_symlink() {
                     return Ok(false);
@@ -1150,7 +1150,7 @@ fn remove_half_made_home(base: &Path, cfg: &Config) -> Result<()> {
             Ok(!home.join("config.json").exists())
         };
         if !safe(&home)? { continue; }
-        let Some(lock) = kfs::cli::leave::try_lock(&home)? else { continue; };
+        let Some(lock) = puddle::cli::leave::try_lock(&home)? else { continue; };
         if !safe(&home)? { continue; }
         fs::remove_file(home.join("members.bin"))?;
         for entry in fs::read_dir(&home)? {
@@ -1212,18 +1212,18 @@ where
     let mut keys_only = 0usize;
     for home in homes {
         if !home.join(PENDING_FILE).try_exists().unwrap_or(false) {
-            eprintln!("Pairing has saved keys but no proof; run `kfs up --code` or `kfs up --cancel`.");
+            eprintln!("Pairing has saved keys but no proof; run `puddle up --code` or `puddle up --cancel`.");
             failed += 1;
             keys_only += 1;
             continue;
         }
         let raw = match private_record(&home.join(PENDING_FILE)) {
             Ok(raw) => raw,
-            Err(_) => { eprintln!("A pending pairing file is unsafe or damaged; use `kfs up --cancel`."); failed += 1; continue; }
+            Err(_) => { eprintln!("A pending pairing file is unsafe or damaged; use `puddle up --cancel`."); failed += 1; continue; }
         };
         let (cfg, proofs): (Config, Vec<Enrollment>) = match serde_json::from_slice(&raw) {
             Ok(record) => record,
-            Err(_) => { eprintln!("A pending pairing is damaged; use `kfs up --cancel` to discard it."); failed += 1; continue; }
+            Err(_) => { eprintln!("A pending pairing is damaged; use `puddle up --cancel` to discard it."); failed += 1; continue; }
         };
         let pool_name = cfg.name.clone();
         match enroll(&home, cfg.clone(), proofs).await {
@@ -1244,10 +1244,10 @@ where
         }
     }
     if joined > 0 {
-        println!("Run `kfs start` to mount joined pools.");
+        println!("Run `puddle start` to mount joined pools.");
     }
     if keys_only > 0 {
-        bail!("{keys_only} pairing(s) need `kfs up --code` or `kfs up --cancel`; {pending} enrollment(s) remain pending; {failed} pool(s) did not join");
+        bail!("{keys_only} pairing(s) need `puddle up --code` or `puddle up --cancel`; {pending} enrollment(s) remain pending; {failed} pool(s) did not join");
     }
     finish_pool_summary(pending, failed)
 }
@@ -1448,7 +1448,7 @@ where
         } else {
             current != choice.shown_roles
         };
-        ensure!(!changed, "roles for {:?} changed before confirmation; run `kfs approve` again", choice.name);
+        ensure!(!changed, "roles for {:?} changed before confirmation; run `puddle approve` again", choice.name);
         views.push(view);
     }
     let mut pools = Vec::with_capacity(choices.len());
@@ -1457,7 +1457,7 @@ where
             send(choice.home.clone(), Request::SetEnrollment { user, role: Some(role) }).await?;
             view = send(choice.home.clone(), Request::PairingView { user: Some(user) }).await?;
             ensure!(view_roles(&view, false)? == choice.shown_roles,
-                "roles for {:?} changed before confirmation; run `kfs approve` again", choice.name);
+                "roles for {:?} changed before confirmation; run `puddle approve` again", choice.name);
         }
         let admins = serde_json::from_value(view["admins"].clone())?;
         pools.push(Pool { id: serde_json::from_value(view["pool"].clone())?, name: choice.name, admins });
@@ -1476,7 +1476,7 @@ where
     for choice in choices {
         let view = send(choice.home.clone(), Request::PairingView { user: None }).await?;
         ensure!(view_roles(&view, true)? == choice.shown_roles,
-            "roles for {:?} changed before confirmation; run `kfs approve` again", choice.name);
+            "roles for {:?} changed before confirmation; run `puddle approve` again", choice.name);
     }
     let mut tickets = Zeroizing::new(Vec::new());
     for choice in choices {
@@ -1495,7 +1495,7 @@ fn filter_selected_pools(homes: Vec<(PathBuf, String)>, selected: &[String]) -> 
 }
 
 pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<String>, storage: bool) -> Result<()> {
-    let link = service::load(base)?.context("link this device first with `kfs up --service URL`")?;
+    let link = service::load(base)?.context("link this device first with `puddle up --service URL`")?;
     let mail = Mailbox::new(&link)?;
     let code_text = match code_text { Some(code) => Zeroizing::new(code), None => prompt_code()? };
     let flow = if storage { Flow::Storage } else { Flow::Personal };
@@ -1506,8 +1506,8 @@ pub async fn approve(base: &Path, code_text: Option<String>, selected: Vec<Strin
     let identity = if storage { None } else { Some(Identity::load(base)?) };
     let mut choices: Vec<ApprovedChoice> = Vec::new();
     let mut homes = Vec::new();
-    for home in kfs::pool_homes(base)? {
-        let (_, name) = kfs::cli::pool_metadata(&home)?;
+    for home in puddle::pool_homes(base)? {
+        let (_, name) = puddle::cli::pool_metadata(&home)?;
         homes.push((home, name));
     }
     let selected_empty = selected.is_empty();

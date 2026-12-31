@@ -15,7 +15,7 @@ struct PoolsView: View {
 
     @ViewBuilder private var versionFooter: some View {
         if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !version.isEmpty {
-            Text("KFS \(version)").font(.footnote).foregroundStyle(.secondary)
+            Text("Puddle \(version)").font(.footnote).foregroundStyle(.secondary)
         }
     }
 
@@ -83,7 +83,7 @@ struct PoolsView: View {
             if let first = path.first, !ids.contains(first.pool) { path = [] }
         }
         .sheet(item: $adding) { EnrollmentView(mode: $0) }
-        .alert("KFS", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
+        .alert("Puddle", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
             Button("OK") { model.notice = nil }
         } message: { Text(model.notice ?? "") }
         .safeAreaInset(edge: .bottom) {

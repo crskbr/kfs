@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// kfs-check <socket>: every operation against a live kfs, for the tests. Exits 1 at the first mismatch.
+// puddle-check <socket>: every operation against a live puddle, for the tests. Exits 1 at the first mismatch.
 import Foundation
 
 func die(_ message: String) -> Never {
@@ -7,7 +7,7 @@ func die(_ message: String) -> Never {
     exit(1)
 }
 
-guard CommandLine.arguments.count == 2 else { die("usage: kfs-check <socket>") }
+guard CommandLine.arguments.count == 2 else { die("usage: puddle-check <socket>") }
 let client: Client
 do { client = try Client(path: CommandLine.arguments[1]) } catch { die("connect: \(error)") }
 
@@ -124,7 +124,7 @@ expect(list(dir).map(\.name) == ["renamed"], "remove link: still listed")
 ok("symbolic links")
 
 let set = call("setattr", .setattr(file, SetAttr(mode: 0o600, size: 100, mtime: (1_000_000_000, 5))))
-// kfs keeps only whether a file is executable, and times to the millisecond.
+// puddle keeps only whether a file is executable, and times to the millisecond.
 expect(set.mode == 0o644 && set.size == 100 && set.secs == 1_000_000_000 && set.nanos == 0, "setattr: attributes")
 expect(call("getattr", .getattr(file)) == set, "getattr: differs from setattr")
 ok("setattr")

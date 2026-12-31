@@ -14,7 +14,7 @@ use crate::members::{Log, Ring, Role, View};
 
 pub(crate) const ENROLLMENTS_V2_FILE: &str = "enrollments-v2.bin";
 pub(crate) const ENROLLMENTS_LEGACY_FILE: &str = "enrollments.bin";
-const ENROLLMENTS_MAGIC: &[u8] = b"kfs-enrollments-v2\0";
+const ENROLLMENTS_MAGIC: &[u8] = b"puddle-enrollments-v2\0";
 const MAX_ENROLLMENTS_BYTES: u64 = 4 << 20;
 
 pub(crate) type Grants = BTreeMap<EndpointId, [u8; 32]>;
@@ -76,7 +76,7 @@ pub(crate) fn save_grants(home: &Path, grants: &Grants) -> Result<()> {
     bytes.extend_from_slice(&postcard::to_stdvec(grants)?);
     bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
     write_durable(&home.join(ENROLLMENTS_V2_FILE), &bytes)?;
-    // Remove the legacy file once v2 is durable so a downgrade to an older kfs
+    // Remove the legacy file once v2 is durable so a downgrade to an older puddle
     // sees no enrollments.bin and fails closed.
     let legacy = home.join(ENROLLMENTS_LEGACY_FILE);
     match std::fs::remove_file(&legacy) {
@@ -266,7 +266,7 @@ mod tests {
     struct Dir(std::path::PathBuf);
     impl Dir {
         fn new() -> Self {
-            let p = std::env::temp_dir().join(format!("kfs-enroll-test-{:016x}", rand::random::<u64>()));
+            let p = std::env::temp_dir().join(format!("puddle-enroll-test-{:016x}", rand::random::<u64>()));
             std::fs::create_dir_all(&p).unwrap();
             Self(p)
         }
@@ -555,8 +555,8 @@ mod tests {
         let expired_user = who("expired");
         let active_user = who("active");
 
-        // On old kfs: allow expired_user on epoch 1, rotate to epoch 2, allow active_user on epoch 2.
-        // Old kfs left BOTH hashes in enrollments.bin even though expired_user ended at epoch 2.
+        // On old puddle: allow expired_user on epoch 1, rotate to epoch 2, allow active_user on epoch 2.
+        // Old puddle left BOTH hashes in enrollments.bin even though expired_user ended at epoch 2.
         log.set_enrollment(&admin.key, expired_user.device.id, Some(Role::Editor), NOW).unwrap();
         let g_expired = log.view().enrollment(admin.device.id, expired_user.device.id).unwrap().0;
         let r = ring_of(&log, &admin);
@@ -739,7 +739,7 @@ mod tests {
         assert!(load_grants(&dir.0).is_err());
 
         // Unknown future format with valid checksum -> Err.
-        let mut unknown = b"kfs-enrollments-v99\0".to_vec();
+        let mut unknown = b"puddle-enrollments-v99\0".to_vec();
         unknown.extend_from_slice(blake3::hash(&unknown).as_bytes());
         std::fs::write(&v2_path, &unknown).unwrap();
         assert!(load_grants(&dir.0).is_err());
