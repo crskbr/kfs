@@ -46,7 +46,7 @@ pub use swarm::TransferSample;
 pub mod cli {
     pub use crate::report::{ago, human};
     pub use crate::enroll::join_all;
-    pub mod leave { pub use crate::leave::{clear_pairing_stage, pairing_stage}; }
+    pub mod leave { pub use crate::leave::{clear_pairing_stage, pairing_stage, try_lock}; }
     pub mod supervisor { pub use crate::supervisor::{last_error, mounting, run, running}; }
     pub fn pool_metadata(home: &std::path::Path) -> anyhow::Result<(iroh::EndpointId, String)> {
         let meta = crate::config::metadata(home)?;

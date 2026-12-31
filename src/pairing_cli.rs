@@ -1077,6 +1077,36 @@ pub fn pending_pairings(base: &Path) -> Vec<String> {
     }).collect()
 }
 
+fn remove_half_made_home(base: &Path, cfg: &Config) -> Result<()> {
+    for home in [base.to_owned(), base.join("pools").join(&cfg.name)] {
+        if home.join("config.json").exists() || !home.join("members.bin").exists() { continue; }
+        if Log::decode(cfg.pool, &fs::read(home.join("members.bin"))?).is_err() { continue; }
+        let safe = |home: &Path| -> Result<bool> {
+            for entry in fs::read_dir(home)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let allowed = matches!(name.to_str(), Some("members.bin" | "pool.lock"))
+                    || is_unfinished(&name)
+                    || (home == base && matches!(name.to_str(), Some("pairing" | "pairing.lock" | "pair-counters.json")));
+                if !allowed || (entry.file_type()?.is_symlink()) { return Ok(false); }
+            }
+            Ok(!home.join("config.json").exists())
+        };
+        if !safe(&home)? { continue; }
+        let Some(lock) = kfs::cli::leave::try_lock(&home)? else { continue; };
+        if !safe(&home)? { continue; }
+        fs::remove_file(home.join("members.bin"))?;
+        for entry in fs::read_dir(&home)? {
+            let entry = entry?;
+            if is_unfinished(&entry.file_name()) { fs::remove_file(entry.path())?; }
+        }
+        drop(lock);
+        remove_if_present(&home, "pool.lock")?;
+        if home != base { let _ = fs::remove_dir(&home); }
+    }
+    Ok(())
+}
+
 pub async fn cancel(base: &Path) -> Result<()> {
     let _lock = lock_pairing(base)?;
     let request = private_record(&base.join(COUNT_FILE)).ok()
@@ -1091,6 +1121,12 @@ pub async fn cancel(base: &Path) -> Result<()> {
     }
     clear_counters(base)?;
     for home in stage_dirs(base)? {
+        if home.join(PENDING_FILE).exists() {
+            if let Ok(Some((cfg, _))) = load_pair_pending(&home) {
+                println!("{:?}: device {} may already be admitted; an admin may need to remove it.", cfg.name, cfg.key().public());
+                remove_half_made_home(base, &cfg)?;
+            }
+        }
         clear_stage(&home)?;
     }
     println!("Pending pairing cancelled.");

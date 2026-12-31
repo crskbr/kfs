@@ -255,6 +255,44 @@ async fn offline_cancel_removes_damaged_staging_and_counters() {
 }
 
 #[tokio::test]
+async fn cancel_warns_and_removes_only_unfinished_admitted_homes() {
+    for nested in [false, true] {
+        let dir = TempDir::new("cancel-admitted");
+        let base = dir.path();
+        let key = SecretKey::generate();
+        let cfg = Config::new(key.public(), "family".into(), "phone".into());
+        let (log, _) = Log::create(&key, cfg.as_device(), 1).unwrap();
+        let stage = stage_home(base, cfg.pool).unwrap();
+        private_dir(&stage).unwrap();
+        write_durable(&stage.join(PENDING_FILE), &serde_json::to_vec(&(&cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
+        let home = if nested { base.join("pools/family") } else { base.to_owned() };
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("members.bin"), log.encode()).unwrap();
+        fs::write(home.join("pool.lock"), b"").unwrap();
+        cancel(base).await.unwrap();
+        assert!(!home.join("members.bin").exists());
+        assert!(!stage.exists());
+    }
+    for blocker in ["config.json", "notes.txt"] {
+        let dir = TempDir::new("cancel-keeps-home");
+        let base = dir.path();
+        let key = SecretKey::generate();
+        let cfg = Config::new(key.public(), "family".into(), "phone".into());
+        let (log, _) = Log::create(&key, cfg.as_device(), 1).unwrap();
+        let stage = stage_home(base, cfg.pool).unwrap();
+        private_dir(&stage).unwrap();
+        write_durable(&stage.join(PENDING_FILE), &serde_json::to_vec(&(&cfg, Vec::<Enrollment>::new())).unwrap()).unwrap();
+        let home = base.join("pools/family");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("members.bin"), log.encode()).unwrap();
+        fs::write(home.join(blocker), b"keep").unwrap();
+        cancel(base).await.unwrap();
+        assert!(home.join("members.bin").exists(), "{blocker}");
+        assert_eq!(fs::read(home.join(blocker)).unwrap(), b"keep", "{blocker}");
+    }
+}
+
+#[tokio::test]
 async fn cancel_removes_keys_left_by_an_interrupted_write() {
     let dir = TempDir::new("cancel-tmp");
     let base = dir.path();
