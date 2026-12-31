@@ -72,6 +72,8 @@ pub mod cli {
             request_approval,
         };
         pub mod control { pub use crate::node::control::{Request, request}; }
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        pub use crate::node::enroll_paired;
     }
     pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update}; }
     #[cfg(feature = "service")]

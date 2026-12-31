@@ -733,12 +733,7 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
         } else {
             first
         };
-        let log = Log::decode(cfg.pool, &bytes)?;
-        let view = log.view();
-        let me = view.members.get(&device.id).context("device was not admitted")?;
-        ensure!(me.device == device && me.role.trusted(), "wrong device or role in enrollment");
-        let ring = view.unlock(&device.id, &cfg.seal());
-        ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "current pool key unavailable");
+        let (log, role) = verified_enrollment(&cfg, &bytes, None)?;
         cfg.init_locked(home, &log)?;
         if store.is_some() {
             std::fs::remove_file(staged)?;
@@ -748,10 +743,88 @@ pub(crate) async fn enroll_with(home: &std::path::Path, identity: &crate::identi
         } else {
             std::fs::remove_file(&pending).context("enrolled, but could not remove pending enrollment")?;
         }
-        Ok(me.role)
+        Ok(role)
     }.await;
     ep.close().await;
     result
+}
+
+/// The final trust check is shared by ordinary enrollment and code pairing.
+fn verified_enrollment(cfg: &Config, bytes: &[u8], issuer: Option<(EndpointId, EndpointId)>) -> Result<(Log, Role)> {
+    let log = Log::decode(cfg.pool, bytes)?;
+    let view = log.view();
+    let device = cfg.as_device();
+    let me = view.members.get(&device.id).context("device was not admitted")?;
+    ensure!(me.device == device && me.role.trusted(), "wrong device or role in enrollment");
+    if let Some((user, admin)) = issuer {
+        ensure!(view.enrolled.get(&device.id) == Some(&(user, admin)),
+            "the joined device is not attributed to the offered identity and admin");
+    }
+    let ring = view.unlock(&device.id, &cfg.seal());
+    ensure!(view.epoch().is_some_and(|(_, id)| ring.contains_key(&id)), "current pool key unavailable");
+    Ok((log, me.role))
+}
+
+#[cfg(all(feature = "service", feature = "pairing"))]
+pub async fn enroll_paired(home: &std::path::Path, cfg: Config,
+    proofs: &[crate::pair::Enrollment], relay: RelayMode, discovery: Discovery) -> Result<Role> {
+    use crate::pair::Enrollment;
+    use zeroize::Zeroizing;
+    ensure!(!proofs.is_empty() && proofs.len() <= 4, "invalid paired enrollment");
+    crate::config::create_home(&std::path::absolute(home)?)?;
+    let _lock = crate::leave::try_lock(home)?.context("this pool home is already in use")?;
+    ensure!(!home.join("config.json").try_exists()?, "this pool is already joined");
+    let pending = home.join("pair-pending.json");
+    let cfg: Config = if pending.try_exists()? {
+        let raw = Zeroizing::new(std::fs::read(&pending)?);
+        let (saved, _previous): (Config, Vec<Enrollment>) = serde_json::from_slice(&raw)?;
+        ensure!(saved.pool == cfg.pool && saved.as_device() == cfg.as_device(),
+            "another paired enrollment is pending here");
+        saved
+    } else { cfg };
+    for proof in proofs {
+        ensure!(proof.pool == cfg.pool && proof.device == cfg.as_device()
+            && proof.admin.addr.id != cfg.key().public(), "invalid paired enrollment");
+        check_enrollment(cfg.pool, proof.admin.addr.id, proof.user, &proof.device,
+            Some(proof.admin.permission), &proof.proof)?;
+    }
+    let raw = Zeroizing::new(serde_json::to_vec(&(&cfg, proofs))?);
+    write_durable(&pending, &raw)?;
+    let ep = endpoint(&cfg.key(), &MemoryLookup::new(), relay, discovery)?.bind().await
+        .map_err(|e| anyhow::anyhow!("binding: {e}"))?;
+    let mut last = anyhow::anyhow!("no issuing admin is online; retry with `kfs up --retry`");
+    let mut changed = 0;
+    for proof in proofs {
+        let request = Request::Enroll { user: proof.user, device: proof.device.clone(),
+            grant: Some(proof.admin.permission), proof: proof.proof.to_vec() };
+        match ask(&ep, &cfg.pool, proof.admin.addr.clone(), &request).await {
+            Ok(Ok(bytes)) => match verified_enrollment(&cfg, &bytes, Some((proof.user, proof.admin.addr.id))) {
+                Ok((log, role)) => {
+                    ep.close().await;
+                    cfg.init_locked(home, &log)?;
+                    std::fs::remove_file(&pending)?;
+                    std::fs::File::open(home)?.sync_all()?;
+                    return Ok(role);
+                }
+                Err(e) => last = e,
+            },
+            Ok(Err(message)) => {
+                if message.contains("enrollment permission changed") || message.contains("enrollment disabled")
+                    || message.contains("enrollment is not enabled") || message.contains("permission changed") {
+                    changed += 1;
+                }
+                last = anyhow::anyhow!("issuing admin refused the enrollment");
+            }
+            Err(e) => last = e,
+        }
+    }
+    ep.close().await;
+    if changed == proofs.len() {
+        std::fs::remove_file(&pending)?;
+        std::fs::File::open(home)?.sync_all()?;
+        anyhow::bail!("enrollment permission changed; ask an admin to allow it again, then use `kfs up --code`");
+    }
+    Err(last)
 }
 
 #[cfg(test)]

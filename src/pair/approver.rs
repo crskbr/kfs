@@ -20,6 +20,12 @@ enum State {
 }
 
 impl Approver {
+    /// Ignore mailbox history from another attempt before consuming this one.
+    pub fn matches_reply(&self, bytes: &[u8]) -> bool {
+        matches!(&self.state, State::AwaitReply { exchange, .. }
+            if exchange.body(bytes, Kind::Reply).is_ok())
+    }
+
     /// Start one attempt for the request. Use the time of the local input that
     /// triggered Begin. Each call draws a new attempt ID and PAKE share.
     pub fn begin(flow: Flow, request: RequestId, code: &Code, arrival_ms: u64) -> Result<(Self, Outgoing)> {

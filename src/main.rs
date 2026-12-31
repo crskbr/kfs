@@ -2,6 +2,8 @@
 use kfs::discovery;
 mod discovery_cli;
 mod domains;
+#[cfg(all(feature = "service", feature = "pairing"))]
+mod pairing_cli;
 
 use std::path::{Path, PathBuf};
 
@@ -109,9 +111,30 @@ struct Cli {
     home: Option<PathBuf>,
     /// Select a named pool
     #[arg(long, global = true)]
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    pool: Vec<String>,
+    /// Select a named pool
+    #[arg(long, global = true)]
+    #[cfg(not(all(feature = "service", feature = "pairing")))]
     pool: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+impl Cli {
+    fn pool_empty(&self) -> bool {
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        { self.pool.is_empty() }
+        #[cfg(not(all(feature = "service", feature = "pairing")))]
+        { self.pool.is_none() }
+    }
+
+    fn selected_pool(&self) -> Option<&str> {
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        { self.pool.first().map(String::as_str) }
+        #[cfg(not(all(feature = "service", feature = "pairing")))]
+        { self.pool.as_deref() }
+    }
 }
 
 #[derive(Subcommand)]
@@ -196,7 +219,7 @@ enum Cmd {
     #[cfg(feature = "service")]
     Up {
         /// Base URL of the kfs service (https://, or http:// on loopback)
-        #[arg(long, required_unless_present = "status", conflicts_with = "status")]
+        #[arg(long, conflicts_with = "status")]
         service: Option<String>,
         /// Name for this device in the service [default: the computer's name]
         #[arg(long, conflicts_with = "status")]
@@ -207,6 +230,28 @@ enum Cmd {
         /// Print status as JSON
         #[arg(long, requires = "status")]
         json: bool,
+        /// Show a new pairing code on this linked device
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with = "status")]
+        code: bool,
+        /// Pair this device as storage
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with = "status")]
+        storage: bool,
+        /// Retry a paired enrollment while an issuing admin is online
+        #[cfg(feature = "pairing")]
+        #[arg(long, conflicts_with_all = ["status", "code", "storage", "service"])]
+        retry: bool,
+    },
+    /// Approve a new device with the code shown on its screen
+    ///
+    /// Leave CODE out to enter it at a prompt, so it stays out of shell history.
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    Approve {
+        code: Option<String>,
+        /// Approve a storage device; this device must be an admin
+        #[arg(long)]
+        storage: bool,
     },
     /// Unlink this device from the kfs service and stop reporting
     #[cfg(feature = "service")]
@@ -646,6 +691,12 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
         .unwrap_or_else(|_| "error,kfs=info".into());
     let cli = Cli::parse();
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    if !matches!(cli.cmd, Cmd::Approve { .. }) {
+        ensure!(cli.pool.len() <= 1, "use --pool once for this command");
+    }
+    let pool_empty = cli.pool_empty();
+    let selected_pool = cli.selected_pool().map(str::to_owned);
     let tag_alias = matches!(&cli.cmd, Cmd::Tag { .. });
     let logs = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
     if matches!(cli.cmd, Cmd::Path { .. } | Cmd::Shell) {
@@ -663,10 +714,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let user = std::env::home_dir().context("no home directory")?;
-    let base = cli.home.unwrap_or_else(|| user.join(".kfs"));
+    let base = cli.home.clone().unwrap_or_else(|| user.join(".kfs"));
     if let Cmd::Shell = cli.cmd {
         // Keep using this executable even when kfs is an alias or PATH changes.
-        ensure!(cli.pool.is_none(), "shell selects pools by domain, omit --pool");
+        ensure!(pool_empty, "shell selects pools by domain, omit --pool");
         let quote = |path: PathBuf| -> Result<String> {
             let path = path.to_str().context("shell integration requires UTF-8 paths")?;
             Ok(format!("'{}'", path.replace('\'', "'\\''")))
@@ -676,33 +727,44 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Cmd::Path { domain, enroll, relay, discovery } = cli.cmd {
-        ensure!(cli.pool.is_none(), "path selects the pool by domain, omit --pool");
+        ensure!(pool_empty, "path selects the pool by domain, omit --pool");
         return domain_path(&base, &domain, enroll, relay, discovery).await;
     }
     if let Cmd::Root { action, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "the shared root applies to the whole home, omit --pool");
+        ensure!(pool_empty, "the shared root applies to the whole home, omit --pool");
         return run_root(&base, &user, action.unwrap_or(RootAction::Status { json }), json).await;
     }
     if let Cmd::Domain { action } = cli.cmd {
-        ensure!(cli.pool.is_none(), "domain bindings apply to the whole home, omit --pool");
+        ensure!(pool_empty, "domain bindings apply to the whole home, omit --pool");
         return domains::run(&base, action);
     }
     if let Cmd::Resolve { domain, expect, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "resolve takes a domain, omit --pool");
+        ensure!(pool_empty, "resolve takes a domain, omit --pool");
         return discovery_cli::resolve(&base, &domain, expect, json).await;
     }
     if let Cmd::Identity { action, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "a personal identity applies to the whole home, omit --pool");
+        ensure!(pool_empty, "a personal identity applies to the whole home, omit --pool");
         return identity(&base, action.unwrap_or(IdentityAction::Show), json);
     }
     #[cfg(feature = "service")]
-    if let Cmd::Up { service, name, status, json } = cli.cmd {
-        ensure!(cli.pool.is_none(), "linking applies to the whole home, omit --pool");
-        return run_up(&base, service, name, status, json).await;
+    if let Cmd::Up { service, name, status, json,
+        #[cfg(feature = "pairing")] code,
+        #[cfg(feature = "pairing")] storage,
+        #[cfg(feature = "pairing")] retry,
+    } = cli.cmd {
+        ensure!(pool_empty, "linking applies to the whole home, omit --pool");
+        return run_up(&base, service, name, status, json,
+            #[cfg(feature = "pairing")] code,
+            #[cfg(feature = "pairing")] storage,
+            #[cfg(feature = "pairing")] retry).await;
+    }
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    if let Cmd::Approve { code, storage } = cli.cmd {
+        return pairing_cli::approve(&base, code, cli.pool.clone(), storage).await;
     }
     #[cfg(feature = "service")]
     if let Cmd::Down = cli.cmd {
-        ensure!(cli.pool.is_none(), "unlinking applies to the whole home, omit --pool");
+        ensure!(pool_empty, "unlinking applies to the whole home, omit --pool");
         if kfs::cli::service::unlink(&base)? {
             println!("Unlinked from the service. This device will stop reporting.");
         } else {
@@ -711,8 +773,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     // Without a selection, start and status cover every pool.
-    let all = cli.pool.is_none();
-    let home = if let Some(name) = &cli.pool {
+    let all = pool_empty;
+    let home = if let Some(name) = selected_pool.as_ref() {
         layout::validate(name)?;
         layout::private_home(&base, name)?
     } else {
@@ -728,6 +790,8 @@ async fn main() -> Result<()> {
         Cmd::InspectTicket | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Domain { .. } | Cmd::Identity { .. } | Cmd::Resolve { .. } => unreachable!(),
         #[cfg(feature = "service")]
         Cmd::Up { .. } | Cmd::Down => unreachable!(),
+        #[cfg(all(feature = "service", feature = "pairing"))]
+        Cmd::Approve { .. } => unreachable!(),
         Cmd::Users { action } => {
             let home = if all { only_pool(&base)? } else { home };
             let command = match action {
@@ -839,7 +903,7 @@ async fn main() -> Result<()> {
                 domains::check_local_name(&base, &local, t.pool, t.peers.first().map(|p| p.id))?;
                 t.name = local;
             }
-            let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
+            let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let name = t.name.clone();
             let role = if request || withdraw {
                 ensure!(t.invite.is_none(), "use a public address from kfs address");
@@ -870,7 +934,7 @@ async fn main() -> Result<()> {
             println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Create { name, device, json } => {
-            let (name, code) = kfs::create_pool(&home, cli.pool.as_deref(), &name, device, None)?;
+            let (name, code) = kfs::create_pool(&home, selected_pool.as_deref(), &name, device, None)?;
             if json {
                 println!("{}", serde_json::json!({ "name": name, "recovery": code }));
                 return Ok(());
@@ -896,13 +960,13 @@ async fn main() -> Result<()> {
                 layout::validate(&t.name)?;
                 domains::check_local_name(&base, local, t.pool, None)?;
             }
-            let (name, role) = kfs::join_local(&home, cli.pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
+            let (name, role) = kfs::join_local(&home, selected_pool.as_deref(), &ticket, device, None, local_name.as_deref())?;
             println!("Joining {name:?} as {role}. {}", next_step(&base, &name));
         }
         Cmd::Recover { from, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
-            let home = layout::new_home(&home, &t.name, cli.pool.as_deref())?;
+            let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
             let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
             cfg.peers = t.peers;
@@ -1174,7 +1238,7 @@ async fn main() -> Result<()> {
                 supervisor::run(base, options, args.join.as_deref(), args.root, stop, print_event).await?;
             } else {
                 if let Some(tickets) = &args.join {
-                    join_all(&home, cli.pool.as_deref(), tickets, print_event);
+                    join_all(&home, selected_pool.as_deref(), tickets, print_event);
                 }
                 start_pool(&home, options, stop, print_event, None).await?;
             }
@@ -1298,7 +1362,10 @@ fn print_event(event: Event<'_>) {
 }
 
 #[cfg(feature = "service")]
-async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool) -> Result<()> {
+async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool,
+    #[cfg(feature = "pairing")] code: bool,
+    #[cfg(feature = "pairing")] storage: bool,
+    #[cfg(feature = "pairing")] retry: bool) -> Result<()> {
     use kfs::cli::service;
     if show_status {
         let st = service::status(base)?;
@@ -1327,8 +1394,12 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
         }
         return Ok(());
     }
-    let url = service_url.context("give --service URL")?;
     let device = device_name(name)?;
+    #[cfg(feature = "pairing")]
+    if code || retry {
+        return pairing_cli::new_device(base, device, storage, retry, stop_signal(false)?).await;
+    }
+    let url = service_url.context("give --service URL")?;
     let stop = stop_signal(false)?;
     match service::link_machine(
         base,
@@ -1347,6 +1418,10 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
         }
         service::LinkOutcome::Linked { url, machine_id } => {
             println!("Linked to {url} as {machine_id}.");
+            #[cfg(feature = "pairing")]
+            if layout::private_homes(base)?.is_empty() {
+                return pairing_cli::new_device(base, device, storage, false, stop_signal(false)?).await;
+            }
         }
         service::LinkOutcome::Cancelled => {
             println!("Linking cancelled.");

@@ -269,6 +269,14 @@ one before it by the same author.
   role and seals the pool key to it. The client verifies the signed log and opens
   the current key before making the pool visible. A lost reply can be retried with
   the same device. The resulting membership lasts independently of the permission.
+- **Code pairing.** When both optional features are built, a linked new device
+  opens a bounded service mailbox and displays a short code locally. The code
+  authenticates a sealed exchange with an existing device that holds the
+  person's identity. The approver selects locally known permissions and signs
+  enrollment proofs; the new device saves its keys before sending device
+  records, then uses the ordinary enrollment request and final member check.
+  For storage, an admin sends a single-use invite through the sealed exchange.
+  The service can relay or block messages but cannot choose a pool or a role.
 - **Personal devices.** Immediately after the ordinary Add, the issuing admin
   records the signed personal proof and permission hash. Replay links the
   device only if that Add won admission, the full device and role match, and

@@ -204,12 +204,25 @@ fn check_pairing_device(device: &Device, approved_name: &str) -> Result<()> {
 }
 
 /// Verified against the identity in the authenticated offer.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Enrollment {
     pub pool: EndpointId,
     pub admin: Admin,
     pub user: EndpointId,
     pub device: Device,
+    #[serde(with = "proof_serde")]
     pub proof: [u8; 64],
+}
+
+mod proof_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+    pub fn serialize<S: Serializer>(value: &[u8; 64], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        value.as_slice().serialize(serializer)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<[u8; 64], D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        bytes.try_into().map_err(|_| D::Error::custom("invalid enrollment proof"))
+    }
 }
 
 #[cfg(test)]

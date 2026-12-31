@@ -25,7 +25,8 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import base64, errno, hashlib, json, os, pathlib, re, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback
+import base64, errno, hashlib, json, os, pathlib, pty, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
@@ -296,6 +297,156 @@ class Pool:
 
 
 # ---- sharing and editing ----
+
+def pairing(t):
+    """Code pairing through a small account-scoped mailbox on loopback."""
+    if "approve" not in subprocess.run([BIN, "--help"], capture_output=True, text=True).stdout or (
+        "--code" not in subprocess.run([BIN, "up", "--help"], capture_output=True, text=True).stdout
+    ):
+        raise Skip("binary was not built with both service and pairing features")
+
+    lock, boxes = threading.Lock(), {}
+    phase = {"hold_proofs": False}
+    token_ids = {"admin-token": "admin-machine", "new-token": "new-machine",
+                 "storage-token": "storage-machine", "revoked-token": "revoked-machine",
+                 "restart-token": "restart-machine"}
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def answer(self, status, obj=None):
+            raw = b"" if obj is None else json.dumps(obj).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def route(self):
+            machine = token_ids.get(self.headers.get("Authorization", "").removeprefix("Bearer "))
+            if machine is None:
+                return self.answer(401, {"error": "link revoked"})
+            path = self.path.split("?")[0]
+            parts = path.strip("/").split("/")
+            if parts[:2] != ["v1", "mailbox"]:
+                return self.answer(404)
+            body = None
+            if self.command == "POST":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 30000: return self.answer(413)
+                try: body = json.loads(self.rfile.read(length))
+                except ValueError: return self.answer(400)
+            with lock:
+                if len(parts) == 2:
+                    if self.command == "GET":
+                        return self.answer(200, [{"request_id": rid, "opened": b["opened"],
+                            "expires": b["expires"], "version": b["version"]} for rid, b in boxes.items()])
+                    if self.command == "POST":
+                        rid = body["request_id"]
+                        if len(boxes) >= 4 or len(rid) != 32: return self.answer(400)
+                        boxes[rid] = {"opener": machine, "opened": int(time.time() * 1000),
+                                      "expires": int(time.time() * 1000) + 86400000,
+                                      "version": body["version"], "messages": []}
+                        return self.answer(201, {})
+                if len(parts) >= 3 and (box := boxes.get(parts[2])):
+                    if len(parts) == 3 and self.command == "DELETE":
+                        if machine != box["opener"]: return self.answer(403)
+                        del boxes[parts[2]]
+                        return self.answer(204)
+                    if len(parts) == 4 and parts[3] == "messages":
+                        if self.command == "GET":
+                            after = int(self.path.split("after=")[1].split("&")[0])
+                            return self.answer(200, [m for m in box["messages"] if m["seq"] > after
+                                and not (phase["hold_proofs"] and base64.b64decode(m["body"])[0] == 5)])
+                        if self.command == "POST":
+                            try: raw = base64.b64decode(body["body"], validate=True)
+                            except ValueError: return self.answer(400)
+                            if len(raw) > 16384 or len(box["messages"]) >= 64: return self.answer(400)
+                            seq = len(box["messages"]) + 1
+                            box["messages"].append({"seq": seq, "side": "new" if machine == box["opener"] else "approver",
+                                "machine_id": machine, "body": body["body"]})
+                            return self.answer(200, {"seq": seq})
+            return self.answer(404)
+        do_GET = do_POST = do_DELETE = route
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    def linked(node, token):
+        node.home.mkdir(parents=True, exist_ok=True)
+        p = node.home / "service.json"
+        p.write_text(json.dumps({"url": url, "machine_id": token_ids[token], "token": token}))
+        p.chmod(0o600)
+    def open_new(node, storage=False):
+        master, slave = pty.openpty()
+        node.proc = subprocess.Popen([BIN, "--home", str(node.home), "up", "--code",
+            *(["--storage"] if storage else [])], stdout=slave, stderr=slave, env=node.env())
+        os.close(slave)
+        data = b""
+        end = time.time() + 15
+        while time.time() < end:
+            if select.select([master], [], [], .2)[0]:
+                data += os.read(master, 4096)
+                if m := re.search(rb"Code on this device: ([0-9A-Z]{6})", data):
+                    return master, m.group(1).decode()
+        raise AssertionError(f"pairing code was not shown: {data!r}")
+    try:
+        admin, new, storage = t.node("admin"), t.node("new"), t.node("storage")
+        admin.create().start().wait_role("admin")
+        person = json.loads(admin.cli("identity", "create", "--json", "Chris"))["id"]
+        admin.cli("enrollment", "allow", person, "--role", "editor")
+        for node, token in [(admin, "admin-token"), (new, "new-token"), (storage, "storage-token")]:
+            linked(node, token)
+        master, code = open_new(new)
+        try:
+            wrong = "000000" if code != "000000" else "111111"
+            new_error = admin.refusal("approve", input=wrong + "\n", contains="wrong or expired code")
+            assert code not in new_error
+            result = admin.cli("approve", input=code + "\nyes\n")
+            assert "Enrollment proofs sent" in result
+            assert new.proc.wait(120) == 0
+            assert (new.home / "pools/e2e/config.json").exists()
+            new.start().wait_role("editor")
+            t.ok("personal pairing joins through a signed permission; a wrong code is refused")
+        finally: os.close(master)
+        master, code = open_new(storage, True)
+        try:
+            result = admin.cli("approve", "--storage", input=code + "\nyes\n")
+            assert "Storage invite sent" in result
+            assert storage.proc.wait(120) == 0
+            storage.start().wait_role("storage")
+            t.ok("storage pairing uses an admin's single-use invite")
+        finally: os.close(master)
+        revoked = t.node("revoked")
+        linked(revoked, "revoked-token")
+        phase["hold_proofs"] = True
+        master, code = open_new(revoked)
+        try:
+            admin.cli("approve", input=code + "\nyes\n")
+            admin.cli("enrollment", "disable", person)
+            phase["hold_proofs"] = False
+            assert revoked.proc.wait(120) == 0
+            assert not (revoked.home / "pools/e2e/config.json").exists()
+            assert not (revoked.home / "pools/e2e/pair-pending.json").exists()
+            t.ok("revoking permission before enrollment does not admit the device")
+        finally: os.close(master)
+        restart = t.node("restart")
+        linked(restart, "restart-token")
+        master, code = open_new(restart)
+        try:
+            admin.refusal("approve", input=("000000" if code != "000000" else "111111") + "\n",
+                          contains="wrong or expired code")
+            restart.proc.kill()
+            restart.proc.wait(30)
+            assert (restart.home / "pair-counters.json").exists()
+            os.close(master)
+            master, fresh = open_new(restart)
+            assert fresh != code
+            state = json.loads((restart.home / "pair-counters.json").read_text())
+            assert len(state["state"]["seen"]) == 1
+            t.ok("a crash preserves the failed attempt and shows a fresh code")
+        finally: os.close(master)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 def mixed_versions(t):
     """The previous binary can host or join, edit both ways, then upgrade in place."""
@@ -3476,7 +3627,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

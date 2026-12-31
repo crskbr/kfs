@@ -20,6 +20,9 @@ use url::{Host, Url};
 
 use crate::{config::write_durable, members::Role, node::now_ms};
 
+#[cfg(feature = "pairing")]
+pub mod mailbox;
+
 /// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
 /// same opaque ID without sending the raw pool public key.
 pub const POOL_ID_CONTEXT: &str = "kfs service pool id v1";
