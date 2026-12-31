@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: MPL-2.0
-#[cfg(all(feature = "service", feature = "pairing"))]
-mod pairing_cli;
 
 use std::path::{Path, PathBuf};
 
@@ -125,30 +123,14 @@ struct Cli {
     home: Option<PathBuf>,
     /// Select a named pool
     #[arg(long, global = true)]
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    pool: Vec<String>,
-    /// Select a named pool
-    #[arg(long, global = true)]
-    #[cfg(not(all(feature = "service", feature = "pairing")))]
     pool: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 impl Cli {
-    fn pool_empty(&self) -> bool {
-        #[cfg(all(feature = "service", feature = "pairing"))]
-        { self.pool.is_empty() }
-        #[cfg(not(all(feature = "service", feature = "pairing")))]
-        { self.pool.is_none() }
-    }
-
-    fn selected_pool(&self) -> Option<&str> {
-        #[cfg(all(feature = "service", feature = "pairing"))]
-        { self.pool.first().map(String::as_str) }
-        #[cfg(not(all(feature = "service", feature = "pairing")))]
-        { self.pool.as_deref() }
-    }
+    fn pool_empty(&self) -> bool { self.pool.is_none() }
+    fn selected_pool(&self) -> Option<&str> { self.pool.as_deref() }
 }
 
 #[derive(Subcommand)]
@@ -233,38 +215,6 @@ enum Cmd {
         /// Print status as JSON
         #[arg(long, requires = "status")]
         json: bool,
-        /// Show a new pairing code on this linked device
-        #[cfg(feature = "pairing")]
-        #[arg(long, conflicts_with_all = ["status", "service"])]
-        code: bool,
-        /// Pair this device as storage
-        #[cfg(feature = "pairing")]
-        #[arg(long, conflicts_with = "status")]
-        storage: bool,
-        /// Retry a paired enrollment while an issuing admin is online
-        #[cfg(feature = "pairing")]
-        #[arg(long, conflicts_with_all = ["status", "code", "storage", "service"])]
-        retry: bool,
-        /// Cancel any open pairing request and discard pending pairing keys
-        #[cfg(feature = "pairing")]
-        #[arg(long, conflicts_with_all = ["status", "code", "storage", "retry", "service"])]
-        cancel: bool,
-        #[cfg(feature = "pairing")]
-        #[arg(long, default_value = "default", value_parser = parse_relay, hide = true)]
-        relay: RelayMode,
-        #[cfg(feature = "pairing")]
-        #[command(flatten)]
-        discovery: node::Discovery,
-    },
-    /// Approve a new device with the code shown on its screen
-    ///
-    /// Leave CODE out to enter it at a prompt, so it stays out of shell history.
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    Approve {
-        code: Option<String>,
-        /// Approve a storage device; this device must be an admin
-        #[arg(long)]
-        storage: bool,
     },
     /// Unlink this device from the puddle service and stop reporting
     #[cfg(feature = "service")]
@@ -695,10 +645,6 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("PUDDLE_LOG")
         .unwrap_or_else(|_| "error,puddle=info".into());
     let cli = Cli::parse();
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    if !matches!(cli.cmd, Cmd::Approve { .. }) {
-        ensure!(cli.pool.len() <= 1, "use --pool once for this command");
-    }
     let pool_empty = cli.pool_empty();
     let selected_pool = cli.selected_pool().map(str::to_owned);
     let tag_alias = matches!(&cli.cmd, Cmd::Tag { .. });
@@ -755,26 +701,9 @@ async fn main() -> Result<()> {
         return identity(&base, action.unwrap_or(IdentityAction::Show), json);
     }
     #[cfg(feature = "service")]
-    if let Cmd::Up { service, name, status, json,
-        #[cfg(feature = "pairing")] code,
-        #[cfg(feature = "pairing")] storage,
-        #[cfg(feature = "pairing")] retry,
-        #[cfg(feature = "pairing")] cancel,
-        #[cfg(feature = "pairing")] relay,
-        #[cfg(feature = "pairing")] discovery,
-    } = cli.cmd {
+    if let Cmd::Up { service, name, status, json } = cli.cmd {
         ensure!(pool_empty, "linking applies to the whole home, omit --pool");
-        return run_up(&base, service, name, status, json,
-            #[cfg(feature = "pairing")] code,
-            #[cfg(feature = "pairing")] storage,
-            #[cfg(feature = "pairing")] retry,
-            #[cfg(feature = "pairing")] cancel,
-            #[cfg(feature = "pairing")] relay,
-            #[cfg(feature = "pairing")] discovery).await;
-    }
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    if let Cmd::Approve { code, storage } = cli.cmd {
-        return pairing_cli::approve(&base, code, cli.pool.clone(), storage).await;
+        return run_up(&base, service, name, status, json).await;
     }
     #[cfg(feature = "service")]
     if let Cmd::Down = cli.cmd {
@@ -804,8 +733,6 @@ async fn main() -> Result<()> {
         Cmd::InspectTicket { .. } | Cmd::Shell | Cmd::Path { .. } | Cmd::Root { .. } | Cmd::Identity { .. } => unreachable!(),
         #[cfg(feature = "service")]
         Cmd::Up { .. } | Cmd::Down => unreachable!(),
-        #[cfg(all(feature = "service", feature = "pairing"))]
-        Cmd::Approve { .. } => unreachable!(),
         #[cfg(feature = "service")]
         Cmd::Passkey { action } => {
             use puddle::orders::{Passkey, Registry};
@@ -1411,25 +1338,8 @@ fn print_event(event: Event<'_>) {
 }
 
 #[cfg(feature = "service")]
-fn format_up_status(
-    st: &puddle::cli::service::LinkStatus,
-    #[cfg(feature = "pairing")] pending: &[String],
-    json: bool,
-) -> Result<String> {
-    if json {
-        #[cfg(feature = "pairing")]
-        {
-            let mut val = serde_json::to_value(st)?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("pending_pairings".into(), serde_json::json!(pending));
-            }
-            return Ok(serde_json::to_string_pretty(&val)?);
-        }
-        #[cfg(not(feature = "pairing"))]
-        {
-            return Ok(serde_json::to_string_pretty(st)?);
-        }
-    }
+fn format_up_status(st: &puddle::cli::service::LinkStatus, json: bool) -> Result<String> {
+    if json { return Ok(serde_json::to_string_pretty(st)?); }
     let mut lines = Vec::new();
     if st.linked {
         lines.push(format!("Linked to {}", st.url.as_deref().unwrap_or_default()));
@@ -1440,82 +1350,33 @@ fn format_up_status(
         }
     } else if st.ended {
         lines.push(format!("Link ended for {}", st.url.as_deref().unwrap_or_default()));
-        if let Some(id) = &st.machine_id {
-            lines.push(format!("Machine ID: {id}"));
-        }
-        if let Some(ms) = st.last_report {
-            lines.push(format!("Last report: {}", ago(ms)));
-        }
+        if let Some(id) = &st.machine_id { lines.push(format!("Machine ID: {id}")); }
+        if let Some(ms) = st.last_report { lines.push(format!("Last report: {}", ago(ms))); }
         lines.push("Run `puddle up --service <URL>` to link again, or `puddle down` to clear it.".to_owned());
     } else {
         lines.push("Not linked to a service.".to_owned());
-    }
-    #[cfg(feature = "pairing")]
-    if !pending.is_empty() {
-        lines.push(format!(
-            "Pending pairings: {} (run `puddle up --retry` to finish or `puddle up --cancel` to discard)",
-            pending.join(", ")
-        ));
     }
     Ok(lines.join("\n"))
 }
 
 #[cfg(feature = "service")]
-async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool,
-    #[cfg(feature = "pairing")] code: bool,
-    #[cfg(feature = "pairing")] storage: bool,
-    #[cfg(feature = "pairing")] retry: bool,
-    #[cfg(feature = "pairing")] cancel: bool,
-    #[cfg(feature = "pairing")] relay: RelayMode,
-    #[cfg(feature = "pairing")] discovery: node::Discovery) -> Result<()> {
+async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool) -> Result<()> {
     use puddle::cli::service;
     if show_status {
-        let st = service::status(base)?;
-        #[cfg(feature = "pairing")]
-        let pending = pairing_cli::pending_pairings(base);
-        println!("{}", format_up_status(
-            &st,
-            #[cfg(feature = "pairing")] &pending,
-            json,
-        )?);
+        println!("{}", format_up_status(&service::status(base)?, json)?);
         return Ok(());
     }
-    #[cfg(feature = "pairing")]
-    if cancel {
-        return pairing_cli::cancel(base).await;
-    }
     let device = device_name(name)?;
-    #[cfg(feature = "pairing")]
-    if code || retry {
-        return pairing_cli::new_device(base, device, storage, retry, relay, discovery, stop_signal(false)?).await;
-    }
     let url = service_url.context("give --service URL")?;
     let stop = stop_signal(false)?;
-    match service::link_machine(
-        base,
-        &url,
-        &device,
-        stop,
-        |msg| println!("{msg}"),
-        |link_url| {
-            println!("\nOpen this URL to link this device:\n  {link_url}\n\nWaiting for confirmation... Press Ctrl-C to cancel.");
-        },
-    )
-    .await?
-    {
+    match service::link_machine(base, &url, &device, stop, |msg| println!("{msg}"), |link_url| {
+        println!("\nOpen this URL to link this device:\n  {link_url}\n\nWaiting for confirmation... Press Ctrl-C to cancel.");
+    }).await? {
         service::LinkOutcome::AlreadyLinked { url, machine_id } => {
             println!("Already linked to {url} (machine {machine_id}). Run `puddle down` first to unlink.");
         }
-        service::LinkOutcome::Linked { url, machine_id } => {
-            println!("Linked to {url} as {machine_id}.");
-            #[cfg(feature = "pairing")]
-            if layout::private_homes(base)?.is_empty() {
-                return pairing_cli::new_device(base, device, storage, false, relay, discovery, stop_signal(false)?).await;
-            }
-        }
-        service::LinkOutcome::Cancelled => {
-            println!("Linking cancelled.");
-        }
+        service::LinkOutcome::Linked { url, machine_id } => println!("Linked to {url} as {machine_id}."),
+        service::LinkOutcome::Cancelled => println!("Linking cancelled."),
     }
     Ok(())
 }
@@ -1983,53 +1844,6 @@ mod tests {
         assert!(matches!(path_cli.cmd, super::Cmd::Path { ref name } if name == "kmbr.io"));
         let path_with_flag = Cli::try_parse_from(["puddle", "--pool", "other", "path", "kmbr.io"]).unwrap();
         assert!(!path_with_flag.pool_empty());
-    }
-
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    #[test]
-    fn up_inherits_enroll_relay_and_discovery_defaults() {
-        use super::{Cli, Cmd, Parser, RelayMode};
-        for command in ["up --code", "up --retry", "up --status", "up --cancel"] {
-            let cli = Cli::try_parse_from(format!("puddle {command}").split_whitespace()).unwrap();
-            let Cmd::Up { relay, discovery, .. } = cli.cmd else { unreachable!() };
-            assert!(matches!(relay, RelayMode::Default), "{command}");
-            assert_eq!((discovery.local_discovery, discovery.dht), (false, false), "{command}");
-        }
-        let cli = Cli::try_parse_from(["puddle", "up", "--code", "--relay", "none", "--no-discovery"]).unwrap();
-        let Cmd::Up { relay, discovery, code, .. } = cli.cmd else { unreachable!() };
-        assert!(code && matches!(relay, RelayMode::Disabled));
-        assert_eq!((discovery.local_discovery, discovery.dht), (false, false));
-
-        let cli = Cli::try_parse_from(["puddle", "up", "--retry", "--relay", "none", "--local-discovery", "--dht"]).unwrap();
-        let Cmd::Up { relay, discovery, retry, .. } = cli.cmd else { unreachable!() };
-        assert!(retry && matches!(relay, RelayMode::Disabled));
-        assert_eq!((discovery.local_discovery, discovery.dht), (true, true));
-
-        assert!(Cli::try_parse_from(["puddle", "up", "--code", "--service", "https://example.com"]).is_err());
-        assert!(Cli::try_parse_from(["puddle", "up", "--cancel", "--service", "https://example.com"]).is_err());
-        assert!(Cli::try_parse_from(["puddle", "up", "--cancel", "--code"]).is_err());
-        assert!(Cli::try_parse_from(["puddle", "up", "--cancel", "--retry"]).is_err());
-    }
-
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    #[test]
-    fn up_status_lists_pending_pairings_in_text_and_json() {
-        let st = puddle::cli::service::LinkStatus {
-            linked: true,
-            ended: false,
-            url: Some("https://service.example".into()),
-            machine_id: Some("machine-1".into()),
-            last_report: None,
-        };
-        let pending = vec![
-            "family".to_owned(),
-            "work (run `puddle up --code` or `puddle up --cancel`)".to_owned(),
-        ];
-        let text = super::format_up_status(&st, &pending, false).unwrap();
-        assert!(text.contains("Pending pairings: family, work (run `puddle up --code` or `puddle up --cancel`)"), "{text}");
-        let json_out = super::format_up_status(&st, &pending, true).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-        assert_eq!(parsed["pending_pairings"], serde_json::json!(pending));
     }
 
     #[test]

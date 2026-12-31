@@ -22,8 +22,6 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{config::write_durable, members::Role, node::now_ms};
 
-#[cfg(feature = "pairing")]
-pub mod mailbox;
 #[cfg(feature = "cli")]
 pub mod orders_client;
 
@@ -169,17 +167,6 @@ fn lock_home(base: &Path) -> Result<File> {
     Ok(dir)
 }
 
-fn clear_pairing_counters_unlocked(base: &Path, dir: &File) -> Result<()> {
-    match std::fs::remove_file(base.join("pair-counters.json")) {
-        Ok(()) => {
-            dir.sync_all()?;
-            Ok(())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e).context("removing pair-counters.json"),
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredLink {
     pub url: String,
@@ -251,23 +238,6 @@ pub fn load(base: &Path) -> Result<Option<StoredLink>> {
     load_unlocked(base)
 }
 
-/// Save a request only while the link that opened it is still current.
-pub fn save_pairing_counters_if_link(base: &Path, expected: &StoredLink, bytes: &[u8]) -> Result<()> {
-    let _lock = lock_home(base)?;
-    let current = load_unlocked(base)?.context("service link was removed; pairing stopped")?;
-    anyhow::ensure!(current.is_active() && current.url == expected.url
-        && current.machine_id == expected.machine_id && current.token == expected.token,
-        "service link changed; pairing stopped");
-    write_durable(&base.join("pair-counters.json"), bytes)
-}
-
-pub fn pairing_link_is_current(base: &Path, expected: &StoredLink) -> Result<bool> {
-    let _lock = lock_home(base)?;
-    Ok(load_unlocked(base)?.is_some_and(|current| current.is_active()
-        && current.url == expected.url && current.machine_id == expected.machine_id
-        && current.token == expected.token))
-}
-
 pub fn status(base: &Path) -> Result<LinkStatus> {
     match load(base)? {
         None => Ok(LinkStatus {
@@ -288,7 +258,7 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
 }
 
 fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> Result<()> {
-    let dir = lock_home(base)?;
+    let _dir = lock_home(base)?;
     let link = StoredLink {
         url,
         machine_id,
@@ -298,7 +268,7 @@ fn save_linked(base: &Path, url: String, machine_id: String, token: String) -> R
     };
     let bytes = Zeroizing::new(serde_json::to_vec_pretty(&link)?);
     write_durable(&file_path(base), &bytes)?;
-    clear_pairing_counters_unlocked(base, &dir)
+    Ok(())
 }
 
 /// Remove `service.json` under lock. Works offline and touches no pool.
@@ -316,7 +286,6 @@ pub fn unlink(base: &Path) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e).context("removing service.json"),
     };
-    clear_pairing_counters_unlocked(base, &dir)?;
     Ok(removed)
 }
 
@@ -1987,40 +1956,5 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn unlink_and_relink_clear_pairing_counters() {
-        let dir = scratch("clear-counters");
-        let counters = dir.join("pair-counters.json");
-        save_linked(&dir, "http://127.0.0.1:9".into(), "m-old".into(), "tok-old".into()).unwrap();
-        write_durable(&counters, b"{\"old\":true}").unwrap();
-        assert!(unlink(&dir).unwrap());
-        assert!(!counters.exists(), "puddle down (unlink) must clear pair-counters.json");
 
-        // Now relink through the real link flow with counters already present.
-        write_durable(&counters, b"{\"stale\":true}").unwrap();
-        let (url, server) = start_server(|req| async move {
-            match req.path.as_str() {
-                "/v1/link/start" => TestReply::json(200, "OK", &serde_json::json!({
-                    "poll_secret": "sec-relink",
-                    "link_code": "ABCD-1234",
-                    "url": "https://service.example/link/ABCD-1234"
-                })),
-                "/v1/link/poll" => TestReply::json(200, "OK", &serde_json::json!({
-                    "status": "linked",
-                    "machine_id": "m-new",
-                    "token": "tok-new"
-                })),
-                _ => TestReply::status(404, "Not Found"),
-            }
-        }).await;
-        let (_tx, stop) = watch::channel(false);
-        let outcome = link_machine_with(
-            &dir, &url, "laptop", stop, Duration::from_millis(5), |_| {}, |_| {},
-        ).await.unwrap();
-        assert!(matches!(outcome, LinkOutcome::Linked { .. }), "{outcome:?}");
-        assert!(!counters.exists(), "relink must clear pair-counters.json");
-
-        server.abort();
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }

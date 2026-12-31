@@ -34,10 +34,6 @@ pub enum Request {
     Keep { path: Option<String>, stop: bool },
     Restore { path: String, version: Option<String> },
     Invite { role: Role, uses: u32, days: u32 },
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    PairingView { user: Option<EndpointId> },
-    #[cfg(all(feature = "service", feature = "pairing"))]
-    PairStorageInvite,
     Verify,
     Repair,
     Address,
@@ -225,28 +221,6 @@ impl Core {
                     .map(|(user, role)| json!({"id": user.to_string(), "role": role})).collect();
                 return Ok(json!(list));
             }
-            #[cfg(all(feature = "service", feature = "pairing"))]
-            Request::PairingView { user } => {
-                let m = self.members.read().unwrap();
-                let role = m.view.role(&self.ep.id()).context("this device is not a member")?;
-                let mut admins = Vec::new();
-                if let Some(user) = user {
-                    let enabled = self.enabled_grants()?;
-                    let st = self.state.read().unwrap();
-                    for (&id, member) in &m.view.members {
-                        if member.role != Role::Admin { continue; }
-                        let Some((grant, permission_role)) = m.view.enrollment(id, user) else { continue };
-                        if id == self.ep.id() && enabled.get(&user) != Some(&grant) { continue; }
-                        let addr = if id == self.ep.id() { Some(self.addr()) }
-                            else { st.peers.get(&id).map(|p| p.ann.addr.clone()) };
-                        if let Some(addr) = addr {
-                            admins.push(json!({"addr": addr, "permission": grant, "role": permission_role}));
-                        }
-                        if admins.len() == 4 { break; }
-                    }
-                }
-                return Ok(json!({"pool": self.pool, "name": self.name, "role": role, "admins": admins}));
-            }
             Request::RevokeEnrollment { user } => {
                 let count = self.change_members(|log, ring| {
                     log.revoke_enrollment(&self.key, user, ring, now_ms())
@@ -293,14 +267,6 @@ impl Core {
             Request::Address => return Ok(json!(self.ticket(None).encode())),
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
             Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),
-            #[cfg(all(feature = "service", feature = "pairing"))]
-            Request::PairStorageInvite => {
-                ensure!(self.role() == Some(Role::Admin), "only an admin can invite storage devices");
-                let now = now_ms();
-                let expires = now + 10 * 60 * 1000;
-                let seed = self.change_members(|log, _| log.invite(&self.key, Role::Storage, 1, expires, now))?;
-                return Ok(json!(self.ticket(Some(Invite { seed, role: Role::Storage, expires })).encode()));
-            }
             Request::Remove { device, recovery } => {
                 let name = self.remove_member(&device, recovery)?;
                 return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")));

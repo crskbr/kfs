@@ -496,14 +496,6 @@ impl SealKey {
 }
 
 /// Check that HPKE's X25519 exchange accepts this sealing public key.
-#[cfg(feature = "pairing")]
-pub(crate) fn check_seal_public(public: &Key) -> Result<()> {
-    let key = <X25519HkdfSha256 as Kem>::PublicKey::from_bytes(public)
-        .map_err(|_| anyhow!("bad HPKE public key"))?;
-    X25519HkdfSha256::encap_with_rng(&key, None, &mut rand::rng())
-        .map_err(|_| anyhow!("unusable HPKE public key"))?;
-    Ok(())
-}
 
 /// HPKE base mode (X25519, HKDF-SHA256, ChaCha20-Poly1305). Output is the
 /// ephemeral key followed by the ciphertext.
