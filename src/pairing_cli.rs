@@ -473,6 +473,7 @@ fn check_offered_name(base: &Path, name: &str, pool: EndpointId, admins: &[Endpo
 
 fn base_is_occupied(base: &Path) -> Result<bool> {
     Ok(base.join("config.json").try_exists()?
+        || base.join("members.bin").try_exists()?
         || base.join("leaving").try_exists()?
         || base.join("pending-enrollment.json").try_exists()?
         || base.join("enrolling").join("config.json").try_exists()?
@@ -818,6 +819,12 @@ where
                         if bytes.first() != Some(&5) { continue; }
                         if let Ok(proofs) = device.receive_proofs(&bytes) { break proofs; }
                     };
+                    for (home, cfg) in &accepted {
+                        let selected: Vec<_> = proofs.iter().filter(|p: &&Enrollment| p.pool == cfg.pool
+                            && cfg.peers.iter().any(|peer| peer.id == p.admin.addr.id)).cloned().collect();
+                        let raw = Zeroizing::new(serde_json::to_vec(&(&cfg, &selected)).map_err(anyhow::Error::from)?);
+                        write_durable(&home.join(PENDING_FILE), &raw)?;
+                    }
                     return Ok(ExchangeOutcome::Personal { accepted, refusals, proofs });
                 }
             }
@@ -867,6 +874,7 @@ fn plan_personal_offer(
     offer: &PersonalOffer,
     device_name: &str,
 ) -> Result<(Vec<(PathBuf, Config)>, Vec<(String, anyhow::Error)>, Vec<Config>)> {
+    let existing = existing_pools(base)?;
     let mut planned_names: Vec<String> = Vec::new();
     let mut accepted = Vec::new();
     let mut refusals = Vec::new();
@@ -881,6 +889,16 @@ fn plan_personal_offer(
             check_offered_name(base, &pool.name, pool.id, &admin_ids)?;
             let stage = stage_home(base, pool.id)?;
             let previous = pending_home_cfg(&stage)?;
+            for (home, id, name) in &existing {
+                if *id == pool.id {
+                    ensure!(previous.as_ref().is_some_and(|cfg| Config::load(home)
+                        .is_ok_and(|joined| joined.as_device() == cfg.as_device())),
+                        "this pool is already joined");
+                } else {
+                    ensure!(!names_collide(name, &pool.name),
+                        "a different pool already uses this name");
+                }
+            }
             if let Some(cfg) = &previous {
                 ensure!(cfg.pool == pool.id && cfg.name == pool.name && cfg.device == device_name,
                     "another pairing is pending for this pool");
@@ -891,7 +909,11 @@ fn plan_personal_offer(
         match planned {
             Ok((home, resumed)) => {
                 let mut cfg = resumed.unwrap_or_else(|| Config::new(pool.id, pool.name.clone(), device_name.to_owned()));
-                cfg.peers = pool.admins.iter().map(|a| a.addr.clone()).collect();
+                let saved_admin = if domains::canonical(&pool.name).is_ok() {
+                    domains::binding(base, &pool.name, Some(pool.id), None)?.map(|binding| binding.admin)
+                } else { None };
+                cfg.peers = pool.admins.iter().filter(|a| saved_admin.is_none_or(|id| a.addr.id == id))
+                    .map(|a| a.addr.clone()).collect();
                 all_configs.push(cfg.clone());
                 accepted.push((home, cfg));
             }
@@ -947,7 +969,7 @@ fn apply_storage_offer(base: &Path, pools: Vec<StoragePool>, device_name: &str) 
 }
 
 async fn apply_personal_offer<FEnroll>(
-    base: &Path,
+    _base: &Path,
     accepted: Vec<(PathBuf, Config)>,
     refusals: Vec<(String, anyhow::Error)>,
     proofs: Vec<Enrollment>,
@@ -966,16 +988,16 @@ where
 
     for (home, cfg) in accepted {
         let pool_name = cfg.name.clone();
-        let pool_proofs: Vec<_> = proofs.iter().filter(|p| p.pool == cfg.pool).cloned().collect();
+        let pool_proofs: Vec<_> = proofs.iter().filter(|p| p.pool == cfg.pool
+            && cfg.peers.iter().any(|peer| peer.id == p.admin.addr.id)).cloned().collect();
         match enroll(&home, cfg.clone(), pool_proofs).await {
             Ok(role) => {
-                remove_if_present(&home, KEY_FILE)?;
+                clear_stage(&home)?;
                 println!("Joined {pool_name:?} as {role}.");
                 joined += 1;
             }
             Err(err) if err.downcast_ref::<EnrollPairedError>() == Some(&EnrollPairedError::PermissionChanged) => {
-                remove_if_present(&home, KEY_FILE)?;
-                if home != base { let _ = fs::remove_dir(&home); }
+                clear_stage(&home)?;
                 eprintln!("{pool_name:?}: {err:#}");
                 failed += 1;
             }
@@ -1088,13 +1110,12 @@ where
         let pool_name = cfg.name.clone();
         match enroll(&home, cfg.clone(), proofs).await {
             Ok(role) => {
-                remove_if_present(&home, KEY_FILE)?;
+                clear_stage(&home)?;
                 println!("Joined {pool_name:?} as {role}.");
                 joined += 1;
             }
             Err(err) if err.downcast_ref::<EnrollPairedError>() == Some(&EnrollPairedError::PermissionChanged) => {
-                remove_if_present(&home, KEY_FILE)?;
-                if home != base { let _ = fs::remove_dir(&home); }
+                clear_stage(&home)?;
                 eprintln!("{pool_name:?}: {err:#}");
                 failed += 1;
             }

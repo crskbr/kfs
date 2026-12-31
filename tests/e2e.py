@@ -413,8 +413,7 @@ def pairing(t):
             assert "offer as editor" in result
             assert new.proc.wait(120) == 0
             assert (new.home / "config.json").exists()
-            assert not (new.home / "pair-keys.json").exists()
-            assert not (new.home / "pair-pending.json").exists()
+            assert not (new.home / "pairing").exists()
             new.start().wait_role("editor")
             t.ok("personal pairing joins through a signed permission; a wrong code is refused")
         finally: os.close(master)
@@ -437,8 +436,7 @@ def pairing(t):
             phase["hold_proofs"] = False
             assert revoked.proc.wait(120) != 0
             assert not (revoked.home / "config.json").exists()
-            assert not (revoked.home / "pair-pending.json").exists()
-            assert not (revoked.home / "pair-keys.json").exists()
+            assert not (revoked.home / "pairing").exists()
             t.ok("revoking permission before enrollment fails non-zero and leaves no secret files")
         finally: os.close(master)
         admin.cli("enrollment", "allow", person, "--role", "editor", "--pool", POOL)
@@ -464,7 +462,7 @@ def pairing(t):
             assert crashed.proc.wait(120) == 0
             assert (crashed.home / "config.json").exists()
             assert json.loads((crashed.home / "config.json").read_text())["node_key"] == saved_key
-            assert not key_file.exists() and not (crashed.home / "pair-pending.json").exists()
+            assert not key_file.exists() and not (crashed.home / "pairing").exists()
             crashed.start().wait_role("editor")
             t.ok("a crash after saving device records recovers with the same device key")
         finally:
@@ -484,14 +482,13 @@ def pairing(t):
                 pending_file = stage(offline) / "pair-pending.json"
                 assert pending_file.exists() and stat.S_IMODE(os.stat(pending_file).st_mode) == 0o600
                 assert not (offline.home / "config.json").exists()
-                assert not (offline.home / "pair-keys.json").exists()
+                assert not (stage(offline) / "pair-keys.json").exists()
                 staged = pending_file.read_bytes()
             finally:
                 admin.proc.send_signal(signal.SIGCONT)
             offline.cli("up", "--retry", "--relay", "none", "--no-discovery")
             assert (offline.home / "config.json").exists()
-            assert not (offline.home / "pair-pending.json").exists()
-            assert not (offline.home / "pair-keys.json").exists()
+            assert not (offline.home / "pairing").exists()
             offline.start().wait_role("editor")
             t.ok("an offline issuing admin saves pair-pending.json (0600) and `up --retry` completes enrollment")
             # What a crash between joining and clearing the staged keys leaves behind.

@@ -792,11 +792,8 @@ impl std::error::Error for EnrollPairedError {}
 #[cfg(all(feature = "service", feature = "pairing"))]
 fn permission_changed_reply(message: &str) -> bool {
     message == REMOVED
-        || message.contains("enrollment permission changed")
-        || message.contains("enrollment disabled")
-        || message.contains("enrollment is not enabled")
-        || message.contains("permission changed")
-        || message.contains("revoked")
+        || matches!(message, "enrollment permission changed" | "enrollment disabled"
+            | "enrollment is not enabled here for this identity" | "permission changed" | "revoked")
 }
 
 /// Contact the offered issuing admins for a paired enrollment without creating
