@@ -9,7 +9,7 @@ use crate::config::Ticket;
 use iroh::{EndpointAddr, RelayMode, dns::DnsResolver};
 use std::time::Duration;
 
-const PREFIX: &str = "v=kfs1;pool=";
+const PREFIX: &str = "v=puddle1;pool=";
 const MAX_RECORDS: usize = 4;
 const MAX_BYTES: usize = 255;
 
@@ -30,8 +30,8 @@ fn hostname(name: &str) -> Result<&str> {
 
 pub fn owner(domain: &str) -> Result<String> {
     let domain = hostname(domain)?;
-    ensure!(domain.len() + "_kfs.".len() <= 253, "domain too long for a kfs record");
-    Ok(format!("_kfs.{}.", domain.to_ascii_lowercase()))
+    ensure!(domain.len() + "_puddle.".len() <= 253, "domain too long for a puddle record");
+    Ok(format!("_puddle.{}.", domain.to_ascii_lowercase()))
 }
 
 /// Only publish a relay origin. Prefixes, credentials and queries can contain
@@ -52,24 +52,24 @@ pub fn record(address: &Ticket) -> Result<String> {
     let relay = peer.relay_urls().next().context("this device has no relay yet; check its connection and relay settings")?;
     check_relay(relay)?;
     let txt = format!("{PREFIX}{};peer={};relay={relay}", address.pool, peer.id);
-    ensure!(txt.len() <= MAX_BYTES, "the relay name is too long for a kfs TXT record");
+    ensure!(txt.len() <= MAX_BYTES, "the relay name is too long for a puddle TXT record");
     Ok(txt)
 }
 
 fn id(value: &str) -> Result<EndpointId> {
-    let key: EndpointId = value.parse().ok().context("invalid kfs public key")?;
-    ensure!(key.to_string() == value, "expected a canonical kfs public key");
+    let key: EndpointId = value.parse().ok().context("invalid puddle public key")?;
+    ensure!(key.to_string() == value, "expected a canonical puddle public key");
     Ok(key)
 }
 
 fn parse(txt: &TxtRecordData) -> Result<(EndpointId, EndpointId, RelayUrl)> {
     let mut bytes = Vec::new();
     for (i, part) in txt.iter().enumerate() {
-        ensure!(i < MAX_BYTES && part.len() <= MAX_BYTES - bytes.len(), "kfs TXT record too long");
+        ensure!(i < MAX_BYTES && part.len() <= MAX_BYTES - bytes.len(), "puddle TXT record too long");
         bytes.extend_from_slice(part);
     }
     let s = std::str::from_utf8(&bytes).context("invalid TXT data")?;
-    let s = s.strip_prefix(PREFIX).context("unsupported kfs TXT record")?;
+    let s = s.strip_prefix(PREFIX).context("unsupported puddle TXT record")?;
     let (pool, s) = s.split_once(";peer=").context("missing bootstrap peer")?;
     let (peer, url) = s.split_once(";relay=").context("missing relay")?;
     let (pool, peer) = (id(pool)?, id(peer)?);
@@ -93,12 +93,12 @@ pub fn records(
     let mut pool = None;
     let mut peers = BTreeMap::new();
     for (i, record) in txt.enumerate() {
-        ensure!(i < MAX_RECORDS, "too many kfs records (maximum {MAX_RECORDS})");
+        ensure!(i < MAX_RECORDS, "too many puddle records (maximum {MAX_RECORDS})");
         let (key, peer, relay) = parse(&record)?;
         ensure!(*pool.get_or_insert(key) == key, "DNS returned conflicting pool IDs");
         ensure!(peers.insert(peer, relay).is_none(), "duplicate bootstrap peer");
     }
-    let pool = pool.context("no kfs TXT records found")?;
+    let pool = pool.context("no puddle TXT records found")?;
     ensure!(expect.is_none_or(|id| id == pool), "DNS returned a different pool ID than expected");
     Ok((pool, peers))
 }
@@ -126,9 +126,9 @@ mod tests {
 
     #[test]
     fn absolute_owner_and_invalid_domains() {
-        assert_eq!(owner("Photos.Example.ORG.").unwrap(), "_kfs.photos.example.org.");
+        assert_eq!(owner("Photos.Example.ORG.").unwrap(), "_puddle.photos.example.org.");
         for name in ["", "org", "..", "a..b", "a.b..", "a.b/c", "a.b\n", "a.-b", "a-.b",
-            "host.LOCAL", "a.localhost", "_kfs.example.org", "192.168.1.1", "https://example.org"] {
+            "host.LOCAL", "a.localhost", "_puddle.example.org", "192.168.1.1", "https://example.org"] {
             assert!(owner(name).is_err(), "{name:?}");
         }
         assert!(owner(&format!("{}.org", "a".repeat(64))).is_err());
@@ -180,7 +180,7 @@ mod tests {
     fn reject_unsafe_record_fields() {
         let a = address();
         let s = record(&a).unwrap();
-        for bad in [s.replace("kfs1", "kfs9"), s.replace(&a.pool.to_string(), "invalid"),
+        for bad in [s.replace("puddle1", "puddle9"), s.replace(&a.pool.to_string(), "invalid"),
             s.replace(&a.peers[0].id.to_string(), &a.pool.to_string()), "a".repeat(MAX_BYTES + 1),
             format!("{s};invite=secret")] {
             assert!(parse(&txt(&bad)).is_err());

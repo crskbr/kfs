@@ -87,17 +87,17 @@ pub(super) fn socket_path(home: &Path) -> Result<PathBuf> {
         return Ok(private);
     }
     let id = blake3::hash(home.as_os_str().as_encoded_bytes());
-    Ok(std::env::temp_dir().join(format!("kfs2-{}", &id.to_hex()[..24])))
+    Ok(std::env::temp_dir().join(format!("puddle2-{}", &id.to_hex()[..24])))
 }
 
 #[cfg(feature = "cli")]
 pub async fn request(home: &Path, request: &Request) -> Result<Value> {
-    let mut stream = UnixStream::connect(socket_path(home)?).await.context("kfs is not running; start it first")?;
+    let mut stream = UnixStream::connect(socket_path(home)?).await.context("puddle is not running; start it first")?;
     stream.write_all(&serde_json::to_vec(request)?).await?;
     stream.shutdown().await?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await?;
-    let reply: Result<Value, String> = serde_json::from_slice(&reply).context("kfs stopped before it answered")?;
+    let reply: Result<Value, String> = serde_json::from_slice(&reply).context("puddle stopped before it answered")?;
     reply.map_err(anyhow::Error::msg)
 }
 
@@ -170,7 +170,7 @@ impl Core {
             return Ok(serde_json::to_value(status)?);
         }
         if matches!(request, Request::Latest) {
-            return self.latest.lock().unwrap().clone().context("kfs is still starting");
+            return self.latest.lock().unwrap().clone().context("puddle is still starting");
         }
         ensure!(self.role().is_some(), "{}", self.waiting().unwrap_or_else(|| "this device is not in the pool yet".into()));
         let trusted = self.role().is_some_and(Role::trusted);
@@ -334,7 +334,7 @@ impl Core {
                     Some(mut v) => v.remove(0),
                 };
                 self.show(name.clone(), body).await?;
-                Ok(json!(format!("Showing snapshot {name:?}, read-only. `kfs checkout HEAD` returns to the live pool")))
+                Ok(json!(format!("Showing snapshot {name:?}, read-only. `puddle checkout HEAD` returns to the live pool")))
             }
             Request::History { path } => {
                 let mut history = self.history(&self.spelled(path.trim_matches('/')), 0, usize::MAX)?;
@@ -376,7 +376,7 @@ impl Core {
 
     pub(super) fn must_edit(&self) -> Result<()> {
         ensure!(self.edits(), "this device can only read the pool");
-        ensure!(self.checkout.read().unwrap().is_none(), "a snapshot is being shown; run `kfs checkout HEAD` first");
+        ensure!(self.checkout.read().unwrap().is_none(), "a snapshot is being shown; run `puddle checkout HEAD` first");
         Ok(())
     }
 
@@ -498,7 +498,7 @@ impl Core {
                 let mut matching = r.past.iter().filter(|p| p.kept(keep, now)).filter(|p| {
                     version.as_ref().is_none_or(|v| version_id(&p.body.plain).starts_with(&v.to_lowercase()))
                 });
-                let p = matching.next().with_context(|| format!("{path:?} has no such version; see `kfs history`"))?;
+                let p = matching.next().with_context(|| format!("{path:?} has no such version; see `puddle history`"))?;
                 vec![(path.to_string(), p.body.clone(), p.mtime)]
             } else {
                 ensure!(version.is_none(), "{path:?} has no older versions");
@@ -565,11 +565,11 @@ impl Core {
             }
             match found.as_slice() {
                 [(id, d)] => (**id, d.device.name.clone()),
-                [] => bail!("no device named {device:?}; see `kfs members`"),
-                _ => bail!("several devices are named {device:?}; use the id shown by `kfs members`"),
+                [] => bail!("no device named {device:?}; see `puddle members`"),
+                _ => bail!("several devices are named {device:?}; use the id shown by `puddle members`"),
             }
         };
-        ensure!(id != self.ep.id(), "to remove this device itself, use `kfs leave`");
+        ensure!(id != self.ep.id(), "to remove this device itself, use `puddle leave`");
         let may = self.members.read().unwrap().view.may_remove(&self.ep.id(), &id);
         if let Some(code) = recovery {
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&code)?);

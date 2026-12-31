@@ -656,7 +656,7 @@ mod tests {
     /// The store fails calls beyond ten waiting for one blob, and a kernel reads ahead with more.
     #[tokio::test(flavor = "multi_thread")]
     async fn many_reads_of_one_file_at_once() {
-        let dir = std::env::temp_dir().join(format!("kfs-reads-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-reads-{:016x}", rand::random::<u64>()));
         let store: Store = iroh_blobs::store::fs::FsStore::load(&dir).await.unwrap().into();
         let data = vec![7; 4 * PIECE as usize];
         let hash = store.blobs().add_bytes(data).await.unwrap().hash;

@@ -555,7 +555,7 @@ impl Files {
             return Err(Error::Exists);
         }
         let dir = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let tmp = dir.join(format!(".kfs-export-{:032x}", rand::random::<u128>()));
+        let tmp = dir.join(format!(".puddle-export-{:032x}", rand::random::<u128>()));
         let (tmp, mut file) = Temp::create(tmp)?;
         if body.exec {
             file.set_permissions(fs::Permissions::from_mode(0o700))?;
@@ -923,7 +923,7 @@ mod tests {
 
     impl Home {
         fn new() -> Self {
-            let home = std::env::temp_dir().join(format!("kfs-files-{:016x}", rand::random::<u64>()));
+            let home = std::env::temp_dir().join(format!("puddle-files-{:016x}", rand::random::<u64>()));
             fs::create_dir(&home).unwrap();
             Self(home.canonicalize().unwrap())
         }
@@ -1214,7 +1214,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_before_import_publication_replays_against_the_original_base() {
-        const CRASH: &str = "KFS_TEST_IMPORT_CRASH";
+        const CRASH: &str = "PUDDLE_TEST_IMPORT_CRASH";
         if let Some(home) = std::env::var_os(CRASH) {
             let home = PathBuf::from(home);
             let files = open(&home).await;

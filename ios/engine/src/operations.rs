@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 use super::*;
-use kfs::files::Version;
+use puddle::files::Version;
 
 fn version(bytes: Option<Vec<u8>>) -> Result<Option<Version>> {
     bytes.map(|v| v.try_into().map_err(|_| EngineError::other("Invalid version"))).transpose()
@@ -171,7 +171,7 @@ impl Pool {
             let me = Member { id: status.id, name: status.device, role: role.into(), online: true,
                 this_device: true, removable: false, withheld: false, files: status.files as u64 };
             std::iter::once(Ok(me)).chain(status.peers.into_iter().map(|p| Ok(Member {
-                id: p.id, name: p.name, role: p.role.parse::<kfs::Role>()?.into(), online: p.online,
+                id: p.id, name: p.name, role: p.role.parse::<puddle::Role>()?.into(), online: p.online,
                 this_device: false, removable: p.removable, withheld: p.withheld, files: p.files as u64,
             }))).skip(offset as usize).take(page(limit)).collect()
         })
@@ -179,7 +179,7 @@ impl Pool {
 
     pub fn invite(&self, role: Role, uses: u32, days: u32) -> Result<String> {
         self.call(|s| {
-            if s.role() != Some(kfs::Role::Admin) { return Err(EngineError::ReadOnly) }
+            if s.role() != Some(puddle::Role::Admin) { return Err(EngineError::ReadOnly) }
             Ok(s.invite(role.into(), uses, days)?)
         })
     }
@@ -218,6 +218,6 @@ impl Pool {
 }
 
 fn editor(session: &Session) -> Result<()> {
-    if session.role().is_some_and(kfs::Role::edits) { Ok(()) }
+    if session.role().is_some_and(puddle::Role::edits) { Ok(()) }
     else { Err(EngineError::ReadOnly) }
 }

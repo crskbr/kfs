@@ -1,28 +1,28 @@
 # SPDX-License-Identifier: MPL-2.0
-# Source in Bash or Zsh. Leave custom cd implementations and real /kfs paths alone.
+# Source in Bash or Zsh. Leave custom cd implementations and real /puddle paths alone.
 if alias cd >/dev/null 2>&1 || typeset -f cd >/dev/null 2>&1; then
-    printf '%s\n' 'kfs: cd already customized. Use kfs path DOMAIN instead.' >&2
+    printf '%s\n' 'puddle: cd already customized. Use puddle path DOMAIN instead.' >&2
     return 1
 fi
 
 function cd {
-    if [[ $# != 1 || $1 != /kfs/?* || -e /kfs || -L /kfs ]]; then
+    if [[ $# != 1 || $1 != /puddle/?* || -e /puddle || -L /puddle ]]; then
         builtin cd "$@"
         return
     fi
-    local kfs_rest=${1#/kfs/} kfs_domain kfs_target
-    kfs_domain=${kfs_rest%%/*}
-    kfs_rest=${kfs_rest#"$kfs_domain"}
-    if [[ -z $kfs_domain || "$kfs_rest/" == */../* ]]; then
-        printf '%s\n' 'kfs: expected /kfs/DOMAIN and an optional subfolder without ..' >&2
+    local puddle_rest=${1#/puddle/} puddle_domain puddle_target
+    puddle_domain=${puddle_rest%%/*}
+    puddle_rest=${puddle_rest#"$puddle_domain"}
+    if [[ -z $puddle_domain || "$puddle_rest/" == */../* ]]; then
+        printf '%s\n' 'puddle: expected /puddle/DOMAIN and an optional subfolder without ..' >&2
         return 1
     fi
-    local -a kfs_args
-    kfs_args=(path)
-    if [[ ${KFS_CD_ENROLL:-0} == 1 ]]; then
-        kfs_args+=(--enroll)
+    local -a puddle_args
+    puddle_args=(path)
+    if [[ ${PUDDLE_CD_ENROLL:-0} == 1 ]]; then
+        puddle_args+=(--enroll)
     fi
-    kfs_target=$(__KFS_COMMAND__ "${kfs_args[@]}" -- "$kfs_domain") || return $?
-    [[ $kfs_target == /* && $kfs_target != *$'\n'* ]] || return 1
-    builtin cd -P -- "$kfs_target$kfs_rest"
+    puddle_target=$(__PUDDLE_COMMAND__ "${puddle_args[@]}" -- "$puddle_domain") || return $?
+    [[ $puddle_target == /* && $puddle_target != *$'\n'* ]] || return 1
+    builtin cd -P -- "$puddle_target$puddle_rest"
 }

@@ -356,7 +356,7 @@ fn stop_writes_small_changes_and_rolls_back_large_ones() {
     assert_eq!(c.body(&paths(&after_large)["f299"]).unwrap(), body(309));
 }
 
-/// cargo test --release -p kfs-engine large_catalog -- --ignored --nocapture
+/// cargo test --release -p puddle-engine large_catalog -- --ignored --nocapture
 #[test]
 #[ignore = "measures"]
 fn large_catalog() {
@@ -379,7 +379,7 @@ fn large_catalog() {
         fs::write(rig.dir.path().join("key"), rig.memory.0.lock().unwrap().values().next().unwrap()).unwrap();
         let out = std::process::Command::new("/usr/bin/time").arg("-l").arg(std::env::current_exe().unwrap())
             .args(["catalog::tests::catalog_paging_child", "--exact", "--ignored"])
-            .env("KFS_CATALOG", rig.dir.path()).env("KFS_CATALOG_GO", go.to_string()).output().unwrap();
+            .env("PUDDLE_CATALOG", rig.dir.path()).env("PUDDLE_CATALOG_GO", go.to_string()).output().unwrap();
         assert!(out.status.success());
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         err.lines().find(|l| l.contains("peak memory footprint")).unwrap().split_whitespace().next().unwrap().parse::<f64>().unwrap() / 1048576.0
@@ -390,11 +390,11 @@ fn large_catalog() {
 #[test]
 #[ignore = "run by large_catalog"]
 fn catalog_paging_child() {
-    let Ok(dir) = std::env::var("KFS_CATALOG") else { return };
+    let Ok(dir) = std::env::var("PUDDLE_CATALOG") else { return };
     let (pool, memory) = ("ab".repeat(32), Arc::new(Memory::default()));
     memory.0.lock().unwrap().insert(key_id(&pool), fs::read(Path::new(&dir).join("key")).unwrap());
     let c = Catalog::open(dir, pool, Box::new(memory)).unwrap();
-    if std::env::var("KFS_CATALOG_GO").unwrap() == "false" { return }
+    if std::env::var("PUDDLE_CATALOG_GO").unwrap() == "false" { return }
     let (mut todo, mut n) = (vec!["root".to_owned()], 0);
     while let Some(parent) = todo.pop() {
         let mut after = None;

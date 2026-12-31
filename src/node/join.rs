@@ -51,7 +51,7 @@ const REMOVED: &str = "this device was removed from the pool";
 type Reply = Result<Vec<u8>, String>;
 
 fn recovery_message(pool: &EndpointId, device: &EndpointId) -> Vec<u8> {
-    [b"kfs-recover-v2".as_slice(), pool.as_bytes(), device.as_bytes()].concat()
+    [b"puddle-recover-v2".as_slice(), pool.as_bytes(), device.as_bytes()].concat()
 }
 
 #[derive(Debug, Clone)]
@@ -782,7 +782,7 @@ pub enum EnrollPairedError {
 impl std::fmt::Display for EnrollPairedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::PermissionChanged => f.write_str("enrollment permission changed; ask an admin to allow it again, then use `kfs up --code`"),
+            Self::PermissionChanged => f.write_str("enrollment permission changed; ask an admin to allow it again, then use `puddle up --code`"),
         }
     }
 }
@@ -809,7 +809,7 @@ where
     F: FnMut(EndpointAddr, Request) -> Fut,
     Fut: std::future::Future<Output = Result<std::result::Result<Vec<u8>, String>>>,
 {
-    let mut last = anyhow::anyhow!("no issuing admin is online; retry with `kfs up --retry`");
+    let mut last = anyhow::anyhow!("no issuing admin is online; retry with `puddle up --retry`");
     let mut changed = 0;
     for proof in proofs {
         let request = Request::Enroll { user: proof.user, device: proof.device.clone(),
@@ -975,7 +975,7 @@ mod enrollment_tests {
     #[cfg(feature = "cli")]
     #[test]
     fn lists_and_cancels_pending_enrollments_across_multiple_pools() {
-        let base = std::env::temp_dir().join(format!("kfs-pending-multi-{:016x}", rand::random::<u64>()));
+        let base = std::env::temp_dir().join(format!("puddle-pending-multi-{:016x}", rand::random::<u64>()));
         let first = base.clone();
         let second = base.join("pools/kmbr.io");
         let third = base.join("pools/work.example.org");

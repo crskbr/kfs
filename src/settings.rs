@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Per-pool settings in `settings.json`. `kfs set` changes them, and a running pool
-//! re-reads them every second. A value given to `kfs start` as a flag wins over them.
+//! Per-pool settings in `settings.json`. `puddle set` changes them, and a running pool
+//! re-reads them every second. A value given to `puddle start` as a flag wins over them.
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -21,20 +21,20 @@ pub struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<usize>,
     /// Remove copies from this device once a storage device has them. It stays a bool, since
-    /// older kfs versions reject the file otherwise.
+    /// older puddle versions reject the file otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<bool>,
     /// With `offload`, keep recently used files and remove the least recently used ones only
     /// when space is needed. Without `offload` it means nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent: Option<bool>,
-    /// Whether the pool is mounted at its usual place on this device. Older kfs versions
+    /// Whether the pool is mounted at its usual place on this device. Older puddle versions
     /// ignore it and mount the pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<bool>,
 }
 
-/// What `kfs set --offload` takes.
+/// What `puddle set --offload` takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Offload {
     Off,
@@ -59,7 +59,7 @@ impl FromStr for Offload {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        // The values that `kfs set --offload` took before, then the new one.
+        // The values that `puddle set --offload` took before, then the new one.
         match s.to_ascii_lowercase().as_str() {
             "on" | "yes" | "y" | "true" | "t" | "1" => Ok(Self::On),
             "off" | "no" | "n" | "false" | "f" | "0" => Ok(Self::Off),
@@ -99,7 +99,7 @@ pub fn save(home: &Path, changes: Saved) -> Result<()> {
     update(home, changes, false)
 }
 
-/// Apply a whole `kfs set` command in one rename, including a cache reset.
+/// Apply a whole `puddle set` command in one rename, including a cache reset.
 pub fn update(home: &Path, changes: Saved, reset_cache: bool) -> Result<()> {
     // Lock the directory because write_private replaces the settings file.
     let dir = std::fs::File::open(home)?;
@@ -121,7 +121,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("kfs-test-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("puddle-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn offload_modes_are_saved_so_older_kfs_can_read_them() {
+    fn offload_modes_are_saved_so_older_puddle_can_read_them() {
         let home = scratch("settings-modes");
         for mode in [Offload::On, Offload::Recent, Offload::Off] {
             save(&home, mode.saved()).unwrap();
@@ -173,7 +173,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<Saved>(&text).unwrap(), mode.saved());
         }
         assert_eq!(Offload::On.saved(), Saved { offload: Some(true), recent: Some(false), ..Default::default() });
-        // A file that has only `offload`, as older kfs wrote it.
+        // A file that has only `offload`, as older puddle wrote it.
         std::fs::write(home.join("settings.json"), br#"{"offload": true}"#).unwrap();
         assert_eq!(load(&home).unwrap(), Saved { offload: Some(true), ..Default::default() });
         std::fs::remove_dir_all(&home).ok();

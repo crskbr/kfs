@@ -41,29 +41,29 @@ pub struct Announcement {
     /// Bytes this device still offers for copies.
     pub free: u64,
     /// Ids of links the author has cancelled. It follows the other fields and is missing
-    /// (None) in what an older kfs sends, which cannot serve links either.
+    /// (None) in what an older puddle sends, which cannot serve links either.
     #[serde(skip)]
     pub cancelled: Option<Vec<LinkId>>,
     #[serde(skip)]
-    pub kfs: Option<Kfs>,
+    pub puddle: Option<Puddle>,
     /// May supply blobs, but its copies do not count towards replication.
     #[serde(skip)]
     pub transient: bool,
     /// Replaced versions that `index` leaves out (`Root`), encrypted with the same key.
-    /// An older kfs ignores it and keeps to the newest versions, which `index` has.
+    /// An older puddle ignores it and keeps to the newest versions, which `index` has.
     #[serde(skip)]
     pub older: Option<Hash>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Kfs {
+pub struct Puddle {
     pub version: String,
     pub build: u64,
 }
 
-impl Kfs {
+impl Puddle {
     pub fn local() -> Self {
-        Self { version: env!("CARGO_PKG_VERSION").into(), build: env!("KFS_BUILD").parse().unwrap() }
+        Self { version: env!("CARGO_PKG_VERSION").into(), build: env!("PUDDLE_BUILD").parse().unwrap() }
     }
 
     fn decode(bytes: &[u8]) -> Option<(Self, &[u8])> {
@@ -80,7 +80,7 @@ impl Kfs {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, kfs: Some(Kfs::local()), transient: false, older: None }
+        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None }
     }
 
     /// Whether the sender's build knows chunked files and includes their chunks in `wanted`.
@@ -97,15 +97,15 @@ pub struct Signed {
 
 impl Signed {
     fn message(pool: &EndpointId, body: &[u8]) -> Vec<u8> {
-        [b"kfs-announce-v2".as_slice(), pool.as_bytes(), body].concat()
+        [b"puddle-announce-v2".as_slice(), pool.as_bytes(), body].concat()
     }
 
     pub fn new(a: &Announcement, key: &SecretKey, pool: &EndpointId) -> Self {
         let mut body = postcard::to_stdvec(a).expect("announcement serializes");
         if let Some(cancelled) = &a.cancelled {
             body.extend(postcard::to_stdvec(cancelled).expect("announcement serializes"));
-            if let Some(kfs) = &a.kfs {
-                body.extend(postcard::to_stdvec(kfs).expect("kfs version serializes"));
+            if let Some(puddle) = &a.puddle {
+                body.extend(postcard::to_stdvec(puddle).expect("puddle version serializes"));
                 body.push(u8::from(a.transient));
                 if let Some(older) = &a.older {
                     body.extend(postcard::to_stdvec(older).expect("hash serializes"));
@@ -128,8 +128,8 @@ impl Signed {
         if !rest.is_empty() {
             let (cancelled, tail) = postcard::take_from_bytes(rest)?;
             a.cancelled = Some(cancelled);
-            if let Some((kfs, rest)) = Kfs::decode(tail) {
-                a.kfs = Some(kfs);
+            if let Some((puddle, rest)) = Puddle::decode(tail) {
+                a.puddle = Some(puddle);
                 a.transient = rest.first() == Some(&1);
                 a.older = rest.get(1..).and_then(|b| read(b).ok());
             }
@@ -180,7 +180,7 @@ pub fn split<T: Serialize>(items: &BTreeMap<Hash, T>) -> Vec<Option<Vec<u8>>> {
 }
 
 /// The buckets of a `wanted` listing. After its blobs each has one bit for every blob, set if
-/// only old versions need it, unless `past` is None because that is not known. An older kfs
+/// only old versions need it, unless `past` is None because that is not known. An older puddle
 /// does not read the bits.
 pub fn split_wanted(items: &BTreeMap<Hash, u64>, past: Option<&HashSet<Hash>>) -> Vec<Option<Vec<u8>>> {
     let mut parts = split(items);
@@ -246,7 +246,7 @@ mod tests {
             let old: HashSet<Hash> = items.iter().filter(|(_, i)| **i % 3 == 0).map(|(h, _)| *h).collect();
             let (mut blobs, mut past) = (BTreeMap::new(), HashSet::new());
             for part in split_wanted(&items, Some(&old)).into_iter().flatten() {
-                // What an older kfs reads.
+                // What an older puddle reads.
                 let before: Vec<(Hash, u64)> = read(&part).unwrap();
                 let (all, bits) = read_wanted(&part).unwrap();
                 assert_eq!(before, all);
@@ -254,7 +254,7 @@ mod tests {
                 past.extend(bits.unwrap());
             }
             assert_eq!((blobs, past), (items.clone(), old));
-            // What an older kfs sends, and bits of the wrong length, mean that it is not known.
+            // What an older puddle sends, and bits of the wrong length, mean that it is not known.
             for mut part in split(&items).into_iter().flatten() {
                 assert!(read_wanted(&part).unwrap().1.is_none());
                 part.extend(postcard::to_stdvec(&vec![255u8; 4000]).unwrap());
@@ -277,14 +277,14 @@ mod tests {
     fn announcements_work_with_and_without_cancelled_links() {
         let (alice, pool) = (SecretKey::generate(), SecretKey::generate().public());
         let mut ann = Announcement::new(EndpointAddr::new(alice.public()), 1, Hash::new("l"), Hash::new("h"));
-        assert_eq!(Signed::new(&ann, &alice, &pool).open(&pool).unwrap().cancelled, None, "from an older kfs");
+        assert_eq!(Signed::new(&ann, &alice, &pool).open(&pool).unwrap().cancelled, None, "from an older puddle");
         ann.cancelled = Some(vec![]);
         assert_eq!(Signed::new(&ann, &alice, &pool).open(&pool).unwrap().cancelled, Some(vec![]));
         ann.free = 7;
         ann.cancelled = Some(vec![[9; 8]; crate::share::MAX_LINKS]);
         let signed = Signed::new(&ann, &alice, &pool);
         assert_eq!(signed.open(&pool).unwrap().cancelled, ann.cancelled);
-        assert_eq!(read::<Announcement>(&signed.body).unwrap().free, 7, "an older kfs reads the rest");
+        assert_eq!(read::<Announcement>(&signed.body).unwrap().free, 7, "an older puddle reads the rest");
         assert!(signed.body.len() < 6000, "gossip messages are limited to 8192 bytes");
     }
 
@@ -302,14 +302,14 @@ mod tests {
             let with = Signed::new(&ann, &alice, &pool);
             let opened = with.open(&pool).unwrap();
             assert_eq!((opened.older, opened.transient), (ann.older, transient));
-            assert!(with.body.starts_with(&without.body), "an older kfs reads what it did before");
+            assert!(with.body.starts_with(&without.body), "an older puddle reads what it did before");
             assert_eq!(old_open(&with, &pool).unwrap().cancelled, ann.cancelled);
             assert!(with.body.len() < 6000, "gossip messages are limited to 8192 bytes");
         }
     }
 
     // The previous reader, including how it discarded bytes after the build.
-    fn decode(bytes: &[u8]) -> Option<Kfs> {
+    fn decode(bytes: &[u8]) -> Option<Puddle> {
         // Borrow until the length and characters have been checked.
         let ((version, build), _) = postcard::take_from_bytes::<(&str, u64)>(bytes).ok()?;
         if !(1..=32).contains(&version.len())
@@ -317,7 +317,7 @@ mod tests {
         {
             return None;
         }
-        Some(Kfs { version: version.into(), build })
+        Some(Puddle { version: version.into(), build })
     }
 
     fn old_open(s: &Signed, pool: &EndpointId) -> Result<Announcement> {
@@ -331,7 +331,7 @@ mod tests {
         if !rest.is_empty() {
             let (cancelled, tail) = postcard::take_from_bytes(rest)?;
             a.cancelled = Some(cancelled);
-            a.kfs = decode(tail);
+            a.puddle = decode(tail);
         }
         Ok(a)
     }
@@ -353,7 +353,7 @@ mod tests {
             Signed { body, sig }
         };
         let mut version = with_links.clone();
-        version.extend(postcard::to_stdvec(&Kfs::local()).unwrap());
+        version.extend(postcard::to_stdvec(&Puddle::local()).unwrap());
         ann.version = MIN_VERSION;
         ann.transient = true;
         let latest_v2 = Signed::new(&ann, &alice, &pool);
@@ -371,7 +371,7 @@ mod tests {
             let truncated = sign(latest.body[..end].to_vec());
             assert!(!truncated.open(&pool).is_ok_and(|a| a.transient));
             if end >= with_links.len() {
-                assert_eq!(truncated.open(&pool).unwrap().kfs.is_some(), end == version.len());
+                assert_eq!(truncated.open(&pool).unwrap().puddle.is_some(), end == version.len());
             }
         }
         for flag in [0, 2, 255] {
@@ -386,11 +386,11 @@ mod tests {
             assert_eq!(old_links, (i > 0).then(|| links.clone()));
             let opened = signed.open(&pool).unwrap();
             assert_eq!(opened.cancelled, old_links);
-            assert_eq!(opened.kfs, (i >= 2).then(Kfs::local));
+            assert_eq!(opened.puddle, (i >= 2).then(Puddle::local));
             assert_eq!(opened.transient, i == 3);
             let old = old_open(signed, &pool).unwrap();
             assert_eq!(postcard::to_stdvec(&old).unwrap(), postcard::to_stdvec(&opened).unwrap());
-            assert_eq!((old.cancelled, old.kfs), (opened.cancelled, opened.kfs));
+            assert_eq!((old.cancelled, old.puddle), (opened.cancelled, opened.puddle));
             assert!(!old.transient);
         }
         for bad in ["", "0.1.0\x1b[2J", "line\nbreak", "ü", &"1".repeat(33)] {
@@ -400,10 +400,10 @@ mod tests {
             let opened = sign(body).open(&pool).unwrap();
             assert!(!opened.transient);
             assert_eq!(opened.cancelled.as_ref(), Some(&links));
-            assert_eq!(opened.kfs, None);
+            assert_eq!(opened.puddle, None);
         }
         with_links.push(0xff);
-        assert_eq!(sign(with_links).open(&pool).unwrap().kfs, None);
+        assert_eq!(sign(with_links).open(&pool).unwrap().puddle, None);
     }
 
     #[test]

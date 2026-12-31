@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use kfs::{embedded::Problem, files};
+use puddle::{embedded::Problem, files};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, uniffi::Error)]
@@ -41,7 +41,7 @@ impl From<files::Error> for EngineError {
 // Never include the underlying message, path, peer reply or callback error.
 impl From<anyhow::Error> for EngineError {
     fn from(error: anyhow::Error) -> Self {
-        if error.is::<kfs::MissingKeys>() { return Self::KeysMissing }
+        if error.is::<puddle::MissingKeys>() { return Self::KeysMissing }
         if let Some(e) = error.downcast_ref::<Problem>() {
             return match *e {
                 Problem::AlreadyRunning => Self::AlreadyRunning,
@@ -79,16 +79,16 @@ pub struct PoolInfo {
 #[derive(uniffi::Enum, PartialEq, Debug, Copy, Clone)]
 pub enum Role { Admin, Editor, Reader, Storage }
 
-impl From<kfs::Role> for Role {
-    fn from(role: kfs::Role) -> Self {
+impl From<puddle::Role> for Role {
+    fn from(role: puddle::Role) -> Self {
         match role {
-            kfs::Role::Admin => Self::Admin, kfs::Role::Editor => Self::Editor,
-            kfs::Role::Reader => Self::Reader, kfs::Role::Storage => Self::Storage,
+            puddle::Role::Admin => Self::Admin, puddle::Role::Editor => Self::Editor,
+            puddle::Role::Reader => Self::Reader, puddle::Role::Storage => Self::Storage,
         }
     }
 }
 
-impl From<Role> for kfs::Role {
+impl From<Role> for puddle::Role {
     fn from(role: Role) -> Self {
         match role {
             Role::Admin => Self::Admin, Role::Editor => Self::Editor,

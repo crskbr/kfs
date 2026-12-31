@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
 [package]
-name = "kfs-engine"
+name = "puddle-engine"
 version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
 publish = false
 
 [[bin]]
-name = "kfs-bindgen"
+name = "puddle-bindgen"
 path = "src/bindgen.rs"
 required-features = ["bindgen"]
 
@@ -16,7 +16,7 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 anyhow = "1"
-kfs = { path = "../..", default-features = false }
+puddle = { path = "../..", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 data-encoding = "2"
 postcard = { version = "1", features = ["use-std"] }

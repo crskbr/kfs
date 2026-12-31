@@ -94,7 +94,7 @@ impl Core {
         let ok = overwrites.admit(path, || self.tree.read().unwrap().file_count(), Instant::now());
         if !ok && !before {
             tracing::warn!(
-                "{:?}: {} files were changed here in a short time. No others can be until you run `kfs overwrites undo` or `kfs overwrites allow`",
+                "{:?}: {} files were changed here in a short time. No others can be until you run `puddle overwrites undo` or `puddle overwrites allow`",
                 self.name,
                 overwrites.files.len()
             );
@@ -114,10 +114,10 @@ impl Core {
         let mut overwrites = self.overwrites.lock().unwrap();
         overwrites.forget(Instant::now());
         json!(match (overwrites.paused, overwrites.files.len()) {
-            (true, n) => format!("Changing files is paused: {n} files were changed here in a short time. `kfs overwrites undo` puts back what they held, `kfs overwrites allow` lets you change more"),
+            (true, n) => format!("Changing files is paused: {n} files were changed here in a short time. `puddle overwrites undo` puts back what they held, `puddle overwrites allow` lets you change more"),
             (false, 0) => "No files were changed on this device in the last 10 minutes".into(),
-            (false, 1) => "1 file was changed on this device in the last 10 minutes. `kfs overwrites undo` puts back what it held".into(),
-            (false, n) => format!("{n} files were changed on this device in the last 10 minutes. `kfs overwrites undo` puts back what they held"),
+            (false, 1) => "1 file was changed on this device in the last 10 minutes. `puddle overwrites undo` puts back what it held".into(),
+            (false, n) => format!("{n} files were changed on this device in the last 10 minutes. `puddle overwrites undo` puts back what they held"),
         })
     }
 
@@ -139,7 +139,7 @@ impl Core {
             overwrites.forget(Instant::now());
             overwrites.files.iter().map(|(p, b)| (p.clone(), b.record.clone(), b.plain)).collect()
         };
-        ensure!(!files.is_empty(), "no files were changed on this device in the last 10 minutes; see `kfs history`");
+        ensure!(!files.is_empty(), "no files were changed on this device in the last 10 minutes; see `puddle history`");
         let (mut done, mut busy, mut chosen) = (Undone::default(), Vec::new(), Vec::new());
         for (path, record, plain) in files {
             // Before the index: it does not have an edit that waits to be shared.
@@ -176,10 +176,10 @@ impl Core {
             n => format!("Put back {n} files"),
         };
         if left > 0 {
-            text += &format!(". {left} were left, because another device changed them or there is no old version; see `kfs history`");
+            text += &format!(". {left} were left, because another device changed them or there is no old version; see `puddle history`");
         }
         if busy > 0 {
-            text += &format!(". {busy} are open or still being shared; close them and run `kfs overwrites undo` again in a moment");
+            text += &format!(". {busy} are open or still being shared; close them and run `puddle overwrites undo` again in a moment");
         }
         Ok(json!(text))
     }

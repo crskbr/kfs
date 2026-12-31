@@ -28,8 +28,8 @@ pub const CHUNK_MAX: u64 = 256 << 20;
 /// Maximum number of chunks in one list (bounded by `LIST_MAX`, ~65 bytes per entry).
 pub const COUNT_MAX: usize = 1_000_000;
 
-/// Readable notice prefixed to every chunk list's plaintext so an older kfs sees a message.
-pub const NOTICE: &str = "This is a large file saved by a newer version of kfs. Update kfs on this device to open it.\n";
+/// Readable notice prefixed to every chunk list's plaintext so an older puddle sees a message.
+pub const NOTICE: &str = "This is a large file saved by a newer version of Puddle. Update Puddle on this device to open it.\n";
 
 /// Target average chunk size for a file of `size` bytes, or `None` if it is not chunked.
 pub fn average(size: u64) -> Option<u64> {
@@ -50,7 +50,7 @@ pub fn average(size: u64) -> Option<u64> {
 static GEAR: LazyLock<[u64; 256]> = LazyLock::new(|| {
     let mut table = [0u64; 256];
     for (i, entry) in table.iter_mut().enumerate() {
-        let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 chunk gear table");
+        let mut h = blake3::Hasher::new_derive_key("puddle 2026 v2 chunk gear table");
         h.update(&[i as u8]);
         *entry = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes"));
     }
@@ -500,7 +500,7 @@ mod tests {
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("kfs-chunks-{}-{name}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("puddle-chunks-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -610,10 +610,10 @@ mod tests {
         assert_eq!(masks(64 << 20), (0xffff_fff0_0000_0000, 0xffff_ff00_0000_0000));
 
         // Fixed expected values: any change to the table, masks or cutting rules fails here.
-        assert_eq!(table_hash, "c291b5cbec4af42c15429f7815585df4d5e422613ba5da804db70e57a9601f0a");
-        assert_eq!(GEAR[0], 0x6edd_21cf_731b_9e3a);
-        assert_eq!(GEAR[255], 0x86e1_e338_f3ec_ded0);
-        assert_eq!(cuts, vec![1_413_659, 1_526_679, 1_214_030, 1_088_512]);
+        assert_eq!(table_hash, "9c98cf0a37a5ac2640b6f3e3f696d26871944132b409254d6fdf113456b3184f");
+        assert_eq!(GEAR[0], 0x7f8f_9983_52ac_2800);
+        assert_eq!(GEAR[255], 0x1b53_8853_6b96_425b);
+        assert_eq!(cuts, vec![1_163_794, 1_068_866, 650_134, 1_051_419, 1_308_667]);
     }
 
     #[test]

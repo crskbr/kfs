@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Joining pools with invites, by `kfs join` or from the settings of `kfs start`.
+//! Joining pools with invites, by `puddle join` or from the settings of `puddle start`.
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
@@ -16,7 +16,7 @@ use crate::{
     node::now_ms,
 };
 
-/// Prepares a home for the pool that `ticket` invites to. A running kfs then asks to be let in.
+/// Prepares a home for the pool that `ticket` invites to. A running puddle then asks to be let in.
 pub fn join(home: &Path, selected: Option<&str>, ticket: &str, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, Role)> {
     join_local(home, selected, ticket, device, store, None)
 }
@@ -48,7 +48,7 @@ pub fn join_all(home: &Path, selected: Option<&str>, tickets: &str, report: impl
 pub(crate) fn open(ticket: &str) -> Result<(Ticket, Invite)> {
     let mut t = Ticket::decode(ticket)?;
     layout::validate(&t.name)?;
-    let invite = t.invite.take().context("this is a pool's address, not an invite; ask an admin for `kfs invite`")?;
+    let invite = t.invite.take().context("this is a pool's address, not an invite; ask an admin for `puddle invite`")?;
     Ok((t, invite))
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A person's credential, independent of any pool or device. Native apps can keep
-//! the opaque record in a synchronizable store. The CLI keeps one per kfs home.
+//! the opaque record in a synchronizable store. The CLI keeps one per puddle home.
 use std::{
     fs::{self, File},
     io::{BufRead, Read, Write},
@@ -17,11 +17,11 @@ use zeroize::Zeroizing;
 use crate::layout;
 
 const FILE: &str = "identity.bin";
-const MAGIC: &[u8; 4] = b"KFU1";
+const MAGIC: &[u8; 4] = b"PDU1";
 const MAX_RECORD: usize = 4 + 32 + 64 + 32;
-const PREFIX: &[u8] = b"kfs-user-1-";
+const PREFIX: &[u8] = b"puddle-user-1-";
 const INVALID: &str = "the personal identity is damaged or has an unknown format";
-const BAD_BACKUP: &str = "expected a personal recovery code from kfs identity backup";
+const BAD_BACKUP: &str = "expected a personal recovery code from puddle identity backup";
 
 /// Never serialize this as JSON. Only the name and public ID may be displayed.
 pub struct Identity {
@@ -76,11 +76,11 @@ impl Identity {
     pub fn save(&self, base: &Path) -> Result<()> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(base)?;
         publish(&base.join(FILE), &self.encode())
-            .context("could not create a personal identity, check for an existing one with kfs identity")
+            .context("could not create a personal identity, check for an existing one with puddle identity")
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        Self::load_optional(base)?.context("no local personal identity, use kfs identity create or recover to set one up")
+        Self::load_optional(base)?.context("no local personal identity, use puddle identity create or recover to set one up")
     }
 
     /// Only a missing record means no identity. Never offer to replace a damaged one.
@@ -103,7 +103,7 @@ impl Identity {
         // created between the ID check and unlink.
         let dir = File::open(base)?;
         dir.lock()?;
-        ensure!(Self::load(base)?.id().to_string() == expected, "the full public ID must match kfs identity");
+        ensure!(Self::load(base)?.id().to_string() == expected, "the full public ID must match puddle identity");
         fs::remove_file(base.join(FILE))?;
         dir.sync_all()?;
         Ok(())
@@ -136,7 +136,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let path = std::path::absolute(path)?;
     let parent = path.parent().context("missing parent directory")?;
     let dir = File::open(parent)?;
-    let tmp = format!(".kfs-{:032x}.tmp", rand::random::<u128>());
+    let tmp = format!(".puddle-{:032x}.tmp", rand::random::<u128>());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     let mut file = File::from(openat(&dir, &tmp, flags, Mode::RUSR | Mode::WUSR)?);
     let result = (|| {
@@ -159,7 +159,7 @@ mod tests {
     use std::{os::unix::fs::{PermissionsExt, symlink}, thread};
 
     fn home() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("kfs-identity-{:032x}", rand::random::<u128>()))
+        std::env::temp_dir().join(format!("puddle-identity-{:032x}", rand::random::<u128>()))
     }
 
     #[test]

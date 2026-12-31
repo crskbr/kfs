@@ -394,7 +394,7 @@ impl Core {
         ensure!((1..=MAX_DAYS).contains(&days), "a link lasts 1–{MAX_DAYS} days");
         ensure!(!storage::hidden(path), "this is a system file, which stays on this device and is not shared");
         // Whoever opens a link must not end up with a file that they cannot see, or that
-        // their shell runs, so `kfs get` refuses these names.
+        // their shell runs, so `puddle get` refuses these names.
         ensure!(!path.rsplit('/').next().is_some_and(|n| n.starts_with('.')), "a link cannot be made for a file whose name starts with a dot");
         let path = self.spelled(path);
         let snapshot = self.checkout();
@@ -455,7 +455,7 @@ impl Core {
         let mut found: Vec<_> = st
             .peers
             .iter()
-            // One with an older kfs does not know this protocol (or chunked links).
+            // One with an older puddle does not know this protocol (or chunked links).
             .filter(|(_, p)| p.ann.cancelled.is_some() && (!chunked || p.ann.knows_chunks()))
             .map(|(id, p)| {
                 let has = p.remembered(now)
@@ -495,7 +495,7 @@ impl Core {
             let now = now_ms();
             let mut found = made.iter_mut().filter(|s| !s.cancelled && s.expires > now && link_id(&s.id).starts_with(&wanted));
             let (first, second) = (found.next(), found.next());
-            let link = first.filter(|_| !wanted.is_empty()).with_context(|| format!("no link {id:?} was made here; see `kfs share`"))?;
+            let link = first.filter(|_| !wanted.is_empty()).with_context(|| format!("no link {id:?} was made here; see `puddle share`"))?;
             ensure!(second.is_none(), "several links start with {id:?}; give more of the id");
             link.cancelled = true;
             path = link.path.clone();
@@ -531,7 +531,7 @@ impl Drop for Part {
 #[cfg(feature = "cli")]
 impl Part {
     fn new(dir: &Path) -> Result<Self> {
-        let path = dir.join(format!(".kfs-{:032x}.part", rand::random::<u128>()));
+        let path = dir.join(format!(".puddle-{:032x}.part", rand::random::<u128>()));
         let file = std::fs::File::create_new(&path).with_context(|| format!("writing to {}", dir.display()))?;
         Ok(Self { path, file, hasher: blake3::Hasher::new(), segments: 0 })
     }
@@ -877,7 +877,7 @@ mod tests {
 
     /// Two connected nodes: `alice` (admin) and `box_node` (storage, no pool key).
     async fn pair(tag: &str) -> Result<(PathBuf, Arc<Core>, Arc<Core>)> {
-        let dir = std::env::temp_dir().join(format!("kfs-share-{tag}-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-share-{tag}-{:016x}", rand::random::<u64>()));
         let (a_home, b_home) = (dir.join("alice"), dir.join("box"));
         std::fs::create_dir_all(&a_home)?;
         std::fs::create_dir_all(&b_home)?;
@@ -1117,7 +1117,7 @@ mod tests {
         }
 
         // Tamper one chunk blob on box's disk (stopping alice so only box serves):
-        // download must fail and leave neither the destination nor any `.kfs-*.part`.
+        // download must fail and leave neither the destination nor any `.puddle-*.part`.
         alice.stop(Instant::now() + Duration::from_secs(2)).await;
         let victim = hashes[1];
         let data_file = box_node.set.home.join("blobs/data").join(format!("{}.data", victim.to_hex()));
@@ -1141,7 +1141,7 @@ mod tests {
     #[cfg(feature = "cli")]
     #[tokio::test(flavor = "multi_thread")]
     async fn chunked_share_expired_and_cancelled_including_halfway() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-share-cancel-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-share-cancel-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let root = SecretKey::generate();
         let alice_cfg = Config::new(root.public(), "test".into(), "alice".into());

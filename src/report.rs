@@ -10,7 +10,7 @@ use crate::node::{self, Status};
 
 /// Totals are logged at most this often while they change,
 const BUSY: Duration = Duration::from_secs(60);
-/// and this often while they do not, to show that kfs is alive.
+/// and this often while they do not, to show that puddle is alive.
 const QUIET: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
@@ -120,7 +120,7 @@ mod tests {
 
         (s.role, s.waiting) = (Some("storage".into()), None);
         s.peers = vec![PeerStatus {
-            kfs: None,
+            puddle: None,
             id: "a1".into(),
             name: "alice".into(),
             role: "admin".into(),

@@ -365,7 +365,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn chunked_file_and_folder_info_handles_unknown_partial_and_full_copies() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-info-chunked-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-info-chunked-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let root = SecretKey::generate();
         let alice_cfg = Config::new(root.public(), "test".into(), "alice".into());

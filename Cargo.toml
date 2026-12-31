@@ -1,9 +1,9 @@
 [package]
-name = "kfs"
+name = "puddle"
 version = "0.1.3"
 edition = "2024"
 license = "MPL-2.0"
-repository = "https://github.com/crskbr/kfs"
+repository = "https://github.com/puddlefs/puddle"
 
 [features]
 default = ["cli"]
@@ -12,7 +12,7 @@ service = ["dep:reqwest", "dep:rustls", "dep:url"]
 pairing = ["dep:spake2", "dep:subtle", "rustix/termios"]
 
 [[bin]]
-name = "kfs"
+name = "puddle"
 required-features = ["cli"]
 
 [dependencies]

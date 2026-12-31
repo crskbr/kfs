@@ -14,7 +14,7 @@ impl Drop for Home {
 
 impl Home {
     fn new() -> Result<Self> {
-        let home = Self(std::env::temp_dir().join(format!("kfs-stop-{}", rand::random::<u64>())));
+        let home = Self(std::env::temp_dir().join(format!("puddle-stop-{}", rand::random::<u64>())));
         crate::create_pool(&home.0, None, "test", Some("one".into()), None)?;
         Ok(home)
     }
@@ -58,7 +58,7 @@ async fn stop(core: Arc<Core>) {
 #[tokio::test]
 async fn fifty_restarts() -> Result<()> {
     // Isolate process-wide descriptor counts from the parallel test runner.
-    const CHILD: &str = "KFS_TEST_RESTART_CHILD";
+    const CHILD: &str = "PUDDLE_TEST_RESTART_CHILD";
     let home = Home::new()?;
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe()?)
@@ -102,7 +102,7 @@ async fn status_is_not_written_to_disk() -> Result<()> {
     let home = Home::new()?;
     let file = home.0.join("status.json");
     let read = || tokio::task::block_in_place(|| crate::read_status(&home.0));
-    // What an older kfs, which cannot be asked, leaves there while it runs.
+    // What an older puddle, which cannot be asked, leaves there while it runs.
     let mut old = Status { pool: "older".into(), updated: now_ms(), ..Default::default() };
     fs::write(&file, serde_json::to_vec(&old)?)?;
     assert_eq!(read()?.pool, "older");
@@ -193,7 +193,7 @@ async fn a_storage_invite_cannot_hide_another_role() -> Result<()> {
     // The role in an invite is not signed. Only the admin's member log says what the seed gives.
     for (claimed, allowed) in [(Role::Storage, false), (Role::Editor, true)] {
         let seed = admin.change_members(|log, _| log.invite(&admin.key, Role::Editor, 1, now_ms() + 60_000, now_ms()))?;
-        let dest = Home(std::env::temp_dir().join(format!("kfs-role-{}", rand::random::<u64>())));
+        let dest = Home(std::env::temp_dir().join(format!("puddle-role-{}", rand::random::<u64>())));
         let mut cfg = Config::new(admin.pool, "test".into(), "two".into());
         cfg.peers = vec![addr.clone()];
         cfg.joining = Some(crate::config::Invite { seed, role: claimed, expires: now_ms() + 60_000 });
@@ -298,7 +298,7 @@ async fn stop_during_publication() -> Result<()> {
 #[tokio::test]
 async fn stop_during_download() -> Result<()> {
     let source = Home::new()?;
-    let dest = Home(std::env::temp_dir().join(format!("kfs-copy-{}", rand::random::<u64>())));
+    let dest = Home(std::env::temp_dir().join(format!("puddle-copy-{}", rand::random::<u64>())));
     let _source_lock = leave::try_lock(&source.0)?.unwrap();
     let sender = source.open(false).await?;
     let cfg = Config::new(sender.pool, "test".into(), "two".into());

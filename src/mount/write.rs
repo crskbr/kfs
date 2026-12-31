@@ -18,7 +18,7 @@ fn sync(file: &fs::File) -> Res<()> {
     rustix::fs::fsync(file).map_err(|e| error(e.into()))
 }
 
-impl Kfs {
+impl Puddle {
     /// Allows one change. Sharing and switching snapshots wait until it is made.
     pub(super) async fn mutation(&self) -> Res<RwLockReadGuard<'_, ()>> {
         let guard = self.core.mount_gate.read().await;
@@ -95,7 +95,7 @@ impl Kfs {
     }
 }
 
-impl NfsFileSystem for Kfs {
+impl NfsFileSystem for Puddle {
     async fn setattr(&self, id: &Handle, attr: sattr3) -> Res<fattr3> {
         let ino = id.as_u64();
         // A link has no mode of its own, and its time is that of when it was made.

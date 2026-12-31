@@ -4,14 +4,14 @@
 
     cargo build --release && python3 tests/scale.py --files 10000 [--size 2048] [--nodes 1|2] [--idle 30]
 
-Uses KFS_BIN, or target/release/kfs. Everything is in a temporary folder, which is always
+Uses PUDDLE_BIN, or target/release/puddle. Everything is in a temporary folder, which is always
 removed. Run nothing else that is heavy meanwhile. --hold waits for Return before it
 stops, so that a profiler can look at the process whose id it prints.
 """
 import argparse, json, os, pathlib, random, re, shutil, signal, subprocess, sys, tempfile, time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BIN = os.environ.get("KFS_BIN", str(ROOT / "target/release/kfs"))
+BIN = os.environ.get("PUDDLE_BIN", str(ROOT / "target/release/puddle"))
 MAC = sys.platform == "darwin"
 UNITS = {"": 1, "B": 1, "K": 1 << 10, "KB": 1 << 10, "M": 1 << 20, "MB": 1 << 20, "G": 1 << 30, "GB": 1 << 30}
 
@@ -31,7 +31,7 @@ class Node:
         self.work.mkdir(parents=True)
 
     def env(self):
-        return {**os.environ, "HOME": str(self.dir), "KFS_LOG": "error"}
+        return {**os.environ, "HOME": str(self.dir), "PUDDLE_LOG": "error"}
 
     def cli(self, *args):
         r = subprocess.run([BIN, "--home", str(self.home), *args], capture_output=True, text=True, timeout=120, env=self.env())
@@ -88,7 +88,7 @@ class Node:
 
 
 def disk(home):
-    """Space taken on disk by each entry of the kfs home, and by kind of file in the store."""
+    """Space taken on disk by each entry of the puddle home, and by kind of file in the store."""
     out = {}
     for folder, _, names in os.walk(home):
         rel = pathlib.Path(folder).relative_to(home).parts
@@ -116,7 +116,7 @@ def main():
     parent = "/var/tmp" if sys.platform == "linux" else None
     if (free := shutil.disk_usage(parent or tempfile.gettempdir()).free) < need:
         sys.exit(f"needs {need >> 20} MB of free disk space, and there are {free >> 20} MB")
-    root = pathlib.Path(tempfile.mkdtemp(prefix="kfs-scale-", dir=parent)).resolve()
+    root = pathlib.Path(tempfile.mkdtemp(prefix="puddle-scale-", dir=parent)).resolve()
     patience = 120 + a.files / 50
     nodes, out = [], {"files": a.files, "size": a.size, "nodes": a.nodes}
     say = lambda text: print(text, file=sys.stderr, flush=True)
@@ -165,7 +165,7 @@ def main():
             out[n.name] = {"idle_cpu_percent": round(100 * (n.cpu() - n.before) / (time.monotonic() - began), 2),
                            "memory": n.memory(), "disk": disk(n.home)}
         if a.hold:
-            say(f"Look at pid {one.proc.pid}. Return stops kfs and removes the folder.")
+            say(f"Look at pid {one.proc.pid}. Return stops puddle and removes the folder.")
             sys.stdin.readline()
     finally:
         for n in nodes:

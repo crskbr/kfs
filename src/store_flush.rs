@@ -4,7 +4,7 @@
 //! In that mode iroh-blobs flushes the whole volume on open, because an earlier run
 //! may have left writes that never reached the disk. iOS refuses that call to apps with
 //! EPERM (the simulator does not), so no pool would open. Here the call is answered by
-//! kfs instead, which syncs every file in the folder it is asked about. That covers the
+//! puddle instead, which syncs every file in the folder it is asked about. That covers the
 //! same files: everything the store relies on besides its database, which syncs itself.
 //!
 //! The linker takes this function before the system's. If it ever stopped doing so,
@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn reaches_every_file_and_reports_failure() {
-        let dir = std::env::temp_dir().join(format!("kfs-flush-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-flush-{:016x}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let sync = || flush(File::open(&dir).unwrap().as_fd());
         sync().unwrap();

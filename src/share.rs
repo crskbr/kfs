@@ -18,7 +18,7 @@ pub const MAX_LINKS: usize = 500;
 /// Devices named in a link, and addresses for each.
 pub const MAX_PEERS: usize = 4;
 pub const MAX_ADDRS: usize = 8;
-const PREFIX: &str = "kfs://share/";
+const PREFIX: &str = "puddle://share/";
 const VERSION: u8 = 1;
 const VERSION_CHUNKED: u8 = 2;
 /// Far beyond any real file, and small enough for sums with it not to overflow.
@@ -30,7 +30,7 @@ pub type LinkId = [u8; 8];
 /// BLAKE3 commitment over the chunk count and ordered chunk hashes (repeats included),
 /// signed as the hash in a chunked link's second grant.
 pub fn chunk_commitment(hashes: &[Hash]) -> Hash {
-    let mut h = blake3::Hasher::new_derive_key("kfs 2026 v2 share chunks");
+    let mut h = blake3::Hasher::new_derive_key("puddle 2026 v2 share chunks");
     h.update(&(hashes.len() as u64).to_le_bytes());
     for hash in hashes {
         h.update(hash.as_bytes());
@@ -50,7 +50,7 @@ pub struct Grant {
 
 impl Grant {
     fn message(pool: &EndpointId, hash: &Hash, id: &LinkId, expires: u64) -> Vec<u8> {
-        [b"kfs-share-v1".as_slice(), pool.as_bytes(), hash.as_bytes(), id, &expires.to_le_bytes()].concat()
+        [b"puddle-share-v1".as_slice(), pool.as_bytes(), hash.as_bytes(), id, &expires.to_le_bytes()].concat()
     }
 
     pub fn with_id(key: &SecretKey, pool: &EndpointId, hash: Hash, id: LinkId, expires: u64) -> Self {
@@ -229,7 +229,7 @@ impl Link {
     /// Whoever made the link may be anybody, so what it says is checked here.
     #[cfg(any(feature = "cli", test))]
     pub fn decode(s: &str) -> Result<Self> {
-        let body = s.trim().strip_prefix(PREFIX).context("not a link to a file (it should start with \"kfs://share/\")")?;
+        let body = s.trim().strip_prefix(PREFIX).context("not a link to a file (it should start with \"puddle://share/\")")?;
         let bytes = data_encoding::BASE64URL_NOPAD.decode(body.as_bytes()).ok().context("the link is damaged or incomplete")?;
         let version = *bytes.first().context("the link is damaged or incomplete")?;
         let link = match version {
@@ -271,7 +271,7 @@ impl Link {
                     chunked: Some(ChunkedLink { size: v2.file_size, plain: v2.plain, grant: v2.chunks_grant }),
                 }
             }
-            v if v > VERSION_CHUNKED => anyhow::bail!("this link needs a newer kfs"),
+            v if v > VERSION_CHUNKED => anyhow::bail!("this link needs a newer puddle"),
             _ => anyhow::bail!("the link is damaged or incomplete"),
         };
         let name = &link.name;
@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(g.check(&other, Some(Role::Editor), Some(false), NOW), Err(Refusal::Invalid));
         assert_eq!(g.check(&pool, Some(Role::Editor), Some(false), NOW + DAY), Err(Refusal::Expired));
         let long = Grant::new(&alice, &pool, Hash::new("file"), NOW + 40 * DAY);
-        assert_eq!(check(&long), Err(Refusal::Invalid), "longer than kfs allows");
+        assert_eq!(check(&long), Err(Refusal::Invalid), "longer than puddle allows");
     }
 
     #[test]
@@ -357,14 +357,14 @@ mod tests {
         assert_eq!(Link::decode(&format!(" {text}\n")).unwrap(), link);
         assert_eq!(link.file_size(), 5);
         assert!(Link::decode(&text[..text.len() - 8]).is_err());
-        assert!(Link::decode("kfs2abc").is_err());
+        assert!(Link::decode("puddle2abc").is_err());
         for name in ["", ".", "..", "../x", "/etc/passwd", "a/b", ".zshrc", "a\nb", &"x".repeat(256)] {
             assert!(Link::decode(&Link { name: name.into(), ..link.clone() }.encode()).is_err(), "{name:?}");
         }
         assert!(Link::decode(&Link { size: u64::MAX, ..link.clone() }.encode()).is_err());
 
-        // Version 2 link for a chunked file: starts with version byte 2, so older `kfs get`
-        // refuses it with "this link needs a newer kfs".
+        // Version 2 link for a chunked file: starts with version byte 2, so older `puddle get`
+        // refuses it with "this link needs a newer puddle".
         let commitment = chunk_commitment(&[Hash::new("c1"), Hash::new("c2")]);
         let chunks_grant = Grant::with_id(&key, &key.public(), commitment, grant.id, NOW);
         let chunked = Link {
@@ -405,7 +405,7 @@ mod tests {
 
         // Future version produces the upgrade message.
         let future = format!("{PREFIX}{}", data_encoding::BASE64URL_NOPAD.encode(&[VERSION_CHUNKED + 1, 0]));
-        assert!(Link::decode(&future).unwrap_err().to_string().contains("newer kfs"));
+        assert!(Link::decode(&future).unwrap_err().to_string().contains("newer puddle"));
     }
 
     #[test]

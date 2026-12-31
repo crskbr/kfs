@@ -31,8 +31,8 @@ impl fmt::Display for MailboxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transient(msg) => f.write_str(msg),
-            Self::Unauthorized => f.write_str("service link was revoked; run `kfs up --service URL` to link again"),
-            Self::Missing => f.write_str("pairing request is no longer open on the service; run `kfs up --code` again"),
+            Self::Unauthorized => f.write_str("service link was revoked; run `puddle up --service URL` to link again"),
+            Self::Missing => f.write_str("pairing request is no longer open on the service; run `puddle up --code` again"),
             Self::Other(msg) => f.write_str(msg),
         }
     }
@@ -80,7 +80,7 @@ fn request_id(raw: &str) -> Result<[u8; 16]> {
 
 impl Mailbox {
     pub fn new(link: &StoredLink) -> Result<Self> {
-        ensure!(link.is_active(), "the service link has ended; run `kfs up` again");
+        ensure!(link.is_active(), "the service link has ended; run `puddle up` again");
         Ok(Self { client: build_client()?, url: validate_service_url(&link.url)?,
             token: Zeroizing::new(link.token.as_deref().context("service link has no token")?.to_owned()),
             machine: link.machine_id.clone() })

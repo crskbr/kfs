@@ -117,7 +117,7 @@ impl Core {
         let ok = deletes.admit(|| self.tree.read().unwrap().file_count(), Instant::now());
         if !ok && !before {
             tracing::warn!(
-                "{:?}: {} files were deleted here in a short time. No more can be until you run `kfs deletes undo` or `kfs deletes allow`",
+                "{:?}: {} files were deleted here in a short time. No more can be until you run `puddle deletes undo` or `puddle deletes allow`",
                 self.name,
                 deletes.recent.len()
             );
@@ -153,11 +153,11 @@ impl Core {
 
     pub(super) fn show_deletes(&self) -> Value {
         json!(match self.deletion_state() {
-            (true, 0) => "Deleting is paused because the deletion list is damaged. Check history and run `kfs deletes allow` to continue".into(),
-            (true, n) => format!("Deleting is paused: {n} files were deleted here in a short time. `kfs deletes undo` brings them back, `kfs deletes allow` lets you delete more"),
+            (true, 0) => "Deleting is paused because the deletion list is damaged. Check history and run `puddle deletes allow` to continue".into(),
+            (true, n) => format!("Deleting is paused: {n} files were deleted here in a short time. `puddle deletes undo` brings them back, `puddle deletes allow` lets you delete more"),
             (false, 0) => "No files were deleted on this device in the last 10 minutes".into(),
-            (false, 1) => "1 file was deleted on this device in the last 10 minutes. `kfs deletes undo` brings it back".into(),
-            (false, n) => format!("{n} files were deleted on this device in the last 10 minutes. `kfs deletes undo` brings them back"),
+            (false, 1) => "1 file was deleted on this device in the last 10 minutes. `puddle deletes undo` brings it back".into(),
+            (false, n) => format!("{n} files were deleted on this device in the last 10 minutes. `puddle deletes undo` brings them back"),
         })
     }
 
@@ -188,7 +188,7 @@ impl Core {
             // The latest deletion of a file that was deleted twice.
             deletes.recent.iter().map(|(_, file)| file.clone()).collect()
         };
-        ensure!(!files.is_empty(), "no files were deleted on this device in the last 10 minutes; see `kfs history`");
+        ensure!(!files.is_empty(), "no files were deleted on this device in the last 10 minutes; see `puddle history`");
         let chosen: Vec<_> = {
             let st = self.state.read().unwrap();
             files
@@ -213,7 +213,7 @@ impl Core {
             n => format!("Brought back {n} files"),
         };
         if skipped > 0 {
-            text += &format!(". {} were left, because there is a file with that name or no old version; see `kfs history`", skipped);
+            text += &format!(". {} were left, because there is a file with that name or no old version; see `puddle history`", skipped);
         }
         Ok(json!(text))
     }
@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn transient_pause_and_recent_deletes_survive_restart() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("kfs-deletes-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-deletes-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir)?;
         let (mut d, mut left) = (Deletes::load(&dir), 130);
         for _ in 0..100 {
@@ -286,7 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn transient_restart_cannot_bypass_a_pause() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-pause-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-pause-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
         let open = || async {
             let mut set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled,
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn transient_damaged_pause_and_future_dates() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-deletes-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-deletes-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir)?;
         let path = dir.join("deletes.bin");
         let file: Deleted = ("file".to_string(), [3; 32]);

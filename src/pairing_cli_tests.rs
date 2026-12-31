@@ -7,7 +7,7 @@ use std::{
 };
 use data_encoding::HEXLOWER;
 use iroh::{EndpointAddr, SecretKey};
-use kfs::{
+use puddle::{
     cli::{
         config::Ticket,
         members::Log,
@@ -19,7 +19,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("kfs-pair-test-{label}-{:016x}", rand::random::<u64>()));
+        let path = std::env::temp_dir().join(format!("puddle-pair-test-{label}-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -194,7 +194,7 @@ fn make_storage_ticket(name: &str) -> (SecretKey, String) {
     let ticket = Ticket {
         pool: pool_key.public(),
         name: name.into(),
-        invite: Some(kfs::cli::config::Invite {
+        invite: Some(puddle::cli::config::Invite {
             seed: rand::random(),
             role: Role::Storage,
             expires: node::now_ms() + 600_000,
@@ -489,7 +489,7 @@ async fn unrelated_pairing_folder_files_are_ignored() {
 async fn cancel_removes_keys_left_by_an_interrupted_write() {
     let dir = TempDir::new("cancel-tmp");
     let base = dir.path();
-    for files in [vec![".kfs-1.tmp"], vec![".kfs-1.tmp", KEY_FILE, PENDING_FILE]] {
+    for files in [vec![".puddle-1.tmp"], vec![".puddle-1.tmp", KEY_FILE, PENDING_FILE]] {
         let stage = stage_home(base, SecretKey::generate().public()).unwrap();
         private_dir(&stage).unwrap();
         for file in files { fs::write(stage.join(file), b"keys").unwrap(); }
@@ -514,14 +514,14 @@ fn publishing_finishes_after_a_crash_at_any_step() {
         let home = base.join("pools/family");
         if case != "nothing" { fs::create_dir_all(&home).unwrap(); }
         if !matches!(case, "nothing" | "directory") { fs::write(home.join("pool.lock"), b"").unwrap(); }
-        if case.starts_with("unfinished") { fs::write(home.join(".kfs-1.tmp"), b"keys").unwrap(); }
+        if case.starts_with("unfinished") { fs::write(home.join(".puddle-1.tmp"), b"keys").unwrap(); }
         if matches!(case, "log" | "unfinished config") { fs::write(home.join("members.bin"), log.encode()).unwrap(); }
         if case == "older log" {
             fs::write(home.join("members.bin"), Log::new(cfg.pool).encode()).unwrap();
         }
         publish_home(base, &cfg, &log).unwrap_or_else(|e| panic!("{case}: {e:#}"));
         assert_eq!(Config::load(&home).unwrap().as_device(), cfg.as_device(), "{case}");
-        assert!(!home.join(".kfs-1.tmp").exists(), "{case}");
+        assert!(!home.join(".puddle-1.tmp").exists(), "{case}");
     }
 }
 
@@ -574,7 +574,7 @@ fn existing_pool_lock_keeps_its_owner_chosen_mode() {
     let path = dir.path().join("pool.lock");
     fs::write(&path, b"").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    let lock = kfs::cli::leave::try_lock(dir.path()).unwrap().unwrap();
+    let lock = puddle::cli::leave::try_lock(dir.path()).unwrap().unwrap();
     assert_eq!(mode_of(&path), 0o644);
     drop(lock);
 }
@@ -1304,7 +1304,7 @@ async fn several_pools_partial_failure_pending_permission_changed_and_retry() {
     complete_personal_approval_with(&app_mail, matched, &identity, pools, timing).await.unwrap();
 
     let err = new_task.await.unwrap().unwrap_err();
-    assert!(err.to_string().contains("kfs up --retry"), "{err:#}");
+    assert!(err.to_string().contains("puddle up --retry"), "{err:#}");
     assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
 
     // "good" joined in base and its pair-keys.json is gone.
@@ -1318,11 +1318,11 @@ async fn several_pools_partial_failure_pending_permission_changed_and_retry() {
     assert_eq!(mode_of(&pending_path), 0o600);
     assert!(!stage_home(&base, pool_offline.id).unwrap().join(KEY_FILE).exists());
 
-    // First retry while admin is still offline -> fails naming `kfs up --retry`, pending file survives.
+    // First retry while admin is still offline -> fails naming `puddle up --retry`, pending file survives.
     let err_still = retry_pending_with(&base, |_, _, _| {
         Box::pin(async { Err(anyhow::anyhow!("still offline")) })
     }).await.unwrap_err();
-    assert!(err_still.to_string().contains("kfs up --retry"), "{err_still:#}");
+    assert!(err_still.to_string().contains("puddle up --retry"), "{err_still:#}");
     assert!(pending_path.is_file());
 
     // Second retry when admin comes online -> joins "offline" and cleans up pending file!
@@ -1443,7 +1443,7 @@ async fn storage_offer_partial_conflict_joins_valid_pool_and_exits_nonzero() {
     assert!(err.to_string().contains("1 pool(s) could not be joined"), "{err:#}");
     assert!(!base.join("pools/blocked.example.org").exists());
     // The valid pool joined into base (since blocked was refused before touching base).
-    assert_eq!(kfs::pool_name(&base).unwrap(), "good-vault");
+    assert_eq!(puddle::pool_name(&base).unwrap(), "good-vault");
 }
 
 #[tokio::test]
@@ -1475,7 +1475,7 @@ async fn approve_stops_if_roles_change_after_confirmation() {
             }
         }
     }).await.unwrap_err();
-    assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
+    assert!(format!("{err:#}").contains("puddle approve"), "{err:#}");
 
     // 2. Grant choice where another admin added a permission before confirmation: must not call SetEnrollment.
     let grant_choice = ApprovedChoice {
@@ -1505,7 +1505,7 @@ async fn approve_stops_if_roles_change_after_confirmation() {
             }
         }
     }).await.unwrap_err();
-    assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
+    assert!(format!("{err:#}").contains("puddle approve"), "{err:#}");
     assert!(!*set_called.lock().unwrap(), "must not mutate enrollment after roles changed");
 
     // 3. Unchanged personal roles succeed.
@@ -1553,13 +1553,13 @@ async fn approve_stops_if_roles_change_after_confirmation() {
                 })),
                 Request::PairStorageInvite => {
                     *invite_called.lock().unwrap() = true;
-                    Ok(serde_json::json!("kfs-ticket"))
+                    Ok(serde_json::json!("puddle-ticket"))
                 }
                 _ => panic!("unexpected request"),
             }
         }
     }).await.unwrap_err();
-    assert!(format!("{err:#}").contains("kfs approve"), "{err:#}");
+    assert!(format!("{err:#}").contains("puddle approve"), "{err:#}");
     assert!(!*invite_called.lock().unwrap(), "must not mint storage invite after role changed");
 }
 

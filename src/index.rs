@@ -19,7 +19,7 @@ use crate::crypto::{self, Key};
 pub const TAG_PREFIX: &str = "\0tag/";
 
 /// Limits on what a peer may send. Encoders never exceed them.
-/// Versions of kfs from before long histories reject a bucket with more replaced versions
+/// Versions of puddle from before long histories reject a bucket with more replaced versions
 /// of one file than this. The older ones go in a listing of their own (`encode_older`).
 const PAST_MAX: usize = 30;
 const HEADS_MAX: usize = 1024;
@@ -112,7 +112,7 @@ impl FileBody {
     /// `is_link` and `is_chunked` can never both be true: both marks live in `key[24..32]`
     /// under distinct BLAKE3 derive contexts, and we also exclude links here so even a
     /// crafted 64-bit collision when `size <= LINK_MAX` cannot satisfy both (matching older
-    /// kfs builds, which only recognise links).
+    /// puddle builds, which only recognise links).
     fn chunked_len(&self) -> Option<u64> {
         if self.blob_size > crate::chunks::LIST_MAX {
             return None;
@@ -1468,7 +1468,7 @@ mod tests {
 
 
 
-    /// What another device makes of an index it is sent. An older kfs reads only the first part.
+    /// What another device makes of an index it is sent. An older puddle reads only the first part.
     fn received(from: &Index, older: bool) -> Index {
         let mut out = Index::default();
         for part in from.encode(from.buckets()).into_iter().flatten() {
@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_kfs_gets_the_newest_versions_and_takes_none_away() {
+    fn an_older_puddle_gets_the_newest_versions_and_takes_none_away() {
         let mut new = Index::default();
         for i in 0..100u64 {
             new.write("p", id(1), fbody(&format!("v{i}")), i, i + 1);
@@ -2250,7 +2250,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<FileBody>(json).unwrap(), ordinary);
 
         // Symbolic link: is_link is true and is_chunked is false.
-        let dir = std::env::temp_dir().join(format!("kfs-idx-link-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("puddle-idx-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (src, dst) = (dir.join("src"), dir.join("dst"));
@@ -2368,11 +2368,11 @@ mod tests {
     }
 
     #[test]
-    fn older_kfs_editing_a_chunked_file_produces_an_ordinary_file_and_keeps_chunked_history() {
+    fn older_puddle_editing_a_chunked_file_produces_an_ordinary_file_and_keeps_chunked_history() {
         let secret = [7; 32];
         let file_plain = plain("10 MiB real video contents");
         let real_len = 10 << 20;
-        let list_plain = plain("This is a large file saved by a newer version of kfs...");
+        let list_plain = plain("This is a large file saved by a newer version of puddle...");
         let list_len = 512;
 
         let chunked = FileBody::new(
@@ -2392,7 +2392,7 @@ mod tests {
 
         // Older device opens the list blob as a small file, edits it (or even just re-saves
         // the notice bytes), and commits with `over = Some(chunked.plain)`.
-        let edited_bytes = b"edited on older kfs";
+        let edited_bytes = b"edited on older puddle";
         let ordinary = FileBody::new(
             Hash::new("edited-blob"),
             edited_bytes.len() as u64,
@@ -2416,7 +2416,7 @@ mod tests {
         assert_eq!(rec.past[0].body, chunked);
         assert!(rec.past[0].body.is_chunked());
 
-        // Even re-saving the unmodified notice bytes (e.g. chmod on older kfs) has a different
+        // Even re-saving the unmodified notice bytes (e.g. chmod on older puddle) has a different
         // plaintext hash from the real file, so it also becomes an ordinary file with history.
         let notice_only = FileBody::new(Hash::new("re-sealed-notice"), list_len, [4; 32], list_plain, true);
         assert!(!same_body(&Body::File(chunked.clone()), &Body::File(notice_only.clone())));

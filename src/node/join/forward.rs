@@ -16,7 +16,7 @@ pub(super) struct Parcel {
 
 impl Parcel {
     fn message(&self, pool: EndpointId) -> Result<Vec<u8>> {
-        Ok(postcard::to_stdvec(&("kfs-forward-v1", pool, self.admin, self.storage, self.user,
+        Ok(postcard::to_stdvec(&("puddle-forward-v1", pool, self.admin, self.storage, self.user,
             &self.device, self.epoch, self.created, &self.proof))?)
     }
 

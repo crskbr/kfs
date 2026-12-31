@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-//! Presents the pool as a writable volume. `Kfs` implements the volume once, in NFS
+//! Presents the pool as a writable volume. `Puddle` implements the volume once, in NFS
 //! terms; `platform` connects it to the kernel. On macOS that is a server for the FSKit
-//! extension in KFS.app, on Linux an adapter for FUSE.
+//! extension in Puddle.app, on Linux an adapter for FUSE.
 //!
 //! What is shown is the pool's tree with the work folder on top: a file being written
 //! or edited is a plain file there, anything else is read and decrypted on demand.
@@ -134,7 +134,7 @@ impl Ids {
     }
 }
 
-struct Kfs {
+struct Puddle {
     core: Arc<Core>,
     files: Files,
     ids: Mutex<Ids>,
@@ -176,7 +176,7 @@ fn join(dir: &str, name: &str) -> String {
     if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
 }
 
-impl Kfs {
+impl Puddle {
     fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
         Self { files: Files::new(core.clone()), core, ids: Mutex::new(Ids::new()), uid, gid }
     }
@@ -285,7 +285,7 @@ impl ReadDirPlusIterator<FileHandleU64> for DirIter {
     }
 }
 
-impl NfsReadFileSystem for Kfs {
+impl NfsReadFileSystem for Puddle {
     type Handle = FileHandleU64;
 
     fn root_dir(&self) -> FileHandleU64 {
@@ -430,7 +430,7 @@ pub async fn mount(core: Arc<Core>, dir: &Path) -> Result<Mounted> {
         bail!("mount point {} is not empty", dir.display());
     }
     let meta = fs::metadata(dir)?;
-    platform::attach(Kfs::new(core, meta.uid(), meta.gid()), dir).await
+    platform::attach(Puddle::new(core, meta.uid(), meta.gid()), dir).await
 }
 
 pub async fn mount_root(
@@ -452,7 +452,7 @@ pub async fn mount_root(
     Ok((mounted, root))
 }
 
-/// Clears away a mount that a crashed kfs left behind.
+/// Clears away a mount that a crashed puddle left behind.
 pub async fn clear_dead(dir: &Path) {
     if platform::is_mounted(dir).await.unwrap_or(false)
         && let Err(e) = platform::unmount(dir).await
@@ -461,7 +461,7 @@ pub async fn clear_dead(dir: &Path) {
     }
 }
 
-/// Clears away the folder an older kfs mounted a pool at. Files somebody put there while it
+/// Clears away the folder an older puddle mounted a pool at. Files somebody put there while it
 /// was not mounted stay, and are pointed out.
 pub async fn clear_old(dir: &Path, has_files: impl FnOnce(&Path)) {
     if platform::is_mounted(dir).await.unwrap_or(false) && platform::unmount(dir).await.is_err() {
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn positional_reads_stop_at_eof_and_follow_the_open_file() {
         use std::io::Seek;
-        let path = std::env::temp_dir().join(format!("kfs-read-{}", rand::random::<u64>()));
+        let path = std::env::temp_dir().join(format!("puddle-read-{}", rand::random::<u64>()));
         let mut file = fs::File::options().create_new(true).read(true).write(true).open(&path).unwrap();
         file.write_all_at(b"abcdef", 0).unwrap();
         fs::remove_file(&path).unwrap();

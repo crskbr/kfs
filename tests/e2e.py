@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
-"""End-to-end tests for pool format v2: real kfs processes on this machine, with real mounts.
+"""End-to-end tests for pool format v2: real puddle processes on this machine, with real mounts.
 
     cargo build && python3 tests/e2e.py [scenario ...]
 
@@ -8,17 +8,17 @@ Everything lives in a temporary folder on disk. It is removed afterwards unless 
 failed or something is still mounted, in which case its path is printed.
 
 Environment:
-    KFS_BIN         the kfs binary [target/debug/kfs]
-    KFS_PREVIOUS    optional second kfs binary for mixed_versions and phone
-    KFS_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
-    KFS_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
-    KFS_LOG         the log level kfs runs with [error,kfs=debug]
-    KFS_E2E_VOLUME  on macOS, 1 to run the scenarios that mount a pool. They need the KFS file
-                    system extension, so KFS_BIN must be the kfs inside a signed KFS.app.
+    PUDDLE_BIN         the puddle binary [target/debug/puddle]
+    PUDDLE_PREVIOUS    optional second puddle binary for mixed_versions and phone
+    PUDDLE_E2E_JOBS    scenarios run at once [one per core and per 2 GB of memory, at least 4]
+    PUDDLE_E2E_SLOW    multiplier for every timeout [1, or 3 when CI is set]
+    PUDDLE_LOG         the log level puddle runs with [error,puddle=debug]
+    PUDDLE_E2E_VOLUME  on macOS, 1 to run the scenarios that mount a pool. They need the Puddle file
+                    system extension, so PUDDLE_BIN must be the puddle inside a signed Puddle.app.
                     Otherwise they are reported as skipped.
 
-Every kfs process gets its own HOME inside the temporary folder, and every command
-gets its own --home there too, so nothing touches the real ~/.kfs or ~/kfs. The binary is
+Every puddle process gets its own HOME inside the temporary folder, and every command
+gets its own --home there too, so nothing touches the real ~/.puddle or ~/puddle. The binary is
 copied there first, so a build that finishes during the run does not change what is tested.
 
 Files are written into a node's work folder when the node is not mounted: they are
@@ -31,28 +31,28 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-BUILT = os.environ.get("KFS_BIN", str(ROOT / "target/debug/kfs"))
+BUILT = os.environ.get("PUDDLE_BIN", str(ROOT / "target/debug/puddle"))
 # On Linux /tmp is often held in memory, which these files would fill. /var/tmp is on disk.
 TMP = pathlib.Path(tempfile.mkdtemp(
-    prefix="kfs-e2e-", dir="/var/tmp" if sys.platform == "linux" and "TMPDIR" not in os.environ else None)).resolve()
+    prefix="puddle-e2e-", dir="/var/tmp" if sys.platform == "linux" and "TMPDIR" not in os.environ else None)).resolve()
 MB = 1 << 20
 SEGMENT = 64 << 10
-BIN = str(TMP / "bin/kfs")
+BIN = str(TMP / "bin/puddle")
 POOL = "e2e"
 MEMORY = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
 # Scenarios mostly wait, so a machine with room for more finishes much sooner.
-JOBS = int(os.environ.get("KFS_E2E_JOBS") or max(4, min(os.cpu_count() or 4, MEMORY // (2 << 30))))
-SLOW = float(os.environ.get("KFS_E2E_SLOW", "3" if os.environ.get("CI") else "1"))
-# Where `kfs start` mounts pools, below the home folder.
-ROOT_OF_POOLS = "Library/KFS" if sys.platform == "darwin" else "kfs"
+JOBS = int(os.environ.get("PUDDLE_E2E_JOBS") or max(4, min(os.cpu_count() or 4, MEMORY // (2 << 30))))
+SLOW = float(os.environ.get("PUDDLE_E2E_SLOW", "3" if os.environ.get("CI") else "1"))
+# Where `puddle start` mounts pools, below the home folder.
+ROOT_OF_POOLS = "Library/Puddle" if sys.platform == "darwin" else "puddle"
 FORCE_UNMOUNT = ["/sbin/umount", "-f"] if sys.platform == "darwin" else ["fusermount3", "-u", "-z"]
 # Copies off by default, so that a file lives only where it was written.
 DEFAULT_FLAGS = ["--replicas", "0"]
 # What a read-only mount answers to a write.
 READ_ONLY = {errno.EROFS, errno.EACCES, errno.EPERM}
 CONFLICT = re.compile(r"shared \(conflict [0-9a-f]{8}\)\.txt")
-# macOS mounts through the FSKit extension, which only a signed KFS.app can load.
-VOLUME = sys.platform != "darwin" or os.environ.get("KFS_E2E_VOLUME") == "1"
+# macOS mounts through the FSKit extension, which only a signed Puddle.app can load.
+VOLUME = sys.platform != "darwin" or os.environ.get("PUDDLE_E2E_VOLUME") == "1"
 
 
 class Skip(Exception):
@@ -61,11 +61,11 @@ class Skip(Exception):
 
 def need_volume():
     if not VOLUME:
-        raise Skip("needs the KFS file system extension")
+        raise Skip("needs the Puddle file system extension")
 
 
 def knows(switch):
-    """Whether the kfs under test has a KFS_TEST_ variable. A release build has none that change what it does."""
+    """Whether the puddle under test has a PUDDLE_TEST_ variable. A release build has none that change what it does."""
     return switch.encode() in pathlib.Path(BIN).read_bytes()
 
 
@@ -141,7 +141,7 @@ def leaks(root, needles):
 
 
 class Node:
-    """One kfs device: its own home, mount point and log, run as separate processes."""
+    """One puddle device: its own home, mount point and log, run as separate processes."""
 
     def __init__(self, pool, name, flags=DEFAULT_FLAGS, mount=False):
         self.binary = BIN
@@ -151,12 +151,12 @@ class Node:
         self.work, self.log = self.home / "work", self.dir / "log"
         self.proc, self.recovery = None, None
         self.extra_env = {}
-        # Files put here before the first start are imported when kfs starts.
+        # Files put here before the first start are imported when puddle starts.
         self.work.mkdir(parents=True, exist_ok=True)
         pool.nodes.append(self)
 
     def env(self):
-        return {**os.environ, "HOME": str(self.dir), "KFS_LOG": os.environ.get("KFS_LOG", "error,kfs=debug"), **self.extra_env}
+        return {**os.environ, "HOME": str(self.dir), "PUDDLE_LOG": os.environ.get("PUDDLE_LOG", "error,puddle=debug"), **self.extra_env}
 
     def run(self, *args, input=None):
         return subprocess.run([self.binary, "--home", str(self.home), *args], capture_output=True, text=True,
@@ -177,8 +177,8 @@ class Node:
         return msg
 
     def start(self):
-        # KFS_TEST_NO_ATTACH serves the volume's socket without the extension, so it needs no skip.
-        if self.mount and not self.extra_env.get("KFS_TEST_NO_ATTACH"):
+        # PUDDLE_TEST_NO_ATTACH serves the volume's socket without the extension, so it needs no skip.
+        if self.mount and not self.extra_env.get("PUDDLE_TEST_NO_ATTACH"):
             need_volume()
         m = ["--mount", str(self.mnt)] if self.mount else ["--no-mount"]
         cmd = [self.binary, "--home", str(self.home), "--pool", POOL, "start", "--relay", "none", "--no-discovery", *m, *self.flags]
@@ -524,7 +524,7 @@ def pairing(t):
             assert not (waiting.home / "pair-counters.json").exists()
             assert waiting.proc.wait(30) != 0
             assert not (waiting.home / "pair-counters.json").exists()
-            t.ok("kfs up --status and kfs down return promptly while kfs up --code waits")
+            t.ok("puddle up --status and puddle down return promptly while puddle up --code waits")
         finally: os.close(master)
 
         orphan = t.node("orphan")
@@ -834,7 +834,7 @@ def editing(t):
 def conflicts(t):
     """Edits made while two devices were apart: both survive, and deleting one resolves it.
 
-    Only one device restarts in each round. kfs picks a new port on every start, and without
+    Only one device restarts in each round. puddle picks a new port on every start, and without
     discovery a device can only be found at the address its peers already know. So bob is
     stopped, alice keeps running and edits through her mount, and bob's own edit goes into his
     work folder while he is stopped. It is imported when he starts, and that is an edit made
@@ -1033,12 +1033,12 @@ def storage(t):
     for node, other in ((a, box), (box, a)):
         node.hears(other.name)
         until("direct connection to " + other.name, lambda: node.peer(other.name).get("connection") == "direct")
-        local = node.status()["kfs"]
+        local = node.status()["puddle"]
         assert local["version"] and not local["older"]
-        assert node.peer(other.name)["kfs"] == local
+        assert node.peer(other.name)["puddle"] == local
         members = json.loads(node.cli("--pool", POOL, "members", "--json"))
         assert {m["name"] for m in members if m.get("connection") == "direct"} == {other.name}
-        assert {m["name"] for m in members if m["kfs"] == local} == {node.name, other.name}
+        assert {m["name"] for m in members if m["puddle"] == local} == {node.name, other.name}
     found = leaks(box.home, names + markers)
     assert not found, f"plain data on the storage member: {found}"
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
@@ -1086,10 +1086,10 @@ def storage(t):
 
 def open_files(t):
     """A file that is written to all the time is shared anyway, without filling the history."""
-    if not knows("KFS_TEST_BUSY_SECS"):
+    if not knows("PUDDLE_TEST_BUSY_SECS"):
         raise Skip("needs a debug build, or it would take five minutes for each version")
     a, b, guest = t.node("alice"), t.node("bob", flags=[]), t.node("guest")
-    a.extra_env = {"KFS_TEST_BUSY_SECS": "3"}
+    a.extra_env = {"PUDDLE_TEST_BUSY_SECS": "3"}
     a.create().start()
     t.admit(a, b)
     log = a.work / "recording.raw"
@@ -1123,7 +1123,7 @@ def open_files(t):
         until("bob sees it grow", grown, 90)
         part = read("part")
         assert len(part) > 6 and bytes(content).startswith(part), "bob has something that was never in the file"
-        # kfs may be killed at any moment of this.
+        # puddle may be killed at any moment of this.
         a.stop(signal.SIGKILL)
         a.start()
         size = max(sizes)
@@ -1150,7 +1150,7 @@ def open_files(t):
 def dot_names(t):
     """Files with dot names are shared like any other, except what a system makes for itself."""
     a, b = t.node("alice"), t.node("bob", flags=[])
-    # As an older kfs leaves them: on disk, and in no index.
+    # As an older puddle leaves them: on disk, and in no index.
     (a.work / "code/.git/refs/tags").mkdir(parents=True)
     for name in ("code/main.c", "code/.git/HEAD", "code/.env", "code/.DS_Store", "code/._main.c", ".Trash-1000/x"):
         (a.work / name).parent.mkdir(exist_ok=True)
@@ -1218,7 +1218,7 @@ def repairing(t):
         assert n.run("verify", "--repair").returncode, "there was no good copy to repair it from"
         assert paths[n].read_bytes() == damaged[n], "a damaged copy was changed without a good one"
     t.ok("without a good copy, the damaged ones stay as they are")
-    if not knows("KFS_TEST_CHECK_SOON"):
+    if not knows("PUDDLE_TEST_CHECK_SOON"):
         return  # it would take a month
 
     box.stop()
@@ -1226,14 +1226,14 @@ def repairing(t):
     box.start()
     until("alice sees the good copy", lambda: a.peer("box")["files"] == 1)
     a.stop()
-    a.extra_env = {"KFS_TEST_CHECK_SOON": "1"}
+    a.extra_env = {"PUDDLE_TEST_CHECK_SOON": "1"}
     a.start()
     until("alice repairs hers by herself", lambda: paths[a].read_bytes() == good, 60)
-    t.ok("kfs finds and repairs damage without being asked")
+    t.ok("puddle finds and repairs damage without being asked")
 
 
 def file_info(t):
-    """`kfs info` says whether a storage device has the exact version of a file that is shown."""
+    """`puddle info` says whether a storage device has the exact version of a file that is shown."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
 
     def info(path):
@@ -1297,7 +1297,7 @@ def links(t):
 
     def refused(link, contains):
         guest.refusal("get", link, "--to", str(guest.dir / "never"), "--relay", "none", "--no-discovery", contains=contains)
-        assert gone(guest.dir / "never") and not list(guest.dir.glob(".kfs-*")), "a refused download left a file behind"
+        assert gone(guest.dir / "never") and not list(guest.dir.glob(".puddle-*")), "a refused download left a file behind"
 
     plan, whole, empty = (a.cli("share", p) for p in (str(a.mnt / "docs/plan.txt"), "big.bin", "empty.txt"))
     assert get(plan, "plan") == b"the first plan" and get(whole, "big") == big and get(empty, "empty") == b""
@@ -1311,11 +1311,11 @@ def links(t):
 
     # The encrypted copies are named by their hash. A link changed to name another one has no valid signature.
     hashes = {f.stat().st_size: bytes.fromhex(f.stem) for f in (a.home / "blobs/data").glob("*.data")}
-    raw = base64.urlsafe_b64decode((body := whole.removeprefix("kfs://share/")) + "=" * (-len(body) % 4))
+    raw = base64.urlsafe_b64decode((body := whole.removeprefix("puddle://share/")) + "=" * (-len(body) % 4))
     shared, unshared = hashes[sealed(len(big))], hashes[sealed(len(other))]
     assert raw.count(shared) == 1
     forged = base64.urlsafe_b64encode(raw.replace(shared, unshared)).decode().rstrip("=")
-    refused("kfs://share/" + forged, "not valid")
+    refused("puddle://share/" + forged, "not valid")
     t.ok("a link changed to ask for another file is refused")
 
     a.refusal("share", "docs", contains="is a folder")
@@ -1360,21 +1360,21 @@ def links(t):
 
 def shell_cd(a):
     # A mock mount path keeps this check independent of FUSE and FSKit.
-    if os.path.lexists("/kfs"):
+    if os.path.lexists("/puddle"):
         return
     script = a.cli("shell")
-    assert "__KFS_COMMAND__" not in script
+    assert "__PUDDLE_COMMAND__" not in script
     helper = a.dir / "cd.sh"
     exe = "'" + str(pathlib.Path(a.binary).resolve()) + "'"
     assert exe in script
-    helper.write_text(script.replace(exe, "mock_kfs"))
+    helper.write_text(script.replace(exe, "mock_puddle"))
     (a.dir / "pool with spaces/sub folder").mkdir(parents=True)
     for shell in ("bash", "zsh"):
         if not shutil.which(shell):
             continue
         check = r"""
             set -eu
-            mock_kfs() {
+            mock_puddle() {
                 [[ $1 == --home && $2 == "$TEST_HOME" ]] || return 41
                 shift 2
                 case "$*" in
@@ -1384,12 +1384,12 @@ def shell_cd(a):
                 esac
             }
             source ./cd.sh
-            cd "/kfs/docs.example.org/sub folder"
+            cd "/puddle/docs.example.org/sub folder"
             [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
-            if cd /kfs/join.example.org; then exit 2; fi
-            if cd /kfs/docs.example.org/..; then exit 3; fi
+            if cd /puddle/join.example.org; then exit 2; fi
+            if cd /puddle/docs.example.org/..; then exit 3; fi
             [[ $PWD == "$HOME/pool with spaces/sub folder" ]]
-            KFS_CD_ENROLL=1 cd /kfs/join.example.org/
+            PUDDLE_CD_ENROLL=1 cd /puddle/join.example.org/
             [[ $PWD == "$HOME/pool with spaces" ]]
             cd ..
             cd -
@@ -1769,7 +1769,7 @@ def enrollment_approval(t):
     # Inspection reads only stdin and reports the kind, never the ticket itself.
     assert named.cli("inspect-ticket", input=ticket + "\n") == "invite"
     assert named.cli("inspect-ticket", input=address + "\n") == "address"
-    invalid = "kfs2invalidsecret"
+    invalid = "puddle2invalidsecret"
     result = named.run("inspect-ticket", input=invalid + "\n")
     assert result.returncode != 0 and invalid not in result.stdout + result.stderr
     named.refusal("inspect-ticket", input="x" * 16386, contains="address too long")
@@ -2139,14 +2139,14 @@ def recovery(t):
 
 def storage_full(t):
     """A full storage member gives up old versions that are elsewhere for the sake of current files."""
-    if not knows("KFS_TEST_RECENT_SECS"):
+    if not knows("PUDDLE_TEST_RECENT_SECS"):
         raise Skip("needs a debug build, or it would wait a minute for each file")
     a = t.node("alice", flags=[])
     one, two, three = (os.urandom(3 * MB) for _ in range(3))
     (a.work / "video").write_bytes(one)
     a.create().start()
     box = t.node("box", flags=[])
-    box.extra_env["KFS_TEST_RECENT_SECS"] = "2"
+    box.extra_env["PUDDLE_TEST_RECENT_SECS"] = "2"
     t.admit(a, box, "storage")
     until("the storage member holds the video", lambda: box.status()["cached"] == sealed(len(one)) and a.status()["shared"] == 1, 60)
     box.cli("set", "--cache", "5M")
@@ -2210,13 +2210,13 @@ def storage_recovery(t):
 # ---- leaving ----
 
 def leaving(t):
-    """`kfs leave` refuses while files exist only here, then moves them out decrypted."""
+    """`puddle leave` refuses while files exist only here, then moves them out decrypted."""
     need_volume()  # bob's plain start mounts every pool it knows
     a = t.node("alice")
     (a.work / "note.txt").write_text("from alice")
     a.create().start()
     c = t.node("carol", flags=["--replicas", "1000"], mount=True)
-    b = t.node("bob", flags=[])  # bob runs a plain `kfs start`, which is what this tests
+    b = t.node("bob", flags=[])  # bob runs a plain `puddle start`, which is what this tests
     mnt, log = b.dir / ROOT_OF_POOLS, b.dir / "log"
     (b.work / "docs/deep").mkdir(parents=True)
     (b.work / "docs/deep/nested.txt").write_text("nested")
@@ -2253,7 +2253,7 @@ def leaving(t):
         until("carol copies bob's files", lambda: b.status()["only_here"] == 0, 60)
         t.ok("carol copies bob's files, so nothing is only on bob any more")
 
-        dest = b.dir / "e2e (left kfs)"
+        dest = b.dir / "e2e (left puddle)"
         done = leave("--pool", "e2e", "leave", "--files-to", str(b.dir))
         assert done.returncode == 0, done.stderr
         assert not (b.home / "keep.json").exists()
@@ -2281,7 +2281,7 @@ def leaving(t):
 
         b.stop()
         r = leave("--pool", "e2e", "leave")
-        assert r.returncode and "start kfs first" in r.stderr and "--force" in r.stderr, r.stderr
+        assert r.returncode and "start puddle first" in r.stderr and "--force" in r.stderr, r.stderr
         (b.home / "leaving").touch()  # as if a leave was interrupted
         r = subprocess.run([BIN, "--home", str(b.home), "--pool", "e2e", "start", "--relay", "none", "--no-discovery", "--no-mount"],
                            capture_output=True, text=True, env=b.env(), timeout=60)
@@ -2301,7 +2301,7 @@ def leaving(t):
         until("a leave that cannot move the files changes nothing",
               lambda: os.path.ismount(mnt / "other") and (mnt / "other/mine.txt").read_text() == "only in other", 45)
         r = leave("leave", "--force")
-        assert r.returncode == 0 and (b.dir / "other (left kfs)/mine.txt").read_text() == "only in other", r.stderr
+        assert r.returncode == 0 and (b.dir / "other (left puddle)/mine.txt").read_text() == "only in other", r.stderr
         assert not (b.home / "pools/other").exists() and (b.home / "start.lock").exists() and b.proc.poll() is None
         t.ok("a failed move leaves the pool running; --force keeps files that existed only here")
     finally:
@@ -2320,12 +2320,12 @@ def leaving_interrupted(t):
     a.stop()
     (b.work / "README.txt").write_text("from bob")
     until("bob's file is shared", lambda: b.status()["files"] == 3 and b.status()["unindexed"] == 0)
-    dest = b.dir / "e2e (left kfs)"
+    dest = b.dir / "e2e (left puddle)"
     args = [BIN, "--home", str(b.home), "--pool", "e2e", "leave", "--force", "--files-to", str(b.dir)]
     p = subprocess.Popen(args, env=b.env(), stdout=subprocess.DEVNULL)
 
     def written():
-        return max(f.stat().st_size for f in [*dest.glob(".kfs-unfinished-*"), *dest.glob("big.bin")])
+        return max(f.stat().st_size for f in [*dest.glob(".puddle-unfinished-*"), *dest.glob("big.bin")])
     until("a file is half written", lambda: written() > MB, 60)
     p.kill()
     p.wait()
@@ -2364,7 +2364,7 @@ def coming_back(t):
     c = t.admit(a, t.node("carol"))
     env = c.env
     c.stop()
-    c.env = lambda: {**env(), "KFS_TEST_CLOCK_AHEAD_MS": str(400 * 86400 * 1000)}
+    c.env = lambda: {**env(), "PUDDLE_TEST_CLOCK_AHEAD_MS": str(400 * 86400 * 1000)}
     c.start()
     until("carol is on", lambda: c.peer("alice")["online"])
     if c.status()["updated"] > (time.time() + 86400) * 1000:  # not in a release build
@@ -2551,7 +2551,7 @@ def snapshots(t):
     assert "* v1" in listed
     alias = b.run("tag")
     assert alias.returncode == 0 and alias.stdout.strip() == listed
-    assert alias.stderr.strip() == "Use `kfs snapshot` instead of `kfs tag`."
+    assert alias.stderr.strip() == "Use `puddle snapshot` instead of `puddle tag`."
     b.stop()
     b.start().wait_mounted()
     assert (b.mnt / "local").read_text() == "mine"
@@ -2608,7 +2608,7 @@ def tag_replication(t):
 # ---- supervisor ----
 
 def every_pool(t):
-    """Plain `kfs start`, without discovery so tests never touch the DHT."""
+    """Plain `puddle start`, without discovery so tests never touch the DHT."""
     need_volume()  # a plain start mounts every pool it knows
     a = t.node("alice").create().start()
     (a.work / "note").write_text("from alice")
@@ -2633,19 +2633,19 @@ def every_pool(t):
         v = os.statvfs(path)
         return v.f_blocks * v.f_frsize
 
-    old = b.dir / "kfs"
+    old = b.dir / "puddle"
     if sys.platform == "darwin":
-        # What an older kfs leaves behind, one with a file saved while it was not mounted.
+        # What an older puddle leaves behind, one with a file saved while it was not mounted.
         (old / "e2e").mkdir(parents=True)
         (old / "second").mkdir()
         (old / "second/stray").touch()
     try:
         start()
         time.sleep(1)
-        assert "running kfs" in b.cli("join", a.invite(), "--name", "bob")
+        assert "running puddle" in b.cli("join", a.invite(), "--name", "bob")
         until("joined pool mounts itself", lambda: (mnt / "e2e/note").read_text() == "from alice")
         assert disk(mnt / "e2e") == disk(b.home), "the mount does not show the size of the disk"
-        t.ok("a pool joined while kfs runs is mounted and synced, and shows the space on the disk")
+        t.ok("a pool joined while puddle runs is mounted and synced, and shows the space on the disk")
         if sys.platform == "darwin":
             # Finder can briefly hold the new volume open. Retry only EBUSY,
             # without forcing an eject or hiding any other mount failure.
@@ -2710,7 +2710,7 @@ def every_pool(t):
             raise AssertionError("second supervisor started")
         b.stop()
         assert b.proc.returncode == 0 and not folders(), "folders that look like pools are left"
-        assert "kfs start" in b.cli("create", "third", "--name", "bob")
+        assert "puddle start" in b.cli("create", "third", "--name", "bob")
         start()
         until("known pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
         b.stop()
@@ -2722,20 +2722,20 @@ def every_pool(t):
         until("app pools start", lambda: pools() == ["blocked", "e2e", "second", "third"])
         app.stdin.close()
         assert app.wait(30) == 0 and not folders()
-        t.ok("kfs unmounts and stops when the app that runs it disappears")
+        t.ok("puddle unmounts and stops when the app that runs it disappears")
     finally:
         b.stop()
 
 
 def join_at_start(t):
-    """KFS_JOIN: `kfs start` joins by itself, every start is given the same invites, a dead invite can be replaced."""
+    """PUDDLE_JOIN: `puddle start` joins by itself, every start is given the same invites, a dead invite can be replaced."""
     a = t.node("alice").create().start()
     b = t.node("bob")
 
     def start(tickets, *select):
         b.stop()
         b.log.write_text("")
-        env = {**b.env(), "KFS_JOIN": tickets, "KFS_NAME": "server"}
+        env = {**b.env(), "PUDDLE_JOIN": tickets, "PUDDLE_NAME": "server"}
         b.proc = subprocess.Popen([BIN, "--home", str(b.home), *select, "start", "--no-mount", "--relay", "none", "--no-discovery"],
                                   stdout=open(b.log, "a"), stderr=subprocess.STDOUT, env=env)
 
@@ -2747,7 +2747,7 @@ def join_at_start(t):
     t.node("dave").join(used).start().wait_role("storage")
     start("")
     until("an empty value is ignored", lambda: (b.home / "start.lock").exists())
-    start(f"kfs2garbage {used}")
+    start(f"puddle2garbage {used}")
     until("the used-up invite is refused", lambda: "already been used" in waiting(), 45)
     assert "damaged or incomplete" in b.log.read_text()
     t.ok("a bad invite is reported and does not stop the next one")
@@ -2755,7 +2755,7 @@ def join_at_start(t):
     start(good)
     b.wait_role("storage")
     me = b.status()["id"]
-    until("alice sees the name from KFS_NAME", lambda: a.peer("server"))
+    until("alice sees the name from PUDDLE_NAME", lambda: a.peer("server"))
     t.ok("a new invite replaces one that never worked")
     until("the join is saved", lambda: json.loads((b.home / "config.json").read_text())["joining"] is None)
     for tickets, select in [(good, []), (used, []), (good, ["--pool", POOL])]:
@@ -3037,7 +3037,7 @@ def phone(t):
     b.stop()
     t.ok("the last online Mac keeps its copies over the limit with two phones online")
 
-    if os.environ.get("KFS_PREVIOUS"):
+    if os.environ.get("PUDDLE_PREVIOUS"):
         both_macs("previous-", str(TMP / "bin/previous"))
 
 
@@ -3047,7 +3047,7 @@ def offloading(t):
     a = t.node("alice", flags=[])
     b = t.node("bob", flags=[])
     # Recent mode is tested with a short idle time, and a disk with room: only the limit applies.
-    b.extra_env.update({"KFS_TEST_RECENT_SECS": "2", "KFS_TEST_VOLUME": f"{1 << 40},{1 << 39}"})
+    b.extra_env.update({"PUDDLE_TEST_RECENT_SECS": "2", "PUDDLE_TEST_VOLUME": f"{1 << 40},{1 << 39}"})
     data = {"photo": os.urandom(2 * MB), "kept": os.urandom(MB)}
     for path, contents in data.items():
         (a.work / path).write_bytes(contents)
@@ -3092,7 +3092,7 @@ def offloading(t):
     until("alice copies files again", lambda: json.loads(a.cli("verify", "--json"))["verified"] == 2, 60)
     t.ok("a file downloads again, and turning the setting off brings the copies back")
 
-    if not knows("KFS_TEST_RECENT_SECS"):
+    if not knows("PUDDLE_TEST_RECENT_SECS"):
         raise Skip("recent mode needs a debug build, or it would wait a minute for each file")
     # Recent mode on bob. Without a limit nothing leaves; with one, the least recently used goes.
     b.cli("set", "--offload", "recent")
@@ -3278,7 +3278,7 @@ def offline_partial(t):
 
 
 def settings(t):
-    """`kfs set` reaches a running pool without a restart, survives a restart, and keeps recent copies."""
+    """`puddle set` reaches a running pool without a restart, survives a restart, and keeps recent copies."""
     a = t.node("alice")
     (a.work / "keep.bin").write_bytes(os.urandom(3 * MB))
     a.create().start()
@@ -3358,7 +3358,7 @@ class Reader:
 
 
 class Volume:
-    """A plain client of the volume protocol: what the FSKit extension asks of kfs, without the
+    """A plain client of the volume protocol: what the FSKit extension asks of puddle, without the
     extension. Pushes can arrive between replies, so they are kept for wait_push."""
 
     def __init__(self, path):
@@ -3374,7 +3374,7 @@ class Volume:
         while len(self.buf) < n:
             chunk = self.sock.recv(65536)
             if not chunk:
-                raise AssertionError("kfs closed the volume connection")
+                raise AssertionError("puddle closed the volume connection")
             self.buf += chunk
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
@@ -3453,7 +3453,7 @@ def mac_volume(t):
     sockdir = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp"))
     try:
         a = t.node("alice", mount=True)
-        a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
+        a.extra_env = {"PUDDLE_TEST_NO_ATTACH": "1", "PUDDLE_SOCKET_DIR": str(sockdir)}
         a.create().start()
         socks = until("alice serves her volume", lambda: sorted(sockdir.glob("*.sock")), 60)
         trust_mount(a)
@@ -3472,8 +3472,8 @@ def mac_volume(t):
         assert r.returncode == 0, f"building the check failed:\n{r.stdout}{r.stderr}"
         for _ in range(2):
             r = subprocess.run([str(check), str(sock)], capture_output=True, text=True, timeout=300 * SLOW)
-            assert r.returncode == 0, f"kfs-check failed (exit {r.returncode}):\n{r.stdout}{r.stderr}"
-        t.ok("kfs-check passes twice against the socket")
+            assert r.returncode == 0, f"puddle-check failed (exit {r.returncode}):\n{r.stdout}{r.stderr}"
+        t.ok("puddle-check passes twice against the socket")
 
         b = t.admit(a, t.node("bob", flags=[]))  # no mount: bob's work folder is the only way in
         v = Volume(str(sock))
@@ -3520,7 +3520,7 @@ def mac_volume(t):
 
         a.stop()
         assert a.proc.returncode == 0, "shutdown failed"
-        assert not sock.exists(), "the socket is left behind after kfs stops"
+        assert not sock.exists(), "the socket is left behind after puddle stops"
         t.ok("a clean shutdown removes the socket")
     finally:
         shutil.rmtree(sockdir, ignore_errors=True)
@@ -3528,7 +3528,7 @@ def mac_volume(t):
 
 def chunked(t):
     """A large file is stored in chunks, small edits grow storage by only a few MB,
-    older versions restore byte for byte, `kfs leave` exports intact, and storage keeps
+    older versions restore byte for byte, `puddle leave` exports intact, and storage keeps
     every chunk across restarts, and a link to the file downloads from storage alone."""
     a = t.node("alice", flags=[])
     orig = os.urandom(30 * MB)
@@ -3579,7 +3579,7 @@ def chunked(t):
     t.ok(f"inserting 9 bytes near start grew storage by {growth / MB:.2f} MB "
          f"({after_blobs - before_blobs} new blobs; {before_cached / MB:.2f} MB -> {after_cached / MB:.2f} MB)")
 
-    # Verify the new version exports byte-for-byte via a clean `kfs leave` (also exercises
+    # Verify the new version exports byte-for-byte via a clean `puddle leave` (also exercises
     # a member leaving while storage is running).
     c = t.admit(a, t.node("carol", flags=["--replicas", "1000"]))
     until("carol holds v2", lambda: (a.peer("carol") or {}).get("files") == 2 and c.status()["cached"] == after_cached, 90)
@@ -3587,8 +3587,8 @@ def chunked(t):
                        capture_output=True, text=True, env=c.env(), timeout=120)
     assert r.returncode == 0, r.stderr
     c.proc = None
-    assert (c.dir / f"{POOL} (left kfs)" / "video.bin").read_bytes() == edited
-    t.ok("new version arrived intact and `kfs leave` exported it byte for byte")
+    assert (c.dir / f"{POOL} (left puddle)" / "video.bin").read_bytes() == edited
+    t.ok("new version arrived intact and `puddle leave` exported it byte for byte")
 
     # Restore the older version on bob (no readable copy in bob's work folder).
     orig_ver = next(v["version"] for v in versions(b) if not v.get("current"))
@@ -3624,24 +3624,24 @@ def chunked(t):
     assert (guest.dir / "video.bin").read_bytes() == orig
     t.ok("with alice and bob stopped, a link to the 30 MB file downloads it byte for byte from storage")
 
-    # With alice and bob stopped, bob's `kfs leave` saves the restored older version from its
+    # With alice and bob stopped, bob's `puddle leave` saves the restored older version from its
     # local blobs, byte for byte.
     r = subprocess.run([BIN, "--home", str(b.home), "--pool", POOL, "leave", "--force", "--files-to", str(b.dir)],
                        capture_output=True, text=True, env=b.env(), timeout=120)
     assert r.returncode == 0, r.stderr
-    assert (b.dir / f"{POOL} (left kfs)" / "video.bin").read_bytes() == orig
-    t.ok("restored older version saved byte for byte by `kfs leave`")
+    assert (b.dir / f"{POOL} (left puddle)" / "video.bin").read_bytes() == orig
+    t.ok("restored older version saved byte for byte by `puddle leave`")
 
 
 def shared_root(t):
-    """The shared read-only KFS root lists mounted pools and trusted domains without network joins."""
+    """The shared read-only Puddle root lists mounted pools and trusted domains without network joins."""
     a = t.node("alice", flags=[])
     (a.work / "note.txt").write_text("hello root")
     a.create()
-    # Read pool and admin IDs via `kfs dns --json` after a brief start, or via a single pool start.
+    # Read pool and admin IDs via `puddle dns --json` after a brief start, or via a single pool start.
     sockdir = pathlib.Path(tempfile.mkdtemp(dir="/private/tmp")) if sys.platform == "darwin" else None
     if sockdir is not None:
-        a.extra_env = {"KFS_TEST_NO_ATTACH": "1", "KFS_SOCKET_DIR": str(sockdir)}
+        a.extra_env = {"PUDDLE_TEST_NO_ATTACH": "1", "PUDDLE_SOCKET_DIR": str(sockdir)}
     log = a.dir / "root.log"
 
     def start_supervisor():
@@ -3674,7 +3674,7 @@ def shared_root(t):
         assert by_name[POOL]["kind"] == "pool" and by_name[POOL]["target"], by_name
         assert by_name["kmbr.io"]["kind"] == "domain" and by_name["kmbr.io"]["target"] == by_name[POOL]["target"], by_name
         assert by_name["later.example.org"]["kind"] == "not_joined" and by_name["later.example.org"]["target"] is None, by_name
-        t.ok("kfs root on mounts the shared root with local pools, domain aliases and unjoined domains")
+        t.ok("puddle root on mounts the shared root with local pools, domain aliases and unjoined domains")
 
         if sys.platform == "darwin":
             # Connect directly to the FSKit root socket (works even without the signed extension).
@@ -3683,14 +3683,14 @@ def shared_root(t):
                     try:
                         v = Volume(str(sock))
                         version, name, root_attr = v.hello()
-                        if version == 2 and name == "KFS" and root_attr.id == 1 and root_attr.dir:
+                        if version == 2 and name == "Puddle" and root_attr.id == 1 and root_attr.dir:
                             return v, sock
                         v.close()
                     except Exception:
                         pass
                 return None
 
-            v, root_sock = until("root volume answers HELLO as KFS", find_root_volume, 20)
+            v, root_sock = until("root volume answers HELLO as Puddle", find_root_volume, 20)
             try:
                 assert stat.S_IMODE(os.stat(root_sock).st_mode) == 0o600
                 names = v.list(1)
@@ -3713,14 +3713,14 @@ def shared_root(t):
                 err, notice = v.lookup(later.id, "Join this pool.txt")
                 assert err == 0 and not notice.dir, (err, notice)
                 err, data = v.read(notice.id)
-                assert err == 0 and b"kfs enroll later.example.org" in data and b"No network request" in data, (err, data)
+                assert err == 0 and b"puddle enroll later.example.org" in data and b"No network request" in data, (err, data)
 
                 v.pushes.clear()
                 a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
                 v.wait_push(2, later.id)
                 v.wait_push(1, 1)
                 assert "later.example.org" not in v.list(1)
-                t.ok("macOS FSKit root serves KFS volume, read-only notices, symlinks and live push updates")
+                t.ok("macOS FSKit root serves Puddle volume, read-only notices, symlinks and live push updates")
             finally:
                 v.close()
         else:
@@ -3733,7 +3733,7 @@ def shared_root(t):
             info_dir = json.loads(a.cli("info", str(root_path / "kmbr.io"), "--json"))
             assert info_dir["pool"] == POOL, info_dir
             notice_text = (root_path / "later.example.org/Join this pool.txt").read_text()
-            assert "kfs enroll later.example.org" in notice_text and "No network request" in notice_text
+            assert "puddle enroll later.example.org" in notice_text and "No network request" in notice_text
             assert not (root_path / "stranger.example").exists()
             try:
                 (root_path / "blocked").write_text("no")
@@ -3743,13 +3743,13 @@ def shared_root(t):
             a.cli("domain", "forget", "later.example.org", other_pool, other_admin)
             until("forgotten domain disappears from FUSE root",
                   lambda: not (root_path / "later.example.org").exists(), 15)
-            t.ok("Linux FUSE root serves pool symlinks, kfs info, read-only notices and live updates")
+            t.ok("Linux FUSE root serves pool symlinks, puddle info, read-only notices and live updates")
 
         a.cli("root", "off")
-        until("shared root unmounts on kfs root off", lambda: not root_status()["mounted"] and not root_status()["enabled"], 20)
+        until("shared root unmounts on puddle root off", lambda: not root_status()["mounted"] and not root_status()["enabled"], 20)
         if sys.platform != "darwin":
             assert not os.path.ismount(st["path"]) and not pathlib.Path(st["path"]).exists()
-        t.ok("kfs root off cleanly unmounts and disables the shared root")
+        t.ok("puddle root off cleanly unmounts and disables the shared root")
     finally:
         a.stop()
         if sockdir is not None:
@@ -3764,7 +3764,7 @@ if sys.platform == "linux":
 SCENARIOS.append(storage_recovery)
 if sys.platform == "darwin":
     SCENARIOS.append(mac_volume)
-if os.environ.get("KFS_PREVIOUS"):
+if os.environ.get("PUDDLE_PREVIOUS"):
     SCENARIOS.append(mixed_versions)
 
 
@@ -3775,8 +3775,8 @@ if __name__ == "__main__":
         sys.exit(f"no such scenario: {', '.join(sorted(unknown))}")
     os.mkdir(TMP / "bin")
     shutil.copy2(BUILT, BIN)
-    if mixed_versions in chosen or phone in chosen and os.environ.get("KFS_PREVIOUS"):
-        shutil.copy2(os.environ["KFS_PREVIOUS"], TMP / "bin/previous")
+    if mixed_versions in chosen or phone in chosen and os.environ.get("PUDDLE_PREVIOUS"):
+        shutil.copy2(os.environ["PUDDLE_PREVIOUS"], TMP / "bin/previous")
     pools = [Pool(s) for s in chosen]
     with ThreadPoolExecutor(max_workers=JOBS) as ex:
         results = list(ex.map(Pool.run, pools))

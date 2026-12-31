@@ -194,7 +194,7 @@ pub fn hidden(path: &str) -> bool {
 fn patience(size: u64) -> Duration {
     // Lets tests see it happen.
     #[cfg(debug_assertions)]
-    if let Some(secs) = std::env::var("KFS_TEST_BUSY_SECS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(secs) = std::env::var("PUDDLE_TEST_BUSY_SECS").ok().and_then(|v| v.parse().ok()) {
         return Duration::from_secs(secs);
     }
     BUSY.max(Duration::from_secs(size / BUSY_RATE))
@@ -206,7 +206,7 @@ fn stat(m: &std::fs::Metadata) -> Meta {
     Meta(m.len(), t.unwrap_or_default().as_nanos(), Some((m.ino(), m.ctime(), m.ctime_nsec(), m.mode())))
 }
 
-/// Folders that no record mentions. A kfs that did not share dot names left them only here,
+/// Folders that no record mentions. A puddle that did not share dot names left them only here,
 /// and git does not know a repository without its empty folders.
 fn unknown_folders(root: &Path, known: impl Fn(&str) -> bool) -> Vec<String> {
     let (mut out, mut todo) = (vec![], vec![String::new()]);
@@ -301,7 +301,7 @@ pub(super) fn disk_budget(available: u64) -> u64 {
 fn quiet_for() -> Duration {
     // Lets tests see the copies go in seconds.
     #[cfg(debug_assertions)]
-    if let Some(secs) = std::env::var("KFS_TEST_RECENT_SECS").ok().and_then(|v| v.parse().ok()) {
+    if let Some(secs) = std::env::var("PUDDLE_TEST_RECENT_SECS").ok().and_then(|v| v.parse().ok()) {
         return Duration::from_secs(secs);
     }
     RECENT
@@ -441,10 +441,10 @@ impl Core {
     }
 
     /// Free and total bytes of the volume holding the pool. Zeros if it cannot say. Tests
-    /// of the end-to-end suite may give their own as `KFS_TEST_VOLUME=total,free`.
+    /// of the end-to-end suite may give their own as `PUDDLE_TEST_VOLUME=total,free`.
     fn volume(&self) -> (u64, u64) {
         #[cfg(debug_assertions)]
-        if let Some((total, free)) = std::env::var("KFS_TEST_VOLUME").ok().and_then(|v| {
+        if let Some((total, free)) = std::env::var("PUDDLE_TEST_VOLUME").ok().and_then(|v| {
             let (total, free) = v.split_once(',')?;
             Some((total.parse::<u64>().ok()?, free.parse::<u64>().ok()?))
         }) {
@@ -2317,7 +2317,7 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
         // A file appears under its own name only once it is complete: trying again after an
         // interruption takes what is there for finished, and then deletes the pool's copy.
         let id = blake3::hash(home.as_os_str().as_encoded_bytes()).to_hex();
-        let part = dest.join(format!(".kfs-unfinished-{}", &id[..16]));
+        let part = dest.join(format!(".puddle-unfinished-{}", &id[..16]));
         let mut renamed = 0;
         for (path, f, mtime) in tree.files_under("") {
             if !store.blobs().has(f.hash).await? {
@@ -2492,7 +2492,7 @@ mod tests {
     #[tokio::test]
     async fn published_index_survives_abrupt_exit() -> Result<()> {
         use std::{fs, process};
-        const CHILD: &str = "KFS_TEST_INDEX_CHILD";
+        const CHILD: &str = "PUDDLE_TEST_INDEX_CHILD";
         let (id, key) = ([1; 16], [2; 32]);
         if let Some(home) = std::env::var_os(CHILD) {
             let home = PathBuf::from(home);
@@ -2519,7 +2519,7 @@ mod tests {
             process::exit(0); // No shutdown or destructors.
         }
 
-        let home = std::env::temp_dir().join(format!("kfs-exit-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-exit-{}", rand::random::<u64>()));
         fs::create_dir(&home)?;
         let status = process::Command::new(std::env::current_exe()?)
             .args(["--exact", "node::storage::tests::published_index_survives_abrupt_exit"])
@@ -2546,7 +2546,7 @@ mod tests {
     #[test]
     fn damaged_publication_is_never_loaded_as_an_empty_index() {
         use std::fs;
-        let dir = std::env::temp_dir().join(format!("kfs-index-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-index-{}", rand::random::<u64>()));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("index.json");
         assert_eq!(saved_index(&dir).unwrap(), None);
@@ -2596,7 +2596,7 @@ mod tests {
     #[test]
     fn scan_excludes_private_subtrees_and_links_outside_work() {
         use std::{fs, os::unix::fs::symlink};
-        let dir = std::env::temp_dir().join(format!("kfs-scan-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-scan-{}", rand::random::<u64>()));
         let work = dir.join("work");
         fs::create_dir(&dir).unwrap();
         fs::create_dir_all(work.join("docs/.Trash")).unwrap();
@@ -2617,7 +2617,7 @@ mod tests {
 
     #[test]
     fn missing_work_folder_is_not_an_empty_scan() {
-        let root = std::env::temp_dir().join(format!("kfs-missing-{}", rand::random::<u64>()));
+        let root = std::env::temp_dir().join(format!("puddle-missing-{}", rand::random::<u64>()));
         assert!(scan(&root).is_err());
     }
 
@@ -2638,7 +2638,7 @@ mod tests {
     #[test]
     fn clean_files_detect_metadata_changes_and_replacements() {
         use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!("kfs-stat-{}", rand::random::<u64>()));
+        let path = std::env::temp_dir().join(format!("puddle-stat-{}", rand::random::<u64>()));
         let file = std::fs::File::create_new(&path).unwrap();
         let before = file.metadata().unwrap();
         let clean = stat(&before);
@@ -2655,7 +2655,7 @@ mod tests {
     #[tokio::test]
     async fn transient_upload_is_evicted_only_after_backup() -> Result<()> {
         use crate::files::{Backup, Files};
-        let home = std::env::temp_dir().join(format!("kfs-phone-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-phone-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
         let work = crate::layout::work(&home)?;
         let mut set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(),
@@ -2701,7 +2701,7 @@ mod tests {
 
     #[tokio::test]
     async fn offloading_waits_until_nobody_relies_on_the_copy() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-offload-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-offload-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
@@ -2777,7 +2777,7 @@ mod tests {
 
     #[tokio::test]
     async fn recent_offload_gives_up_the_least_recently_used_copy() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-recent-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-recent-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
@@ -3015,7 +3015,7 @@ mod tests {
         for path in ["a/b.txt", ".git/HEAD", "a/.env", ".gitignore", ".Trash.txt", "..."] {
             assert!(!hidden(path), "{path}");
         }
-        let dir = std::env::temp_dir().join(format!("kfs-folders-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-folders-{}", rand::random::<u64>()));
         for path in ["a/.git/refs/tags", ".Trashes/501", "known/.x"] {
             std::fs::create_dir_all(dir.join(path)).unwrap();
         }
@@ -3027,7 +3027,7 @@ mod tests {
 
     #[test]
     fn every_file_finds_a_place_when_leaving() -> Result<()> {
-        let dest = std::env::temp_dir().join(format!("kfs-test-place-{:016x}", rand::random::<u64>()));
+        let dest = std::env::temp_dir().join(format!("puddle-test-place-{:016x}", rand::random::<u64>()));
         std::fs::create_dir(&dest)?;
         // Different names to the pool, some of them the same to a Mac.
         let paths = ["Readme.txt", "README.txt", "docs/x", "Docs/x", "caf\u{e9}", "cafe\u{301}", "a", "A/b", "A/c/d", "same", "SAME"];
@@ -3112,7 +3112,7 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_read_across_borders_fetch_and_corrupted_chunk_fail() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-chunk-rw-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-chunk-rw-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
@@ -3198,7 +3198,7 @@ mod tests {
         assert!(core.fetch_file(&body, &bad_dst).await.is_err());
         assert!(!bad_dst.exists(), "corrupted fetch must not expose output");
 
-        // Restore the chunk, stop, and verify `export` (used by `kfs leave`).
+        // Restore the chunk, stop, and verify `export` (used by `puddle leave`).
         raw_bytes[17] ^= 0xff;
         std::fs::write(&blob_path, &raw_bytes)?;
         core.stop(Instant::now() + Duration::from_secs(2)).await;
@@ -3235,7 +3235,7 @@ mod tests {
 
     #[tokio::test]
     async fn wanted_includes_chunks_of_current_history_and_snapshots() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-wanted-chunks-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-wanted-chunks-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
@@ -3338,7 +3338,7 @@ mod tests {
 
     #[tokio::test]
     async fn unreadable_list_never_shrinks_published_wanted_and_survives_restart() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-4a-wanted-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-4a-wanted-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
 
@@ -3469,7 +3469,7 @@ mod tests {
     #[tokio::test]
     async fn only_here_and_backed_up_count_one_file_and_require_all_chunks() -> Result<()> {
         use crate::files::{Backup, Files};
-        let home = std::env::temp_dir().join(format!("kfs-backed-chunk-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-backed-chunk-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
@@ -3563,7 +3563,7 @@ mod tests {
 
     #[tokio::test]
     async fn eviction_never_drops_a_chunk_wanted_by_another_file() -> Result<()> {
-        let home = std::env::temp_dir().join(format!("kfs-shared-evict-{}", rand::random::<u64>()));
+        let home = std::env::temp_dir().join(format!("puddle-shared-evict-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(),

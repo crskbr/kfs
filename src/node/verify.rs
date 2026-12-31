@@ -113,7 +113,7 @@ impl Core {
             return;
         }
         #[cfg(debug_assertions)]
-        let soon = std::env::var_os("KFS_TEST_CHECK_SOON").is_some();
+        let soon = std::env::var_os("PUDDLE_TEST_CHECK_SOON").is_some();
         #[cfg(not(debug_assertions))]
         let soon = false;
         let pause = Duration::from_secs(if soon { 1 } else { 600 });
@@ -338,7 +338,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn repairs_a_damaged_and_missing_chunk_of_a_chunked_file() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("kfs-verify-chunk-{:016x}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("puddle-verify-chunk-{:016x}", rand::random::<u64>()));
         let (a_home, b_home) = (dir.join("alice"), dir.join("box"));
         std::fs::create_dir_all(&a_home)?;
         std::fs::create_dir_all(&b_home)?;
