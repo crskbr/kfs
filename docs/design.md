@@ -303,7 +303,13 @@ one before it by the same author.
   renewals on any competing branch length when the revoker was a keyed admin with
   removal authority over that device, even if the issuing admin is removed or
   never returns. A permission whose origin is covered by a keyed admin's
-  revocation cannot enroll devices and is never renewed. A deliberate human
+  revocation cannot enroll devices and is never renewed. A revocation written
+  beyond a removed keyed admin's cut (or by a keyed admin cut when its parent
+  was removed) stays void for membership and never withholds or removes devices,
+  but still stops automatic renewal and invalidates already-renewed grants while
+  leaving direct human approvals under the current key usable. A device already
+  admitted through a renewal before such a merge stays a member and must be
+  removed by hand. A deliberate human
   approval made under the revocation's own epoch or a later one starts a fresh
   origin and keeps renewing across future key changes; if a competing equal-number
   revocation exists on the current epoch, the admin rotates first so the fresh

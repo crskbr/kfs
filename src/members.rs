@@ -192,6 +192,9 @@ struct EnrollmentRec {
     /// Key ID of the human-approved epoch that started this permission chain,
     /// or `None` if an invalid/mismatched `RenewEnrollment` marker preceded it.
     origin: Option<KeyId>,
+    /// True if written as an automatic renewal (`RenewEnrollment` marker),
+    /// false if approved directly by a human.
+    renewed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -212,6 +215,10 @@ pub struct View {
     nodes: BTreeMap<EndpointId, Node>,
     pub(crate) enrolled: BTreeMap<EndpointId, (EndpointId, EndpointId)>,
     revocations: Vec<RevocationRec>,
+    /// Summary of `RevokeEnrollment` ops beyond a keyed admin's cut: per user,
+    /// `(max_epoch_number, only_key_at_max)`. Never enters `pending_removals`;
+    /// only stops automatic renewal and invalidates already-renewed grants.
+    void_revocations: BTreeMap<EndpointId, (u32, Option<KeyId>)>,
     epoch_numbers: BTreeMap<KeyId, u32>,
     pending_removals: BTreeSet<EndpointId>,
     names: BTreeMap<EndpointId, UserName>,
@@ -684,7 +691,9 @@ impl Log {
         let targets: Vec<_> = view.enrolled.iter().filter_map(|(&id, &(owner, _))| (owner == user).then_some(id)).collect();
         let has_permission = view.enrollments.iter().any(|(&(issuer, id), rec)| {
             id == user && (view.enrollment(issuer, user).is_some()
-                || (view.may_rotate(&issuer) && view.origin_usable(user, rec.origin)))
+                || (view.may_rotate(&issuer)
+                    && view.origin_usable(user, rec.origin)
+                    && !view.origin_void_revoked(user, rec.origin)))
         });
         ensure!(!targets.is_empty() || has_permission, "no active permission or enrolled devices for this identity");
         ensure!(!targets.contains(&by), "cannot revoke this device itself; use another admin");
@@ -893,6 +902,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut enrolled = BTreeMap::new();
     let mut admission_origins: BTreeMap<EndpointId, Option<KeyId>> = BTreeMap::new();
     let mut revocations = Vec::new();
+    let mut admin_cuts: BTreeMap<EndpointId, (u64, Option<(OpHash, u64, u32, KeyId)>)> = BTreeMap::new();
     let mut labels = BTreeMap::new();
     let mut invites: BTreeMap<EndpointId, InviteRec> = BTreeMap::new();
     let mut invite_uses: BTreeMap<EndpointId, u32> = BTreeMap::new();
@@ -920,7 +930,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
             }
         }
         let mut admission = None;
-        let mut last_epoch = None;
+        let mut last_epoch: Option<(OpHash, u64, u32, KeyId)> = None;
         let mut last_renewal: Option<(OpHash, EndpointId, OpHash)> = None;
         for s in &list {
             if s.op.n > cut {
@@ -958,7 +968,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     }));
                 }
                 Body::RevokeEnrollment { user } => {
-                    if let Some((ehash, number, key)) = last_epoch
+                    if let Some((ehash, _, number, key)) = last_epoch
                         && ehash == s.op.prev
                     {
                         revocations.push(RevocationRec { user: *user, by: x, number, key });
@@ -987,7 +997,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                     }
                 }
                 Body::Epoch { number, key, sealed, ring } => {
-                    last_epoch = Some((s.hash, *number, *key));
+                    last_epoch = Some((s.hash, s.op.n, *number, *key));
                     epochs.push(EpochRec {
                         author: x,
                         hash: s.hash,
@@ -1004,23 +1014,24 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                 Body::Enrollment { user, role, epoch } => {
                     match role {
                         Some(role) => {
-                            let origin = if let Some((marker, m_user, m_prev)) = last_renewal
+                            let (origin, renewed) = if let Some((marker, m_user, m_prev)) = last_renewal
                                 && marker == s.op.prev
                             {
-                                if m_user == *user
+                                let orig = if m_user == *user
                                     && let Some(prev) = enrollments.get(&(x, *user))
                                     && prev.grant == m_prev
                                 {
                                     prev.origin
                                 } else {
                                     None
-                                }
+                                };
+                                (orig, true)
                             } else {
-                                Some(*epoch)
+                                (Some(*epoch), false)
                             };
                             enrollments.insert(
                                 (x, *user),
-                                EnrollmentRec { epoch: *epoch, grant: s.hash, role: *role, origin },
+                                EnrollmentRec { epoch: *epoch, grant: s.hash, role: *role, origin, renewed },
                             );
                         }
                         None => { enrollments.remove(&(x, *user)); }
@@ -1028,6 +1039,9 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                 }
                 Body::Join { .. } | Body::Unknown => {}
             }
+        }
+        if cut < u64::MAX {
+            admin_cuts.insert(x, (cut, last_epoch));
         }
     }
 
@@ -1088,6 +1102,89 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     epochs.retain(|e| keyed.contains(&e.author));
     grants.retain(|g| keyed.contains(&g.author));
     revocations.retain(|r| keyed.contains(&r.by));
+
+    // Collect `RevokeEnrollment` operations that lie beyond a keyed admin's cut (or by an
+    // admin whose admission/key grant was cut when its parent admin was removed). These stay
+    // void for membership and `pending_removals`, and only stop automatic renewal.
+    let mut void_revocations: BTreeMap<EndpointId, (u32, Option<KeyId>)> = BTreeMap::new();
+    let cut_keyed_admins: Vec<EndpointId> = admin_cuts.keys().copied().filter(|id| keyed.contains(id)).collect();
+    if !cut_keyed_admins.is_empty() {
+        let mut admin_floors: BTreeMap<EndpointId, u64> = nodes
+            .iter()
+            .filter(|(_, n)| n.role == Role::Admin)
+            .map(|(&id, n)| (id, n.floor))
+            .collect();
+        let mut void_keyed: BTreeSet<EndpointId> = keyed.clone();
+        let mut void_queue: VecDeque<EndpointId> = cut_keyed_admins.into_iter().collect();
+        let mut visited: BTreeSet<EndpointId> = void_queue.iter().copied().collect();
+        while let Some(x) = void_queue.pop_front() {
+            let floor = admin_floors[&x];
+            let (cut_of_x, mut last_ep) = admin_cuts
+                .get(&x)
+                .filter(|_| keyed.contains(&x))
+                .copied()
+                .unwrap_or((floor, None));
+            for s in valid.get(&x).unwrap_or(&none) {
+                if s.op.n <= cut_of_x {
+                    continue;
+                }
+                match &s.op.body {
+                    Body::Add { device, role: Role::Admin } if device.id != pool => {
+                        admin_floors.entry(device.id).or_insert(0);
+                        if void_keyed.contains(&device.id) && visited.insert(device.id) {
+                            void_queue.push_back(device.id);
+                        }
+                    }
+                    Body::Invite { id, role: Role::Admin, .. } => {
+                        for j in joins.get(id).map_or(&[][..], Vec::as_slice) {
+                            let Body::Join { device, .. } = &j.op.body else { continue };
+                            if device.id != pool {
+                                admin_floors
+                                    .entry(device.id)
+                                    .and_modify(|f| *f = (*f).min(j.op.n))
+                                    .or_insert(j.op.n);
+                                if void_keyed.contains(&device.id) && visited.insert(device.id) {
+                                    void_queue.push_back(device.id);
+                                }
+                            }
+                        }
+                    }
+                    Body::Epoch { number, key, sealed, .. } => {
+                        last_ep = Some((s.hash, s.op.n, *number, *key));
+                        for (to, _) in sealed {
+                            if void_keyed.insert(*to) && admin_floors.contains_key(to) && visited.insert(*to) {
+                                void_queue.push_back(*to);
+                            }
+                        }
+                    }
+                    Body::Grant { to, .. } => {
+                        if void_keyed.insert(*to) && admin_floors.contains_key(to) && visited.insert(*to) {
+                            void_queue.push_back(*to);
+                        }
+                    }
+                    Body::RevokeEnrollment { user } => {
+                        if let Some((ehash, en, number, key)) = last_ep
+                            && ehash == s.op.prev
+                            && en.checked_add(1) == Some(s.op.n)
+                        {
+                            void_revocations
+                                .entry(*user)
+                                .and_modify(|(max_n, only_key)| {
+                                    if number > *max_n {
+                                        *max_n = number;
+                                        *only_key = Some(key);
+                                    } else if number == *max_n && *only_key != Some(key) {
+                                        *only_key = None;
+                                    }
+                                })
+                                .or_insert((number, Some(key)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     // The highest number wins. Among equal numbers, the smallest hash wins.
     let keep = keeps
         .into_iter()
@@ -1136,7 +1233,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         level = next;
     }
-    View { pool, members, removed, nodes, enrolled, revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
+    View { pool, members, removed, nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep }
 }
 
 /// The devices that were given a key by the root, or by a device that was itself given one
@@ -1183,13 +1280,26 @@ impl View {
         })
     }
 
+    fn origin_void_revoked(&self, user: EndpointId, origin: Option<KeyId>) -> bool {
+        let Some(orig_key) = origin else { return true };
+        let Some(&n) = self.epoch_numbers.get(&orig_key) else { return true };
+        self.void_revocations.get(&user).is_some_and(|&(max_n, only_key)| {
+            n < max_n || (n == max_n && only_key != Some(orig_key))
+        })
+    }
+
+    fn grant_usable(&self, user: EndpointId, rec: &EnrollmentRec) -> bool {
+        self.origin_usable(user, rec.origin)
+            && (!rec.renewed || !self.origin_void_revoked(user, rec.origin))
+    }
+
     /// Only the issuing admin knows if its local permission guard is intact.
     pub(crate) fn issuer_counts(&self) -> BTreeMap<EndpointId, usize> {
         let mut counts = BTreeMap::new();
         let Some((_, current)) = self.epoch() else { return counts };
         if !self.needs_rotation() {
             for (&(by, user), rec) in &self.enrollments {
-                if rec.epoch == current && self.may_rotate(&by) && self.origin_usable(user, rec.origin) {
+                if rec.epoch == current && self.may_rotate(&by) && self.grant_usable(user, rec) {
                     *counts.entry(user).or_default() += 1;
                 }
             }
@@ -1208,7 +1318,8 @@ impl View {
         (self.may_rotate(&admin)
             && !self.needs_rotation()
             && rec.epoch != current
-            && self.origin_usable(user, rec.origin))
+            && self.origin_usable(user, rec.origin)
+            && !self.origin_void_revoked(user, rec.origin))
         .then_some((rec.grant, rec.role))
     }
 
@@ -1218,7 +1329,10 @@ impl View {
             return false;
         }
         self.enrollments.iter().any(|(&(by, user), rec)| {
-            by == admin && rec.epoch != current && self.origin_usable(user, rec.origin)
+            by == admin
+                && rec.epoch != current
+                && self.origin_usable(user, rec.origin)
+                && !self.origin_void_revoked(user, rec.origin)
         })
     }
 
@@ -1226,7 +1340,7 @@ impl View {
         let rec = self.enrollments.get(&(admin, user))?;
         (self.role(&admin) == Some(Role::Admin) && self.keyed.contains(&admin)
             && self.epoch()?.1 == rec.epoch && !self.needs_rotation()
-            && self.origin_usable(user, rec.origin)).then_some((rec.grant, rec.role))
+            && self.grant_usable(user, rec)).then_some((rec.grant, rec.role))
     }
 
     pub(crate) fn enrollment_list(&self, admin: EndpointId, enabled: &BTreeMap<EndpointId, OpHash>) -> BTreeMap<EndpointId, Role> {
@@ -1238,7 +1352,7 @@ impl View {
             (by == admin
                 && rec.epoch == current
                 && enabled.get(&user) == Some(&rec.grant)
-                && self.origin_usable(user, rec.origin))
+                && self.grant_usable(user, rec))
             .then_some((user, rec.role))
         }).collect()
     }
@@ -2732,6 +2846,144 @@ mod tests {
         forwarded.merge(old_ops.into_values().map(|s| s.signed).collect());
         assert_eq!(forwarded.encode(), log.encode());
         assert_eq!(forwarded.view().enrollments.get(&(admin_a.device.id, alice.device.id)).map(|r| r.grant), Some(g_alice2));
+    }
+
+    #[test]
+    fn cut_admin_revocation_stops_renewal_and_invalidates_renewed_grants_without_withholding() {
+        // 1. Exact reproducer: owner enables user; revoker revokes user on one branch;
+        // owner removes revoker on another branch without seeing the revocation.
+        let (_, owner, mut base, _) = pool();
+        let revoker = join(&mut base, &owner.key, Role::Admin, "revoker");
+        give_key(&mut base, &owner, &revoker);
+        let user = who("person");
+        base.set_enrollment(&owner.key, user.device.id, Some(Role::Reader), NOW).unwrap();
+        let grant = base.view().enrollment(owner.device.id, user.device.id).unwrap().0;
+
+        let mut revoked = base.clone();
+        let ring = ring_of(&revoked, &revoker);
+        revoked.revoke_enrollment(&revoker.key, user.device.id, &ring, NOW).unwrap();
+
+        let mut cut = base.clone();
+        let ring = ring_of(&cut, &owner);
+        cut.remove(&owner.key, revoker.device.id, &ring, NOW).unwrap();
+        cut.merge(revoked.ops());
+        assert!(!cut.view().has_renewable_enrollment(owner.device.id));
+        assert!(cut.renew_enrollment(&owner.key, user.device.id, grant, NOW).is_err());
+
+        // 2. Renewal done BEFORE the void revocation arrives: renewed grant stops being usable,
+        // while a device already admitted through that renewal stays a member (not withheld/removed).
+        let mut renewed_first = base.clone();
+        let ring = ring_of(&renewed_first, &owner);
+        renewed_first.remove(&owner.key, revoker.device.id, &ring, NOW).unwrap();
+        let renewed_grant = renewed_first.renew_enrollment(&owner.key, user.device.id, grant, NOW).unwrap();
+        assert_eq!(renewed_first.view().enrollment(owner.device.id, user.device.id), Some((renewed_grant, Role::Reader)));
+        let already_admitted = enroll_person(&mut renewed_first, &owner, &user, "already");
+
+        renewed_first.merge(revoked.ops());
+        let view = renewed_first.view();
+        assert!(view.enrollment(owner.device.id, user.device.id).is_none(), "renewed grant must stop being usable");
+        assert!(view.enrollment_list(owner.device.id, &BTreeMap::from([(user.device.id, renewed_grant)])).is_empty());
+        assert!(!view.withheld(&already_admitted.device.id, NOW), "removed admin cannot withhold anyone");
+        assert!(view.revocation_targets(owner.device.id).is_empty(), "removed admin cannot remove anyone");
+
+        // 3. Removed admin cannot block a direct human approval under the current key,
+        // even with a forged huge epoch number!
+        let mut huge = renewed_first.clone();
+        raw(&mut huge, &revoker.key, Body::Epoch { number: u32::MAX, key: [9; 16], sealed: vec![], ring: vec![] });
+        raw(&mut huge, &revoker.key, Body::RevokeEnrollment { user: user.device.id });
+        huge.set_enrollment(&owner.key, user.device.id, Some(Role::Editor), NOW).unwrap();
+        assert_eq!(huge.view().enrollment(owner.device.id, user.device.id).map(|(_, r)| r), Some(Role::Editor));
+        assert!(!huge.view().withheld(&already_admitted.device.id, NOW));
+        assert!(huge.view().revocation_targets(owner.device.id).is_empty());
+
+        // 4. Shuffled merges produce identical views (including void revocations).
+        let ops = renewed_first.ops();
+        let want_enrollment = renewed_first.view().enrollment(owner.device.id, user.device.id);
+        let want_renewable = renewed_first.view().has_renewable_enrollment(owner.device.id);
+        let mut prng = Prng(99);
+        for _ in 0..8 {
+            let mut shuffled = ops.clone();
+            prng.shuffle(&mut shuffled);
+            let mut replay = Log::new(renewed_first.pool);
+            for chunk in shuffled.chunks(2) {
+                replay.merge(chunk.to_vec());
+            }
+            assert_eq!(summary(&replay.view()), summary(&renewed_first.view()));
+            assert_eq!(replay.view().enrollment(owner.device.id, user.device.id), want_enrollment);
+            assert_eq!(replay.view().has_renewable_enrollment(owner.device.id), want_renewable);
+            assert!(replay.view().revocation_targets(owner.device.id).is_empty());
+        }
+    }
+
+    #[test]
+    fn revoker_cut_via_removed_parent_stops_renewal_and_never_keyed_device_is_ignored() {
+        // Parent `mid` brings in `revoker` on one branch while `owner` removes `mid` on another.
+        let (_, owner, mut base, _) = pool();
+        let mid = join(&mut base, &owner.key, Role::Admin, "mid");
+        give_key(&mut base, &owner, &mid);
+        let user = who("person");
+        base.set_enrollment(&owner.key, user.device.id, Some(Role::Reader), NOW).unwrap();
+        let grant = base.view().enrollment(owner.device.id, user.device.id).unwrap().0;
+
+        let mut revoked = base.clone();
+        let revoker = join(&mut revoked, &mid.key, Role::Admin, "revoker");
+        give_key(&mut revoked, &mid, &revoker);
+        let ring = ring_of(&revoked, &revoker);
+        revoked.revoke_enrollment(&revoker.key, user.device.id, &ring, NOW).unwrap();
+
+        let mut cut = base.clone();
+        let ring = ring_of(&cut, &owner);
+        cut.remove(&owner.key, mid.device.id, &ring, NOW).unwrap();
+        cut.merge(revoked.ops());
+        assert!(!cut.view().has_renewable_enrollment(owner.device.id));
+        assert!(cut.renew_enrollment(&owner.key, user.device.id, grant, NOW).is_err());
+        assert!(cut.view().revocation_targets(owner.device.id).is_empty());
+
+        // A never-keyed device (extra admin, unkeyed admin, or stranger) cannot stop renewal!
+        let (_, owner2, mut log2, _) = pool();
+        let unkeyed_admin = join(&mut log2, &owner2.key, Role::Admin, "unkeyed");
+        let editor = join(&mut log2, &owner2.key, Role::Editor, "editor");
+        give_key(&mut log2, &owner2, &editor);
+        let stranger = who("stranger");
+        let alice = who("alice");
+        log2.set_enrollment(&owner2.key, alice.device.id, Some(Role::Reader), NOW).unwrap();
+        let g = log2.view().enrollment(owner2.device.id, alice.device.id).unwrap().0;
+        let ring = ring_of(&log2, &owner2);
+        log2.remove(&owner2.key, unkeyed_admin.device.id, &ring, NOW).unwrap();
+        for actor in [&unkeyed_admin, &editor, &stranger] {
+            raw(&mut log2, &actor.key, Body::Epoch { number: 99, key: [5; 16], sealed: vec![], ring: vec![] });
+            raw(&mut log2, &actor.key, Body::RevokeEnrollment { user: alice.device.id });
+        }
+        assert!(log2.view().has_renewable_enrollment(owner2.device.id));
+        let renewed = log2.renew_enrollment(&owner2.key, alice.device.id, g, NOW).unwrap();
+        assert_eq!(log2.view().enrollment(owner2.device.id, alice.device.id), Some((renewed, Role::Reader)));
+
+        // A removed admin's chain with a gap between Epoch and RevokeEnrollment is ignored,
+        // and a disconnected post-cut chain never panics, withholds, or blocks direct human approval.
+        let bob = who("bob");
+        log2.set_enrollment(&owner2.key, bob.device.id, Some(Role::Reader), NOW).unwrap();
+        let g_bob = log2.view().enrollment(owner2.device.id, bob.device.id).unwrap().0;
+        let removed_keyed = join(&mut log2, &owner2.key, Role::Admin, "removed_keyed");
+        give_key(&mut log2, &owner2, &removed_keyed);
+        let ring = ring_of(&log2, &owner2);
+        log2.remove(&owner2.key, removed_keyed.device.id, &ring, NOW).unwrap();
+        // Gap between Epoch (n=500) and RevokeEnrollment (n=502): ignored.
+        let ep_body = postcard::to_stdvec(&Op {
+            author: removed_keyed.device.id, n: 500, prev: [0; 32], time: NOW,
+            body: Body::Epoch { number: 99, key: [6; 16], sealed: vec![], ring: vec![] },
+        }).unwrap();
+        let ep_sig = removed_keyed.key.sign(&sig_message(&log2.pool, &ep_body)).to_bytes().to_vec();
+        let ep_op = SignedOp { body: ep_body, sig: ep_sig };
+        let ep_hash = hash_of(&ep_op);
+        let rev_body = postcard::to_stdvec(&Op {
+            author: removed_keyed.device.id, n: 502, prev: ep_hash, time: NOW,
+            body: Body::RevokeEnrollment { user: bob.device.id },
+        }).unwrap();
+        let rev_sig = removed_keyed.key.sign(&sig_message(&log2.pool, &rev_body)).to_bytes().to_vec();
+        assert!(log2.merge(vec![ep_op, SignedOp { body: rev_body, sig: rev_sig }]));
+        assert!(log2.view().has_renewable_enrollment(owner2.device.id));
+        let renewed_bob = log2.renew_enrollment(&owner2.key, bob.device.id, g_bob, NOW).unwrap();
+        assert_eq!(log2.view().enrollment(owner2.device.id, bob.device.id), Some((renewed_bob, Role::Reader)));
     }
 
     #[test]
