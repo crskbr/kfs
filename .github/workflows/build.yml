@@ -83,6 +83,8 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --workspace --locked
       - if: steps.changes.outputs.code == 'true'
+        run: cargo test --lib --locked --features service service
+      - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'
         run: python3 tests/e2e.py
