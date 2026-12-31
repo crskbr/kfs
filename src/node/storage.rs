@@ -433,7 +433,7 @@ impl State {
         if live >= target && !allow_move { return false }
         // Wait for an offline box only while another online box holds the blob.
         // A restart starts its own monotonic grace period for previously known peers.
-        if live > 0 {
+        if live > 0 && live < target {
             let waiting = self.copies(self.peers.values().filter(|p| {
                 let id = p.ann.addr.id;
                 storage.contains(&id) && p.ann.capacity.is_some() && !p.online()
@@ -2253,7 +2253,7 @@ impl Core {
             let mut room = self.room.lock().unwrap();
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
-                    let normal = if let Some(target) = copies_target.filter(|_| storage_member && st.wanted.contains_key(*h)) {
+                    let normal = if let Some(target) = copies_target.filter(|_| storage_member && b.complete && st.wanted.contains_key(*h)) {
                         freed < need && st.safe_storage_surplus(h, me, &storage_set, target as usize)
                     } else {
                         st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
@@ -2302,7 +2302,7 @@ impl Core {
                 if uncounted && let (Some(n), Some(ids)) = (copies_target, keepers.as_ref())
                     && !st.backed_up_by_n(&h, ids, n as usize) { continue }
                 if storage_member && let Some(n) = copies_target
-                    && st.wanted.contains_key(&h) && !st.safe_storage_surplus(&h, me, &latest_storage, n as usize)
+                    && st.blobs[&h].complete && st.wanted.contains_key(&h) && !st.safe_storage_surplus(&h, me, &latest_storage, n as usize)
                     { continue }
                 let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
                 // Before the deletion, which can fail: a pass cut short must count as a round too,
@@ -2347,6 +2347,9 @@ impl Core {
         let mut disk = self.disk_room(&st, &flight);
         let mut free = self.set.cache_limit().saturating_sub(self.cache_used(&st)).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
+        // Moving a blob that has enough copies only helps when another box is running out of room.
+        let crowded = target.is_some() && online.iter().any(|p| storage.contains(&p.ann.addr.id)
+            && p.ann.capacity.is_some_and(|c| p.ann.free < c / 10));
         let mut batch = Vec::new();
         // Explicit requests go first, even when automatic replication is off.
         for hash in marked {
@@ -2383,7 +2386,7 @@ impl Core {
             }
             let chosen = if let Some(target) = target {
                 st.storage_place(hash, size, me, capacity, &storage, target as usize, self.started,
-                    free >= size.saturating_mul(3))
+                    crowded && free >= size.saturating_mul(3))
             } else {
                 let needed = st.needs_replica(&online, hash, replicas);
                 let score = |id: &EndpointId| *blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
@@ -2675,6 +2678,23 @@ mod tests {
         computer.ann.capacity = None;
         st.peers.insert(computer.ann.addr.id, computer);
         assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "an online computer can supply the only surviving copy");
+    }
+
+    #[test]
+    fn a_blob_with_enough_copies_moves_only_when_asked_to() {
+        let ids: Vec<_> = (0..3).map(|_| SecretKey::generate().public()).collect();
+        let (me, storage) = (ids[2], ids.iter().copied().collect::<HashSet<_>>());
+        let h = (0u64..1000).map(|n| Hash::new(&n.to_le_bytes()))
+            .find(|h| ahead(h, (me, 1), (ids[0], 1)) && ahead(h, (me, 1), (ids[1], 1))).unwrap();
+        let mut st = State::default();
+        for &id in &ids[..2] {
+            let mut p = holder(h, false);
+            p.ann.addr.id = id;
+            p.ann.capacity = Some(1);
+            st.peers.insert(id, p);
+        }
+        assert!(st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), true), "a new box takes its share");
+        assert!(!st.storage_place(&h, 10, me, 1, &storage, 2, Instant::now(), false), "nothing moves while there is room");
     }
 
     #[test]

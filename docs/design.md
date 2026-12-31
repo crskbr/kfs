@@ -530,8 +530,10 @@ placement order is unsuitable for deciding deletion. Every deletion therefore po
 strictly earlier in one order that never changes. Even if the devices have stale holdings or
 different capacity views and delete concurrently, the earliest N holders in that chain
 cannot all delete; following the chain ends at N retained holders. When N holders already
-exist, a device makes a placement move only with at least three blob sizes free, so a box
-that just freed space under pressure does not immediately copy the surplus again. Before every individual
+exist, a device makes a placement move only while another storage device has less than a tenth
+of its capacity free, and only with at least three blob sizes free itself. So nothing moves
+while every box has room, and a box that just freed space under pressure does not
+immediately copy the surplus again. An incomplete download may always be dropped. Before every individual
 deletion, it rereads membership and holdings, checks the setting and generation again, and
 aborts on a change. A false or malicious claim of a complete copy remains outside this
 guarantee, as it did before. A copy used in the last minute, explicitly kept, staged,

@@ -1041,6 +1041,54 @@ def spread_storage(t):
         assert dest.read_bytes() == contents, name
     t.ok("every file reads byte for byte from storage with the writer offline")
 
+def growing_storage(t):
+    """Two boxes are nearly full. A third one makes room for new files with two copies each."""
+    if not knows("PUDDLE_TEST_STORAGE_WAIT_SECS"):
+        raise Skip("needs a debug build for the short offline wait")
+    a = t.node("alice")
+    size = MB // 4
+    data = {f"old-{i}.bin": os.urandom(size) for i in range(26)}
+    for name, contents in data.items():
+        (a.work / name).write_bytes(contents)
+    a.create().start().wait_role("admin")
+    until("writer publishes the first files", lambda: a.status()["files"] == len(data))
+    a.cli("set", "--copies", "2")
+
+    def add_box(i):
+        box = t.node(f"box-{i}", flags=["--cache", "7M"])
+        box.extra_env.update({"PUDDLE_TEST_STORAGE_WAIT_SECS": "2", "PUDDLE_TEST_RECENT_SECS": "2"})
+        return t.admit(a, box, "storage")
+
+    def safe(files, boxes):
+        c = a.status()["copies"]
+        return (c["short_bytes"] == 0 and c["short_items"] == 0 and a.status()["files"] == files
+                and sum(b.status()["cached"] for b in boxes) >= 2 * files * sealed(size))
+
+    boxes = [add_box(0), add_box(1)]
+    until("both boxes hold everything", lambda: safe(26, boxes), 60)
+    boxes.append(add_box(2))
+    for i in range(10):
+        data[f"new-{i}.bin"] = os.urandom(size)
+        (a.work / f"new-{i}.bin").write_bytes(data[f"new-{i}.bin"])
+    until("every old and new file has two storage copies", lambda: safe(36, boxes), 90)
+    assert all(b.status()["cached"] <= 7 * MB for b in boxes), [b.status()["cached"] for b in boxes]
+    t.ok("a third box takes files over from two full ones, and new files get two copies")
+    # Any one box can go, and what the other two hold is still the whole pool.
+    links = {name: a.cli("share", name) for name in data}
+    boxes[0].stop(signal.SIGKILL)
+    a.stop()
+    guest = t.node("guest")
+
+    def read_back(name):
+        dest = guest.dir / name
+        guest.cli("get", links[name], "--to", str(dest), "--relay", "none", "--no-discovery")
+        assert dest.read_bytes() == data[name], name
+
+    # Trying the dead box first takes a few seconds for each file.
+    with concurrent.futures.ThreadPoolExecutor(9) as pool:
+        list(pool.map(read_back, data))
+    t.ok("with one box dead and the writer offline, every file still reads back")
+
 def storage(t):
     """A storage member copies everything but can read nothing. A newcomer joins through it alone."""
     a = t.node("alice", mount=True).create().start().wait_mounted()
@@ -3763,7 +3811,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [pairing, enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
