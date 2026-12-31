@@ -201,9 +201,13 @@ fn lock_pairing(base: &Path) -> Result<fs::File> {
     }
 }
 
-fn save_counters(base: &Path, record: &SavedCounters) -> io::Result<()> {
+fn save_counters(base: &Path, record: &SavedCounters, link: Option<&service::StoredLink>) -> io::Result<()> {
     let data = serde_json::to_vec(record).map_err(io::Error::other)?;
-    write_durable(&base.join(COUNT_FILE), &data).map_err(io::Error::other)
+    if let Some(link) = link {
+        service::save_pairing_counters_if_link(base, link, &data).map_err(io::Error::other)
+    } else {
+        write_durable(&base.join(COUNT_FILE), &data).map_err(io::Error::other)
+    }
 }
 
 fn remove_if_present(dir: &Path, file: &str) -> Result<()> {
@@ -301,6 +305,17 @@ struct Inbox {
     queued: VecDeque<RawMessage>,
 }
 
+fn ensure_pairing_link(base: &Path, expected: Option<&service::StoredLink>) -> std::result::Result<(), PairingError> {
+    if let Some(link) = expected
+        && !service::pairing_link_is_current(base, link)?
+    {
+        return Err(PairingError::Other(anyhow::anyhow!(
+            "service link ended or changed; pairing stopped"
+        )));
+    }
+    Ok(())
+}
+
 impl Inbox {
     async fn next_message<M: MailboxApi>(
         &mut self,
@@ -310,9 +325,13 @@ impl Inbox {
         timeout: Duration,
         timing: Timing,
         mut stop: Option<&mut watch::Receiver<bool>>,
+        link: Option<(&Path, &service::StoredLink)>,
     ) -> std::result::Result<Vec<u8>, PairingError> {
         let until = Instant::now() + timeout;
         loop {
+            if let Some((base, expected)) = link {
+                ensure_pairing_link(base, Some(expected))?;
+            }
             while let Some((_, from, machine, bytes)) = self.queued.pop_front() {
                 if from != side || machine == mail.machine_id() { continue; }
                 return Ok(bytes);
@@ -329,6 +348,9 @@ impl Inbox {
             let mut rows = tokio::time::timeout(rem,
                 with_retry(timing, Some(until), stop.as_deref_mut(), || mail.messages(id, after, poll_wait)))
                 .await.map_err(|_| PairingError::Timeout)??;
+            if let Some((base, expected)) = link {
+                ensure_pairing_link(base, Some(expected))?;
+            }
             rows.sort_by_key(|row| row.0);
             let mut fresh = false;
             for row in rows {
@@ -676,6 +698,11 @@ where
 {
     let start = Instant::now();
     let flow = if storage { Flow::Storage } else { Flow::Personal };
+    let expected_link = service::load(base)?;
+    if let Some(link) = &expected_link {
+        ensure!(link.is_active(), "the service link has ended; run `kfs up` again");
+    }
+    let save = |record: &SavedCounters| save_counters(base, record, expected_link.as_ref());
     let mut saved = if base.join(COUNT_FILE).try_exists()? {
         let raw = private_record(&base.join(COUNT_FILE))?;
         Some(serde_json::from_slice::<SavedCounters>(&raw).context("damaged pairing counters")?)
@@ -706,7 +733,7 @@ where
         let opened = if present {
             if !saved.open {
                 saved.open = true;
-                save_counters(base, &saved)?;
+                save(&saved)?;
             }
             false
         } else if !saved.open && saved.state.failures() == 0 {
@@ -720,7 +747,7 @@ where
                 Err(e) => return Err(e.into()),
             }
             saved.open = true;
-            save_counters(base, &saved)?;
+            save(&saved)?;
             true
         } else {
             clear_counters(base)?;
@@ -731,7 +758,7 @@ where
     } else {
         let device = NewDevice::new(flow, hello(name.clone()), now(start))?;
         let mut saved = SavedCounters { state: device.counters().clone(), opened: node::now_ms(), name, open: false };
-        save_counters(base, &saved)?;
+        save(&saved)?;
         match with_retry(timing, None, Some(&mut stop), || mail.open(saved.state.request())).await {
             Ok(()) => {}
             Err(PairingError::Cancelled) => {
@@ -742,7 +769,7 @@ where
             Err(e) => return Err(e.into()),
         }
         saved.open = true;
-        save_counters(base, &saved)?;
+        save(&saved)?;
         (device, saved, true)
     };
 
@@ -753,8 +780,10 @@ where
 
     let mut inbox = Inbox::default();
     let mut incoming_begin: Option<Vec<u8>> = None;
+    let link_check = expected_link.as_ref().map(|link| (base, link));
     let exchange: std::result::Result<ExchangeOutcome, PairingError> = async {
         loop {
+            ensure_pairing_link(base, expected_link.as_ref())?;
             match device.status(now(start)) {
                 Status::Ended => return Err(PairingError::AttemptLimit),
                 Status::RefreshCode => {
@@ -769,7 +798,7 @@ where
                 return Err(PairingError::Expired);
             }
             let bytes = if let Some(bytes) = incoming_begin.take() { bytes } else {
-                match inbox.next_message(mail, id, "approver", timing.poll_wait, timing, Some(&mut stop)).await {
+                match inbox.next_message(mail, id, "approver", timing.poll_wait, timing, Some(&mut stop), link_check).await {
                     Ok(bytes) => bytes,
                     Err(PairingError::Timeout) => continue,
                     Err(e) => return Err(e),
@@ -778,7 +807,7 @@ where
             if bytes.first() != Some(&1) { continue; }
             let reply = match device.receive_begin(&bytes, now(start), |state| {
                 record.state = state.clone();
-                save_counters(base, &record)
+                save(&record)
             }) {
                 Ok(out) => out,
                 Err(pair::Error::Rejected) => continue,
@@ -793,11 +822,11 @@ where
                     device.abandon_attempt();
                     break None;
                 }
-                match inbox.next_message(mail, id, "approver", rem, timing, Some(&mut stop)).await {
+                match inbox.next_message(mail, id, "approver", rem, timing, Some(&mut stop), link_check).await {
                     Ok(bytes) if bytes.first() == Some(&3) => {
                         match device.receive_offer(&bytes, now(start), |state| {
                             record.state = state.clone();
-                            save_counters(base, &record)
+                            save(&record)
                         }) {
                             Ok(offer) => break Some(offer),
                             Err(pair::Error::Rejected) => continue,
@@ -847,7 +876,7 @@ where
                     let proofs = loop {
                         let rem = proofs_until.saturating_duration_since(Instant::now());
                         if rem.is_zero() { return Err(PairingError::Timeout); }
-                        let bytes = inbox.next_message(mail, id, "approver", rem, timing, Some(&mut stop)).await?;
+                        let bytes = inbox.next_message(mail, id, "approver", rem, timing, Some(&mut stop), link_check).await?;
                         if bytes.first() != Some(&5) { continue; }
                         if let Ok(proofs) = device.receive_proofs(&bytes) { break proofs; }
                     };
@@ -1272,7 +1301,7 @@ async fn match_request_with<M: MailboxApi>(
     loop {
         let rem = until.saturating_duration_since(Instant::now());
         if rem.is_zero() { return Ok(None); }
-        let bytes = match inbox.next_message(&mail, id, "new", rem, timing, None).await {
+        let bytes = match inbox.next_message(&mail, id, "new", rem, timing, None, None).await {
             Ok(bytes) => bytes,
             Err(PairingError::Timeout) => return Ok(None),
             Err(e) => return Err(e),
@@ -1348,7 +1377,7 @@ async fn complete_personal_approval_with<M: MailboxApi>(
         if rem.is_zero() {
             bail!("the new device did not answer; another approver may have finished first");
         }
-        let bytes = match matched.inbox.next_message(mail, matched.id, "new", rem, timing, None).await {
+        let bytes = match matched.inbox.next_message(mail, matched.id, "new", rem, timing, None, None).await {
             Ok(bytes) => bytes,
             Err(PairingError::Timeout) => {
                 bail!("the new device did not answer; another approver may have finished first");

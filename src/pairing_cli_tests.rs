@@ -204,6 +204,112 @@ fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).unwrap().mode() & 0o777
 }
 
+#[tokio::test]
+async fn removed_link_stops_live_pairing_before_counters_return() {
+    let dir = TempDir::new("live-unlink");
+    let base = dir.path().to_owned();
+    write_durable(&base.join("service.json"),
+        br#"{"url":"http://127.0.0.1:9","machine_id":"machine","token":"old"}"#).unwrap();
+    let (new_mail, _app_mail, _hub) = FakeMailbox::pair();
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let task_base = base.clone();
+    let task = tokio::spawn(async move {
+        let _lock = lock_pairing(&task_base).unwrap();
+        new_device_with(&task_base, &new_mail, "phone".into(), false, fast_timing(), stop_rx,
+            |_| {}, |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() })).await
+    });
+    code_rx.changed().await.unwrap();
+    service::unlink(&base).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), task).await;
+    assert!(result.is_ok(), "pairing kept running after unlink");
+    let err = result.unwrap().unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("service link"), "{err:#}");
+    assert!(!base.join(COUNT_FILE).exists());
+}
+
+#[tokio::test]
+async fn replaced_link_stops_live_pairing_before_counters_return() {
+    let dir = TempDir::new("live-relink");
+    let base = dir.path().to_owned();
+    write_durable(&base.join("service.json"),
+        br#"{"url":"http://127.0.0.1:9","machine_id":"machine","token":"old"}"#).unwrap();
+    let (new_mail, app_mail, hub) = FakeMailbox::pair();
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let task_base = base.clone();
+    let task = tokio::spawn(async move {
+        new_device_with(&task_base, &new_mail, "phone".into(), false, fast_timing(), stop_rx,
+            |_| {}, |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() })).await
+    });
+    code_rx.changed().await.unwrap();
+    service::unlink(&base).unwrap();
+    write_durable(&base.join("service.json"),
+        br#"{"url":"http://127.0.0.1:9","machine_id":"machine","token":"new"}"#).unwrap();
+    let id = hub.lock().unwrap().opened_ids[0];
+    let wrong = Code::parse("000000").unwrap();
+    let (_, mut begin) = Approver::begin(Flow::Personal, id, &wrong, 0).unwrap();
+    app_mail.post(id, &begin.take_bytes(250).unwrap()).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), task).await;
+    assert!(result.is_ok(), "pairing kept running after relink");
+    let err = result.unwrap().unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("service link"), "{err:#}");
+    assert!(!base.join(COUNT_FILE).exists());
+}
+
+#[tokio::test]
+async fn ended_link_stops_live_pairing_cleanly() {
+    // Part 1: service.json is marked ended (e.g. after a 401 on the reporter) while idle.
+    let dir = TempDir::new("live-ended");
+    let base = dir.path().to_owned();
+    write_durable(&base.join("service.json"),
+        br#"{"url":"http://127.0.0.1:9","machine_id":"machine","token":"old"}"#).unwrap();
+    let (new_mail, _app_mail, _hub) = FakeMailbox::pair();
+    let (code_tx, mut code_rx) = watch::channel(String::new());
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let task_base = base.clone();
+    let task = tokio::spawn(async move {
+        let _lock = lock_pairing(&task_base).unwrap();
+        new_device_with(&task_base, &new_mail, "phone".into(), false, fast_timing(), stop_rx,
+            |_| {}, |_, code| { let _ = code_tx.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() })).await
+    });
+    code_rx.changed().await.unwrap();
+    assert!(base.join(COUNT_FILE).is_file());
+    write_durable(&base.join("service.json"),
+        br#"{"url":"http://127.0.0.1:9","machine_id":"machine","ended":true}"#).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), task).await;
+    assert!(result.is_ok(), "pairing kept running after link ended");
+    let err = result.unwrap().unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("service link"), "{err:#}");
+    assert!(base.join(COUNT_FILE).is_file(), "ending a link must not reset live counters");
+
+    // Part 2: the mailbox itself answers 401 (Unauthorized) while waiting.
+    let dir2 = TempDir::new("live-401");
+    let base2 = dir2.path().to_owned();
+    write_durable(&base2.join("service.json"),
+        br#"{"url":"http://127.0.0.1:9","machine_id":"machine","token":"old"}"#).unwrap();
+    let (new_mail2, _app_mail2, hub2) = FakeMailbox::pair();
+    let (code_tx2, mut code_rx2) = watch::channel(String::new());
+    let (_stop_tx2, stop_rx2) = watch::channel(false);
+    let task_base2 = base2.clone();
+    let task2 = tokio::spawn(async move {
+        let _lock = lock_pairing(&task_base2).unwrap();
+        new_device_with(&task_base2, &new_mail2, "phone".into(), false, fast_timing(), stop_rx2,
+            |_| {}, |_, code| { let _ = code_tx2.send(code.to_owned()); },
+            |_, _, _| Box::pin(async { unreachable!() })).await
+    });
+    code_rx2.changed().await.unwrap();
+    hub2.lock().unwrap().permanent_fault = Some(MailboxError::Unauthorized);
+    let result2 = tokio::time::timeout(Duration::from_secs(2), task2).await;
+    assert!(result2.is_ok(), "pairing kept running after 401");
+    let err2 = result2.unwrap().unwrap().unwrap_err();
+    assert!(matches!(err2.downcast_ref::<PairingError>(), Some(PairingError::Mailbox(MailboxError::Unauthorized))), "{err2:#}");
+    assert!(base2.join(COUNT_FILE).is_file(), "401 must not reset live counters");
+}
+
 fn fake_join_success(home: &Path, cfg: &Config) -> Result<Role> {
     let log = Log::new(cfg.pool);
     let final_home = if home.parent().and_then(Path::file_name).is_some_and(|n| n == "pairing") {
@@ -222,7 +328,7 @@ async fn stalled_mailbox_poll_stops_at_the_local_deadline() {
     hub.lock().unwrap().stall_messages = true;
     let start = Instant::now();
     let err = Inbox::default().next_message(&mail, id, "approver",
-        Duration::from_millis(35), fast_timing(), None).await.unwrap_err();
+        Duration::from_millis(35), fast_timing(), None, None).await.unwrap_err();
     assert!(matches!(err, PairingError::Timeout), "{err:#}");
     assert!(start.elapsed() < Duration::from_millis(300));
 }
@@ -949,7 +1055,7 @@ async fn missing_request_handles_pre_open_crash_and_service_drop() {
         opened: node::now_ms(),
         name: "box".into(),
         open: false,
-    }).unwrap();
+    }, None).unwrap();
     let (_, ticket) = make_storage_ticket("vault");
     let (code_tx, mut code_rx) = watch::channel(String::new());
     let (_stop_tx, stop_rx) = watch::channel(false);
@@ -980,7 +1086,7 @@ async fn missing_request_handles_pre_open_crash_and_service_drop() {
         opened: node::now_ms(),
         name: "box".into(),
         open: true,
-    }).unwrap();
+    }, None).unwrap();
     let (_stop_tx, stop_rx) = watch::channel(false);
     let err = new_device_with(
         &base_b, &new_mail_b, "box".into(), true, timing, stop_rx,

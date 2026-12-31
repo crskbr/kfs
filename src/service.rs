@@ -233,6 +233,23 @@ pub fn load(base: &Path) -> Result<Option<StoredLink>> {
     load_unlocked(base)
 }
 
+/// Save a request only while the link that opened it is still current.
+pub fn save_pairing_counters_if_link(base: &Path, expected: &StoredLink, bytes: &[u8]) -> Result<()> {
+    let _lock = lock_home(base)?;
+    let current = load_unlocked(base)?.context("service link was removed; pairing stopped")?;
+    anyhow::ensure!(current.is_active() && current.url == expected.url
+        && current.machine_id == expected.machine_id && current.token == expected.token,
+        "service link changed; pairing stopped");
+    write_durable(&base.join("pair-counters.json"), bytes)
+}
+
+pub fn pairing_link_is_current(base: &Path, expected: &StoredLink) -> Result<bool> {
+    let _lock = lock_home(base)?;
+    Ok(load_unlocked(base)?.is_some_and(|current| current.is_active()
+        && current.url == expected.url && current.machine_id == expected.machine_id
+        && current.token == expected.token))
+}
+
 pub fn status(base: &Path) -> Result<LinkStatus> {
     match load(base)? {
         None => Ok(LinkStatus {
