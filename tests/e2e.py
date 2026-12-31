@@ -525,7 +525,7 @@ def pairing(t):
         phase["hold_proofs"] = True
         master, code = open_new(orphan)
         try:
-            admin.cli("approve", input=code + "\nyes\n")
+            admin.cli("approve", "--pool", POOL, input=code + "\nyes\n")
             until("orphan staged keys", lambda: (orphan.home / "pairing").exists()
                   and any((p / "pair-keys.json").is_file() for p in (orphan.home / "pairing").iterdir()))
             orphan.proc.kill()
