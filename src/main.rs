@@ -235,8 +235,15 @@ enum Cmd {
     /// --pool to run a single pool instead.
     Start(StartArgs),
     /// List, create or delete a snapshot of the pool
-    Tag {
+    Snapshot {
         /// Delete a snapshot
+        #[arg(short, long, requires = "name")]
+        delete: bool,
+        name: Option<String>,
+    },
+    /// List, create or delete a snapshot of the pool (use `snapshot`)
+    #[command(hide = true)]
+    Tag {
         #[arg(short, long, requires = "name")]
         delete: bool,
         name: Option<String>,
@@ -620,6 +627,7 @@ async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_env("KFS_LOG")
         .unwrap_or_else(|_| "error,kfs=info".into());
     let cli = Cli::parse();
+    let tag_alias = matches!(&cli.cmd, Cmd::Tag { .. });
     let logs = tracing_subscriber::fmt().with_env_filter(filter).with_target(false);
     if matches!(cli.cmd, Cmd::Path { .. } | Cmd::Shell) {
         logs.with_writer(std::io::stderr).init();
@@ -865,21 +873,30 @@ async fn main() -> Result<()> {
             node::recover(&cfg, &home, &root, relay, discovery).await?;
             println!("This device is now an admin of {:?}. {}", t.name, next_step(&base, &t.name));
         }
-        Cmd::Tag { name: None, .. } => {
-            let reply = request(&first, &Request::Tags).await?;
-            let active = reply["active"].as_str();
-            println!("{} HEAD", if active.is_none() { "*" } else { " " });
-            let mut names: Vec<&str> = reply["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            if let Some(a) = active.filter(|a| !names.contains(a)) {
-                println!("* {a} (deleted)");
+        Cmd::Snapshot { name, delete } | Cmd::Tag { name, delete } => {
+            if tag_alias {
+                eprintln!("Use `kfs snapshot` instead of `kfs tag`.");
             }
-            names.sort_unstable();
-            for n in names {
-                println!("{} {n}", if active == Some(n) { "*" } else { " " });
+            if let Some(name) = name {
+                if delete {
+                    say(request(&first, &Request::DeleteTag { name }).await?)
+                } else {
+                    say(request(&first, &Request::Tag { name }).await?)
+                }
+            } else {
+                let reply = request(&first, &Request::Tags).await?;
+                let active = reply["active"].as_str();
+                println!("{} HEAD", if active.is_none() { "*" } else { " " });
+                let mut names: Vec<&str> = reply["tags"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                if let Some(a) = active.filter(|a| !names.contains(a)) {
+                    println!("* {a} (deleted)");
+                }
+                names.sort_unstable();
+                for n in names {
+                    println!("{} {n}", if active == Some(n) { "*" } else { " " });
+                }
             }
         }
-        Cmd::Tag { name: Some(name), delete: false } => say(request(&first, &Request::Tag { name }).await?),
-        Cmd::Tag { name: Some(name), delete: true } => say(request(&first, &Request::DeleteTag { name }).await?),
         Cmd::Checkout { version } => say(request(&first, &Request::Checkout { name: version }).await?),
         Cmd::History { path, json } => {
             let reply = request(&first, &Request::History { path }).await?;

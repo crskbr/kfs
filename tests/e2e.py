@@ -774,7 +774,7 @@ def storage(t):
     t.ok(f"storage member holds {total / MB:.1f} MB of encrypted copies; no name or plain content is on its disk")
     until("storage verifies both encrypted copies", lambda: json.loads(box.cli("verify", "--json"))["verified"] == 2)
     assert "2 verified" in a.cli("verify")
-    box.refusal("tag", "x", contains="only stores encrypted data")
+    box.refusal("snapshot", "x", contains="only stores encrypted data")
     box.refusal("keep", ".", contains="only stores encrypted data")
     box.refusal("history", contains="only stores encrypted data")
     t.ok("storage member refuses to list history or make snapshots")
@@ -1595,7 +1595,7 @@ def enrollment_approval(t):
     until("reader has the index", lambda: r.status()["files"] == 1)
     assert json.loads(r.cli("history", "first.txt", "--json"))["versions"]
     r.refusal("share", "first.txt", contains="only admins and editors")
-    r.refusal("tag", "nope", contains="only read the pool")
+    r.refusal("snapshot", "nope", contains="only read the pool")
     r.refusal("invite", contains="only an admin")
     r.refusal("enrollment", "requests", "--json", contains="only an admin")
 
@@ -2252,8 +2252,8 @@ def snapshots(t):
     (b.mnt / "local").write_text("mine")
     until("both indexed", lambda: a.status()["files"] == 2)
     a.settled()
-    a.cli("tag", "v1")
-    until("tag arrives", lambda: "v1" in b.cli("tag").split())
+    a.cli("snapshot", "v1")
+    until("snapshot arrives", lambda: "v1" in b.cli("snapshot").split())
     a.stop()
     a.mount = True
     a.start().wait_mounted()
@@ -2267,7 +2267,11 @@ def snapshots(t):
     refuses(lambda: (b.mnt / "local").write_text("bad"))
     t.ok("a snapshot is shared and read-only on the other device")
     b.refusal("checkout", "missing", contains="there is no snapshot named")
-    assert "* v1" in b.cli("tag")
+    listed = b.cli("snapshot")
+    assert "* v1" in listed
+    alias = b.run("tag")
+    assert alias.returncode == 0 and alias.stdout.strip() == listed
+    assert alias.stderr.strip() == "Use `kfs snapshot` instead of `kfs tag`."
     b.stop()
     b.start().wait_mounted()
     assert (b.mnt / "local").read_text() == "mine"
@@ -2283,8 +2287,8 @@ def snapshots(t):
     until("the folder is writable again", writable, 5)
     t.ok("the snapshot survives a restart; HEAD brings back the live, writable pool")
 
-    b.cli("tag", "-d", "v1")
-    until("alice sees the snapshot deleted by bob", lambda: "v1" not in a.cli("tag").split())
+    b.cli("snapshot", "-d", "v1")
+    until("alice sees the snapshot deleted by bob", lambda: "v1" not in a.cli("snapshot").split())
     t.ok("an editor other than the author deletes a snapshot")
 
 
@@ -2297,23 +2301,23 @@ def tag_replication(t):
     (creator.mnt / "empty").touch()
     until("replica has the file", lambda: replica.status()["files"] == 2)
     creator.settled()
-    creator.cli("tag", "v1")
+    creator.cli("snapshot", "v1")
     (creator.mnt / "history.txt").unlink()
     (creator.mnt / "empty").unlink()
     until("live file gone", lambda: creator.status()["files"] == 0)
     until("the snapshot and the deletion reach the replica",
-          lambda: "v1" in replica.cli("tag").split() and replica.status()["files"] == 0)
+          lambda: "v1" in replica.cli("snapshot").split() and replica.status()["files"] == 0)
     # The two live files alone meet a byte threshold before the manifest arrives.
     until("replica has both files and the snapshot manifest",
           lambda: json.loads(replica.cli("verify", "--json"))["verified"] == 3, 45)
     creator.stop()
     replica.stop()
     replica.start()
-    assert "v1" in replica.cli("tag")
+    assert "v1" in replica.cli("snapshot")
 
     newcomer = t.node("newcomer", mount=True)
     newcomer.join(replica.invite()).start().wait_role().wait_mounted()
-    until("tag is available from replica", lambda: "v1" in newcomer.cli("tag"), 45)
+    until("snapshot is available from replica", lambda: "v1" in newcomer.cli("snapshot"), 45)
     newcomer.hears("replica")
     newcomer.cli("checkout", "v1")
     until("historical content restored", lambda: (newcomer.mnt / "history.txt").read_bytes() == text, 45)
