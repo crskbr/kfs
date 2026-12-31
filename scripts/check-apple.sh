@@ -33,5 +33,5 @@ STUB
 fi
 
 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
-# On its own, so that kfs is built without the cli feature, as in the app.
-cargo check --locked -p kfs-engine --lib --target aarch64-apple-ios
+# On its own, so that puddle is built without the cli feature, as in the app.
+cargo check --locked -p puddle-engine --lib --target aarch64-apple-ios

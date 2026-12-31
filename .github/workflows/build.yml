@@ -53,7 +53,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          gh release download latest --pattern KFS.json --output "$RUNNER_TEMP/current.json"
+          if gh release view latest --json assets --jq '.assets[].name' | grep -qx Puddle.json; then
+            gh release download latest --pattern Puddle.json --output "$RUNNER_TEMP/current.json"
+          else
+            echo '{"build":0}' > "$RUNNER_TEMP/current.json"
+          fi
           python3 scripts/check-release.py "$RUNNER_TEMP/current.json"
           tag="v$RELEASE_VERSION"
           existing=$(git ls-remote origin "refs/tags/$tag" | cut -f 1)
@@ -87,7 +91,7 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --lib --locked --features pairing pair
       - if: steps.changes.outputs.code == 'true'
-        run: cargo test --lib --bin kfs --locked --features service,pairing pair
+        run: cargo test --lib --bin puddle --locked --features service,pairing pair
       - if: steps.changes.outputs.code == 'true'
         run: |
           cargo build --locked --features service,pairing
@@ -99,10 +103,15 @@ jobs:
       - name: Check interoperability with main
         if: steps.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref != 'refs/heads/main'
         run: |
-          cp target/debug/kfs "$RUNNER_TEMP/candidate"
           git worktree add --detach "$RUNNER_TEMP/baseline" origin/main
+          if ! grep -q '^name = "puddle"$' "$RUNNER_TEMP/baseline/Cargo.toml"; then
+            echo "Skipping: main does not build a puddle binary yet"
+            exit 0
+          fi
+          cp target/debug/puddle "$RUNNER_TEMP/candidate"
+          rm -f target/debug/puddle
           cargo build --locked --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --target-dir "$PWD/target"
-          KFS_BIN="$RUNNER_TEMP/candidate" KFS_PREVIOUS="$PWD/target/debug/kfs" python3 tests/e2e.py mixed_versions
+          PUDDLE_BIN="$RUNNER_TEMP/candidate" PUDDLE_PREVIOUS="$PWD/target/debug/puddle" python3 tests/e2e.py mixed_versions
 
   apple-check:
     runs-on: ubuntu-24.04
@@ -198,13 +207,13 @@ jobs:
       - name: Test Mac identity transfer against the bundled helper
         run: |
           swiftc -import-objc-header macos/FinderFavorite.h -D MAC_IDENTITY_TEST ios/Shared/IdentityKeychain.swift ios/Shared/TrustedDomains.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/IdentityKeychainTests.swift -o target/IdentitySyncTests
-          HOME=$(mktemp -d) target/IdentitySyncTests dist/KFS.app/Contents/Helpers/kfs
+          HOME=$(mktemp -d) target/IdentitySyncTests dist/Puddle.app/Contents/Helpers/puddle
       - run: python3 tests/e2e.py
         env:
-          KFS_BIN: dist/KFS.app/Contents/Helpers/kfs
+          PUDDLE_BIN: dist/Puddle.app/Contents/Helpers/puddle
       - uses: actions/upload-artifact@v7
         with:
-          path: dist/KFS.dmg
+          path: dist/Puddle.dmg
           # Download the .dmg itself, not a zip around it.
           archive: false
           if-no-files-found: error
@@ -225,25 +234,25 @@ jobs:
       - *validate-release
       - uses: actions/download-artifact@v8
         with:
-          name: KFS.dmg
+          name: Puddle.dmg
       - run: |
           tag="v$RELEASE_VERSION"
           if gh release view "$tag" > /dev/null 2>&1; then
             # A retry uses the original numbered assets, including their checksum.
             [ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" ]
-            gh release download "$tag" --pattern KFS.dmg --pattern KFS.json --clobber
+            gh release download "$tag" --pattern Puddle.dmg --pattern Puddle.json --clobber
           else
             build=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.committer.date | fromdate')
-            sha256=$(sha256sum KFS.dmg | cut -d ' ' -f 1)
+            sha256=$(sha256sum Puddle.dmg | cut -d ' ' -f 1)
             jq -n --argjson build "$build" --arg sha256 "$sha256" \
-              --arg version "$RELEASE_VERSION" '{$build, $sha256, $version}' > KFS.json
-            gh release create "$tag" KFS.dmg KFS.json --prerelease --target "$GITHUB_SHA" \
-              --title "KFS $RELEASE_VERSION alpha" --notes "Built from $GITHUB_SHA. Requires Apple silicon and macOS 27 or later."
+              --arg version "$RELEASE_VERSION" '{$build, $sha256, $version}' > Puddle.json
+            gh release create "$tag" Puddle.dmg Puddle.json --prerelease --target "$GITHUB_SHA" \
+              --title "Puddle $RELEASE_VERSION alpha" --notes "Built from $GITHUB_SHA. Requires Apple silicon and macOS 27 or later."
           fi
           # Existing apps read these fixed URLs. Replace the feed after the DMG.
-          gh release upload latest KFS.dmg --clobber
-          gh release upload latest KFS.json --clobber
-          gh release edit latest --title "KFS $RELEASE_VERSION alpha (updates)" \
+          gh release upload latest Puddle.dmg --clobber
+          gh release upload latest Puddle.json --clobber
+          gh release edit latest --title "Puddle $RELEASE_VERSION alpha (updates)" \
             --notes "Current alpha release for installed apps. See $tag for the numbered release."
 
   docker:
@@ -255,11 +264,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
       - name: Read the commit time
-        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: echo "PUDDLE_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v7
         with:
           context: .
-          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
+          build-args: PUDDLE_BUILD=${{ env.PUDDLE_BUILD }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -292,11 +301,11 @@ jobs:
             type=raw,value=v${{ env.RELEASE_VERSION }}
             type=raw,value=latest
       - name: Read the commit time
-        run: echo "KFS_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+        run: echo "PUDDLE_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - uses: docker/build-push-action@v7
         with:
           context: .
-          build-args: KFS_BUILD=${{ env.KFS_BUILD }}
+          build-args: PUDDLE_BUILD=${{ env.PUDDLE_BUILD }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
