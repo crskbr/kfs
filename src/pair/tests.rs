@@ -35,7 +35,7 @@ fn ticket(pool: &Pool, role: Role) -> String {
 }
 
 fn new(flow: Flow) -> NewDevice {
-    NewDevice::new(flow, REQUEST, hello("Private laptop"), NOW).unwrap()
+    NewDevice::with_request(flow, REQUEST, hello("Private laptop"), NOW).unwrap()
 }
 
 fn begin(device: &NewDevice, flow: Flow) -> (Approver, Outgoing) {
@@ -89,7 +89,7 @@ fn personal_flow_requires_confirmation_and_durable_saves() {
     let (mut approver, begin) = begin(&device, Flow::Personal);
     reject(approver.offer_personal(&fixture.person, fixture.pools.clone()));
     reject(device.send_devices(&fixture.local_devices(), |_| panic!("no offer")));
-    assert_eq!(begin.not_before, NOW + 251);
+    assert_eq!(begin.not_before(), NOW + 251);
 
     let mut saved = Vec::new();
     let reply = device.receive_begin(&begin.bytes, NOW + 2, |state| {
@@ -97,10 +97,10 @@ fn personal_flow_requires_confirmation_and_durable_saves() {
         saved = postcard::to_stdvec(state).unwrap();
         Ok(())
     }).unwrap();
-    assert_eq!(reply.not_before, NOW + 252);
+    assert_eq!(reply.not_before(), NOW + 252);
     assert_eq!(approver.receive_reply(&reply.bytes, NOW + 3).unwrap(), hello("Private laptop"));
     let offer = approver.offer_personal(&fixture.person, fixture.pools.clone()).unwrap();
-    assert_eq!(offer.not_before, NOW + 253);
+    assert_eq!(offer.not_before(), NOW + 253);
     let chosen = device.receive_offer(&offer.bytes, NOW + 4, |state| {
         assert_eq!(state.failures(), 0);
         saved = postcard::to_stdvec(state).unwrap();
@@ -119,9 +119,9 @@ fn personal_flow_requires_confirmation_and_durable_saves() {
         assert_eq!(keys.len(), 2);
         Ok(())
     }).unwrap();
-    assert_eq!(devices.not_before, NOW + 254);
+    assert_eq!(devices.not_before(), NOW + 254);
     let proofs = approver.receive_devices(&devices.bytes, NOW + 5, &fixture.person).unwrap();
-    assert_eq!(proofs.not_before, NOW + 255);
+    assert_eq!(proofs.not_before(), NOW + 255);
     let verified = device.receive_proofs(&proofs.bytes).unwrap();
     assert_eq!(verified.len(), 4);
     for (enrollment, (pool, admin, local)) in verified.iter().zip(
@@ -176,20 +176,6 @@ fn storage_flow_releases_only_storage_tickets() {
     }
 }
 
-#[test]
-fn wrong_code_never_authorizes_either_side() {
-    let mut device = new(Flow::Personal);
-    let mut wrong = device.code(NOW).unwrap().0.clone();
-    wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
-    let (mut bad, begin) = Approver::begin(Flow::Personal, REQUEST, &Code(wrong), NOW).unwrap();
-    let reply = accept(&mut device, &begin);
-    reject(bad.receive_reply(&reply.bytes, NOW + 3));
-    reject(bad.receive_reply(&reply.bytes, NOW + 3));
-    reject(bad.offer_personal(&Identity::generate("Alex").unwrap(), vec![pool("Pool")]));
-    reject(device.receive_offer(&reply.bytes, NOW + 3, |_| panic!("no refund")));
-    assert_eq!(device.counters().failures(), 1);
-}
-
 fn damaged(input: &[u8], i: usize) -> Vec<u8> {
     let mut bad = input.to_vec();
     if i < input.len() { bad[i] ^= 1; }
@@ -211,9 +197,17 @@ fn hostile_mailbox_flips_each_byte_and_truncates_each_step() {
         let mut device = new(Flow::Personal);
         let (mut approver, start) = begin(&device, Flow::Personal);
         let bad = damaged(&start.bytes, i);
-        match device.receive_begin(&bad, NOW + 2, |_| Ok(())) {
-            Err(Error::Rejected) => (),
-            Ok(reply) => reject(approver.receive_reply(&reply.bytes, NOW + 3)),
+        let mut saves = 0;
+        match device.receive_begin(&bad, NOW + 2, |state| {
+            saves += 1;
+            assert_eq!(state.failures(), 1);
+            Ok(())
+        }) {
+            Err(Error::Rejected) => assert_eq!(saves, 0),
+            Ok(reply) => {
+                assert_eq!(saves, 1);
+                reject(approver.receive_reply(&reply.bytes, NOW + 3));
+            }
             Err(error) => panic!("{error}"),
         }
         reject(approver.offer_personal(&fixture.person, fixture.pools.clone()));
@@ -230,7 +224,7 @@ fn hostile_mailbox_flips_each_byte_and_truncates_each_step() {
         let (mut approver, start) = begin(&device, Flow::Personal);
         let reply = accept(&mut device, &start);
         let offer = fixture.offer(&mut approver, &reply);
-        reject(device.receive_offer(&damaged(&offer.bytes, i), NOW + 4, |_| Ok(())));
+        reject(device.receive_offer(&damaged(&offer.bytes, i), NOW + 4, |_| panic!("damaged offer saved")));
         reject(device.send_devices(&fixture.local_devices(), |_| panic!("damaged offer")));
     }
 
@@ -262,7 +256,7 @@ fn hostile_mailbox_damages_storage_offer() {
         approver.receive_reply(&reply.bytes, NOW + 3).unwrap();
         let offer = approver.offer_storage(&[&raw]).unwrap();
         if i == 2 * offer.bytes.len() { break; }
-        reject(device.receive_offer(&damaged(&offer.bytes, i), NOW + 4, |_| Ok(())));
+        reject(device.receive_offer(&damaged(&offer.bytes, i), NOW + 4, |_| panic!("damaged offer saved")));
     }
 }
 
@@ -311,7 +305,7 @@ fn hostile_mailbox_replays_reorders_reflects_and_splices() {
 }
 
 #[test]
-fn middle_party_guess_fails_in_both_directions() {
+fn wrong_code_never_authorizes_either_side() {
     let mut device = new(Flow::Personal);
     let (mut real, real_start) = begin(&device, Flow::Personal);
     let mut wrong = device.code(NOW).unwrap().0.clone();
@@ -326,6 +320,7 @@ fn middle_party_guess_fails_in_both_directions() {
     let (tag, _) = body.split_first_chunk::<32>().unwrap();
     let fake_channel = Channel::new(fake_exchange, x, &y, pake.finish(x).unwrap()).unwrap();
     reject(Channel::confirm(fake_channel.tag_n(), tag));
+    assert_eq!(device.counters().failures(), 1);
 
     let (exchange, y) = Exchange::decode(&real_start.bytes, Kind::Begin, Flow::Personal, REQUEST).unwrap();
     let y = y.try_into().unwrap();
@@ -383,13 +378,14 @@ fn durable_limits_restart_expiry_and_save_failure() {
     assert_eq!(device.counters().failures(), 1);
 
     for total in 2..=20 {
+        let code_before = Zeroizing::new(device.code(NOW).unwrap().as_str().to_owned());
         let (_, start) = begin(&device, Flow::Personal);
         let reply = device.receive_begin(&start.bytes, NOW + 2, |state| {
             saved = postcard::to_stdvec(state).unwrap();
             assert_eq!(state.failures(), total);
             Ok(())
         }).unwrap();
-        assert_eq!(reply.not_before, NOW + 252);
+        assert_eq!(reply.not_before(), NOW + 252);
         assert_eq!(device.status(NOW + 2), Status::Active);
         reject(device.rotate_code(NOW + 2));
         device.abandon_attempt();
@@ -397,8 +393,11 @@ fn durable_limits_restart_expiry_and_save_failure() {
             assert_eq!(device.status(NOW + 2), Status::Ended);
         } else if (total - 1) % 5 == 0 {
             assert_eq!(device.status(NOW + 2), Status::RefreshCode);
-            reject(device.receive_begin(&first.bytes, NOW + 2, |_| panic!("rotation required")));
+            let old = code_before;
+            let (_, fresh) = Approver::begin(Flow::Personal, REQUEST, &Code::parse(&old).unwrap(), NOW).unwrap();
+            reject(device.receive_begin(&fresh.bytes, NOW + 2, |_| panic!("rotation required")));
             device.rotate_code(NOW).unwrap();
+            assert_ne!(device.code(NOW).unwrap().as_str(), *old);
         } else {
             assert_eq!(device.status(NOW + 2), Status::Ready);
         }
@@ -445,7 +444,7 @@ fn garbage_and_size_checks_and_code_input() {
     let mut pools = fixture.pools.clone();
     pools[0].admins.extend((0..3).map(|_| Admin { addr: pool("extra").admins.remove(0).addr, permission: [7; 32] }));
     reject(approver.offer_personal(&fixture.person, pools));
-    reject(NewDevice::new(Flow::Personal, REQUEST, hello("bad\nname"), NOW));
+    reject(NewDevice::with_request(Flow::Personal, REQUEST, hello("bad\nname"), NOW));
 }
 
 #[test]
@@ -453,7 +452,7 @@ fn padding_keeps_short_and_long_names_in_the_same_bucket() {
     let fixture = Personal::new();
     let mut sizes = vec![];
     for name in ["x", &"y".repeat(64)] {
-        let mut device = NewDevice::new(Flow::Personal, REQUEST, hello(name), NOW).unwrap();
+        let mut device = NewDevice::with_request(Flow::Personal, REQUEST, hello(name), NOW).unwrap();
         let (mut approver, start) = begin(&device, Flow::Personal);
         let reply = accept(&mut device, &start);
         approver.receive_reply(&reply.bytes, NOW + 3).unwrap();
@@ -484,12 +483,31 @@ fn authenticated_payload_with_trailing_data_or_invalid_proof_is_rejected() {
     plaintext[..2].copy_from_slice(&(old + 1).to_le_bytes());
     reject(wire::payload::<PersonalOffer>(&plaintext));
     let offer = exchange.encode(Kind::Offer, NOW, &[channel.tag_a(), &sealed]).unwrap();
-    fixture.devices(&mut device, &offer);
-    let unrelated = fixture.person.signing_key().sign(b"not an enrollment");
-    let forged: Vec<Signature> = vec![unrelated; 4];
-    let forged = channel.seal(Kind::Proofs, &forged).unwrap();
-    let forged = exchange.encode(Kind::Proofs, NOW, &[&forged]).unwrap();
-    reject(device.receive_proofs(&forged.bytes));
+    let _ = fixture.devices(&mut device, &offer);
+    let good: Vec<_> = fixture.pools.iter().zip(fixture.local_devices()).flat_map(|(pool, local)| {
+        pool.admins.iter().map(move |admin| {
+            members::enrollment_message(pool.id, admin.addr.id, &local.device, Some(admin.permission)).unwrap()
+        })
+    }).map(|message| fixture.person.signing_key().sign(&message)).collect();
+    let sealed = channel.seal(Kind::Proofs, &good).unwrap();
+    let mut plain = channel.open(Kind::Proofs, &sealed).unwrap();
+    assert!(wire::payload::<Vec<Signature>>(&plain).is_ok());
+    *plain.last_mut().unwrap() = 1;
+    reject(wire::payload::<Vec<Signature>>(&plain));
+
+    for bad in ["wrong", "swapped", "missing", "valid"] {
+        let mut proofs = good.clone();
+        match bad {
+            "wrong" => proofs[0] = fixture.person.signing_key().sign(b"not an enrollment"),
+            "swapped" => proofs.swap(0, 1),
+            "missing" => { proofs.pop(); }
+            _ => {}
+        }
+        let sealed = channel.seal(Kind::Proofs, &proofs).unwrap();
+        let message = exchange.encode(Kind::Proofs, NOW, &[&sealed]).unwrap();
+        let result = device.receive_proofs(&message.bytes);
+        if bad == "valid" { assert_eq!(result.unwrap().len(), good.len()); } else { reject(result); }
+    }
 }
 
 #[test]
@@ -521,24 +539,186 @@ fn authenticated_new_device_must_sign_its_record_for_this_pool_and_transcript() 
     let y = y.try_into().unwrap();
     let (pake, x) = Pake::start(false, &device.code(NOW).unwrap().0).unwrap();
     let channel = Channel::new(exchange, &x, y, pake.finish(y).unwrap()).unwrap();
-    let sealed = channel.seal(Kind::Reply, &hello("Laptop")).unwrap();
+    let sealed = channel.seal(Kind::Reply, &hello("Private laptop")).unwrap();
     let reply = exchange.encode(Kind::Reply, NOW, &[&x, channel.tag_n(), &sealed]).unwrap();
     approver.receive_reply(&reply.bytes, NOW + 3).unwrap();
     let local = fixture.local_devices();
-    approver.offer_personal(&fixture.person, vec![fixture.pools[0].clone()]).unwrap();
-    let record = &local[0];
-
-    for (transcript, pool) in [(&channel.transcript, local[1].pool), (&[0; 32], record.pool),
-                               (&channel.transcript, record.pool)] {
-        let message = wire::device_message(transcript, pool, &record.device).unwrap();
-        let signed = wire::SignedDevice { device: record.device.clone(), signature: record.signing_key.sign(&message) };
-        let sealed = channel.seal(Kind::Devices, &vec![signed]).unwrap();
+    let _ = approver.offer_personal(&fixture.person, fixture.pools.clone()).unwrap();
+    let wrong_identity = Identity::generate("Other person").unwrap();
+    for case in ["identity", "count", "order", "duplicate", "pool", "transcript",
+                 "signature", "name", "zero", "low order", "valid"] {
+        let mut signed = Vec::new();
+        for (i, local) in local.iter().enumerate() {
+            let mut record = local.device.clone();
+            let mut transcript = channel.transcript;
+            let mut pool = local.pool;
+            let mut signer = local.signing_key;
+            if i == 0 {
+                match case {
+                    "pool" => pool = fixture.pools[1].id,
+                    "transcript" => transcript[0] ^= 1,
+                    "signature" => signer = wrong_identity.signing_key(),
+                    "name" => record.name = "Unapproved laptop".into(),
+                    "zero" => record.seal = [0; 32],
+                    "low order" => { record.seal = [0; 32]; record.seal[0] = 1; }
+                    _ => {}
+                }
+            }
+            let message = wire::device_message(&transcript, pool, &record).unwrap();
+            signed.push(wire::SignedDevice { device: record, signature: signer.sign(&message) });
+        }
+        match case {
+            "count" => { signed.pop(); }
+            "order" => signed.swap(0, 1),
+            "duplicate" => {
+                signed[1].device = signed[0].device.clone();
+                let message = wire::device_message(&channel.transcript, local[1].pool, &signed[1].device).unwrap();
+                signed[1].signature = local[0].signing_key.sign(&message);
+            }
+            _ => {}
+        }
+        let sealed = channel.seal(Kind::Devices, &signed).unwrap();
         let devices = exchange.encode(Kind::Devices, NOW, &[&sealed]).unwrap();
-        let result = approver.receive_devices(&devices.bytes, NOW + 5, &fixture.person);
-        if transcript == &channel.transcript && pool == record.pool {
-            assert!(result.is_ok());
-        } else {
-            reject(result);
+        let identity = if case == "identity" { &wrong_identity } else { &fixture.person };
+        let result = approver.receive_devices(&devices.bytes, NOW + 5, identity);
+        if case == "valid" { assert!(result.is_ok()); } else { reject(result); }
+    }
+}
+
+#[test]
+fn damaged_offer_and_failed_save_leave_the_genuine_offer_retryable() {
+    let fixture = Personal::new();
+    for damage in ["flip", "truncate", "save"] {
+        let mut device = new(Flow::Personal);
+        let (mut approver, start) = begin(&device, Flow::Personal);
+        let reply = accept(&mut device, &start);
+        let offer = fixture.offer(&mut approver, &reply);
+        let mut bytes = offer.bytes.clone();
+        let result = match damage {
+            "flip" | "truncate" => {
+                if damage == "flip" { *bytes.last_mut().unwrap() ^= 1; } else { bytes.pop(); }
+                let mut saved = false;
+                let result = device.receive_offer(&bytes, NOW + 4, |_| { saved = true; Ok(()) });
+                assert!(!saved, "{damage}");
+                result
+            }
+            _ => device.receive_offer(&bytes, NOW + 4, |_| Err(io::Error::other("save failed"))),
+        };
+        assert!(result.is_err());
+        assert_eq!(device.counters().failures(), 1, "{damage}");
+        assert_eq!(device.status(NOW + 4), Status::Active);
+        assert!(device.receive_offer(&offer.bytes, NOW + 5, |_| Ok(())).is_ok());
+    }
+}
+
+#[test]
+fn observed_expiry_survives_clock_rollback() {
+    let mut device = new(Flow::Personal);
+    let (_, start) = begin(&device, Flow::Personal);
+    assert_eq!(device.status(NOW + LIFE), Status::RefreshCode);
+    assert_eq!(device.status(NOW), Status::RefreshCode);
+    reject(device.receive_begin(&start.bytes, NOW, |_| panic!("expired")));
+    device.rotate_code(NOW).unwrap();
+    assert_eq!(device.status(NOW), Status::Ready);
+}
+
+#[test]
+fn hello_rejects_unsafe_display_fields() {
+    for invalid in [" lead", "trail ", "same\u{202e}name", "line\u{2028}break", "line\u{2029}break", "left\u{2066}right", "right\u{200f}left", "arabic\u{061c}mark"] {
+        for field in 0..3 {
+            let mut value = hello("Laptop");
+            *[&mut value.name, &mut value.platform, &mut value.version][field] = invalid.into();
+            reject(value.check());
         }
     }
+}
+
+#[test]
+fn local_device_must_match_the_approved_name_and_have_a_usable_seal() {
+    let fixture = Personal::new();
+    let mut device = new(Flow::Personal);
+    let (mut approver, start) = begin(&device, Flow::Personal);
+    let reply = accept(&mut device, &start);
+    let offer = fixture.offer(&mut approver, &reply);
+    device.receive_offer(&offer.bytes, NOW + 4, |_| Ok(())).unwrap();
+    for bad in ["different name", "zero key", "low-order key"] {
+        let mut keys = fixture.local_devices();
+        match bad {
+            "different name" => keys[0].device.name = "Different name".into(),
+            "zero key" => keys[0].device.seal = [0; 32],
+            _ => { keys[0].device.seal = [0; 32]; keys[0].device.seal[0] = 1; }
+        }
+        let mut saved = false;
+        reject(device.send_devices(&keys, |_| { saved = true; Ok(()) }));
+        assert!(!saved, "{bad}");
+    }
+}
+
+#[test]
+fn new_request_and_outgoing_are_ready_once_at_the_deadline() {
+    let new = || NewDevice::new(Flow::Personal, hello("Laptop"), NOW).unwrap();
+    let device = new();
+    assert_ne!(device.counters().request(), new().counters().request());
+    let (_, mut start) = Approver::begin(
+        Flow::Personal, device.counters().request(), device.code(NOW).unwrap(), NOW,
+    ).unwrap();
+    assert_eq!(start.not_before(), NOW + 250);
+    assert!(start.take_bytes(NOW + 249).is_none());
+    let bytes = start.take_bytes(NOW + 250).unwrap();
+    assert_eq!(Exchange::decode(&bytes, Kind::Begin, Flow::Personal, device.counters().request())
+        .unwrap().0.request, device.counters().request());
+    assert!(start.take_bytes(NOW + 251).is_none());
+}
+
+#[test]
+fn confirmation_on_the_fifth_and_twentieth_charges_still_works() {
+    let fixture = Personal::new();
+    for last in [5, 20] {
+        let mut device = new(Flow::Personal);
+        for attempt in 1..=last {
+            let (mut approver, start) = begin(&device, Flow::Personal);
+            let reply = accept(&mut device, &start);
+            if attempt == last {
+                let offer = fixture.offer(&mut approver, &reply);
+                let mut wrong_flow = offer.bytes.clone();
+                wrong_flow[1] = Flow::Storage as u8;
+                reject(device.receive_offer(&wrong_flow, NOW + 4, |_| panic!("wrong flow")));
+                assert!(device.receive_offer(&offer.bytes, NOW + 4, |state| {
+                    assert_eq!(state.failures(), last - 1);
+                    Ok(())
+                }).is_ok());
+            } else {
+                device.abandon_attempt();
+                if attempt % 5 == 0 { device.rotate_code(NOW).unwrap(); }
+            }
+        }
+        assert_eq!(device.counters().failures(), last - 1);
+    }
+}
+
+#[test]
+fn restore_rejects_malformed_counter_state() {
+    for (seen, confirmed) in [
+        (vec![], true),
+        (vec![[1; 16], [1; 16]], false),
+        ((0..21).map(|i| [i; 16]).collect(), false),
+    ] {
+        let bytes = postcard::to_stdvec(&(REQUEST, Flow::Personal, seen, confirmed)).unwrap();
+        let counters = postcard::from_bytes(&bytes).unwrap();
+        reject(NewDevice::restore(counters, hello("Laptop"), NOW));
+    }
+}
+
+#[test]
+fn an_unrepresentable_offer_deadline_never_changes_the_saved_state() {
+    let fixture = Personal::new();
+    let start_ms = u64::MAX - LIFE;
+    let mut device = NewDevice::with_request(Flow::Personal, REQUEST, hello("Private laptop"), start_ms).unwrap();
+    let (mut approver, start) = Approver::begin(Flow::Personal, REQUEST, device.code(start_ms).unwrap(), start_ms).unwrap();
+    let reply = device.receive_begin(&start.bytes, start_ms + 1, |_| Ok(())).unwrap();
+    let offer = fixture.offer(&mut approver, &reply);
+    reject(device.receive_offer(&offer.bytes, u64::MAX - 1, |_| panic!("deadline overflows")));
+    assert_eq!(device.counters().failures(), 1);
+    assert_eq!(device.status(u64::MAX - 1), Status::Active);
+    assert!(device.receive_offer(&offer.bytes, u64::MAX - 251, |_| Ok(())).is_ok());
 }

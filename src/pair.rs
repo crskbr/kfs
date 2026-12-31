@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Unreviewed short-code pairing prototype. This feature must stay out of releases
 //! until reviewed. The caller owns the mailbox, durable storage and all timing.
-//! Use a fresh request ID, one live new device per request, and save each counter
+//! Use one live new device per request, and save each counter
 //! update atomically before returning success from the persistence callback.
 //! Pass monotonic milliseconds within a process. Use local input times for Begin
 //! and local receipt times for mailbox messages, and honor each outgoing deadline.
@@ -89,11 +89,21 @@ impl Code {
     }
 }
 
-#[derive(Debug)]
+#[must_use = "publish the pairing message after its deadline"]
 pub struct Outgoing {
-    pub bytes: Vec<u8>,
-    /// Milliseconds on the caller's clock. Delay publishing until this time.
-    pub not_before: u64,
+    bytes: Vec<u8>,
+    not_before: u64,
+}
+
+impl Outgoing {
+    /// Deadline in monotonic milliseconds on the caller's clock.
+    pub fn not_before(&self) -> u64 { self.not_before }
+
+    /// Take the bytes once the deadline is reached. An early call leaves them available.
+    pub fn take_bytes(&mut self, now_ms: u64) -> Option<Vec<u8>> {
+        if now_ms < self.not_before || self.bytes.is_empty() { return None; }
+        Some(std::mem::take(&mut self.bytes))
+    }
 }
 
 fn delayed(arrival_ms: u64) -> Result<u64> {
@@ -113,10 +123,9 @@ pub struct Hello {
 
 impl Hello {
     fn check(&self) -> Result<()> {
-        members::check_device_name(&self.name).map_err(|_| Error::Rejected)?;
-        for field in [&self.platform, &self.version] {
-            require(!field.is_empty() && field.len() <= 64 && field.trim() == field
-                && !field.chars().any(char::is_control))?;
+        for field in [&self.name, &self.platform, &self.version] {
+            require(members::valid_name(field)
+                && !field.contains(['\u{061c}', '\u{200e}', '\u{200f}']))?;
         }
         Ok(())
     }
@@ -186,6 +195,12 @@ pub struct LocalDevice<'a> {
     pub pool: EndpointId,
     pub device: Device,
     pub signing_key: &'a SecretKey,
+}
+
+fn check_pairing_device(device: &Device, approved_name: &str) -> Result<()> {
+    members::check_device(device).map_err(|_| Error::Rejected)?;
+    require(device.name == approved_name)?;
+    crate::crypto::check_seal_public(&device.seal).map_err(|_| Error::Rejected)
 }
 
 /// Verified against the identity in the authenticated offer.

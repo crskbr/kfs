@@ -4,7 +4,7 @@ use iroh::Signature;
 use crate::{identity::Identity, members};
 use super::{
     Code, Error, Flow, Hello, Outgoing, PersonalOffer, Pool, RequestId, Result,
-    delayed, require, storage_pools,
+    check_pairing_device, delayed, require, storage_pools,
     wire::{self, Channel, Exchange, Kind, Pake, Share, SignedDevice},
 };
 
@@ -14,8 +14,8 @@ pub struct Approver {
 
 enum State {
     AwaitReply { exchange: Exchange, pake: Pake, y: Share },
-    Approve { channel: Channel, not_before: u64 },
-    AwaitDevices { channel: Channel, offer: PersonalOffer },
+    Approve { channel: Channel, name: String, not_before: u64 },
+    AwaitDevices { channel: Channel, name: String, offer: PersonalOffer },
     Done,
 }
 
@@ -45,7 +45,7 @@ impl Approver {
         let plain = channel.open(Kind::Reply, sealed)?;
         let hello: Hello = wire::payload(&plain)?;
         hello.check()?;
-        self.state = State::Approve { channel, not_before };
+        self.state = State::Approve { channel, name: hello.name.clone(), not_before };
         Ok(hello)
     }
 
@@ -57,9 +57,9 @@ impl Approver {
         offer.check()?;
         let sealed = channel.seal(Kind::Offer, &offer)?;
         let message = channel.exchange.encode(Kind::Offer, not_before, &[channel.tag_a(), &sealed])?;
-        let State::Approve { channel, .. } = std::mem::replace(&mut self.state, State::Done)
+        let State::Approve { channel, name, .. } = std::mem::replace(&mut self.state, State::Done)
             else { return Err(Error::Rejected); };
-        self.state = State::AwaitDevices { channel, offer };
+        self.state = State::AwaitDevices { channel, name, offer };
         Ok(message)
     }
 
@@ -74,7 +74,7 @@ impl Approver {
     }
 
     pub fn receive_devices(&mut self, bytes: &[u8], arrival_ms: u64, identity: &Identity) -> Result<Outgoing> {
-        let State::AwaitDevices { channel, offer } = &self.state else { return Err(Error::Rejected); };
+        let State::AwaitDevices { channel, name, offer } = &self.state else { return Err(Error::Rejected); };
         require(identity.id() == offer.user)?;
         let sealed = channel.exchange.body(bytes, Kind::Devices)?;
         let plain = channel.open(Kind::Devices, sealed)?;
@@ -84,7 +84,7 @@ impl Approver {
         let mut seals = std::collections::BTreeSet::new();
         for (pool, signed) in offer.pools.iter().zip(&devices) {
             let device = &signed.device;
-            members::check_device(device).map_err(|_| Error::Rejected)?;
+            check_pairing_device(device, name)?;
             require(ids.insert(device.id) && seals.insert(device.seal))?;
             let message = wire::device_message(&channel.transcript, pool.id, device)?;
             device.id.verify(&message, &signed.signature).map_err(|_| Error::Rejected)?;
@@ -105,7 +105,7 @@ impl Approver {
     }
 
     fn approved(&self, flow: Flow) -> Result<(&Channel, u64)> {
-        let State::Approve { channel, not_before } = &self.state else { return Err(Error::Rejected); };
+        let State::Approve { channel, not_before, .. } = &self.state else { return Err(Error::Rejected); };
         require(channel.exchange.flow == flow)?;
         Ok((channel, *not_before))
     }

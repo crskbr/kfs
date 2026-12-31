@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-use std::{collections::BTreeSet, io};
+use std::{cell::Cell, collections::BTreeSet, io};
 use iroh::Signature;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 use crate::members;
 use super::{
     AttemptId, Code, Device, Enrollment, Error, Flow, Hello, LocalDevice, Offer, Outgoing,
-    PersonalOffer, RequestId, Result, StoragePool, delayed, require, storage_pools,
+    PersonalOffer, RequestId, Result, StoragePool, check_pairing_device, delayed, require, storage_pools,
     wire::{self, Channel, Exchange, Kind, Pake, SignedDevice},
 };
 
@@ -18,7 +18,7 @@ const CODE_LIFE_MS: u64 = 10 * 60 * 1000;
 /// Store locally and restore the latest durable record for this request. It
 /// holds no password, device secret or live session. One owner writes a request
 /// at a time. A restored device displays a fresh code and needs a fresh Begin.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CounterState {
     request: RequestId,
     flow: Flow,
@@ -40,6 +40,7 @@ pub struct NewDevice {
     code: Option<Code>,
     code_started: u64,
     code_expires: u64,
+    latest_time: Cell<u64>,
     failures_at_rotation: usize,
     hello: Hello,
     state: State,
@@ -54,7 +55,12 @@ enum State {
 }
 
 impl NewDevice {
-    pub fn new(flow: Flow, request: RequestId, hello: Hello, now_ms: u64) -> Result<Self> {
+    /// Generate the request ID to send when opening the service mailbox.
+    pub fn new(flow: Flow, hello: Hello, now_ms: u64) -> Result<Self> {
+        Self::with_request(flow, rand::random(), hello, now_ms)
+    }
+
+    pub(super) fn with_request(flow: Flow, request: RequestId, hello: Hello, now_ms: u64) -> Result<Self> {
         Self::restore(CounterState { request, flow, seen: Vec::new(), confirmed: false }, hello, now_ms)
     }
 
@@ -69,12 +75,14 @@ impl NewDevice {
         let ended = counters.confirmed || failures_at_rotation == REQUEST_FAILURES;
         let (code, state) = if ended { (None, State::Done) } else { (Some(Code::generate()), State::AwaitBegin) };
         let code_expires = now_ms.checked_add(CODE_LIFE_MS).ok_or(Error::Rejected)?;
-        Ok(Self { counters, code, code_started: now_ms, code_expires, failures_at_rotation, hello, state })
+        Ok(Self { counters, code, code_started: now_ms, code_expires,
+            latest_time: Cell::new(now_ms), failures_at_rotation, hello, state })
     }
 
     pub fn counters(&self) -> &CounterState { &self.counters }
 
     pub fn status(&self, now_ms: u64) -> Status {
+        let now_ms = self.observe_time(now_ms);
         match self.state {
             State::Done => Status::Ended,
             State::SelectDevices { .. } | State::AwaitProofs { .. } => Status::Active,
@@ -93,7 +101,8 @@ impl NewDevice {
     }
 
     pub fn rotate_code(&mut self, now_ms: u64) -> Result<()> {
-        require(now_ms >= self.code_started && self.status(now_ms) == Status::RefreshCode)?;
+        let now_ms = self.observe_time(now_ms);
+        require(self.status(now_ms) == Status::RefreshCode)?;
         let expires = now_ms.checked_add(CODE_LIFE_MS).ok_or(Error::Rejected)?;
         let mut code = Code::generate();
         while self.code.as_ref().is_some_and(|old| old.as_str() == code.as_str()) {
@@ -123,7 +132,7 @@ impl NewDevice {
     /// retains the in-memory charge in case the write actually reached disk.
     pub fn receive_begin(&mut self, bytes: &[u8], arrival_ms: u64,
                          save: impl FnOnce(&CounterState) -> io::Result<()>) -> Result<Outgoing> {
-        require(matches!(self.state, State::AwaitBegin) && self.status(arrival_ms) == Status::Ready)?;
+        require(self.status(arrival_ms) == Status::Ready && matches!(self.state, State::AwaitBegin))?;
         let (exchange, body) = Exchange::decode(bytes, Kind::Begin, self.counters.flow, self.counters.request)?;
         require(!self.counters.seen.contains(&exchange.attempt))?;
         let y: &[u8; 33] = body.try_into().map_err(|_| Error::Rejected)?;
@@ -143,26 +152,30 @@ impl NewDevice {
     }
 
     /// Confirm the approver and refund the charge durably before returning the
-    /// offer. A confirmed tag closes the code even if the offer is damaged or
-    /// the process restarts before the rest of the exchange.
+    /// offer. Authenticated plaintext closes the code even if its contents are
+    /// invalid. Damaged ciphertext and save failures leave the attempt live.
     pub fn receive_offer(&mut self, bytes: &[u8], arrival_ms: u64,
                          save: impl FnOnce(&CounterState) -> io::Result<()>) -> Result<Offer> {
+        require(self.code_live(self.observe_time(arrival_ms)))?;
         let State::AwaitOffer(channel) = &self.state else { return Err(Error::Rejected); };
-        require(self.code_live(arrival_ms))?;
         let body = channel.exchange.body(bytes, Kind::Offer)?;
         let (tag, sealed) = body.split_first_chunk::<32>().ok_or(Error::Rejected)?;
+        wire::check_sealed(sealed)?;
+        let not_before = delayed(arrival_ms)?;
         Channel::confirm(channel.tag_a(), tag)?;
+        let plain = channel.open(Kind::Offer, sealed)?;
+        let mut counters = self.counters.clone();
+        counters.confirmed = true;
+        save(&counters).map_err(Error::Persistence)?;
         let State::AwaitOffer(channel) = std::mem::replace(&mut self.state, State::Done)
             else { return Err(Error::Rejected); };
         self.code = None;
-        self.counters.confirmed = true;
-        save(&self.counters).map_err(Error::Persistence)?;
-        let plain = channel.open(Kind::Offer, sealed)?;
+        self.counters = counters;
         match self.counters.flow {
             Flow::Personal => {
                 let offer: PersonalOffer = wire::payload(&plain)?;
                 offer.check()?;
-                self.state = State::SelectDevices { channel, offer: offer.clone(), not_before: delayed(arrival_ms)? };
+                self.state = State::SelectDevices { channel, offer: offer.clone(), not_before };
                 Ok(Offer::Personal(offer))
             }
             Flow::Storage => {
@@ -187,7 +200,7 @@ impl NewDevice {
         let mut signed = Vec::with_capacity(keys.len());
         for (key, pool) in keys.iter().zip(&offer.pools) {
             let device = &key.device;
-            members::check_device(device).map_err(|_| Error::Rejected)?;
+            check_pairing_device(device, &self.hello.name)?;
             require(key.pool == pool.id && key.signing_key.public() == device.id
                 && ids.insert(device.id) && seals.insert(device.seal))?;
             let message = wire::device_message(&channel.transcript, pool.id, device)?;
@@ -222,6 +235,12 @@ impl NewDevice {
         }
         self.state = State::Done;
         Ok(enrollments)
+    }
+
+    fn observe_time(&self, now_ms: u64) -> u64 {
+        let now_ms = now_ms.max(self.latest_time.get());
+        self.latest_time.set(now_ms);
+        now_ms
     }
 
     fn code_live(&self, now_ms: u64) -> bool {
