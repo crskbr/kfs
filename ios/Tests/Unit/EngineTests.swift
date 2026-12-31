@@ -34,16 +34,48 @@ private final class MemoryKeys: KeyStore, Sendable {
         try await work.value
     }
 
-    func testDomainTXTFragments() throws {
-        XCTAssertEqual(try DomainDNS.decode([2, 97, 98, 1, 99]), "abc")
-        XCTAssertEqual(try DomainDNS.decode([255] + Array(repeating: 97, count: 255)).count, 255)
-        XCTAssertThrowsError(try DomainDNS.decode([2, 97]))
-        XCTAssertThrowsError(try DomainDNS.decode([1, 255]))
-        XCTAssertThrowsError(try DomainDNS.decode(Array(repeating: 0, count: 256)))
-        XCTAssertThrowsError(try DomainDNS.decode([255] + Array(repeating: 97, count: 255) + [1, 98]))
+    private func makeAdminAddressAndInvite(name: String = "kmbr.io") throws -> (address: String, invite: String, info: PoolAddress) {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let engine = try Engine(base: root.path, keys: MemoryKeys(), relay: "none")
+        _ = try engine.create(name: name, device: "Admin")
+        let pool = try engine.start(name: name, changes: nil)
+        defer { try? engine.stop(name: name, deadlineMs: 100) }
+        let address = try pool.address()
+        let invite = try pool.invite(role: .editor, uses: 1, days: 1)
+        let info = try inspectAddress(address: address)
+        return (address, invite, info)
     }
 
-    func testEnrollmentChecksTheSelectedIdentityBeforeDiscovery() throws {
+    func testInspectAddressParsing() throws {
+        let sample = try makeAdminAddressAndInvite(name: "kmbr.io")
+        XCTAssertEqual(sample.info.name, "kmbr.io")
+        XCTAssertEqual(sample.info.pool.count, 64)
+        XCTAssertEqual(sample.info.admin.count, 64)
+        XCTAssertNotEqual(sample.info.pool, sample.info.admin)
+
+        // Uppercase QR code and surrounding whitespace normalize cleanly.
+        let qr = try inspectAddress(address: "  \(sample.address.uppercased())\n")
+        XCTAssertEqual(qr, sample.info)
+        XCTAssertEqual(try EngineOwner.validatedAddress("  \(sample.address.uppercased())\t"), sample.address)
+
+        // Invites, domain names, whitespace, invalid base32 and oversized strings are rejected.
+        XCTAssertThrowsError(try inspectAddress(address: sample.invite)) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Invite was not rejected as address") }
+        }
+        for bad in ["", "   ", "kmbr.io", "docs.example.org", "puddle2.example.org", "not-a-ticket",
+                    "puddle2 bad", "puddle2abc1", "puddle2" + String(repeating: "a", count: 16378)] {
+            XCTAssertThrowsError(try inspectAddress(address: bad), bad) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Bad address not rejected: \(bad)") }
+            }
+            XCTAssertThrowsError(try EngineOwner.validatedAddress(bad), bad) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("validatedAddress did not reject: \(bad)") }
+            }
+        }
+    }
+
+    func testEnrollmentChecksIdentityAndAddressBeforeNetwork() throws {
+        let sample = try makeAdminAddressAndInvite(name: "family")
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let keys = MemoryKeys()
@@ -51,88 +83,103 @@ private final class MemoryKeys: KeyStore, Sendable {
         let record = try newPersonalIdentity(name: "First")
         let other = try personalIdentityId(record: newPersonalIdentity(name: "Second"))
         let user = try personalIdentityId(record: record)
-        XCTAssertThrowsError(try engine.enrollDomain(domain: "docs.example.org", pool: user, admin: other,
-                                                      device: "Phone", user: other, record: record, txt: [])) { error in
+
+        XCTAssertThrowsError(try engine.enrollAddress(address: sample.address, pool: sample.info.pool, admin: sample.info.admin,
+                                                      device: "Phone", user: other, record: record)) { error in
             guard case EngineError.BadInvite = error else { return XCTFail("Identity mismatch was not rejected") }
         }
-        XCTAssertThrowsError(try engine.enrollDomain(domain: "bad.local", pool: user, admin: other,
-                                                      device: "Phone", user: user, record: record, txt: []))
+        XCTAssertThrowsError(try engine.enrollAddress(address: "docs.example.org", pool: sample.info.pool, admin: sample.info.admin,
+                                                      device: "Phone", user: user, record: record)) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Domain was not rejected") }
+        }
+        XCTAssertThrowsError(try engine.enrollAddress(address: sample.invite, pool: sample.info.pool, admin: sample.info.admin,
+                                                      device: "Phone", user: user, record: record)) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Invite was not rejected") }
+        }
+        XCTAssertThrowsError(try engine.enrollAddress(address: sample.address, pool: other, admin: sample.info.admin,
+                                                      device: "Phone", user: user, record: record)) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Mismatched pool ID was not rejected") }
+        }
+        XCTAssertThrowsError(try engine.enrollAddress(address: sample.address, pool: sample.info.pool, admin: other,
+                                                      device: "Phone", user: user, record: record)) { error in
+            guard case EngineError.BadInvite = error else { return XCTFail("Mismatched admin ID was not rejected") }
+        }
         XCTAssertTrue(try engine.pendingDevices().isEmpty)
         XCTAssertTrue(try engine.pools().isEmpty)
         XCTAssertTrue(keys.data.withLock { $0.isEmpty })
     }
 
-    func testApprovalRejectsBadIdentityPinAndDomain() throws {
+    func testApprovalRejectsBadIdentityPinAndAddress() throws {
+        let sample = try makeAdminAddressAndInvite(name: "docs.example.org")
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let keys = MemoryKeys()
-        let relay = "https://relay.example.org/"
-        let engine = try Engine(base: root.path, keys: keys, relay: relay)
+        let engine = try Engine(base: root.path, keys: keys, relay: "none")
         let record = try newPersonalIdentity(name: "First")
         let user = try personalIdentityId(record: record)
-        let pool = try personalIdentityId(record: newPersonalIdentity(name: "Pool"))
-        let admin = try personalIdentityId(record: newPersonalIdentity(name: "Admin"))
         let other = try personalIdentityId(record: newPersonalIdentity(name: "Other"))
-        let validTXT = ["v=puddle1;pool=\(pool);peer=\(admin);relay=\(relay)"]
+        let pool = sample.info.pool
+        let admin = sample.info.admin
 
         for withdraw in [false, true] {
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                           device: "Phone", user: other, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil)) { error in
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: admin,
+                                                            device: "Phone", user: other, record: record,
+                                                            withdraw: withdraw, storage: nil)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Identity mismatch was not rejected") }
             }
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                           device: "Phone", user: user, record: Data([0]),
-                                                           txt: validTXT, withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "bad.local", pool: pool, admin: admin,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: pool,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil)) { error in
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: admin,
+                                                            device: "Phone", user: user, record: Data([0]),
+                                                            withdraw: withdraw, storage: nil))
+            XCTAssertThrowsError(try engine.approvalAddress(address: "docs.example.org", pool: pool, admin: admin,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil)) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Domain was not rejected") }
+            }
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.invite, pool: pool, admin: admin,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil)) { error in
+                guard case EngineError.BadInvite = error else { return XCTFail("Invite was not rejected") }
+            }
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: pool,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Equal pool and admin pin was not rejected") }
             }
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: "not-a-key", admin: admin,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: "not-a-key",
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: other, admin: admin,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: other,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: [], withdraw: withdraw, storage: nil))
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: ["v=puddle1;pool=\(pool);peer=\(admin);relay=https://other.example.org/"],
-                                                           withdraw: withdraw, storage: nil))
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: "not-a-key", admin: admin,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil))
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: "not-a-key",
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil))
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: other, admin: admin,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil))
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: other,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: withdraw, storage: nil))
         }
 
         XCTAssertNil(try EngineOwner.validatedStorage(nil))
-        XCTAssertEqual(try EngineOwner.validatedStorage("  puddle2storage  "), "puddle2storage")
+        XCTAssertEqual(try EngineOwner.validatedStorage("  PUDDLE2STORAGE  "), "puddle2storage")
         XCTAssertThrowsError(try EngineOwner.validatedStorage("puddle2storage", withdraw: true)) { error in
             guard case EngineError.BadInvite = error else { return XCTFail("Storage withdrawal was not rejected") }
         }
-        for badStorage in ["", "   \n", "not-a-ticket", "puddle1old", "puddle2 bad", "puddle2" + String(repeating: "a", count: 16378)] {
+        for badStorage in ["", "   \n", "kmbr.io", "not-a-ticket", "puddle1old", "puddle2.example.org",
+                           "puddle2 bad", "puddle2abc1", "puddle2" + String(repeating: "a", count: 16378)] {
             XCTAssertThrowsError(try EngineOwner.validatedStorage(badStorage)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Bad storage address was not rejected") }
             }
         }
-        for badStorage in ["", "   ", "not-a-ticket", "puddle2invalid!"] {
-            XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                           device: "Phone", user: user, record: record,
-                                                           txt: validTXT, withdraw: false, storage: badStorage)) { error in
+        for badStorage in ["", "   ", "kmbr.io", "not-a-ticket", "puddle2invalid!"] {
+            XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: admin,
+                                                            device: "Phone", user: user, record: record,
+                                                            withdraw: false, storage: badStorage)) { error in
                 guard case EngineError.BadInvite = error else { return XCTFail("Engine did not reject bad storage address") }
             }
         }
-        XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                       device: "Phone", user: user, record: record,
-                                                       txt: validTXT, withdraw: true, storage: "puddle2storage")) { error in
+        XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: pool, admin: admin,
+                                                        device: "Phone", user: user, record: record,
+                                                        withdraw: true, storage: "puddle2storage")) { error in
             guard case EngineError.BadInvite = error else { return XCTFail("Engine did not reject withdraw with storage") }
         }
 
@@ -143,20 +190,17 @@ private final class MemoryKeys: KeyStore, Sendable {
     }
 
     func testApprovalRejectsWithdrawalWithoutPendingRequest() throws {
+        let sample = try makeAdminAddressAndInvite(name: "docs.example.org")
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let keys = MemoryKeys()
-        let relay = "https://relay.example.org/"
-        let engine = try Engine(base: root.path, keys: keys, relay: relay)
+        let engine = try Engine(base: root.path, keys: keys, relay: "none")
         let record = try newPersonalIdentity(name: "First")
         let user = try personalIdentityId(record: record)
-        let pool = try personalIdentityId(record: newPersonalIdentity(name: "Pool"))
-        let admin = try personalIdentityId(record: newPersonalIdentity(name: "Admin"))
-        let txt = ["v=puddle1;pool=\(pool);peer=\(admin);relay=\(relay)"]
 
-        XCTAssertThrowsError(try engine.approvalDomain(domain: "docs.example.org", pool: pool, admin: admin,
-                                                       device: "Phone", user: user, record: record,
-                                                       txt: txt, withdraw: true, storage: nil))
+        XCTAssertThrowsError(try engine.approvalAddress(address: sample.address, pool: sample.info.pool, admin: sample.info.admin,
+                                                        device: "Phone", user: user, record: record,
+                                                        withdraw: true, storage: nil))
 
         let home = root.appending(component: "pools").appending(component: "docs.example.org")
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appending(component: "config.json").path))

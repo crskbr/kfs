@@ -61,40 +61,6 @@ final class StorageTests: XCTestCase {
         XCTAssertNil(try store.load(id: id))
     }
 
-    func testTrustedDomains() throws {
-        let user = String(repeating: "a", count: 64)
-        let pool = String(repeating: "b", count: 64)
-        let admin = String(repeating: "c", count: 64)
-        let entry = try TrustedDomain("Docs.Example.org. \(pool) \(admin)")
-        let other = try TrustedDomain("docs.example.org \(pool) \(user)")
-        XCTAssertEqual(entry.name, "docs.example.org")
-        XCTAssertThrowsError(try TrustedDomain("bad.local \(pool) \(admin)"))
-        XCTAssertThrowsError(try TrustedDomain("a.org \(pool) \(pool)"))
-        // Random namespace in this simulator, isolated from any real identity.
-        let scope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let store = DomainStore(user: scope + scope)
-        defer { try? store.remove(entry); try? store.remove(other) }
-        try store.save(entry)
-        try store.save(entry)
-        try store.require(entry)
-        XCTAssertThrowsError(try store.save(other))
-        XCTAssertThrowsError(try store.require(other))
-        // Simulate a concurrent offline save arriving after the local one.
-        let q: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword, kSecAttrAccessGroup: store.group,
-            kSecAttrService: "com.puddlefs.domains.v1." + store.user, kSecAttrSynchronizable: true,
-            kSecAttrAccount: other.id, kSecAttrAccessible: kSecAttrAccessibleWhenUnlocked,
-            kSecValueData: Data(other.verification.utf8)
-        ]
-        try store.items.add(q)
-        XCTAssertThrowsError(try store.require(entry))
-        XCTAssertThrowsError(try store.require(other))
-        try store.remove(other)
-        try store.require(entry)
-        try store.remove(entry)
-        XCTAssertEqual(try store.list(), [])
-    }
-
     func testKeys() throws {
         let service = "com.puddlefs.test." + UUID().uuidString
         let store = KeychainStore(service: service)
