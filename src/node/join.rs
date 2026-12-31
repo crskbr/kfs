@@ -113,6 +113,9 @@ const MAX_PENDING: usize = 64;
 const REQUEST_LIFETIME: u64 = 24 * 60 * 60 * 1000;
 /// A decline outlives a storage copy dated up to this far ahead of the admin.
 const DECLINE_MARGIN: u64 = 10 * 60 * 1000;
+const ENROLLMENT_NOT_ENABLED: &str = "enrollment is not enabled here for this identity";
+const ENROLLMENT_DISABLED: &str = "enrollment disabled";
+const ENROLLMENT_CHANGED: &str = "enrollment permission changed";
 
 #[derive(Default)]
 pub(super) struct ApprovalRate(std::collections::VecDeque<Instant>);
@@ -274,17 +277,17 @@ impl Core {
                 check_enrollment(self.pool, admin, user, &device, grant, &proof)?;
                 let current = {
                     let m = self.members.read().unwrap();
-                    let (current, _) = m.view.enrollment(admin, user).context("enrollment is not enabled here for this identity")?;
-                    ensure!(self.enabled_grants()?.get(&user) == Some(&current), "enrollment disabled");
+                    let (current, _) = m.view.enrollment(admin, user).context(ENROLLMENT_NOT_ENABLED)?;
+                    ensure!(self.enabled_grants()?.get(&user) == Some(&current), "{ENROLLMENT_DISABLED}");
                     current
                 };
                 let Some(grant) = grant else { return Ok(current.to_vec()) };
-                ensure!(current == grant, "enrollment permission changed");
+                ensure!(current == grant, "{ENROLLMENT_CHANGED}");
                 self.change_members(|log, ring| {
                     let view = log.view();
-                    let (current, role) = view.enrollment(admin, user).context("enrollment disabled")?;
+                    let (current, role) = view.enrollment(admin, user).context(ENROLLMENT_DISABLED)?;
                     ensure!(current == grant && !view.removed.contains(&from)
-                        && self.enabled_grants()?.get(&user) == Some(&grant), "enrollment permission changed");
+                        && self.enabled_grants()?.get(&user) == Some(&grant), "{ENROLLMENT_CHANGED}");
                     log.add_enrolled(&self.key, device, role, user, grant, proof, now_ms())?;
                     log.grant(&self.key, from, ring, now_ms())
                 })?;
@@ -792,8 +795,8 @@ impl std::error::Error for EnrollPairedError {}
 #[cfg(all(feature = "service", feature = "pairing"))]
 fn permission_changed_reply(message: &str) -> bool {
     message == REMOVED
-        || matches!(message, "enrollment permission changed" | "enrollment disabled"
-            | "enrollment is not enabled here for this identity" | "permission changed" | "revoked")
+        || matches!(message, ENROLLMENT_CHANGED | ENROLLMENT_DISABLED | ENROLLMENT_NOT_ENABLED
+            | "permission changed" | "enrollment revoked")
 }
 
 /// Contact the offered issuing admins for a paired enrollment without creating
@@ -844,6 +847,16 @@ pub async fn enroll_paired(cfg: &Config, proofs: &[crate::pair::Enrollment],
 #[cfg(test)]
 mod enrollment_tests {
     use super::*;
+
+    #[cfg(all(feature = "service", feature = "pairing"))]
+    #[test]
+    fn only_exact_admin_refusals_end_paired_enrollment() {
+        for text in [REMOVED, ENROLLMENT_CHANGED, ENROLLMENT_DISABLED,
+            ENROLLMENT_NOT_ENABLED, "permission changed", "enrollment revoked"] {
+            assert!(permission_changed_reply(text), "{text}");
+            assert!(!permission_changed_reply(&format!("remote prefix: {text}")));
+        }
+    }
 
     #[test]
     fn approval_rate_recovers_after_one_minute() {

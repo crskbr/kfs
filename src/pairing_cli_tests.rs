@@ -240,6 +240,39 @@ fn one_saved_admin_among_offered_admins_is_enough() {
     assert!(check_offered_name(base, "work.example.org", pool, &[other]).is_err());
 }
 
+#[test]
+fn saved_domain_keeps_only_its_admin_peer() {
+    let dir = TempDir::new("domain-peer-filter");
+    let base = dir.path();
+    let (_, mut pool) = make_pool("work.example.org");
+    let saved = pool.admins[0].addr.id;
+    let rogue = SecretKey::generate().public();
+    pool.admins.insert(0, Admin { addr: EndpointAddr::from(rogue), permission: [9; 32] });
+    domains::run(base, domains::Action::Trust {
+        domain: pool.name.clone(), pool_id: pool.id, admin_id: saved,
+    }).unwrap();
+    let offer = PersonalOffer { user: SecretKey::generate().public(), pools: vec![pool] };
+    let (accepted, refusals, _) = plan_personal_offer(base, &offer, "phone").unwrap();
+    assert!(refusals.is_empty());
+    assert_eq!(accepted[0].1.peers.len(), 1);
+    assert_eq!(accepted[0].1.peers[0].id, saved);
+}
+
+#[test]
+fn joined_pool_and_taken_name_are_refused_before_device_planning() {
+    let dir = TempDir::new("joined-offer");
+    let base = dir.path();
+    let (_, joined) = make_pool("family");
+    let local = Config::new(joined.id, joined.name.clone(), "old".into());
+    local.init(base, &Log::new(local.pool)).unwrap();
+    for pool in [joined, make_pool("family").1] {
+        let offer = PersonalOffer { user: SecretKey::generate().public(), pools: vec![pool] };
+        let (accepted, refused, _) = plan_personal_offer(base, &offer, "phone").unwrap();
+        assert!(accepted.is_empty());
+        assert_eq!(refused.len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn offline_cancel_removes_damaged_staging_and_counters() {
     let dir = TempDir::new("cancel-stage");
