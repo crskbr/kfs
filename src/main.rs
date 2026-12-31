@@ -80,6 +80,23 @@ enum EnrollmentAction {
     List { #[arg(long)] json: bool },
 }
 
+#[cfg(feature = "service")]
+#[derive(Subcommand)]
+enum PasskeyAction {
+    /// List passkeys allowed to give orders on this admin device
+    List,
+    /// Add an ES256 passkey public key after comparing its check code
+    Add {
+        #[arg(long)] org_id: String,
+        #[arg(long)] credential_id: String,
+        #[arg(long)] public_key: String,
+        #[arg(long)] rp_id: String,
+        #[arg(long)] origin: String,
+    },
+    /// Remove a passkey from this admin device
+    Remove { credential_id: String },
+}
+
 #[derive(Subcommand)]
 enum IdentityAction {
     /// Validate a binary Keychain record from stdin. Install only by exact public ID.
@@ -149,6 +166,9 @@ enum Cmd {
         #[command(subcommand)]
         action: EnrollmentAction,
     },
+    /// Manage which passkeys can order changes in this pool on this admin device
+    #[cfg(feature = "service")]
+    Passkey { #[command(subcommand)] action: PasskeyAction },
     /// Join with your personal identity and a public address from the authorizing admin
     Enroll {
         /// Request approval for this device, or finish an approved request
@@ -769,6 +789,41 @@ async fn main() -> Result<()> {
         Cmd::Up { .. } | Cmd::Down => unreachable!(),
         #[cfg(all(feature = "service", feature = "pairing"))]
         Cmd::Approve { .. } => unreachable!(),
+        #[cfg(feature = "service")]
+        Cmd::Passkey { action } => {
+            use puddle::orders::{Passkey, Registry};
+            let home = if all { only_pool(&base)? } else { home };
+            let status = read_status(&home)?;
+            ensure!(status.role.as_deref() == Some("admin"), "this device must be a running pool admin");
+            let (pool, _) = puddle::cli::pool_metadata(&home)?;
+            let check = |key: &Passkey| -> Result<()> {
+                let code = key.check_code(&pool)?;
+                println!("Passkey check code: {code}");
+                println!("Compare this with the passkey registration source, then type the code here:");
+                let mut typed = String::new();
+                std::io::stdin().read_line(&mut typed)?;
+                ensure!(typed.trim().eq_ignore_ascii_case(&code), "the check code did not match, so nothing was added");
+                Ok(())
+            };
+            match action {
+                PasskeyAction::List => {
+                    for key in Registry::load(&home)?.passkeys {
+                        println!("{}  {}  {}  check {}", key.credential_id, key.rp_id, key.origin, key.check_code(&pool)?);
+                    }
+                }
+                PasskeyAction::Add { org_id, credential_id, public_key, rp_id, origin } => {
+                    let key = Passkey { org_id, credential_id, public_key, rp_id, origin };
+                    check(&key)?;
+                    Registry::add(&home, key)?;
+                    println!("Passkey added to this admin device for this pool.");
+                }
+                PasskeyAction::Remove { credential_id } => {
+                    Registry::remove(&home, &credential_id)?;
+                    println!("Passkey removed from this admin device for this pool.");
+                }
+            }
+            return Ok(());
+        }
         Cmd::Users { action } => {
             let home = if all { only_pool(&base)? } else { home };
             let command = match action {

@@ -128,6 +128,12 @@ pub async fn run(
         service_registry.clone(),
         stop.clone(),
     ));
+    #[cfg(all(feature = "service", feature = "cli"))]
+    let orders_task = tokio::spawn(crate::service::run_orders(
+        base.clone(),
+        service_registry.clone(),
+        stop.clone(),
+    ));
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let registry = RootRegistry::new();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -352,6 +358,8 @@ pub async fn run(
     tokio::task::spawn_blocking(move || pools.iter_mut().for_each(|(home, pool)| pool.reap(home, report))).await?;
     #[cfg(feature = "service")]
     let _ = service_task.await;
+    #[cfg(all(feature = "service", feature = "cli"))]
+    let _ = orders_task.await;
     Ok(())
 }
 

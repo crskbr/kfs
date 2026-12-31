@@ -355,6 +355,47 @@ one before it by the same author.
 - **Admins** can remove other admins only if they brought them in, directly or through
   admins they brought in.
 - **The recovery code** is the pool's first admin, kept offline.
+- **Console orders (optional `service` build).** An admin device keeps its own
+  passkey public keys, RP IDs, origins and organization IDs in a private local
+  file. A local `puddle passkey add` shows a check code derived from the key
+  and the derived pool ID, and asks for that code before saving it; `list` and `remove` use the same
+  local record. This is per admin device rather than a member-log operation:
+  it gives each admin an independent way to revoke a browser credential without
+  changing the pool's authorization rules or exposing credential IDs to storage
+  members. A removed admin cannot execute an order because the device checks its
+  current role again. Its local passkey list remains on disk; if that same device
+  key becomes an admin again, remove unwanted passkeys locally. Different admins do not merge passkey lists; register or
+  revoke a credential on each admin device that should accept it. Older builds
+  ignore these local files, so a mixed-version pool retains the same member log.
+  Each linked device reports its own public key in the pool, and the key of the
+  person it was enrolled for, because an order has to name them. Each key signs
+  the service URL, the machine's ID there and the derived pool ID, so one member
+  cannot report another's key as their own and have the wrong device removed.
+  A service that checks nothing can still mislabel a target. The executor checks
+  its member log, never the report.
+  A linked admin device that trusts a passkey keeps one request for orders open,
+  so an approval takes effect within seconds rather than at the next report.
+  An order binds the organization, derived pool ID, one executor, exact target
+  keys and values, random ID, issue time and expiry. The challenge is BLAKE3
+  `derive_key` over the canonical encoding in `tests/order_vectors.json`.
+  The executor checks ES256, exact origin and RP ID hash, user presence and
+  verification, then records the order ID durably before acting. A journal entry
+  also keeps the issue time for each action and target, so an earlier signed
+  setting cannot overwrite a newer one when a server reorders delivery. A crash
+  after the record but before the action loses that order: the admin must sign a
+  new one. A torn journal fails closed. No local clock participates in member-log
+  merge. WebAuthn signature counters are not used as replay protection: synced
+  passkeys commonly report zero, and the durable order IDs provide it instead.
+  Only local settings on the executor and existing member removal and personal
+  revocation paths can run now. Admission needs a possession proof from the new
+  device; a different device's storage setting needs a signed peer command.
+  Both are refused until implemented. The proposed peer command has a domain,
+  version, pool and exact signer and target keys, order ID, setting and value,
+  monotonic counter and expiry, all signed by the admin device key. The target
+  would verify the peer's transport identity, current admin membership in that
+  shared pool, signature, clock bound and durable per-admin counter before saving
+  its setting. A new peer command needs an explicit compatibility path for older
+  devices, which is why it is not sent yet.
 
 ## Encryption
 

@@ -469,6 +469,8 @@ pub struct Core {
     // state. Any other order can end in a deadlock.
     members: RwLock<Membership>,
     member_writer: Mutex<()>,
+    #[cfg(feature = "service")]
+    order_gate: Mutex<()>,
     approvals: Mutex<join::ApprovalRate>,
     cache_gate: tokio::sync::Mutex<()>,
     marks: RwLock<offline::Marks>,
@@ -946,6 +948,8 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         swarm: swarm.clone(),
         gossip: sender,
         member_writer: Default::default(),
+        #[cfg(feature = "service")]
+        order_gate: Default::default(),
         approvals: Default::default(),
         members: RwLock::new(Membership {
             role: view.role(&ep.id()),
@@ -2450,8 +2454,11 @@ impl Core {
             }
         };
         let role = self.role();
+        let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
         crate::service::PoolSnapshot {
             pool: self.pool,
+            device: self.ep.id(),
+            person,
             name: self.name.clone(),
             role,
             size: counts.pool_size,

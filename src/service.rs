@@ -2,7 +2,8 @@
 //! Optional client for linking this machine to a hosted puddle-service and sending
 //! periodic pool summaries. The service is untrusted: every response is size-bounded
 //! and validated, redirects are refused, HTTPS is required outside loopback, and
-//! nothing in a response can change a pool, setting or file.
+//! a response alone cannot change a pool, setting or file. Optional orders need
+//! a locally registered passkey assertion and are checked by the pool daemon.
 use std::{
     collections::BTreeMap,
     fmt,
@@ -23,6 +24,8 @@ use crate::{config::write_durable, members::Role, node::now_ms};
 
 #[cfg(feature = "pairing")]
 pub mod mailbox;
+#[cfg(feature = "cli")]
+pub mod orders_client;
 
 /// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
 /// same opaque ID without sending the raw pool public key.
@@ -49,6 +52,12 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(60);
 const CHANGE_INTERVAL: Duration = Duration::from_secs(10);
 /// Pools take a moment to open. Until then "no pools" would be wrong, so nothing is sent.
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
+/// How long the service may hold a request for orders open.
+#[cfg(feature = "cli")]
+const ORDER_WAIT: Duration = Duration::from_secs(25);
+/// Between requests for orders, for a service that answers at once or repeats itself.
+#[cfg(feature = "cli")]
+const ORDER_INTERVAL: Duration = Duration::from_secs(5);
 const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 const BACKOFF_BASE: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
@@ -57,8 +66,10 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 pub fn disclosure(service_url: &str) -> String {
     format!(
         "Linking this device to {service_url}.\n\
-         The service will see this device's name, pool names, sizes, roles, storage use and when it is online.\n\
-         It never sees file names, contents or keys."
+         The service will see this device's name, pool names, sizes, roles, storage use and when it is online,\n\
+         and its public keys in each pool: this device's and its owner's.\n\
+         An approved console order also reveals its target public keys, value and passkey assertion.\n\
+         It never sees file names, contents or private keys."
     )
 }
 
@@ -612,6 +623,10 @@ async fn link_machine_with(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSnapshot {
     pub pool: EndpointId,
+    /// This device's own public key in the pool.
+    pub device: EndpointId,
+    /// The person this device was enrolled for, if any.
+    pub person: Option<EndpointId>,
     pub name: String,
     pub role: Option<Role>,
     pub size: u64,
@@ -643,6 +658,17 @@ pub struct ReportPool {
     pub role: String,
     pub holds: u64,
     pub complete: bool,
+    /// Public keys that a passkey order has to name. A device reports only its own.
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_id: Option<String>,
+    /// Signatures by those two keys. Without them another machine could report these keys as
+    /// its own, and somebody would sign the removal of the wrong device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_proof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person_proof: Option<String>,
 }
 
 pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
@@ -672,6 +698,10 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 role: role.to_string(),
                 holds: cap(s.holds),
                 complete: s.complete,
+                device_id: Some(s.device.to_string()),
+                person_id: s.person.map(|id| id.to_string()),
+                device_proof: None,
+                person_proof: None,
             });
         }
     }
@@ -697,6 +727,32 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         kind: kind.to_string(),
         admin,
         pools,
+    }
+}
+
+/// What a reported key signs. It names the service and this machine's ID there, so the proof is
+/// worth nothing to another machine or another service.
+pub fn key_proof_message(kind: &str, url: &str, machine_id: &str, pool_id: &str) -> Vec<u8> {
+    format!("puddle service key proof v1\n{kind}\n{url}\n{machine_id}\n{pool_id}").into_bytes()
+}
+
+/// Sign for the keys in a report. A key this device cannot sign for is left out.
+fn prove_keys(report: &mut ReportRequest, homes: &BTreeMap<String, PathBuf>, base: &Path, url: &str, machine_id: &str) {
+    let person = crate::identity::Identity::load_optional(base).ok().flatten();
+    // The service chose this ID. Only its real form is signed.
+    let plain = machine_id.len() == 32 && machine_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    for pool in &mut report.pools {
+        let sign = |kind: &str, claimed: &Option<String>, key: Option<&iroh::SecretKey>| {
+            let key = key.filter(|k| plain && claimed.as_deref() == Some(k.public().to_string().as_str()))?;
+            let message = key_proof_message(kind, url, machine_id, &pool.id);
+            Some(data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()))
+        };
+        let device = homes.get(&pool.id).and_then(|home| crate::config::Config::load(home).ok()).map(|c| c.key());
+        let device_proof = sign("device", &pool.device_id, device.as_ref());
+        let person_proof = sign("person", &pool.person_id, person.as_ref().map(|p| p.signing_key()));
+        if device_proof.is_none() { pool.device_id = None }
+        if person_proof.is_none() { pool.person_id = None }
+        (pool.device_proof, pool.person_proof) = (device_proof, person_proof);
     }
 }
 
@@ -734,6 +790,18 @@ impl PoolRegistry {
         let snaps: Vec<PoolSnapshot> = map.values().cloned().collect();
         drop(map);
         build_report_from_snapshots(&snaps)
+    }
+
+    fn homes(&self) -> BTreeMap<String, PathBuf> {
+        self.pools.lock().unwrap().iter().map(|(home, snap)| (service_pool_id(&snap.pool), home.clone())).collect()
+    }
+
+    #[cfg(feature = "cli")]
+    fn order_homes(&self) -> BTreeMap<String, PathBuf> {
+        self.pools.lock().unwrap().iter()
+            .filter(|(home, snap)| snap.role == Some(Role::Admin) && home.join("orders-passkeys.json").is_file())
+            .map(|(home, snap)| (service_pool_id(&snap.pool), home.clone()))
+            .collect()
     }
 
     async fn notified(&self) {
@@ -815,6 +883,70 @@ pub async fn run_reporter(base: PathBuf, registry: Arc<PoolRegistry>, stop: watc
     run_reporter_with(base, registry, stop, ReporterConfig::default()).await;
 }
 
+/// The usable link, or none when this device is not linked.
+fn active_link(base: &Path) -> Option<(String, String, Zeroizing<String>)> {
+    match load(base) {
+        Ok(Some(mut link)) if link.is_active() => match validate_service_url(&link.url) {
+            Ok(url) => link.token.take().map(|t| (url, link.machine_id.clone(), Zeroizing::new(t))),
+            Err(e) => {
+                tracing::debug!("ignoring invalid service URL in service.json: {e:#}");
+                None
+            }
+        },
+        Ok(_) => None,
+        Err(e) => {
+            tracing::debug!("reading service.json: {e:#}");
+            None
+        }
+    }
+}
+
+/// Runs in the supervisor beside `run_reporter`. While this device is linked and trusts a passkey
+/// for a pool it administers, it keeps a request for orders open, so one arrives within seconds.
+#[cfg(feature = "cli")]
+pub async fn run_orders(base: PathBuf, registry: Arc<PoolRegistry>, stop: watch::Receiver<bool>) {
+    run_orders_with(base, registry, stop, ORDER_INTERVAL).await;
+}
+
+#[cfg(feature = "cli")]
+async fn run_orders_with(base: PathBuf, registry: Arc<PoolRegistry>, mut stop: watch::Receiver<bool>, interval: Duration) {
+    let Ok(client) = build_client() else { return };
+    let mut failures = 0u32;
+    while !*stop.borrow() {
+        let homes = registry.order_homes();
+        let link = if homes.is_empty() { None } else { active_link(&base) };
+        let mut pause = RELOAD_INTERVAL.min(interval);
+        if let Some(link) = link {
+            let begun = Instant::now();
+            let mailbox = orders_client::HttpMailbox { client: &client, base_url: &link.0, token: &link.2 };
+            let answer = tokio::select! {
+                r = mailbox.waiting(ORDER_WAIT) => r,
+                _ = stop.wait_for(|s| *s) => return,
+            };
+            let done = match answer {
+                Ok(orders) => orders_client::process(&mailbox, &orders_client::LocalExecutor { homes }, orders,
+                    || active_link(&base).as_ref() == Some(&link)).await,
+                Err(e) => Err(e),
+            };
+            pause = match done {
+                Ok(()) => {
+                    failures = 0;
+                    interval.saturating_sub(begun.elapsed())
+                }
+                Err(e) => {
+                    failures = failures.saturating_add(1);
+                    tracing::debug!("service order poll failed: {e:#}");
+                    backoff_delay(failures, interval, BACKOFF_MAX, rand::random::<f64>())
+                }
+            };
+        }
+        tokio::select! {
+            _ = stop.wait_for(|s| *s) => return,
+            _ = tokio::time::sleep(pause) => {}
+        }
+    }
+}
+
 async fn run_reporter_with(
     base: PathBuf,
     registry: Arc<PoolRegistry>,
@@ -843,24 +975,7 @@ async fn run_reporter_with(
             break;
         }
 
-        let current = match load(&base) {
-            Ok(Some(mut link)) if link.is_active() => {
-                match validate_service_url(&link.url) {
-                    Ok(valid_url) => link.token.take().map(|t| (valid_url, link.machine_id.clone(), Zeroizing::new(t))),
-                    Err(e) => {
-                        tracing::debug!("ignoring invalid service URL in service.json: {e:#}");
-                        None
-                    }
-                }
-            }
-            Ok(_) => None,
-            Err(e) => {
-                tracing::debug!("reading service.json: {e:#}");
-                None
-            }
-        };
-
-        let Some((url, machine_id, token)) = current else {
+        let Some((url, machine_id, token)) = active_link(&base) else {
             active_key = None;
             last_sent = None;
             last_sent_at = None;
@@ -901,8 +1016,10 @@ async fn run_reporter_with(
         let due = !opening && last_sent_at.is_none_or(|t| t.elapsed() >= wait_for);
 
         if due {
+            let mut proven = report.clone();
+            prove_keys(&mut proven, &registry.homes(), &base, &url, &machine_id);
             let outcome = tokio::select! {
-                r = send_report(&client, &url, &token, &report) => r,
+                r = send_report(&client, &url, &token, &proven) => r,
                 _ = stop.wait_for(|s| *s) => break,
             };
             match outcome {
@@ -1216,7 +1333,7 @@ mod tests {
                 machine_id: "11111111111111111111111111111111".into(),
             }
         );
-        assert!(disclosed.contains("never sees file names, contents or keys"));
+        assert!(disclosed.contains("never sees file names, contents or private keys"));
         assert_eq!(shown_url, "https://service.example/d/ABCD1234");
 
         // File mode must be 0600.
@@ -1583,6 +1700,8 @@ mod tests {
 
         let mut snap = PoolSnapshot {
             pool: iroh::SecretKey::generate().public(),
+            device: iroh::SecretKey::generate().public(),
+            person: None,
             name: "studio".into(),
             role: Some(Role::Editor),
             size: 0,
@@ -1604,6 +1723,55 @@ mod tests {
         assert!((2..=4).contains(&got.len()), "sent {} reports", got.len());
         assert_eq!(got.last().unwrap().pools[0].size, snap.size, "the last change was not reported");
 
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
+        srv.abort();
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn orders_are_asked_for_only_with_a_trusted_passkey_and_dropped_after_unlinking() {
+        let base = scratch("orders-poll");
+        let home = base.join("pool-a");
+        std::fs::create_dir_all(&home).unwrap();
+        let pool = iroh::SecretKey::generate().public();
+        let me = iroh::SecretKey::generate().public();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let order = serde_json::json!([{"id": "03".repeat(16), "order": {"version": 1, "org_id": "01".repeat(16),
+            "pool_id": service_pool_id(&pool), "executor": me, "action": {"kind": "remove_device", "device": me},
+            "id": "09".repeat(32), "issued_ms": 1, "expires_ms": 2}, "assertion": {"credential_id": "x",
+            "client_data_json": "x", "authenticator_data": "x", "signature": "x"}}]);
+        let (seen_srv, order_srv, base_srv) = (seen.clone(), order.clone(), base.clone());
+        let (url, srv) = start_server(move |req| {
+            let (seen, order, base) = (seen_srv.clone(), order_srv.clone(), base_srv.clone());
+            async move {
+                let polls = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(req.path.clone());
+                    seen.iter().filter(|p| p.starts_with("/v1/actions?")).count()
+                };
+                if req.path.ends_with("/result") { return TestReply::status(204, "No Content") }
+                // The device is unlinked while the third request is open.
+                if polls == 3 { unlink(&base).unwrap(); }
+                if polls >= 2 { TestReply::json(200, "OK", &order) } else { TestReply::json(200, "OK", &serde_json::json!([])) }
+            }
+        }).await;
+        save_linked(&base, url, "55".repeat(16), "tok".into()).unwrap();
+        let registry = PoolRegistry::new();
+        registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
+            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(seen.lock().unwrap().is_empty(), "asked for orders without a trusted passkey");
+
+        std::fs::write(home.join("orders-passkeys.json"), "{}").unwrap();
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let paths = seen.lock().unwrap().clone();
+        let result = format!("/v1/actions/{}/result", "03".repeat(16));
+        assert_eq!(paths, ["/v1/actions?wait=25", "/v1/actions?wait=25", &result, "/v1/actions?wait=25"],
+            "the order that came after unlinking must not be answered");
         let _ = stop_tx.send(true);
         task.await.unwrap();
         srv.abort();
@@ -1656,6 +1824,8 @@ mod tests {
             base.join("pool-a"),
             PoolSnapshot {
                 pool: pool_id,
+                device: iroh::SecretKey::generate().public(),
+                person: None,
                 name: "studio".into(),
                 role: Some(Role::Admin),
                 size: 1024,
@@ -1685,7 +1855,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn report_from_real_pool_omits_file_names_raw_pool_id_and_member_ids() -> Result<()> {
+    async fn report_from_real_pool_omits_file_names_raw_pool_id_and_other_members() -> Result<()> {
         use crate::{
             config::Config,
             index::FileBody,
@@ -1724,7 +1894,6 @@ mod tests {
         assert!(!json.contains("payroll"), "leaked file path part: {json}");
         assert!(!json.contains(&pool_id.to_string()), "leaked raw pool ID: {json}");
         assert!(!json.contains(&pool_id.fmt_short().to_string()), "leaked short pool ID: {json}");
-        assert!(!json.contains(&alice_id.to_string()), "leaked member ID: {json}");
         assert!(!json.contains(&bob_id.to_string()), "leaked member ID: {json}");
         assert!(!json.contains("bob-box"), "leaked peer device name: {json}");
 
@@ -1732,6 +1901,24 @@ mod tests {
         assert!(report.admin);
         assert_eq!(report.pools.len(), 1);
         assert_eq!(report.pools[0].id, service_pool_id(&pool_id));
+        assert_eq!(report.pools[0].device_id, Some(alice_id.to_string()));
+        assert_eq!(report.pools[0].person_id, None);
+
+        // Each reported key signs for this machine at this service. One it cannot sign for goes.
+        let machine = "0a".repeat(16);
+        let homes = BTreeMap::from([(service_pool_id(&pool_id), dir.clone())]);
+        let mut proven = report.clone();
+        proven.pools[0].person_id = Some(bob_id.to_string());
+        prove_keys(&mut proven, &homes, &dir, "https://console.example", &machine);
+        let raw = data_encoding::HEXLOWER.decode(proven.pools[0].device_proof.as_ref().unwrap().as_bytes())?;
+        let signature = iroh::Signature::from_bytes(raw.as_slice().try_into()?);
+        let message = |machine: &str| key_proof_message("device", "https://console.example", machine, &service_pool_id(&pool_id));
+        alice_id.verify(&message(&machine), &signature)?;
+        assert!(alice_id.verify(&message(&"0b".repeat(16)), &signature).is_err(), "another machine could use it");
+        assert_eq!((&proven.pools[0].person_id, &proven.pools[0].person_proof), (&None, &None));
+        let mut odd = report.clone();
+        prove_keys(&mut odd, &homes, &dir, "https://console.example", "chosen\nby the service");
+        assert_eq!((&odd.pools[0].device_id, &odd.pools[0].device_proof), (&None, &None));
         assert_eq!(report.pools[0].name, "Studio");
         assert_eq!(report.pools[0].role, "admin");
         assert_eq!(report.pools[0].size, file_size);

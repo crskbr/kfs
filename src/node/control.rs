@@ -53,6 +53,8 @@ pub enum Request {
     SetEnrollment { user: EndpointId, role: Option<Role> },
     Members,
     Remove { device: String, recovery: Option<String> },
+    #[cfg(feature = "service")]
+    RunOrder { order: crate::orders::Order, assertion: crate::orders::Assertion },
     KeepHistory { keep: Keep },
     Share { path: String, days: u32 },
     Shares,
@@ -301,6 +303,10 @@ impl Core {
             Request::Remove { device, recovery } => {
                 let name = self.remove_member(&device, recovery)?;
                 return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")));
+            }
+            #[cfg(feature = "service")]
+            Request::RunOrder { order, assertion } => {
+                return Ok(json!(self.run_order(&order, &assertion)?));
             }
             Request::KeepHistory { keep } => {
                 self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
@@ -552,6 +558,71 @@ impl Core {
         let expires = now + u64::from(days) * DAY;
         let seed = self.change_members(|log, _| log.invite(&self.key, role, uses, expires, now))?;
         Ok(self.ticket(Some(Invite { seed, role, expires })).encode())
+    }
+
+    #[cfg(feature = "service")]
+    fn run_order(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
+        use crate::orders::{Action, OffloadMode, Registry};
+
+        let _order_gate = self.order_gate.lock().unwrap();
+
+        ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
+        order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        let registry = Registry::load(&self.set.home)?;
+        let passkey = crate::orders::authorized_key(&registry, assertion)?;
+        crate::orders::verify(order, assertion, passkey)?;
+
+        // Refuse unsupported operations before consuming the ID. No server text
+        // participates in deciding or describing an action.
+        let description = match &order.action {
+            Action::SetStorageLimit { device, bytes } if *device == self.ep.id() => {
+                format!("Set this device's storage limit to {bytes} bytes")
+            }
+            Action::SetOffload { device, mode } if *device == self.ep.id() => {
+                format!("Set this device's offload mode to {mode:?}")
+            }
+            Action::RemoveDevice { device } => {
+                let members = self.members.read().unwrap();
+                ensure!(members.view.may_remove(&self.ep.id(), device) && *device != self.ep.id(),
+                    "this admin cannot remove that device");
+                let member = members.view.members.get(device).context("target device is not a current member")?;
+                format!("Remove device {:?}", member.device.name)
+            }
+            Action::RemovePerson { person } => {
+                let members = self.members.read().unwrap();
+                ensure!(members.view.issuer_counts().contains_key(person)
+                    || members.view.enrolled.values().any(|(user, _)| user == person),
+                    "target person is not in this pool's records");
+                let name = members.view.user_names(&members.ring).get(person).cloned()
+                    .unwrap_or_else(|| person.to_string());
+                format!("Remove person {name:?} and rotate the pool key")
+            }
+            Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
+            Action::SetCacheDays { .. } => bail!("not supported: cache time is not implemented on this device"),
+            Action::AdmitDevice { .. } => bail!("not supported: admission needs a device possession proof"),
+        };
+        ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
+        order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        crate::orders::consume_order(&self.set.home, order)?;
+        match &order.action {
+            Action::SetStorageLimit { bytes, .. } => {
+                crate::settings::save(&self.set.home, crate::settings::Saved { cache: Some(*bytes), ..Default::default() })?;
+            }
+            Action::SetOffload { mode, .. } => {
+                let mode = match mode {
+                    OffloadMode::Off => crate::settings::Offload::Off,
+                    OffloadMode::On => crate::settings::Offload::On,
+                    OffloadMode::Recent => crate::settings::Offload::Recent,
+                };
+                crate::settings::save(&self.set.home, mode.saved())?;
+            }
+            Action::RemoveDevice { device } => { self.remove_member(&device.to_string(), None)?; }
+            Action::RemovePerson { person } => {
+                self.change_members(|log, ring| log.revoke_enrollment(&self.key, *person, ring, now_ms()))?;
+            }
+            _ => unreachable!("unsupported actions refused before consumption"),
+        }
+        Ok(description)
     }
 
     pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<String> {

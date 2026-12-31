@@ -768,12 +768,26 @@ There is no public service yet.
 `puddle up` prints what the service will see and a URL to open in your browser. Once you
 confirm there, it saves the link in `service.json` (mode `0600`). While `puddle start` runs,
 it reports this device's Puddle version, storage use, limit, offload setting, and each
-pool's derived ID, name, size, role, held bytes and completeness. It never sends file
-names, paths, contents, member lists, addresses, keys, invites or recovery codes.
+pool's derived ID, name, size, role, held bytes and completeness, with this device's own
+public key there and its owner's. It never sends file names, paths, contents, member lists,
+addresses, private keys, invites or recovery codes.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without
 printing the token. `puddle down` removes `service.json` offline and stops reporting without
 touching any pool.
+
+On a running admin device, `puddle passkey add --org-id ID --credential-id ID
+--public-key KEY --rp-id HOST --origin URL` registers one ES256 passkey for the
+selected pool. Use `--pool NAME` when you have several pools. The command shows
+a check code and requires you to type it locally. `puddle passkey list` shows
+registered keys and `puddle passkey remove ID` revokes one on this device. Add
+or remove it separately on other admin devices. The service must supply a signed
+order and WebAuthn assertion; its own action text is ignored. The admin device
+can currently change its own per-pool storage limit or offload mode, remove a
+member, and revoke a person's enrollment. Cache time, new-device admission, and
+settings on another device return `not supported`. A crash after an order is
+recorded may leave it unapplied; sign a fresh order then. Console orders have
+not had an outside security review.
 
 ### Add a device with a code
 
