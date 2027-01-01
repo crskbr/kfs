@@ -592,7 +592,7 @@ impl Core {
                 format!("Remove person {name:?} and rotate the pool key")
             }
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
-            Action::SetCacheDays { .. } => bail!("not supported: cache time is not implemented on this device"),
+            Action::SetCacheDays { .. } => bail!("cache time orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
             Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
@@ -625,6 +625,22 @@ impl Core {
     #[cfg(feature = "service")]
     fn carry_out(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
         use crate::orders::{Action, SignedOrder};
+        // A local setting. Do not put it in the log: older members only understand
+        // orders that change membership or the shared device settings there.
+        if let Action::SetCacheDays { days, .. } = &order.action {
+            order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+            {
+                let members = self.members.read().unwrap();
+                let governed = members.view.governed.as_ref().context("not a console pool")?;
+                ensure!(members.view.role(&self.ep.id()) == Some(Role::Admin), "no longer a member");
+                ensure!(!members.view.keeps_copies(&self.ep.id()), "this device keeps every file");
+                governed.founding.approves(&SignedOrder { order: order.clone(), assertion: assertion.clone() })?;
+            }
+            crate::orders::consume_order(&self.set.home, order)?;
+            crate::settings::save(&self.set.home, crate::settings::Saved { cache_days: Some(*days), ..Default::default() })?;
+            self.set.reload();
+            return Ok("Changed how long unused files stay here".into());
+        }
         ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
             "not for a pool made in the console");
         // Once it is written down it stands, also after it expired: stopped halfway, the rest
@@ -815,6 +831,19 @@ mod tests {
         log.carry_out(&a.key(), add.clone(), &ring, long_ago).unwrap();
         a.init(&home, &log).unwrap();
         let core = running(&home).await;
+        let timed = sign(Some(root.public()), me, Action::SetCacheDays { device: me, days: 7 }, now_ms());
+        let mut altered = timed.order.clone();
+        altered.action = Action::SetCacheDays { device: me, days: 1 };
+        assert!(core.run_order(&altered, &timed.assertion).is_err());
+        assert_eq!(core.status().cache_days, 0);
+        core.run_order(&timed.order, &timed.assertion).unwrap();
+        assert_eq!(core.status().cache_days, 7);
+        let report = crate::service::build_report_from_snapshots(&[core.service_snapshot()]);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["pools"][0]["settings"]["cache_days"], 7);
+        assert_eq!(serde_json::from_value::<crate::service::ReportRequest>(json).unwrap(), report);
+        assert!(!core.members.read().unwrap().log.has_order(&timed.order));
+        assert!(core.run_order(&timed.order, &timed.assertion).is_err());
         assert!(pools::due(&home).is_empty());
         core.run_order(&add.order, &add.assertion).unwrap();
         assert_eq!(pools::due(&home), [add.order.id]);

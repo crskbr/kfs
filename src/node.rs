@@ -163,7 +163,7 @@ impl Settings {
     /// Copies to keep of every file across the pool. Zero turns copying off.
     pub fn replicas(&self) -> usize {
         // Copies made here would not count, so there would be no end to making them.
-        if self.offload() { return 0 }
+        if self.offload() || self.cache_days() != 0 { return 0 }
         let default = if self.transient { 0 }
             else if self.storage.load(Ordering::Relaxed) { EVERYTHING }
             else { settings::DEFAULT_REPLICAS };
@@ -194,9 +194,15 @@ impl Settings {
         self.saved.read().unwrap().mount.unwrap_or(true)
     }
 
+    /// Timed copies must be withdrawn from replica counts before they can expire.
+    pub fn cache_days(&self) -> u32 {
+        if self.transient || self.storage.load(Ordering::Relaxed) { return 0 }
+        self.flags.cache_days.or(self.saved.read().unwrap().cache_days).filter(|&n| settings::valid_cache_days(n)).unwrap_or(0)
+    }
+
     /// Whether to tell other members not to count on the copies here.
     pub fn uncounted(&self) -> bool {
-        self.transient || self.offload()
+        self.transient || self.offload() || self.cache_days() != 0
     }
 
     /// Pick up changes made by `puddle set`. A missing file means the defaults. A damaged
@@ -2517,6 +2523,7 @@ impl Core {
             no_room: self.room.lock().unwrap().blobs,
             offload: self.set.offload(),
             recent: self.set.recent(),
+            cache_days: self.set.cache_days(),
             history_days: m.view.keep().days(),
             deletes_paused,
             overwrites_paused,
@@ -2540,7 +2547,17 @@ impl Core {
         };
         let role = self.role();
         let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
+        let reported = self.members.read().unwrap().view.governed.as_ref().and_then(|g| {
+            let mut settings = g.settings.get(&self.ep.id())?.clone();
+            settings.limit = self.set.cache_set();
+            settings.mount = self.set.mount();
+            if settings.keep != crate::orders::KeepMode::All {
+                settings.keep = if self.set.recent() { crate::orders::KeepMode::Recent } else { crate::orders::KeepMode::Used };
+            }
+            Some(crate::service::ReportedSettings { settings, cache_days: self.set.cache_days() })
+        });
         crate::service::PoolSnapshot {
+            settings: reported,
             pool: self.pool,
             device: self.ep.id(),
             person,
@@ -2706,6 +2723,8 @@ pub struct Status {
     /// Offload keeps recently used files: the least recently used leave when space is needed.
     #[serde(default)]
     pub recent: bool,
+    #[serde(default)]
+    pub cache_days: u32,
     /// Whether `cache_limit` applies. In recent mode without a limit it does not.
     #[serde(default)]
     pub cache_limited: bool,
@@ -2896,8 +2915,18 @@ mod tests {
         assert_eq!(mode(settings::Saved { cache: Some(1 << 20), ..recent }, false), (true, true, true, true));
         assert_eq!(mode(settings::Saved { recent: Some(true), ..Default::default() }, false), (false, false, true, false), "recent alone means off");
         assert_eq!(mode(recent, true), (true, false, true, true), "a phone ignores recent");
-        let storage = Settings::new(home.clone(), home.clone(), RelayMode::Disabled, Discovery::default(), recent);
+        let timed = settings::Saved { cache_days: Some(7), ..Default::default() };
+        assert_eq!(mode(timed, false), (false, false, true, true));
+        assert_eq!(mode(settings::Saved { cache_days: Some(3), ..timed }, false), (false, false, true, false));
+        let mut storage = Settings::new(home.clone(), home.clone(), RelayMode::Disabled, Discovery::default(),
+            settings::Saved { cache_days: Some(7), ..recent });
+        storage.transient = true;
+        assert_eq!(storage.cache_days(), 0);
+        storage.transient = false;
+        assert_eq!(storage.cache_days(), 7);
         storage.storage.store(true, Ordering::Relaxed);
+        assert_eq!(storage.cache_days(), 0);
+        assert!(!storage.uncounted());
         assert_eq!((storage.offload(), storage.recent()), (false, false), "a storage device ignores offload");
         assert_eq!((storage.cache_limit(), storage.cache_limited()), (settings::DEFAULT_CACHE, true));
         storage.keeps_all.store(true, Ordering::Relaxed);

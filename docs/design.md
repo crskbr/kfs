@@ -402,7 +402,11 @@ admin device to lose or to steal.
   so nobody checks it afterwards: a dishonest member could write down an expired order. That gives
   nothing the owner did not approve, and removal still wins.
 - **Settings** of a device travel in the orders too. The device applies its own; the others read
-  only whether it keeps everything, to count it as a copy.
+  only whether it keeps everything, to count it as a copy. Cache time is a separate local
+  order (tag 3), verified against the founding passkeys and recorded in the replay journal.
+  Older devices refuse it. Adding a field to signed settings would make an older member
+  unable to read that order in the log. Instead only reports include `cache_days`, including
+  zero to advertise support without setting a time limit.
 - **Size.** Approved orders, and that a device left, are the last things dropped from a full log,
   next to the root's operations. Each counts once, so a member cannot push them out with repeats.
   Orders are stored as the canonical JSON that was signed. A welcome holds all of them and may be
@@ -661,7 +665,7 @@ ignores the setting. Turning it off makes the copies count again with the next a
 Evicting stops first.
 
 `recent` is a second key, read only together with `offload`, so `offload` stays a bool that
-older builds can read. With both, copies are kept until space is needed. A limit set with
+older builds can read. With both, copies stay until space is needed or they expire. A limit set with
 `--cache` applies as before, and without one there is no limit. Space is needed when the
 cache is over a set limit, or when less than 5% of the volume is free, kept between 2 GB and
 20 GB. The rounds that free space remove only the shortfall, copies of old versions before
@@ -672,6 +676,12 @@ again, up to a day. The blob store collects garbage only every
 30 seconds, and snapshots or clones can keep the space for good, so without this a device could
 empty itself. The times when files were used are kept in memory only. A restart forgets them, and
 the order starts again there. Phones ignore `recent`.
+
+A nonzero `cache_days` also withdraws copies from replica counts and stops automatic
+copying, even without `offload`. Expiry uses the monotonic last use of each blob, initialized
+when the store opens. It supplies a reason to free space through the same eviction checks
+as a full cache, including the announcement delay and required online storage copies.
+Older devices ignore this local setting. Storage devices and phones do too.
 
 An append-only log was the alternative. It needs compaction, and a device that was away for
 long can fall off its end.

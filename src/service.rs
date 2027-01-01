@@ -834,9 +834,18 @@ async fn link_machine_with(
 
 // ---- pool snapshots & report construction ----
 
+/// Cache time belongs only to this device, outside the shared member log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportedSettings {
+    #[serde(flatten)]
+    pub settings: crate::orders::DeviceSettings,
+    pub cache_days: u32,
+}
+
 /// Per-pool summary published by each running pool to the supervisor's registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSnapshot {
+    pub settings: Option<ReportedSettings>,
     pub pool: EndpointId,
     /// This device's own public key in the pool.
     pub device: EndpointId,
@@ -878,6 +887,8 @@ pub struct ReportRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportPool {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<ReportedSettings>,
     pub id: String,
     pub name: String,
     pub size: u64,
@@ -924,6 +935,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
             let name = sanitize_text(&s.name, MAX_NAME_LEN);
             let name = if name.is_empty() { "pool".to_string() } else { name };
             pools.push(ReportPool {
+                settings: s.settings.clone(),
                 id: service_pool_id(&s.pool),
                 name,
                 size: cap(s.size),
@@ -2135,6 +2147,7 @@ mod tests {
         assert!(received.lock().unwrap().is_empty(), "reported no pools while they were still opening");
 
         let mut snap = PoolSnapshot {
+            settings: None,
             pool: iroh::SecretKey::generate().public(),
             device: iroh::SecretKey::generate().public(),
             person: None,
@@ -2198,7 +2211,7 @@ mod tests {
         }).await;
         save_linked(&base, url, "55".repeat(16), "studio", "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
-        registry.update(home.clone(), PoolSnapshot { pool, device: me, person: None, name: "studio".into(),
+        registry.update(home.clone(), PoolSnapshot { settings: None, pool, device: me, person: None, name: "studio".into(),
             role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, capacity: None, copies: None, recovery_unsaved: false });
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
@@ -2258,6 +2271,7 @@ mod tests {
         registry.update(
             base.join("pool-a"),
             PoolSnapshot {
+                settings: None,
                 pool: pool_id,
                 device: iroh::SecretKey::generate().public(),
                 person: None,
