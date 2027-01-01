@@ -453,8 +453,8 @@ admin device to lose or to steal.
 - **Join keys.** A linked device makes the keys for its next pool ahead of time and reports the
   public halves with a signature. They are used for one pool only, so pools cannot be linked by
   their members' keys. An order names a device by those keys.
-- **Pinned passkeys.** A device takes the owner's passkeys from the service with its approval
-  and never changes them after that, also when it signs in again. If none of them is offered then,
+- **Pinned passkeys.** A device takes the owner's passkeys from the service with its approval,
+  or the first ones offered later if there were none, and never changes them after that, also when it signs in again. If none of them is offered then,
   it refuses and shows both lists. `puddle down` forgets them. A pool made there trusts exactly
   these.
 - **Welcome.** The executor seals to each new device the pool's ID, some addresses and the
@@ -477,7 +477,7 @@ admin device to lose or to steal.
   days. An invited person links their own devices, and can approve nothing. Access is per device and
   for a whole pool: an order adds the device, which then has the key and is an equal. Read-only
   access is not offered, since nothing in such a pool would enforce it. The console refuses to remove a person
-  while it knows of a device of theirs in a pool, because only an order can take that away.
+  while it knows of a device of theirs in a pool, because that would not take the device out.
 - **Changing passkeys.** The passkeys in the `Founding` operation never change. Deleting one in the
   console stops new orders there, but pools and devices still trust it, and a new one works only
   for pools made by devices linked after it was added.

@@ -101,8 +101,9 @@ stay connected to their peers.
 You can still use Puddle without signing in. Use **+** to join with an invitation,
 enroll with a Personal Identity and an admin's address, or create a pool.
 For those pools, turn on **Show in Files app** in the pool’s details. **Remove files once
-synced** is there too: while Puddle is open, files leave this device about a minute after another
-one has them. To open one again, a device that has it must be online.
+synced** is there too: while Puddle is open, files you have not used for about a minute leave this
+device, once enough online stable devices hold them to meet the pool's copy target. To open one
+again, a device that has it must be online.
 
 A phone or tablet keeps files you open. In the console, **Stable storage** works like **Keep the
 files used here** on these devices. **Keep recent files only** clears older cached files
@@ -871,9 +872,9 @@ service, sealed so that only that device can open them.
 `puddle up --status` shows whether this device is linked and when it last reported, without
 printing the token. Before using **Unlink from console**, run
 `puddle leave` on the device for every console-managed pool, and wait for it to report that it
-has left. Removing it from the pool in the console does not do this for you. The same rule applies to
-**Sign Out** and `puddle down`, which check local pools offline and stop reporting without
-touching other pools. A pool keeps working while the service is down.
+has left. Removing it from the pool in the console does not do this for you. **Sign Out** and
+`puddle down` also refuse until you have left those pools. They check that on the device, so they work offline, and
+leave other pools alone. A pool keeps working while the service is down.
 
 A device removed in the console can sign in again with `puddle up`. It keeps trusting the
 passkeys it knew. If the console no longer offers any of them, it refuses: run `puddle down`
@@ -936,15 +937,18 @@ the console says so. Run this on the device that made the pool and write the cod
 
     puddle recovery-code
 
-Once the console has the code, that device erases it and the command no longer works. Then open the
-pool in the console, choose **Show recovery code** and write it down too, in case the console is ever gone. Until the code is saved in one of these ways, that device refuses to leave the pool.
+Type `saved` when you have it, and the device erases its copy. It also does that by itself once the
+console has the code, and then the command no longer works. In that case open the
+pool in the console, choose **Show recovery code** and write it down too, in case the console is ever gone. Until the code is saved in one of these ways, that device refuses to leave the pool
+without `--force`, which loses the code.
 With the code, [recover the pool](#recover-a-pool) as usual. It opens only what some device still
 holds: the console has no copy of your files.
 
 ### Invite people to the console
 
 In **People**, the owner can choose **Invite someone**. This makes a link for one person, which works once
-and lasts seven days. Send it privately: whoever opens it first joins, with their own GitHub account.
+and lasts seven days. Send it privately: whoever first signs in through it with a GitHub account
+that is new to the console takes the place.
 
 They can sign in, link their own devices, and see the pools those devices are in. They get no
 files until you add one of their devices to a pool. That device can then read and change every file
