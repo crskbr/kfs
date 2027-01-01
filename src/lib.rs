@@ -72,7 +72,7 @@ pub mod cli {
         };
         pub mod control { pub use crate::node::control::{Request, request}; }
     }
-    pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update}; }
+    pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update, valid_cache_days}; }
     #[cfg(feature = "service")]
     pub use crate::service;
     pub mod share { pub use crate::share::Link; }

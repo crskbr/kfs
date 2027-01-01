@@ -2255,6 +2255,10 @@ impl Core {
     /// members may change while a pass runs. `volume` is the free and total bytes of the disk.
     /// Tests pass their own.
     async fn evict_with(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64)) -> Result<()> {
+        self.evict_at(storage, volume, Instant::now()).await
+    }
+
+    async fn evict_at(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64), now: Instant) -> Result<()> {
         self.refresh_blobs().await?;
         let _gate = self.cache_gate.lock().await;
         let limit = self.set.cache_limit();
@@ -2263,6 +2267,7 @@ impl Core {
         let uncounted = self.set.uncounted();
         let offload = self.set.offload();
         let recent = self.set.recent();
+        let days = self.set.cache_days();
         let copies_target = self.copies_target();
         let storage_member = self.keeps_copies();
         let storage_set = if storage_member && copies_target.is_some() { storage() } else { HashSet::new() };
@@ -2275,7 +2280,7 @@ impl Core {
         let generation;
         // The free bytes at the start, when the disk was low and this pass needs room for it.
         let mut low_disk = None;
-        let drop: Vec<Hash> = {
+        let drop: Vec<(Hash, Instant)> = {
             let st = self.state.read().unwrap();
             if st.departed_damaged { return Ok(()) }
             let marks = self.marks.read().unwrap();
@@ -2373,7 +2378,11 @@ impl Core {
                     let normal = if let Some(target) = copies_target.filter(|_| storage_member && st.counts_as_copy(h)) {
                         freed < need && st.safe_storage_surplus(h, me, &storage_set, target as usize)
                     } else {
-                        st.evictable(h, me, uncounted, freed < need, keepers.as_ref())
+                        // A timeout supplies a reason to free space, never permission.
+                        // Item::used is monotonic and starts afresh when the store opens.
+                        let expired = days != 0 && uncounted && !relied_on && !storage_member
+                            && now.saturating_duration_since(b.used) >= Duration::from_secs(u64::from(days) * 86400);
+                        st.evictable(h, me, uncounted, freed < need || expired, keepers.as_ref())
                     };
                     let offload_safe = if uncounted {
                         copies_target.is_none_or(|n| keepers.as_ref().is_none_or(|ids| st.backed_up_by_n(h, ids, n as usize)))
@@ -2387,7 +2396,7 @@ impl Core {
                     }
                     go
                 })
-                .map(|(h, _)| *h)
+                .map(|(h, b)| (*h, b.used))
                 .collect();
             if freed < room.short && room.warned.is_none_or(|t| t.elapsed() > Duration::from_secs(3600)) {
                 room.warned = Some(Instant::now());
@@ -2395,7 +2404,7 @@ impl Core {
             }
             drop
         };
-        for h in drop {
+        for (h, used) in drop {
             // Members before state. The storage devices may have changed since the list.
             let keepers = if uncounted { self.keepers(storage) } else { None };
             let latest_target = self.copies_target();
@@ -2405,12 +2414,13 @@ impl Core {
                 let mut st = self.state.write().unwrap();
                 // A new version or rename can bring a candidate under a mark.
                 if st.generation != generation { break }
+                if st.blobs.get(&h).is_none_or(|b| b.used != used) { continue }
                 if self.inflight.lock().unwrap().contains_key(&h) {
                     continue;
                 }
                 // Turning the setting off lets others count on the copies here again.
                 if self.set.uncounted() != uncounted || self.set.offload() != offload || self.set.recent() != recent { break }
-                if latest_target != copies_target { break }
+                if latest_target != copies_target || self.set.cache_days() != days { break }
                 // Other candidates may have taken time to delete. The backup must still
                 // be there, even if the holder just changed its list.
                 if uncounted && (st.blobs[&h].used.elapsed() <= quiet || !st.evictable(&h, me, true, !relied_on, keepers.as_ref())) {
@@ -3426,6 +3436,18 @@ mod tests {
 
     #[tokio::test]
     async fn recent_offload_gives_up_the_least_recently_used_copy() -> Result<()> {
+        recent_eviction(None).await
+    }
+
+    #[tokio::test]
+    async fn expired_copies_still_need_safe_storage() -> Result<()> {
+        for mode in [settings::Offload::Off, settings::Offload::Recent] {
+            recent_eviction(Some(mode)).await?;
+        }
+        Ok(())
+    }
+
+    async fn recent_eviction(timed: Option<settings::Offload>) -> Result<()> {
         let home = std::env::temp_dir().join(format!("puddle-recent-{}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
         let work = crate::layout::work(&home)?;
@@ -3467,6 +3489,46 @@ mod tests {
             let st = core.state.read().unwrap();
             (st.blobs.contains_key(&old), st.blobs.contains_key(&recent), st.blobs.contains_key(&kept))
         };
+
+        if let Some(mode) = timed {
+            settings::save(&home, settings::Saved { cache_days: Some(1), ..mode.saved() })?;
+            core.set.reload();
+            assert!(core.set.uncounted());
+            assert_eq!(core.set.replicas(), 0);
+            let later = Instant::now() + Duration::from_secs(86400 - 300);
+            core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
+            assert_eq!(present(), (true, true, true), "not old enough");
+            *core.uncounted_since.lock().unwrap() = None;
+            core.evict_at(&|| storage.clone(), HEALTHY_DISK, later).await?;
+            assert_eq!(present(), (true, true, true), "others still rely on us");
+            *core.uncounted_since.lock().unwrap() = Some(Instant::now() - NOT_COUNTED_AFTER);
+            core.evict_at(&HashSet::new, HEALTHY_DISK, later).await?;
+            assert_eq!(present(), (true, true, true), "no safe backup");
+            core.state.write().unwrap().staged.insert("old".into(), Staged {
+                base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0,
+            });
+            core.evict_at(&|| storage.clone(), HEALTHY_DISK, later).await?;
+            assert_eq!(present(), (true, true, true), "unsettled upload");
+            core.state.write().unwrap().staged.clear();
+            // Change the evidence between selection and deletion.
+            let checked = std::sync::atomic::AtomicBool::new(false);
+            core.evict_at(&|| {
+                if checked.swap(true, Ordering::Relaxed) { HashSet::new() } else { storage.clone() }
+            }, HEALTHY_DISK, later).await?;
+            assert_eq!(present(), (true, true, true), "backup went away");
+            checked.store(false, Ordering::Relaxed);
+            core.evict_at(&|| {
+                if checked.swap(true, Ordering::Relaxed) { used_ago(old, 120) }
+                storage.clone()
+            }, HEALTHY_DISK, later).await?;
+            assert_eq!(present(), (true, true, true), "read during eviction");
+            used_ago(old, 600);
+            core.evict_at(&|| storage.clone(), HEALTHY_DISK, later).await?;
+            assert_eq!(present(), (false, true, true), "only the expired, unmarked copy");
+            core.stop(Instant::now() + Duration::from_secs(2)).await;
+            std::fs::remove_dir_all(home)?;
+            return Ok(());
+        }
 
         // Recent mode without a limit: nothing leaves while the disk has room.
         settings::save(&home, settings::Offload::Recent.saved())?;

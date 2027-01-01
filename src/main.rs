@@ -428,15 +428,18 @@ enum Cmd {
         /// Disk space for other members' files, e.g. 500M or 20G, or "default" [default: 5G]
         ///
         /// "default" removes the saved value. With `--offload recent` and no limit, files leave
-        /// only when the disk runs low.
+        /// when the disk runs low.
         #[arg(long, value_parser = parse_cache_arg)]
         cache: Option<CacheArg>,
+        /// Drop unused copies after 1, 7, 30 or 90 days if safely backed up. 0 turns expiry off.
+        #[arg(long, value_parser = parse_cache_days)]
+        cache_days: Option<u32>,
         /// Copies to keep of every file across the pool [default: 2, storage devices: all].
         /// 0 turns copying off
         #[arg(long)]
         replicas: Option<usize>,
         /// "on" removes files from this device once a storage device has them, "recent" removes
-        /// only the least recently used ones, and only when space is needed [default: off]
+        /// the least recently used ones when space is needed [default: off]
         ///
         /// They are downloaded again when opened. Files marked with `puddle keep` stay. Copies here
         /// do not count for other members while this is on, and phones never count. While it is
@@ -577,6 +580,11 @@ fn parse_copies_arg(s: &str) -> Result<CopiesArg, String> {
         Ok(n @ 1..=16) => Ok(CopiesArg::Count(n)),
         _ => Err("copies must be 1 to 16, or default".into()),
     }
+}
+
+fn parse_cache_days(s: &str) -> Result<u32, String> {
+    s.parse().ok().filter(|&n| settings::valid_cache_days(n))
+        .ok_or_else(|| "use 0, 1, 7, 30 or 90 days".into())
 }
 
 fn parse_cache_arg(s: &str) -> Result<CacheArg, String> {
@@ -1142,11 +1150,14 @@ async fn main() -> Result<()> {
                 running.iter().for_each(print_status);
             }
         }
-        Cmd::Set { json, cache, replicas, offload, mount, history, copies } => {
+        Cmd::Set { json, cache, cache_days, replicas, offload, mount, history, copies } => {
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
             if log.view().keeps_copies(&cfg.key().public()) {
+                if cache_days.is_some_and(|n| n != 0) {
+                    bail!("a storage device cannot expire its copies");
+                }
                 if matches!(offload, Some(settings::Offload::On | settings::Offload::Recent)) {
                     bail!("a storage device is there to keep copies, so it cannot offload them");
                 }
@@ -1171,10 +1182,11 @@ async fn main() -> Result<()> {
                     _ => None,
                 },
                 replicas,
+                cache_days,
                 mount,
                 ..mode
             };
-            let changing = cache.is_some() || replicas.is_some() || offload.is_some() || mount.is_some();
+            let changing = cache_days.is_some() || cache.is_some() || replicas.is_some() || offload.is_some() || mount.is_some();
             if changing {
                 settings::update(&first, changes, cache == Some(CacheArg::Default))?;
             }
@@ -1197,6 +1209,7 @@ async fn main() -> Result<()> {
             if json {
                 println!("{}", serde_json::json!({
                     "cache": saved.cache,
+                    "cache_days": saved.cache_days.unwrap_or(0),
                     "replicas": saved.replicas,
                     "offload": saved.offload,
                     "recent": saved.recent,
@@ -1701,7 +1714,7 @@ fn only_pool(base: &Path) -> Result<PathBuf> {
 fn offloading(recent: bool, limited: bool) -> &'static str {
     match (recent, limited) {
         (true, true) => "Recently used files stay here. The least recently used leave when the cache is full or the disk runs low",
-        (true, false) => "Recently used files stay here. The least recently used leave only when the disk runs low",
+        (true, false) => "Recently used files stay here. The least recently used leave when the disk runs low",
         (false, _) => "Files leave this device once a storage device has them",
     }
 }
@@ -1718,7 +1731,15 @@ fn describe(saved: settings::Saved) -> String {
         Some(r) => format!("{r} (saved)"),
         None => format!("{} (default)", settings::DEFAULT_REPLICAS),
     };
-    format!("cache {cache}, replicas {replicas}")
+    let time = saved.cache_days.filter(|&n| n != 0).map(|n| format!(", {}", cache_time(n))).unwrap_or_default();
+    format!("cache {cache}, replicas {replicas}{time}")
+}
+
+fn cache_time(days: u32) -> String {
+    match days {
+        1 => "unused copies expire after 1 day".into(),
+        n => format!("unused copies expire after {n} days"),
+    }
 }
 
 fn next_step(base: &Path, name: &str) -> String {
@@ -1816,6 +1837,7 @@ fn print_status(s: &node::Status) {
         println!("Storage target: {} copies; {} {items} and {} short; capacity {} total, {} usable; {} storage devices can be lost without losing a copy",
             c.target, c.short_items, human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
     }
+    if s.cache_days != 0 { println!("Cache time: {}", cache_time(s.cache_days)) }
     if s.offload {
         println!("{}", offloading(s.recent, s.cache_limited));
         // Only a storage device in the pool lets files leave, whether it is online or not.

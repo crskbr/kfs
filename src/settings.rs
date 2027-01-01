@@ -18,6 +18,9 @@ pub const DEFAULT_REPLICAS: usize = 2;
 pub struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<u64>,
+    /// Zero leaves unused copies here until space is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<usize>,
     /// Remove copies from this device once a storage device has them. It stays a bool, since
@@ -32,6 +35,10 @@ pub struct Saved {
     /// ignore it and mount the pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<bool>,
+}
+
+pub fn valid_cache_days(days: u32) -> bool {
+    matches!(days, 0 | 1 | 7 | 30 | 90)
 }
 
 /// What `puddle set --offload` takes.
@@ -163,7 +170,7 @@ mod tests {
         save(&home, Saved { replicas: Some(0), ..Default::default() }).unwrap();
         save(&home, Saved { offload: Some(true), ..Default::default() }).unwrap();
         save(&home, Saved { mount: Some(false), ..Default::default() }).unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), replicas: Some(0), offload: Some(true), recent: None, mount: Some(false) });
+        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), cache_days: None, replicas: Some(0), offload: Some(true), recent: None, mount: Some(false) });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], serde_json::json!([1, 2]));
         std::fs::remove_dir_all(&home).ok();

@@ -2944,6 +2944,7 @@ def offloading(t):
     server = t.admit(a, t.node("server", flags=[]), "storage")
     server.refusal("set", "--offload", "on", contains="storage device")
     server.refusal("set", "--offload", "recent", contains="storage device")
+    server.refusal("set", "--cache-days", "7", contains="storage device")
     server.refusal("set", "--mount", "on", contains="storage device")
     until("the server holds every file", lambda: server.status()["cached"] == total, 60)
     until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
@@ -2964,7 +2965,12 @@ def offloading(t):
     if not knows("PUDDLE_TEST_RECENT_SECS"):
         raise Skip("recent mode needs a debug build, or it would wait a minute for each file")
     # Recent mode on bob. Without a limit nothing leaves; with one, the least recently used goes.
-    b.cli("set", "--offload", "recent")
+    b.refusal("set", "--cache-days", "2", contains="90")
+    b.cli("set", "--offload", "recent", "--cache-days", "30")
+    assert json.loads(b.cli("set", "--json"))["cache_days"] == 30
+    until("cache time applies", lambda: b.status()["cache_days"] == 30)
+    b.cli("set", "--cache-days", "0")
+    until("expiry disabled", lambda: b.status()["cache_days"] == 0)
     b.cli("keep", "kept")  # downloads it now, and marks it
     until("kept is on bob", lambda: all(row["complete"] for row in json.loads(b.cli("keep", "--json"))), 60)
     b.cli("keep", "--stop", "photo")

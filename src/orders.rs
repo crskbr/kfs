@@ -165,8 +165,9 @@ impl Order {
         ensure!(self.id.0 != [0; 32], "order id is empty");
         ensure!(self.issued_ms < self.expires_ms && self.expires_ms - self.issued_ms <= MAX_ORDER_AGE,
             "order lifetime is invalid");
-        if let Action::SetCacheDays { days, .. } = &self.action {
-            ensure!(*days <= 3650, "cache days exceed limit");
+        if let Action::SetCacheDays { device, days } = &self.action {
+            ensure!(*device == self.executor, "cache time is for another device");
+            ensure!(crate::settings::valid_cache_days(*days), "invalid cache time");
         }
         match &self.action {
             Action::CreatePool { name, copies, members } => {
@@ -730,6 +731,9 @@ mod tests {
         let mut set = base.clone();
         set.id = Hex32([12; 32]);
         set.action = Action::SetDevice { device: base.executor, settings };
+        let mut extended = serde_json::to_value(&set).unwrap();
+        extended["action"]["settings"]["cache_days"] = 7.into();
+        assert!(serde_json::from_value::<Order>(extended).is_err());
         let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
             ("add_devices", add), ("set_device", set)].into_iter().map(|(name, order)| {
             serde_json::json!({"name":name, "order":order,
