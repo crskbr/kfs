@@ -280,8 +280,15 @@ fn a_shared_pool_is_joined_only_after_both_owners_agreed() {
     for a in &mut old.accepted { a.until_ms = 1 }
     write_durable(&file_path(&b), &serde_json::to_vec(&old).unwrap()).unwrap();
     refused("it was accepted too long ago");
+    for a in &mut old.accepted { a.until_ms = now_ms() - 60_000 }
+    write_durable(&file_path(&b), &serde_json::to_vec(&old).unwrap()).unwrap();
+    refused("the owner signed too late");
     old.accepted = kept;
     write_durable(&file_path(&b), &serde_json::to_vec(&old).unwrap()).unwrap();
+    // The other organization's passkeys give this device no orders of any kind.
+    let theirs = order(Some(cfg.pool), key, Action::SetDevice { device: key, settings: settings.clone() }).order;
+    assert!(pools::check_owner(&old, &theirs).is_err());
+    assert!(pools::check_owner(&old, &accept(9, &org, &pool_id, key).order).is_ok());
 
     pools::join(&b, &id, &welcome).unwrap();
     let home = layout::private_homes(&b).unwrap().pop().unwrap();
@@ -290,7 +297,12 @@ fn a_shared_pool_is_joined_only_after_both_owners_agreed() {
     assert!(theirs.view().unlock(&joined.key().public(), &joined.seal()).contains_key(&log_epoch(&a)));
     // Used up: once this device has left, the pool's owner cannot put it back alone.
     assert_eq!(load(&b).unwrap().unwrap().accepted.iter().map(|a| a.pool_id.clone()).collect::<Vec<_>>(), ["03".repeat(32)]);
+    // The same if it was stopped right after joining, before it wrote that down.
+    write_durable(&file_path(&b), &serde_json::to_vec(&old).unwrap()).unwrap();
+    settle_join_key(&b).unwrap();
+    assert!(load(&b).unwrap().unwrap().accepted.iter().all(|a| a.pool_id != pool_id));
     std::fs::remove_dir_all(&home).unwrap();
+    assert!(pools::join(&b, &id, &welcome).is_err());
     let (id, welcome) = add(KeepMode::Recent);
     assert!(pools::join(&b, &id, &welcome).unwrap_err().is::<pools::Unusable>());
     for base in [a, b] { std::fs::remove_dir_all(base).unwrap(); }

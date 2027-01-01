@@ -132,7 +132,7 @@ fn open_welcome(link: &StoredLink, join: &JoinKey, order_id: &Hex32, sealed: &st
         // Its passkeys are strangers here. What vouches for them is the pool's ID, which the
         // owner of this device signed for.
         let id = service_pool_id(&w.pool);
-        let accepted = link.accepted.iter().find(|a| a.pool_id == id && a.until_ms > now_ms())
+        let accepted = link.accepted.iter().find(|a| a.pool_id == id && a.is_kept(now_ms()) && order.issued_ms <= a.until_ms)
             .context("the pool belongs to somebody else, and the owner of this device has not accepted it")?;
         ensure!(view.governed.as_ref().is_some_and(|g| g.settings.get(&me) == Some(&accepted.settings)),
             "the pool has other settings for this device than its owner accepted");
@@ -156,9 +156,16 @@ pub(super) fn accept_with(link: &mut StoredLink, signed: &SignedOrder) -> Result
         .context("the order is signed by a passkey this device does not know")?;
     verify(order, &signed.assertion, key)?;
     let Action::AcceptPool { settings } = &order.action else { bail!("not an accept order") };
-    link.accepted.retain(|a| a.pool_id != order.pool_id && a.until_ms > now);
+    link.accepted.retain(|a| a.pool_id != order.pool_id && a.is_kept(now));
     ensure!(link.accepted.len() < MAX_ACCEPTED, "too many shared pools are waiting for their owners");
     link.accepted.push(AcceptedPool { pool_id: order.pool_id.clone(), settings: settings.clone(), until_ms: order.issued_ms.min(now) + ACCEPTED_FOR_MS });
+    Ok(())
+}
+
+/// Only the owner of this device gives orders to it. Another organization's passkeys can add it to
+/// a pool of theirs and remove it there, which is up to the other members, and nothing else.
+pub(super) fn check_owner(link: &StoredLink, order: &Order) -> Result<()> {
+    ensure!(link.pinned.as_ref().is_none_or(|p| p.org_id == order.org_id), "the order is from another organization");
     Ok(())
 }
 
@@ -166,7 +173,7 @@ pub(super) fn accept_with(link: &mut StoredLink, signed: &SignedOrder) -> Result
 pub(super) fn forget_joined(base: &Path, link: &mut StoredLink) -> Result<bool> {
     let mut left = Vec::new();
     for pool in &link.accepted {
-        if pool.until_ms > now_ms() && !is_here(base, &pool.pool_id)? { left.push(pool.clone()) }
+        if pool.is_kept(now_ms()) && !is_here(base, &pool.pool_id)? { left.push(pool.clone()) }
     }
     let changed = left.len() != link.accepted.len();
     link.accepted = left;

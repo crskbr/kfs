@@ -385,6 +385,8 @@ pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeySt
     let dir = home(base, name)?;
     ensure!(leave::is_leaving(&dir), Problem::NotRunning);
     let _lock = lock(&dir)?;
+    #[cfg(feature = "phone-service")]
+    crate::service::phone::before_leaving(base, &*store)?;
     finish(&dir, name, parent, store, false)
 }
 

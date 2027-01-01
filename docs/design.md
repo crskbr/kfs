@@ -465,9 +465,12 @@ admin device to lose or to steal.
 - **Another organization's pool** trusts passkeys that the guest's device never pinned, so that
   device needs its own owner's word first. Its passkey signs `accept_pool` (tag 11) with the pool's ID and
   the settings there. The ID comes from the root key that signed the founding passkeys, so it settles
-  whose orders count. The device keeps the consent for 7 days and joins only that pool, with those
-  settings. The pool's owner then signs an ordinary `add_devices`, so members on older versions
-  need no change. Joining uses the consent up, so the owner cannot bring back a device that left.
+  whose orders count. The device joins only that pool, with those settings, and only if the
+  pool's owner signs an ordinary `add_devices` within 7 days. It may fetch that up to 30 days later.
+  Members on older versions need no change. Joining uses the consent up, and `puddle leave` makes
+  sure of it, so the owner cannot bring back a device that left. The consent is for the device, not
+  for its join key at that moment: joining another pool first changes the key. The device takes
+  orders only from its own organization, so the pool's owner cannot send it `set_device`.
   The consent never enters a log. The guest's passkeys have no say in the pool, which is why the
   device's settings there cannot be changed later without joining again.
 - **Interruption.** A new pool is prepared in `making-pool` and appears under `pools/` in one rename.

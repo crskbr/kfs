@@ -233,7 +233,13 @@ pub struct StoredLink {
 pub struct AcceptedPool {
     pub pool_id: String,
     pub settings: crate::orders::DeviceSettings,
+    /// The pool's owner has to sign by then.
     pub until_ms: u64,
+}
+
+impl AcceptedPool {
+    /// This device may be away when the owner adds it. The service keeps a welcome for 30 days.
+    fn is_kept(&self, now: u64) -> bool { now < self.until_ms.saturating_add(30 * 86_400_000) }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -352,7 +358,7 @@ fn rotate_join_key(link: &mut StoredLink, used: impl FnOnce(&JoinKey) -> Result<
     Ok(true)
 }
 
-fn settle_join_key(base: &Path) -> Result<()> {
+pub(crate) fn settle_join_key(base: &Path) -> Result<()> {
     let _dir = lock_home(base)?;
     let Some(mut link) = load_unlocked(base)? else { return Ok(()) };
     if link.is_active() && settle(base, &mut link)? {

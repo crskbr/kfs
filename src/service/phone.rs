@@ -283,7 +283,9 @@ impl Phone {
             waiting.validate()?;
             // The device may have been suspended since the server sent this batch.
             if waiting.order.expires_ms <= now_ms() { continue }
-            let result = if matches!(waiting.order.action, Action::CreatePool { .. }) {
+            let result = if let Err(e) = pools::check_owner(link, &waiting.order) {
+                Err(e)
+            } else if matches!(waiting.order.action, Action::CreatePool { .. }) {
                 let signed = SignedOrder { order: waiting.order, assertion: waiting.assertion };
                 running.publish(|| pools::make_with(base, link, signed, Some(keys.clone()))).map(drop)
             } else if matches!(waiting.order.action, Action::AcceptPool { .. }) {
@@ -326,6 +328,16 @@ impl Phone {
         }
         Ok(State::Linked)
     }
+}
+
+/// Before a pool here goes: its keys and an acceptance of it are used up, also if the app was
+/// stopped right after joining and has not noted that yet.
+#[cfg(feature = "phone-service")]
+pub(crate) fn before_leaving(base: &Path, keys: &dyn KeyStore) -> Result<()> {
+    if let Some(Record::Linked(mut link)) = load(keys)? && link.is_active() && settle(base, &mut link)? {
+        save(keys, Record::Linked(link))?;
+    }
+    Ok(())
 }
 
 fn valid_id(id: &str) -> bool {
