@@ -213,6 +213,93 @@ fn a_false_welcome_is_refused() {
     for base in [a, b, c] { std::fs::remove_dir_all(base).unwrap(); }
 }
 
+/// The passkey and organization of somebody else, who shares a pool with `owner()` or the reverse.
+fn signed_by(seed: u8, org: &str, pool_id: String, executor: EndpointId, action: Action) -> SignedOrder {
+    let (mut key, signing) = passkey(seed);
+    key.org_id = org.into();
+    let order = Order { version: 1, org_id: org.into(), pool_id, executor, action, id: Hex32(rand::random()),
+        issued_ms: now_ms(), expires_ms: now_ms() + 600_000 };
+    SignedOrder { assertion: assertion(&order, &key, &signing), order }
+}
+
+fn guest(name: &str, url: &str) -> PathBuf {
+    let base = linked(name, url);
+    let mut link = load(&base).unwrap().unwrap();
+    let (mut key, _) = passkey(9);
+    key.org_id = "02".repeat(16);
+    link.pinned = Some(PinnedPasskeys { org_id: key.org_id.clone(), at_ms: 1, passkeys: vec![key] });
+    write_durable(&file_path(&base), &serde_json::to_vec(&link).unwrap()).unwrap();
+    base
+}
+
+#[test]
+fn a_shared_pool_is_joined_only_after_both_owners_agreed() {
+    let url = "https://console.example";
+    let (a, b) = (linked("share-a", url), guest("share-b", url));
+    let org = "02".repeat(16);
+    let (cfg, mut log) = opened(&pools::make(&a, create(&[(&a, KeepMode::Used)])).unwrap());
+    let me = cfg.key().public();
+    let pool_id = service_pool_id(&cfg.pool);
+    let mut add = |keep| {
+        let ring = log.view().unlock(&me, &cfg.seal());
+        let signed = order(Some(cfg.pool), me, Action::AddDevices { members: members(&[(&b, keep)]) });
+        log.carry_out(&cfg.key(), signed.clone(), &ring, now_ms()).unwrap();
+        (signed.order.id, pools::welcomes(&cfg.key(), cfg.pool, &log, &signed.order.id, vec![]).unwrap()[0].1.clone())
+    };
+    let key = join_key(&b).device().public();
+    let settings = members(&[(&b, KeepMode::Recent)])[0].settings.clone();
+    let accept = |seed, org: &str, pool: &str, to| signed_by(seed, org, pool.into(), to, Action::AcceptPool { settings: settings.clone() });
+    let (id, welcome) = add(KeepMode::Recent);
+    let refused = |what: &str| {
+        assert!(pools::join(&b, &id, &welcome).unwrap_err().is::<pools::Unusable>(), "{what}");
+        assert!(layout::private_homes(&b).unwrap().is_empty(), "{what}");
+    };
+    refused("nobody here accepted it");
+
+    // Only the passkey this device knows, for this device and its organization, and in time.
+    assert!(pools::accept(&b, &accept(7, &owner().org_id, &pool_id, key)).is_err());
+    assert!(pools::accept(&b, &accept(8, &org, &pool_id, key)).is_err());
+    assert!(pools::accept(&b, &accept(9, &org, &pool_id, me)).is_err());
+    let mut changed = accept(9, &org, &pool_id, key);
+    changed.order.pool_id = "03".repeat(32);
+    assert!(pools::accept(&b, &changed).is_err());
+    let mut changed = accept(9, &org, &pool_id, key);
+    if let Action::AcceptPool { settings } = &mut changed.order.action { settings.keep = KeepMode::All }
+    assert!(pools::accept(&b, &changed).is_err());
+    refused("no valid order");
+
+    pools::accept(&b, &accept(9, &org, &"03".repeat(32), key)).unwrap();
+    refused("another pool was accepted");
+    let other = signed_by(9, &org, pool_id.clone(), key, Action::AcceptPool { settings: DeviceSettings { keep: KeepMode::All, limit: None, mount: true } });
+    pools::accept(&b, &other).unwrap();
+    refused("other settings were accepted");
+    pools::accept(&b, &accept(9, &org, &pool_id, key)).unwrap();
+    assert_eq!(status(&b).unwrap().accepted_pools, 2);
+    let mut old = load(&b).unwrap().unwrap();
+    let kept = old.accepted.clone();
+    for a in &mut old.accepted { a.until_ms = 1 }
+    write_durable(&file_path(&b), &serde_json::to_vec(&old).unwrap()).unwrap();
+    refused("it was accepted too long ago");
+    old.accepted = kept;
+    write_durable(&file_path(&b), &serde_json::to_vec(&old).unwrap()).unwrap();
+
+    pools::join(&b, &id, &welcome).unwrap();
+    let home = layout::private_homes(&b).unwrap().pop().unwrap();
+    let (joined, theirs) = opened(&home);
+    assert_eq!(joined.pool, cfg.pool);
+    assert!(theirs.view().unlock(&joined.key().public(), &joined.seal()).contains_key(&log_epoch(&a)));
+    // Used up: once this device has left, the pool's owner cannot put it back alone.
+    assert_eq!(load(&b).unwrap().unwrap().accepted.iter().map(|a| a.pool_id.clone()).collect::<Vec<_>>(), ["03".repeat(32)]);
+    std::fs::remove_dir_all(&home).unwrap();
+    let (id, welcome) = add(KeepMode::Recent);
+    assert!(pools::join(&b, &id, &welcome).unwrap_err().is::<pools::Unusable>());
+    for base in [a, b] { std::fs::remove_dir_all(base).unwrap(); }
+}
+
+fn log_epoch(base: &Path) -> crate::members::KeyId {
+    opened(&layout::private_homes(base).unwrap()[0]).1.view().epoch().unwrap().1
+}
+
 #[test]
 fn a_new_device_knows_of_removals_from_the_start() {
     let url = "https://console.example";

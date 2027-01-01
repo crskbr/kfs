@@ -125,6 +125,10 @@ impl OrderExecutor for LocalExecutor {
             let home = pools::make(&self.base, SignedOrder { order, assertion })?;
             return Ok(format!("made the pool in {}", home.display()));
         }
+        if matches!(order.action, Action::AcceptPool { .. }) {
+            pools::accept(&self.base, &SignedOrder { order, assertion })?;
+            return Ok("accepted a shared pool; its owner can now add this device".into());
+        }
         let home = self.home(&order.pool_id).await?;
         let reply = request(&home, &Request::RunOrder { order, assertion }).await?;
         reply.as_str().map(str::to_owned).context("pool returned an invalid order result")

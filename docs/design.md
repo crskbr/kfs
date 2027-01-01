@@ -462,6 +462,14 @@ admin device to lose or to steal.
   pinned. The first check is needed because the service has the order as well, and could found
   a pool of its own with it. The welcome has no pool key: that comes from a member over the
   ordinary connection, once both are online.
+- **Another organization's pool** trusts passkeys that the guest's device never pinned, so that
+  device needs its own owner's word first. Its passkey signs `accept_pool` (tag 11) with the pool's ID and
+  the settings there. The ID comes from the root key that signed the founding passkeys, so it settles
+  whose orders count. The device keeps the consent for 7 days and joins only that pool, with those
+  settings. The pool's owner then signs an ordinary `add_devices`, so members on older versions
+  need no change. Joining uses the consent up, so the owner cannot bring back a device that left.
+  The consent never enters a log. The guest's passkeys have no say in the pool, which is why the
+  device's settings there cannot be changed later without joining again.
 - **Interruption.** A new pool is prepared in `making-pool` and appears under `pools/` in one rename.
   What is left to do is a file in it: `welcome-<order>` until the service has the welcomes,
   `recovery.key` until the code is saved. Orders are repeated safely: the log is asked first
@@ -832,6 +840,8 @@ generated on this device carry that name in the existing ticket field.
   availability. They can download from peers without the stable marker but do not rely on them to
   satisfy the target or release a wanted copy. Upgrade all holders before relying on the
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
+- A device that does not know `accept_pool` could not read a list of orders with one in it.
+  Devices therefore report `can_accept_pools`, and the console refuses the order for others.
 - `Founding` and `Ordered` operations are kept but ignored by an older build. It cannot join a
   pool made in the console, and a device that goes back to one stops there: it sees only the root as
   a member, so it refuses to connect to the others and changes nothing.

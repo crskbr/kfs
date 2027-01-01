@@ -286,6 +286,11 @@ impl Phone {
             let result = if matches!(waiting.order.action, Action::CreatePool { .. }) {
                 let signed = SignedOrder { order: waiting.order, assertion: waiting.assertion };
                 running.publish(|| pools::make_with(base, link, signed, Some(keys.clone()))).map(drop)
+            } else if matches!(waiting.order.action, Action::AcceptPool { .. }) {
+                let signed = SignedOrder { order: waiting.order, assertion: waiting.assertion };
+                let result = pools::accept_with(link, &signed);
+                if result.is_ok() { save(&*keys, Record::Linked(Box::new(link.clone())))?; }
+                result
             } else {
                 let Some(result) = running.execute(&waiting.order, &waiting.assertion) else { continue };
                 result.map(drop)
@@ -328,10 +333,11 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn settle(base: &Path, link: &mut StoredLink) -> Result<bool> {
-    rotate_join_key(link, |key| {
+    let rotated = rotate_join_key(link, |key| {
         let me = key.device().public();
         Ok(crate::layout::private_homes(base)?.iter().any(|home| Config::external_device(home).is_ok_and(|id| id == me)))
-    })
+    })?;
+    Ok(rotated | pools::forget_joined(base, link)?)
 }
 
 fn pin(link: &mut StoredLink, org: OrgPasskeys) -> Result<bool> {

@@ -906,6 +906,22 @@ device can do these by itself, so `puddle invite` and `puddle remove` refuse in 
 removed device is out for good. To bring that computer back, run `puddle down` and `puddle up`,
 approve it again, and add it as a new device.
 
+### Share a pool with someone outside your organization
+
+Open the pool in the console, choose **Share pool** and send the link to that person. It works
+once, for 7 days. They sign in with GitHub, which gives them an organization of their own, link a device, choose it under
+**Shared with you** and approve with their passkey. The pool's page then shows that device. Check
+with them that it is theirs, and choose **Approve**. It joins when it is next online. Each further
+device takes the same two approvals.
+
+This shares the whole pool: their devices can read, change and delete every file, like yours. Only
+you can add or remove devices. Removing one stops new changes from reaching it, but cannot take
+back the files it has. They can take a device out with `puddle leave`. To put it back or change how it
+is set up, remove it in the console first, and let them offer it again. Their device needs a version
+of Puddle that can join shared pools; the console says so if it does not.
+
+### Keep the recovery code
+
 The recovery code is sealed for your passkeys and kept in the console. Only a browser in which
 you use one of those passkeys can open it, not the service. If none of your passkeys can do that,
 the console says so. Run this on the device that made the pool and write the code down:
