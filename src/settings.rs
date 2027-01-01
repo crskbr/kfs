@@ -109,9 +109,20 @@ pub fn save(home: &Path, changes: Saved) -> Result<()> {
 /// Take over what the console says for this device. That it keeps everything is in the member
 /// log, where others can see it.
 #[cfg(feature = "service")]
-pub fn apply(home: &Path, new: &crate::orders::DeviceSettings) -> Result<()> {
+pub fn apply(home: &Path, new: &crate::orders::DeviceSettings, phone: bool) -> Result<()> {
+    let new = if phone { for_phone(new) } else { new.clone() };
     let mode = if new.keep == crate::orders::KeepMode::Recent { Offload::Recent } else { Offload::Off };
     update(home, Saved { cache: new.limit, mount: Some(new.mount), ..mode.saved() }, new.limit.is_none())
+}
+
+/// A phone only downloads what it uses, even if asked to keep everything.
+#[cfg(feature = "service")]
+pub(crate) fn for_phone(new: &crate::orders::DeviceSettings) -> crate::orders::DeviceSettings {
+    use crate::orders::KeepMode;
+    let mut settings = new.clone();
+    if settings.keep == KeepMode::All { settings.keep = KeepMode::Used; }
+    settings.limit = settings.limit.or(Some(DEFAULT_CACHE));
+    settings
 }
 
 /// Apply a whole `puddle set` command in one rename, including a cache reset.

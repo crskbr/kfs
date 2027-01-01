@@ -112,6 +112,7 @@ pub struct PoolStatus {
     pub unavailable: u64, pub cached: u64, pub cache_limit: u64, pub history_days: Option<u32>,
     pub used_bytes: u64, pub held_files: Option<u64>, pub needs_backup: Option<u64>,
     pub deletes_paused: Option<u64>, pub online_peers: u64, pub offload: bool,
+    pub console_mount: Option<bool>,
 }
 
 #[derive(uniffi::Record)]

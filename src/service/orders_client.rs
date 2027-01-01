@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Small untrusted mailbox boundary for passkey orders. The local pool daemon
 //! performs every authorization check; this client only carries JSON.
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::time::Duration;
+#[cfg(feature = "cli")]
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{node::control::{Request, request}, orders::{Action, Assertion, Hex32, Order, SignedOrder}};
+use crate::orders::{Assertion, Hex32, Order};
+#[cfg(feature = "cli")]
+use crate::{node::control::{Request, request}, orders::{Action, SignedOrder}};
 
 use super::{OrgPasskeys, pools, read_bounded};
 
 const MAX_ORDERS_BYTES: usize = 128 * 1024;
 /// Four at a time, as base64url in JSON.
+#[cfg(feature = "cli")]
 const POOL_START: Duration = Duration::from_secs(20);
 const MAX_WELCOMES_BYTES: usize = 4 * (pools::MAX_WELCOME / 3 * 4 + 1024);
 
@@ -34,6 +39,15 @@ pub struct WaitingOrder {
     pub assertion: Assertion,
     #[serde(default)]
     pub text: Option<String>,
+}
+
+impl WaitingOrder {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(self.id.len() == 32 && self.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid service action id");
+        ensure!(self.text.as_ref().is_none_or(|s| s.len() <= 256), "service action text is too long");
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -68,9 +82,7 @@ pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &
     for waiting in orders {
         // `puddle down` may have run since these arrived, or since the last one.
         if !linked() { return Ok(()) }
-        ensure!(waiting.id.len() == 32 && waiting.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid service action id");
-        ensure!(waiting.text.as_ref().is_none_or(|s| s.len() <= 256), "service action text is too long");
+        waiting.validate()?;
         let result = executor.execute(waiting.order, waiting.assertion).await;
         let (status, message) = match result {
             Ok(done) => {
@@ -88,8 +100,10 @@ pub async fn process<M: OrderMailbox, E: OrderExecutor>(mailbox: &M, executor: &
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 pub struct LocalExecutor { pub registry: Arc<super::PoolRegistry>, pub base: PathBuf }
 
+#[cfg(feature = "cli")]
 impl LocalExecutor {
     /// Looked up for each order: the device can have joined since it asked for one, and a refused
     /// order has to be signed again. So wait for a pool that is here but has not started yet.
@@ -104,6 +118,7 @@ impl LocalExecutor {
     }
 }
 
+#[cfg(feature = "cli")]
 impl OrderExecutor for LocalExecutor {
     async fn execute(&self, order: Order, assertion: Assertion) -> Result<String> {
         if matches!(order.action, Action::CreatePool { .. }) {
@@ -164,6 +179,7 @@ impl HttpMailbox<'_> {
     }
 
     /// Sends what the devices named in an order need to join. True if some are left.
+    #[cfg(feature = "cli")]
     pub async fn tell(&self, homes: &BTreeMap<String, PathBuf>) -> bool {
         let mut left = false;
         for home in homes.values() {
@@ -177,8 +193,13 @@ impl HttpMailbox<'_> {
         left
     }
 
+    #[cfg(feature = "cli")]
     async fn tell_one(&self, home: &std::path::Path, order: &Hex32) -> Result<()> {
         let list: Vec<(String, String)> = serde_json::from_value(request(home, &Request::Welcomes { order: *order }).await?)?;
+        self.send_welcomes(home, order, list).await
+    }
+
+    pub(super) async fn send_welcomes(&self, home: &std::path::Path, order: &Hex32, list: Vec<(String, String)>) -> Result<()> {
         for (device, sealed) in list {
             let body = serde_json::to_vec(&serde_json::json!({ "order_id": order, "device_key": device, "sealed": sealed }))?;
             let call = self.client.post(format!("{}/v1/welcomes", self.base_url));
@@ -191,6 +212,7 @@ impl HttpMailbox<'_> {
 
     /// Puts the recovery code of pools made here where only the owner's passkey opens it, and
     /// forgets it here once it is certainly there.
+    #[cfg(feature = "cli")]
     pub async fn back_up(&self, homes: &BTreeMap<String, PathBuf>) {
         for home in homes.values() {
             if let Err(e) = self.back_up_one(home).await {
@@ -199,7 +221,7 @@ impl HttpMailbox<'_> {
         }
     }
 
-    async fn back_up_one(&self, home: &std::path::Path) -> Result<()> {
+    pub(super) async fn back_up_one(&self, home: &std::path::Path) -> Result<()> {
         let Some((pool, backup)) = pools::backup(home)? else { return Ok(()) };
         let url = format!("{}/v1/pools/{pool}/backup", self.base_url);
         let limit = 256 * 1024;
@@ -226,7 +248,7 @@ impl OrderMailbox for HttpMailbox<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 mod tests {
     use super::*;
     use std::sync::Mutex;

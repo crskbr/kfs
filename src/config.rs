@@ -220,6 +220,19 @@ impl Config {
         self
     }
 
+    #[cfg(feature = "service")]
+    pub(crate) fn with_console_store(mut self, store: Arc<dyn KeyStore>) -> Self {
+        let digest = blake3::derive_key("puddle console pool key store id v1", self.key().public().as_bytes());
+        self.external = Some(ExternalKeys { id: data_encoding::HEXLOWER.encode(&digest[..16]), store });
+        self
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub(crate) fn external_device(home: &Path) -> Result<EndpointId> {
+        let raw = read_config(home)?;
+        Ok(config_json::<ExternalConfig>(home, &raw)?.node_id)
+    }
+
     pub(crate) fn external_keys(&self) -> bool { self.external.is_some() }
 
     pub fn key(&self) -> SecretKey {

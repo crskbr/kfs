@@ -33,12 +33,23 @@ struct PoolsView: View {
                     ProgressView("Opening pools…")
                 } else if model.rows.isEmpty {
                     ContentUnavailableView {
-                        Label("No pools yet", systemImage: "square.stack.3d.up")
+                        Label(model.console.linked ? "No pools yet" : "Welcome to Puddle", systemImage: "square.stack.3d.up")
                     } description: {
-                        Text("Join a pool to see its files here, or start one of your own.")
+                        if model.console.linked {
+                            Text("Add this device to a pool in the console. It will appear here.")
+                        } else {
+                            Text("Sign in to connect this device to your pools.")
+                        }
                     } actions: {
-                        Button("Join a pool") { adding = .join }.buttonStyle(.borderedProminent)
-                        Button("Create a pool") { adding = .create }
+                        if model.console.linked {
+                            Link("Manage in Console", destination: ConsolePage.home).buttonStyle(.borderedProminent)
+                        } else if model.console.state != nil {
+                            SignInControls()
+                        } else if let problem = model.console.problem {
+                            Text(problem)
+                        } else {
+                            ProgressView()
+                        }
                     }
                     .safeAreaInset(edge: .bottom) { versionFooter.padding(.bottom, 12) }
                 } else {
@@ -57,16 +68,20 @@ struct PoolsView: View {
                         }
                     }
                     .refreshable { await model.refresh() }
-                    .toolbar {
-                        Menu("Add pool", systemImage: "plus") {
-                            Button("Join a pool") { adding = .join }
-                            Button("Create a pool") { adding = .create }
-                        }
-                    }
+
                 }
             }
             .navigationTitle("Pools")
             .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu("Add pool", systemImage: "plus") {
+                        Button("Join a pool") { adding = .join }
+                        Button("Create a pool") { adding = .create }
+                    }
+                    NavigationLink { ConsoleSettings() } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                }
                 ToolbarItem(placement: .topBarLeading) {
                     NavigationLink { SyncedIdentities() } label: {
                         Label("Personal Identity", systemImage: "person.crop.circle")

@@ -420,3 +420,167 @@ async fn running_devices_get_a_pool_from_the_console() {
     server.abort();
     for base in bases { std::fs::remove_dir_all(base).unwrap(); }
 }
+
+#[derive(Default)]
+struct Keychain(Mutex<BTreeMap<String, Vec<u8>>>);
+
+impl crate::KeyStore for Keychain {
+    fn load(&self, id: &str) -> Result<Option<Vec<u8>>> { Ok(self.0.lock().unwrap().get(id).cloned()) }
+    fn save(&self, id: &str, record: &[u8]) -> Result<()> { self.0.lock().unwrap().insert(id.into(), record.into()); Ok(()) }
+    fn delete(&self, id: &str) -> Result<()> { self.0.lock().unwrap().remove(id); Ok(()) }
+}
+
+/// The pool that the app runs, if it has opened it.
+#[derive(Default)]
+struct Opened(Option<crate::embedded::Session>);
+
+impl phone::RunningPools for Opened {
+    fn snapshots(&self, machine: &str) -> Vec<phone::Snapshot> {
+        self.0.iter().map(|s| s.phone_snapshot(machine)).collect()
+    }
+    fn publish<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> { operation() }
+    fn execute(&self, order: &Order, assertion: &crate::orders::Assertion) -> Option<Result<String>> {
+        Some(self.0.as_ref()?.run_console_order(order, assertion))
+    }
+    fn welcomes(&self, _: &str, order: &Hex32) -> Option<Result<Vec<(String, String)>>> {
+        Some(self.0.as_ref()?.console_welcomes(order))
+    }
+}
+
+/// Signing in from the phone: approval, expiry, cancelling, and a link that ends.
+#[tokio::test]
+async fn a_phone_signs_in_by_approval_in_the_browser() {
+    use phone::{Phone, State};
+    let answer = Arc::new(Mutex::new("waiting"));
+    let (shared, address) = (answer.clone(), Arc::new(Mutex::new(String::new())));
+    let at = address.clone();
+    let (url, server) = start_server(move |req| {
+        let status = *shared.lock().unwrap();
+        let url = at.lock().unwrap().clone();
+        let reply = match req.path.as_str() {
+            "/v1/link/start" => TestReply::json(200, "OK", &serde_json::json!({ "poll_secret": "poll-secret",
+                "link_code": "ABCD-1234", "url": format!("{url}/d/ABCD-1234"), "expires": now_ms() + 600_000 })),
+            "/v1/link/poll" if status == "gone" => TestReply::status(410, "Gone"),
+            "/v1/link/poll" if status == "waiting" => TestReply::json(200, "OK", &serde_json::json!({ "status": "waiting" })),
+            "/v1/link/poll" => TestReply::json(200, "OK", &serde_json::json!({ "status": "linked", "machine_id": "ab".repeat(16), "token": "machine-token" })),
+            "/v1/report" => TestReply::status(401, "Unauthorized"),
+            _ => TestReply::status(404, "Not Found"),
+        };
+        async move { reply }
+    }).await;
+    *address.lock().unwrap() = url.clone();
+    let base = scratch("phone-sign-in");
+    let keys = Arc::new(Keychain::default());
+    let stored = || String::from_utf8(keys.0.lock().unwrap().values().next().cloned().unwrap_or_default()).unwrap();
+    // A new one each time, as if the app was started again.
+    let begin = async || Phone::with(url.clone()).begin(&*keys, "iPhone".into()).await.unwrap();
+    let step = async || Phone::with(url.clone()).step(&base, keys.clone(), &Opened::default()).await.unwrap();
+    let waiting = State::Waiting(format!("{url}/d/ABCD-1234"));
+
+    assert_eq!(step().await, State::SignedOut);
+    assert_eq!(begin().await, waiting);
+    assert_eq!(step().await, waiting);
+    assert_eq!(Phone::with(url.clone()).cancel(&*keys).unwrap(), State::SignedOut);
+    assert!(stored().is_empty());
+    assert_eq!(begin().await, waiting);
+    *answer.lock().unwrap() = "gone";
+    assert_eq!(step().await, State::Expired);
+    assert!(!stored().contains("poll-secret"));
+    assert_eq!(begin().await, waiting);
+    *answer.lock().unwrap() = "linked";
+    assert_eq!(step().await, State::Linked);
+    assert!(stored().contains("machine-token") && !stored().contains("poll-secret"));
+
+    // The console ends the link. Signing in again works, and signing out needs no network.
+    assert_eq!(step().await, State::Disconnected);
+    assert!(!stored().contains("machine-token"));
+    *answer.lock().unwrap() = "linked";
+    assert_eq!(begin().await, waiting);
+    assert_eq!(step().await, State::Linked);
+    server.abort();
+    Phone::with(url.clone()).sign_out(&*keys).unwrap();
+    assert!(stored().is_empty());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// A phone makes a pool, or joins one, and follows the orders for it while the app runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_gets_pools_and_settings_from_the_console() {
+    use phone::{Phone, State};
+    let state = Arc::new(Mutex::new(Fake::default()));
+    let st = state.clone();
+    let (url, server) = start_server(move |req| { let reply = answer(&st, &req); async move { reply } }).await;
+    let computer = linked("computer", &url);
+    let base = scratch("phone-pools");
+    let keys = Arc::new(Keychain::default());
+    let mut link = new_link(url.clone(), "02".repeat(16), "iPhone", "phone".into(), None, None).unwrap();
+    link.pinned = Some(PinnedPasskeys { org_id: owner().org_id, at_ms: 1, passkeys: vec![owner()] });
+    phone::save_link(&*keys, link).unwrap();
+    let key = || phone::linked(&*keys).unwrap().join_key.clone().unwrap();
+    let member = |key: &JoinKey, keep| OrderMember { device: key.device().public(), seal_key: Hex32(key.seal().public()),
+        settings: DeviceSettings { keep, limit: None, mount: true } };
+    let mut app = Phone::with(url.clone());
+
+    // Joining a pool that a computer made. The phone is told to keep everything.
+    let first = key();
+    let mut both = vec![member(&join_key(&computer), KeepMode::All), member(&first, KeepMode::All)];
+    both.sort_by_key(|m| *m.device.as_bytes());
+    let made = order(None, join_key(&computer).device().public(), Action::CreatePool { name: "family".into(), copies: Some(1), members: both });
+    let home = pools::make(&computer, made.clone()).unwrap();
+    let list = welcomes_of(&home, &made.order.id);
+    let me = first.device().public();
+    {
+        let mut st = state.lock().unwrap();
+        st.machines.insert("phone".into(), me.to_string());
+        st.welcomes.push((data_encoding::HEXLOWER.encode(&made.order.id.0), me.to_string(), list[0].1.clone()));
+    }
+    assert_eq!(app.step(&base, keys.clone(), &Opened::default()).await.unwrap(), State::Linked);
+    assert!(state.lock().unwrap().welcomes.is_empty());
+    let homes = layout::private_homes(&base).unwrap();
+    assert_eq!(homes, [base.join("pools/family")]);
+    assert_ne!(key().device().public(), me, "a key is for one pool");
+    let saved = crate::settings::load(&homes[0]).unwrap();
+    assert_eq!((saved.cache, saved.mount, saved.offload), (Some(crate::settings::DEFAULT_CACHE), Some(true), Some(false)));
+    // The keys are in the Keychain, and not in the folder.
+    let config = std::fs::read_to_string(homes[0].join("config.json")).unwrap();
+    assert!(!config.contains(&data_encoding::HEXLOWER.encode(&first.device().to_bytes())) && !config.contains("secret"));
+    assert_eq!(keys.0.lock().unwrap().len(), 2);
+
+    // An order waits until the app has opened the pool.
+    let pool = opened(&home).0.pool;
+    let set = order(Some(pool), me, Action::SetDevice { device: me, settings: DeviceSettings { keep: KeepMode::Recent, limit: Some(1 << 30), mount: false } });
+    let days = order(Some(pool), me, Action::SetCacheDays { device: me, days: 7 });
+    state.lock().unwrap().orders.insert("phone".into(), vec![("b1".repeat(16), set), ("b2".repeat(16), days)]);
+    app.step(&base, keys.clone(), &Opened::default()).await.unwrap();
+    assert!(state.lock().unwrap().results.is_empty());
+    let (_stop, stopped) = watch::channel(false);
+    let session = crate::embedded::Session::start(&base, "family", iroh::RelayMode::Disabled, keys.clone(), stopped).await.unwrap();
+    assert_eq!(session.console_mount(), Some(true));
+    let running = Opened(Some(session));
+    let report = phone::phone_report(&phone::RunningPools::snapshots(&running, &"02".repeat(16)), &phone::linked(&*keys).unwrap());
+    let (reported, sent) = (&report.pools[0], serde_json::to_value(&report).unwrap());
+    assert_eq!(report.kind, "phone");
+    assert!(!reported.complete && reported.capacity.is_none() && reported.device_proof.is_some());
+    assert_eq!(sent["pools"][0]["settings"], serde_json::json!({ "keep": "used", "limit": crate::settings::DEFAULT_CACHE, "mount": true }));
+    app.step(&base, keys.clone(), &running).await.unwrap();
+    assert_eq!(state.lock().unwrap().results, [("b1".repeat(16), "done".to_owned()), ("b2".repeat(16), "refused".to_owned())]);
+    assert_eq!(running.0.as_ref().unwrap().console_mount(), Some(false));
+    let saved = crate::settings::load(&homes[0]).unwrap();
+    assert_eq!((saved.cache, saved.offload, saved.recent, saved.cache_days), (Some(1 << 30), Some(true), Some(true), None));
+
+    // Making one itself. Its recovery code goes to the console once the pool is open.
+    let second = key();
+    let make = order(None, second.device().public(), Action::CreatePool { name: "mine".into(), copies: Some(1), members: vec![member(&second, KeepMode::Used)] });
+    state.lock().unwrap().orders.insert("phone".into(), vec![("b3".repeat(16), make)]);
+    app.step(&base, keys.clone(), &running).await.unwrap();
+    assert_eq!(state.lock().unwrap().results.last().unwrap(), &("b3".repeat(16), "done".to_owned()));
+    let mine = base.join("pools/mine");
+    assert!(mine.join("recovery.key").exists());
+    let (_stop, stopped) = watch::channel(false);
+    let session = crate::embedded::Session::start(&base, "mine", iroh::RelayMode::Disabled, keys.clone(), stopped).await.unwrap();
+    app.step(&base, keys.clone(), &Opened(Some(session))).await.unwrap();
+    assert!(!mine.join("recovery.key").exists());
+    assert_eq!(state.lock().unwrap().backups.len(), 1);
+    server.abort();
+    for base in [computer, base] { std::fs::remove_dir_all(base).unwrap(); }
+}

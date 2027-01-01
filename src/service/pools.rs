@@ -8,7 +8,7 @@
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use super::{JoinKey, StoredLink};
 use crate::{
     config::{Config, create_home, write_durable},
-    crypto, layout,
+    KeyStore, crypto, layout,
     members::{Log, View},
     node::now_ms,
     orders::{Action, DeviceSettings, Founding, Hex32, Order, SignedOrder, service_pool_id},
@@ -137,13 +137,18 @@ fn names(order: &Order, device: EndpointId) -> bool {
 pub fn join(base: &Path, order_id: &Hex32, sealed: &str) -> Result<()> {
     let _one = PREPARING.lock().unwrap();
     let link = super::load(base)?.filter(StoredLink::is_active).context("this device is not linked")?;
-    let join = link.join_key.clone().context("no join key")?;
-    if own_pool(base, |_, log| log.admitting().iter().any(|o| o.id == *order_id))?.is_some() {
-        // Stopped after joining, before the service heard of it.
-        return super::settle_join_key(base);
-    }
+    join_with(base, &link, order_id, sealed, None)?;
+    super::settle_join_key(base)
+}
+
+pub(super) fn join_with(base: &Path, link: &StoredLink, order_id: &Hex32, sealed: &str,
+    store: Option<Arc<dyn KeyStore>>) -> Result<()>
+{
+    let join = link.join_key.as_ref().context("no join key")?;
+    // Stopped after joining, before the service heard of it.
+    if own_pool(base, |_, log| log.admitting().iter().any(|o| o.id == *order_id))?.is_some() { return Ok(()) }
     ensure!(link.pinned.is_some(), "this device knows no passkey of its owner yet");
-    let (mut log, view, peers) = open_welcome(&link, &join, order_id, sealed).context(Unusable)?;
+    let (mut log, view, peers) = open_welcome(link, join, order_id, sealed).context(Unusable)?;
     ensure!(own_pool(base, |cfg, _| cfg.pool == view.pool)?.is_none(), "this device is already in that pool");
     let governed = view.governed.as_ref().expect("checked");
     let settings = governed.settings.get(&join.device().public()).context("the pool has no settings for this device")?;
@@ -151,8 +156,7 @@ pub fn join(base: &Path, order_id: &Hex32, sealed: &str) -> Result<()> {
     let mut cfg = Config::with_keys(view.pool, name, crate::device_name(link.name.clone())?, &join.device(), &join.seal());
     cfg.peers = peers;
     log.name_self(&cfg.key(), cfg.as_device(), now_ms())?;
-    let home = publish(base, cfg, &log, settings, |_| Ok(()))?;
-    super::settle_join_key(base)?;
+    let home = publish(base, cfg, &log, settings, store, |_| Ok(()))?;
     tracing::info!(target: "puddle", "joined the pool in {}", home.display());
     Ok(())
 }
@@ -166,11 +170,16 @@ fn founded_name(founding: &Founding) -> Result<String> {
 /// Makes the pool that was ordered, or finds it if that was done before.
 pub fn make(base: &Path, create: SignedOrder) -> Result<PathBuf> {
     let _one = PREPARING.lock().unwrap();
+    let link = super::load(base)?.filter(StoredLink::is_active).context("this device is not linked")?;
+    let home = make_with(base, &link, create, None)?;
+    super::settle_join_key(base)?;
+    Ok(home)
+}
+
+pub(super) fn make_with(base: &Path, link: &StoredLink, create: SignedOrder, store: Option<Arc<dyn KeyStore>>) -> Result<PathBuf> {
     if let Some(home) = own_pool(base, |_, log| log.view().governed.is_some_and(|g| g.founding.create.order == create.order))? {
-        super::settle_join_key(base)?;
         return Ok(home);
     }
-    let link = super::load(base)?.filter(StoredLink::is_active).context("this device is not linked")?;
     let join = link.join_key.clone().context("no join key")?;
     let pinned = link.pinned.as_ref().context("this device knows no passkey of its owner yet")?;
     let me = join.device().public();
@@ -183,17 +192,15 @@ pub fn make(base: &Path, create: SignedOrder) -> Result<PathBuf> {
     let cfg = Config::with_keys(root.public(), name, crate::device_name(link.name.clone())?, &join.device(), &join.seal());
     let (mut log, _) = Log::found(&root, &cfg.as_device(), founding, now_ms())?;
     log.name_self(&cfg.key(), cfg.as_device(), now_ms())?;
-    let home = publish(base, cfg, &log, &settings, |dir| {
+    publish(base, cfg, &log, &settings, store, |dir| {
         write_durable(&dir.join(RECOVERY), Zeroizing::new(crypto::recovery_encode(&root.to_bytes())).as_bytes())?;
         mark_due(dir, &order_id)
-    })?;
-    super::settle_join_key(base)?;
-    Ok(home)
+    })
 }
 
-fn own_pool(base: &Path, want: impl Fn(&Config, &Log) -> bool) -> Result<Option<PathBuf>> {
+fn own_pool(base: &Path, want: impl Fn(&crate::config::Metadata, &Log) -> bool) -> Result<Option<PathBuf>> {
     for home in layout::private_homes(base)? {
-        let Ok(cfg) = Config::load(&home) else { continue };
+        let Ok(cfg) = crate::config::metadata(&home) else { continue };
         let Ok(log) = fs::read(home.join("members.bin")).map_err(Into::into).and_then(|b| Log::decode(cfg.pool, &b)) else { continue };
         if want(&cfg, &log) { return Ok(Some(home)) }
     }
@@ -207,14 +214,14 @@ pub fn is_here(base: &Path, pool_id: &str) -> Result<bool> {
 
 /// Fills a folder nobody looks at, and moves it into place. Cut off before that, the next
 /// attempt starts over: nothing in it was used.
-fn publish(base: &Path, mut cfg: Config, log: &Log, settings: &DeviceSettings, more: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+fn publish(base: &Path, mut cfg: Config, log: &Log, settings: &DeviceSettings, store: Option<Arc<dyn KeyStore>>, more: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
     let pools = base.join("pools");
     create_home(&std::path::absolute(&pools)?)?;
     let staged = base.join("making-pool");
     if staged.try_exists()? { fs::remove_dir_all(&staged)?; }
     let wanted = cfg.name.clone();
     let taken: Vec<String> = layout::private_homes(base)?.iter()
-        .filter_map(|h| Some(layout::nfc(&Config::load(h).ok()?.name).to_lowercase())).collect();
+        .filter_map(|h| Some(layout::nfc(&crate::config::metadata(h).ok()?.name).to_lowercase())).collect();
     let free = |name: &str| Ok::<_, anyhow::Error>(!taken.contains(&layout::nfc(name).to_lowercase()) && !pools.join(name).try_exists()?);
     let mut n = 1;
     while !free(&cfg.name)? {
@@ -224,7 +231,11 @@ fn publish(base: &Path, mut cfg: Config, log: &Log, settings: &DeviceSettings, m
         cfg.name = format!("{}{tail}", wanted[..wanted.floor_char_boundary(64 - tail.len())].trim_end());
     }
     create_home(&std::path::absolute(&staged)?)?;
-    crate::settings::apply(&staged, settings)?;
+    let phone = store.is_some();
+    // A join key belongs to one pool. Retry with the same Keychain slot even if
+    // the app stopped after saving the keys and before publishing config.json.
+    let cfg = if let Some(store) = store { cfg.with_console_store(store) } else { cfg };
+    crate::settings::apply(&staged, settings, phone)?;
     more(&staged)?;
     cfg.init_locked(&staged, log)?;
     let home = pools.join(&cfg.name);
@@ -292,7 +303,7 @@ pub struct Backup {
 /// backup. It is saved before it is sent, since sealing again gives something else.
 pub fn backup(home: &Path) -> Result<Option<(String, Backup)>> {
     let Some(code) = unsaved_code(home)? else { return Ok(None) };
-    let cfg = Config::load(home)?;
+    let cfg = crate::config::metadata(home)?;
     let pool_id = service_pool_id(&cfg.pool);
     match fs::read(home.join(BACKUP)) {
         Ok(saved) => return Ok(Some((pool_id, serde_json::from_slice(&saved).context("damaged backup")?))),

@@ -190,7 +190,10 @@ iPhone or iPad the app and the extension share the work:
   gets a number, and if its folder is gone it goes to the top folder. A deletion does nothing
   if the file has changed since.
 
-A pool is shown only after the user turns it on, because iOS keeps readable copies.
+iOS keeps readable copies of files it opens. For a manually joined pool, the user
+chooses **Show in Files app**. For a console pool, the signed device setting
+(`mount`) decides. When the console turns it off, the app first asks iOS to hand
+over its edits and waits until the pool has saved any journal entries.
 
 iOS also wakes the app now and then to sync: for about half a minute, and for some minutes while
 the device is idle. The app opens its pools, makes the changes waiting in the journals, and
@@ -382,8 +385,21 @@ Both ways save the same machine token and pin the same first passkeys. Before se
 a key the device saves a private random seed and derives a retry secret from it, the
 console address and the key. A lost reply can then be retried after a restart. The
 console can replace the token of that same device until the token is used, while the
-key is valid. Sign-in changes no pool and issues no pool key. From then on any pool can be sent to it, with
-nothing to type there. All members are equal; a "storage device" is only one that is told to
+key is valid. Sign-in changes no pool and issues no pool key. From then on any pool can be
+sent to it, with nothing to type there.
+
+On iPhone and iPad the app checks for orders and welcomes
+while it is running, including during its existing background sync. A paused app
+leaves work waiting until it runs again or the order expires. The Files extension
+has its own engine build without the console client.
+
+The phone signs in through the browser. It stores the pending poll secret or the
+machine token, pinned passkeys and current join key as one device-only Keychain
+record. It replaces the pending record before using a token and saves new pool
+keys in the existing per-pool Keychain records. If the console ends the link, the phone keeps
+the passkeys it trusts for the next sign-in, like a computer. Only Sign Out forgets them.
+
+All members are equal; a "storage device" is only one that is told to
 keep everything. The owner's passkeys decide who is in the pool, not any device, so there is no
 admin device to lose or to steal.
 
@@ -402,7 +418,11 @@ admin device to lose or to steal.
   so nobody checks it afterwards: a dishonest member could write down an expired order. That gives
   nothing the owner did not approve, and removal still wins.
 - **Settings** of a device travel in the orders too. The device applies its own; the others read
-  only whether it keeps everything, to count it as a copy. Cache time is a separate local
+  only whether it keeps everything, to count it as a copy. Phones report
+  `kind: "phone"` and no complete copy or keeper capacity. They use a bounded
+  on-demand cache for both `all` and `used`. `recent` uses the same limit
+  and evicts least recently used eligible files first. The device applies the
+  signed size limit, or 5 GiB by default. Cache time is a separate local
   order (tag 3), verified against the founding passkeys and recorded in the replay journal.
   Older devices refuse it. Adding a field to signed settings would make an older member
   unable to read that order in the log. Instead only reports include `cache_days`, including

@@ -10,8 +10,8 @@
 /* Begin PBXBuildFile section */
 		0DF74327089F39178231E37F /* PuddleEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */; };
 		1184594FC490ABE342242257 /* puddle_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* puddle_engine.swift */; };
-		F11E50000000000000000007 /* PuddleEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */; };
-		F11E50000000000000000008 /* puddle_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22B1B5F8638A19C86342EA86 /* puddle_engine.swift */; };
+		F11E50000000000000000007 /* PuddleFilesEngine.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000013 /* PuddleFilesEngine.xcframework */; };
+		F11E50000000000000000008 /* puddle_engine.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000014 /* puddle_engine.swift */; };
 		F11E50000000000000000009 /* PuddleFiles.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000002 /* PuddleFiles.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -61,6 +61,8 @@
 		DAC91D95D35CFB585D1E48BB /* Puddle.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Puddle.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		EBC2E58065A43C5BB3E46A13 /* PuddleTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PuddleTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		F11E50000000000000000002 /* PuddleFiles.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = PuddleFiles.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F11E50000000000000000013 /* PuddleFilesEngine.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = PuddleFilesEngine.xcframework; path = build/files/PuddleFilesEngine.xcframework; sourceTree = "<group>"; };
+		F11E50000000000000000014 /* puddle_engine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FilesEngine.swift; path = files/puddle_engine.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -161,7 +163,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				F11E50000000000000000007 /* PuddleEngine.xcframework in Frameworks */,
+				F11E50000000000000000007 /* PuddleFilesEngine.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -199,6 +201,7 @@
 			isa = PBXGroup;
 			children = (
 				22B1B5F8638A19C86342EA86 /* puddle_engine.swift */,
+				F11E50000000000000000014 /* puddle_engine.swift */,
 			);
 			path = build;
 			sourceTree = "<group>";
@@ -207,6 +210,7 @@
 			isa = PBXGroup;
 			children = (
 				07AF96C63A7A4113B7EB06C5 /* PuddleEngine.xcframework */,
+				F11E50000000000000000013 /* PuddleFilesEngine.xcframework */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";

@@ -178,9 +178,9 @@ impl Settings {
     }
 
     /// Offload that keeps recently used files: the least recently used leave only when space
-    /// is needed. Phones ignore it, and it means nothing without `offload`.
+    /// is needed. It means nothing without `offload`.
     pub fn recent(&self) -> bool {
-        !self.transient && self.offload() && self.flags.recent.or(self.saved.read().unwrap().recent).unwrap_or(false)
+        self.offload() && self.flags.recent.or(self.saved.read().unwrap().recent).unwrap_or(false)
     }
 
     /// Whether `cache_limit` applies. Recent mode has no limit unless one was set, and neither
@@ -2579,6 +2579,24 @@ impl Core {
         }
     }
 
+    pub(crate) fn console_settings(&self) -> Option<crate::orders::DeviceSettings> {
+        self.members.read().unwrap().view.governed.as_ref()?.settings.get(&self.ep.id()).cloned()
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub(crate) fn console_pool_id(&self) -> String {
+        crate::service::service_pool_id(&self.pool)
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub(crate) fn phone_snapshot(&self, machine_id: &str) -> crate::service::phone::Snapshot {
+        use crate::service::{CONSOLE, key_proof_message, service_pool_id};
+        let pool = self.service_snapshot();
+        let message = key_proof_message("device", CONSOLE, machine_id, &service_pool_id(&pool.pool));
+        let proof = data_encoding::HEXLOWER.encode(&self.key.sign(&message).to_bytes());
+        crate::service::phone::Snapshot { home: self.set.home.clone(), pool, proof }
+    }
+
     /// Cached summary of this pool for the optional service reporter. Reuses `status_counts`
     /// so gathering a report does not rescan files or blobs.
     #[cfg(feature = "service")]
@@ -2599,10 +2617,12 @@ impl Core {
             let mut settings = g.settings.get(&self.ep.id())?.clone();
             settings.limit = self.set.cache_set();
             settings.mount = self.set.mount();
-            if settings.keep != crate::orders::KeepMode::All {
+            // A phone does not keep everything, even if told to.
+            if self.set.transient || settings.keep != crate::orders::KeepMode::All {
                 settings.keep = if self.set.recent() { crate::orders::KeepMode::Recent } else { crate::orders::KeepMode::Used };
             }
-            Some(crate::service::ReportedSettings { settings, cache_days: self.set.cache_days() })
+            Some(crate::service::ReportedSettings { settings,
+                cache_days: (!self.set.transient).then(|| self.set.cache_days()) })
         });
         crate::service::PoolSnapshot {
             settings: reported,
@@ -2973,7 +2993,7 @@ mod tests {
     fn offload_modes_decide_what_recent_and_limits_mean() {
         let home = std::env::temp_dir().join(format!("puddle-test-modes-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&home).unwrap();
-        // (offload, recent, cache limited, uncounted) for a computer; a phone ignores recent.
+        // (offload, recent, cache limited, uncounted) for a computer and a phone.
         let mode = |saved: settings::Saved, transient: bool| {
             let mut set = Settings::new(home.clone(), home.clone(), RelayMode::Disabled, Discovery::default(), saved);
             set.transient = transient;
@@ -2985,7 +3005,7 @@ mod tests {
         assert_eq!(mode(recent, false), (true, true, false, true));
         assert_eq!(mode(settings::Saved { cache: Some(1 << 20), ..recent }, false), (true, true, true, true));
         assert_eq!(mode(settings::Saved { recent: Some(true), ..Default::default() }, false), (false, false, true, false), "recent alone means off");
-        assert_eq!(mode(recent, true), (true, false, true, true), "a phone ignores recent");
+        assert_eq!(mode(settings::Saved { cache: Some(settings::DEFAULT_CACHE), ..recent }, true), (true, true, true, true));
         let timed = settings::Saved { cache_days: Some(7), ..Default::default() };
         assert_eq!(mode(timed, false), (false, false, true, true));
         assert_eq!(mode(settings::Saved { cache_days: Some(3), ..timed }, false), (false, false, true, false));

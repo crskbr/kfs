@@ -2,6 +2,8 @@
 //! Synchronous bindings. Run calls off the UI thread. Each Engine owns one
 //! runtime. A Pool refers to exactly one start, even after a later restart.
 mod catalog;
+#[cfg(feature = "console")]
+mod console;
 mod db;
 mod journal;
 mod light;
@@ -90,6 +92,8 @@ pub struct Engine {
     relay: String,
     sessions: Mutex<HashMap<String, Arc<Pool>>>,
     enrollment: Mutex<()>,
+    #[cfg(feature = "console")]
+    console: Mutex<puddle::service::phone::Phone>,
 }
 
 #[derive(uniffi::Object)]
@@ -131,7 +135,10 @@ impl Engine {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
                 .enable_all().build().map_err(|_| EngineError::other("Cannot create runtime"))?;
             Ok(Self { runtime: Arc::new(runtime), base: base.into(), keys: Arc::new(Keys(keys)),
-                relay, sessions: Mutex::default(), enrollment: Mutex::default() })
+                relay, sessions: Mutex::default(), enrollment: Mutex::default(),
+                #[cfg(feature = "console")]
+                console: Mutex::default(),
+            })
         })
     }
 

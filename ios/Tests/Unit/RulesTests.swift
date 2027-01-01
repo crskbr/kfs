@@ -3,6 +3,21 @@ import XCTest
 @testable import Puddle
 
 final class RulesTests: XCTestCase {
+    func testConsoleApprovalPage() {
+        let page = "https://console.puddlefs.com/d/ABCD-1234"
+        XCTAssertEqual(ConsolePage.approval(page)?.absoluteString, page)
+        for address in [
+            "http://console.puddlefs.com/d/ABCD-1234",
+            "https://console.puddlefs.com:444/d/ABCD-1234",
+            "https://console.puddlefs.com@elsewhere.example/d/ABCD-1234",
+            "https://console.puddlefs.com/d/ABCD-1234?redirect=example",
+            "https://console.puddlefs.com/d/%2F",
+            "https://console.puddlefs.com/d/"
+        ] {
+            XCTAssertNil(ConsolePage.approval(address), address)
+        }
+    }
+
     func testNoDoubleStart() {
         var life = Lifecycle()
         XCTAssertEqual(life.request(true), .start)

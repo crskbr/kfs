@@ -9,6 +9,7 @@ repository = "https://github.com/puddlefs/puddle"
 default = ["cli", "service"]
 cli = ["dep:clap", "dep:tracing-subscriber"]
 service = ["dep:reqwest", "dep:rustls"]
+phone-service = ["service"]
 
 [[bin]]
 name = "puddle"

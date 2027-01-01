@@ -6,7 +6,10 @@ Run `ios/build-engine.sh` with the Rust targets `aarch64-apple-ios` and
 `aarch64-apple-ios-sim` installed. Link `ios/build/PuddleEngine.xcframework`
 as a static library, add `ios/build/puddle_engine.swift` to the app target, and
 link `-lresolv -framework Network -framework SystemConfiguration`. Both slices
-target iOS 26. Run `ios/tests/test.sh` on a Mac for the Swift 6 smoke test.
+target iOS 26. The Files target links the separate
+`ios/build/files/PuddleFilesEngine.xcframework` and its generated Swift source,
+built without console support. Run `ios/Tests/test.sh` on a Mac for the Swift 6
+smoke test.
 
 ## Lifetime
 
