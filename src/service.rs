@@ -568,6 +568,9 @@ pub enum LinkOutcome {
     Cancelled,
 }
 
+/// The hosted console, where `puddle up` links a device unless it is told another.
+pub const CONSOLE: &str = "https://console.puddlefs.com";
+
 pub async fn link_machine(
     base: &Path,
     service_url: &str,

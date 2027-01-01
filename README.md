@@ -768,13 +768,20 @@ Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.puddle`.
 
-## The console (optional feature)
+Published images are `ghcr.io/puddlefs/puddle:latest`, the last numbered release, and `:edge`,
+which follows `main`. To add a container to the console instead of giving it an invite, run
+`docker compose exec puddle puddle up` and approve it there.
 
-Only available in builds with the `service` feature (`cargo build --features service`).
+## The console
 
-    puddle up --service https://service.example --name laptop
+Optional. Sign in at [console.puddlefs.com](https://console.puddlefs.com) to add devices and
+make pools there. Nothing is sent before you run `puddle up`.
+
+    puddle up --name laptop
     puddle up --status
     puddle down
+
+`--service https://service.example` uses a console of your own instead.
 
 `puddle up` prints what the service will see and a URL to open in your browser. Approve the
 device there with your passkey, and it belongs to your organization. The link is saved in

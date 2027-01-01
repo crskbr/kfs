@@ -86,8 +86,9 @@ jobs:
         run: python3 tests/release.py
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --workspace --locked
+      # The app for iOS has no console sign-in yet.
       - if: steps.changes.outputs.code == 'true'
-        run: cargo test --lib --bin puddle --locked --features service -- service orders members leave
+        run: cargo check --locked --no-default-features --features cli
       - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
       - if: steps.changes.outputs.code == 'true'
@@ -263,6 +264,33 @@ jobs:
           build-args: PUDDLE_BUILD=${{ env.PUDDLE_BUILD }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # What is on main, for devices that do not wait for a numbered release.
+  docker-edge:
+    needs: [linux, docker]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Read the commit time
+        run: echo "PUDDLE_BUILD=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-args: PUDDLE_BUILD=${{ env.PUDDLE_BUILD }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}:edge
+          cache-from: type=gha
 
   docker-release:
     needs: release
