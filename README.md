@@ -44,6 +44,9 @@ To use Puddle without the console, click **+** in the Puddle window:
   Save the recovery code offline. Puddle shows it once and asks for part of it
   back to check that you saved it.
 
+If you lost your devices, choose **Use Recovery Code** in the toolbar's ⋯ menu. See
+[Recover a pool](#recover-a-pool).
+
 Pools mount through a file system extension, which macOS 27 starts turned off. Turn it
 on once in System Settings > General > Login Items & Extensions: choose By Category, then the ⓘ next
 to File System Extensions. The Puddle switch under By App does not work. Until it is on, no pool mounts.
@@ -51,8 +54,8 @@ to File System Extensions. The Puddle switch under By App does not work. Until i
 Open **Advanced Settings** from the menu bar to start Puddle at login or turn on
 **Pool notifications**. Allow notifications when macOS asks.
 Puddle warns you about conflicting edits and less than 512 MiB free on the pool disk.
-It waits an hour before warning that this Mac appears to have the only copy of some
-files, and a day before warning that a storage device is offline. Open the Puddle window
+It waits an hour before warning that some files have fewer stable copies than the pool asks
+for, and a day before warning that a stable device is offline. Open the Puddle window
 to see which pool needs attention and choose **Devices** from the pool's ⋯ menu to check connections.
 Alerts leave out pool, file and device names. Each warning appears once until the
 problem clears. Turn the same switch off to stop notifications and forget the timers.
@@ -97,12 +100,15 @@ stay connected to their peers.
 
 You can still use Puddle without signing in. Use **+** to join with an invitation,
 enroll with a Personal Identity and an admin's address, or create a pool.
-For those pools, turn on **Show in Files app** in the pool’s details.
+For those pools, turn on **Show in Files app** in the pool’s details. **Remove files once
+synced** is there too: while Puddle is open, files you have not used for about a minute leave this
+device, once enough online stable devices hold them to meet the pool's copy target. To open one
+again, a device that has it must be online.
 
-A phone or tablet keeps files you open or mark to keep. **Keep everything** uses
-the same on-demand cache as **Keep what is used** on these devices. **Keep recent
-files** clears older cached files first as space is needed. The cache uses the
-pool's limit, or 5 GB by default, and has no cache time. Pinned files and edits that still need another
+A phone or tablet keeps files you open. In the console, **Stable storage** works like **Keep the
+files used here** on these devices. **Keep recent files only** clears older cached files
+first as space is needed. The cache uses the
+pool's limit, or 5 GB by default, and has no cache time. Edits that still need another
 copy can take extra space. A phone or tablet never counts as a lasting copy.
 
 ## Start from the command line
@@ -170,7 +176,10 @@ Once Puddle reports that `family` is mounted, copy files in: `cp -R Photos ~/pud
     puddle invite                          # editor, one device, seven days
     puddle invite --role reader --uses 3 --days 14
 
-Only admins can invite. Use `--pool NAME` if you have more than one pool.
+Only admins can invite. Invitations and personal identities are for pools made without the
+console. To add a device to a pool made there, see [the console](#make-a-pool-in-the-console).
+
+Use `--pool NAME` if you have more than one pool.
 On Mac, choose **Invite** from the pool’s ⋯ menu to copy the invitation or show
 a QR code. On the other Mac, choose **+ > Join Pool** and paste the invitation or
 scan its code with the camera.
@@ -452,7 +461,7 @@ restart. Removing the shortcut leaves pools and their contents alone.
 
 With Puddle running, load the shortcut in the current shell.
 
-    source <(puddle shell)
+    source /dev/stdin <<<"$(puddle shell)"
     cd /puddle/Family
     cd "/puddle/Family/Shared notes"
 
@@ -525,7 +534,8 @@ Snapshots keep their files regardless.
     puddle set --history 30         # keep old versions for 30 days instead, 1 to 3650
     puddle set --history forever    # never remove them because of their age
 
-This applies to the whole pool, and only an admin can change it, while Puddle is running. A
+This applies to the whole pool, and only an admin can change it, while Puddle is running. In a
+pool made in the console, every device can. A
 shorter time removes older versions within seconds on every device that is online. Setting
 it back does not return them.
 
@@ -580,6 +590,7 @@ Admins and editors can share. The other person needs Puddle, but no pool:
     puddle get puddle://share/... --to ~/Downloads
 
 A link is for one file, in the version you see when you make it. Later edits are not shared.
+You cannot make one for a file whose name starts with a dot.
 It gives no access to anything else in the pool. Send it privately: whoever has it can
 download the file until it expires. `puddle get` never replaces a file that is there already.
 
@@ -619,7 +630,8 @@ You can also see which version of Puddle each device runs. The version number ca
 many builds. “Older version” means another device in the pool has a newer build. For an offline device you see its last report,
 if one is available.
 
-Who may remove whom:
+In a pool made in the console, you remove devices there. Only `puddle leave` and
+`puddle remove --recovery` also work. In other pools:
 
 - An editor or reader can remove only itself, with `puddle leave`.
 - An admin can remove any device that is not an admin. It can remove an admin only if
@@ -681,7 +693,8 @@ device and spread through the signed member log. New pools and pools without an
 explicit target use **Replicate ×2**.
 
 For a pool made in the console, open **Pools**, select the pool and look under
-**Pool storage**. Approve changes with a founding passkey. At least one online
+**Pool storage**. Approve changes with a founding passkey. Any device in the pool can also
+change the target with `puddle set`, without a passkey. At least one online
 member must support console storage changes. Version 0.4.0 can receive the new
 target from that member. When creating a pool in the console, choose up to eight
 copies. After creation you can raise the target to sixteen.
@@ -747,6 +760,9 @@ interrupted, Puddle will not start that pool until you finish with
 `puddle --pool family leave --force`.
 
 ## Storage devices
+
+This is about devices that join with a storage invite. A **Storage box** in a pool made in
+[the console](#make-a-pool-in-the-console) holds the pool key and can read the files.
 
 A storage device keeps encrypted copies of files for the other members. It cannot read
 file names, folder names or contents, and it never gets the pool key. It can see how large
@@ -849,14 +865,16 @@ size, role, held bytes and completeness, with this device's own public key there
 owner's. A device that keeps everything also reports how much of the pool it could hold, and how
 many copies the pool asks for. In a pool made in the console, each device also reports the IDs of
 the latest removals you signed that it has heard of. A device also reports whether unlinking
-is blocked, including when a managed pool is stopped. It never sends file names, paths, contents, member lists, addresses, private keys or
-invites.
+is blocked, including when a managed pool is stopped. It never sends file names, paths, contents, private keys or
+pool invites. When you add a device to a pool, the member list and some addresses pass through the
+service, sealed so that only that device can open them.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without
-printing the token. Before using **Unlink from console**, remove the device from every
-console-managed pool and wait for it to report that it has left. The same rule applies to
-**Sign Out** and `puddle down`, which check local pools offline and stop reporting without
-touching other pools. A pool keeps working while the service is down.
+printing the token. Before using **Unlink from console**, run
+`puddle leave` on the device for every console-managed pool, and wait for it to report that it
+has left. Removing it from the pool in the console does not do this for you. **Sign Out** and
+`puddle down` also refuse until you have left those pools. They check that on the device, so they work offline, and
+leave other pools alone. A pool keeps working while the service is down.
 
 A device removed in the console can sign in again with `puddle up`. It keeps trusting the
 passkeys it knew. If the console no longer offers any of them, it refuses: run `puddle down`
@@ -901,15 +919,22 @@ how each is set up, which you also choose in the console:
 - **Laptop** keeps recently used files until it needs space and enough online
   storage boxes report copies.
 
-Adding a device, removing one and changing its settings are also approved with a passkey. No
-device can do these by itself, so `puddle invite` and `puddle remove` refuse in such a pool. A
-removed device is out for good. To bring that computer back, run `puddle down` and `puddle up`,
-approve it again, and add it as a new device.
+Adding a device, removing one and changing its settings here are also approved with a passkey.
+No device can add or remove another by itself, so `puddle invite` refuses in such a pool, and
+`puddle remove` needs the recovery code. On the device itself, `puddle set` can still change its
+space limit and whether it shows the folder, until the console next changes its settings.
+
+A removed device is out for good. To bring that computer back, run `puddle --pool NAME leave` there
+for every pool made in the console, then `puddle down` and `puddle up`. Approve it again, and add it as a new device.
+
+A pool always trusts the passkeys it was made with, and no others. A passkey you add
+later cannot approve changes to it. One you delete in the console can no longer be used there, but
+the pool and its devices still trust it. See [SECURITY.md](SECURITY.md).
 
 ### Share a pool with someone outside your organization
 
-Open the pool in the console, choose **Share pool** and send the link to that person. It works
-once, for 7 days. They sign in with GitHub, which gives them an organization of their own, link a device, choose it under
+Open the pool in the console, choose **Share pool** and send the link to that person privately:
+whoever opens it first and signs in can use it. It works once, for 7 days. They sign in with GitHub, which gives them an organization of their own, link a device, choose it under
 **Shared with you** and approve with their passkey. The pool's page then shows that device. Check
 with them that it is theirs, and choose **Approve**. It joins when it is next online. Each further
 device takes the same two approvals.
@@ -928,9 +953,25 @@ the console says so. Run this on the device that made the pool and write the cod
 
     puddle recovery-code
 
-Write it down even if the console has it, in case the console is ever gone. Until the code is saved in one of these ways, that device refuses to leave the pool.
+Type `saved` when you have it, and the device erases its copy. It also does that by itself once the
+console has the code, and then the command no longer works. In that case open the
+pool in the console, choose **Show recovery code** and write it down too, in case the console is ever gone. Until the code is saved in one of these ways, that device refuses to leave the pool
+without `--force`, which loses the code.
 With the code, [recover the pool](#recover-a-pool) as usual. It opens only what some device still
 holds: the console has no copy of your files.
+
+### Invite people to the console
+
+In **People**, the owner can choose **Invite someone**. This makes a link for one person, which works once
+and lasts seven days. Send it privately: whoever first signs in through it with a GitHub account
+that is new to the console takes the place.
+
+They can sign in, link their own devices, and see the pools those devices are in. They get no
+files until you add one of their devices to a pool. That device can then read and change every file
+in the pool, like any other. There is no read-only access in such a pool. Only the owner can
+approve changes to pools, and make sign-in keys and invitations.
+
+To remove a person, first remove their devices from every pool.
 
 ### Approve changes to other pools
 
