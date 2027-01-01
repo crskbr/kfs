@@ -3407,6 +3407,10 @@ mod tests {
         core.refresh_wanted().await;
         core.settle_on_stop().await;
         core.rebuild();
+        // It is the one that keeps everything here, so its own copy is the backup.
+        let told = core.info("file").await?;
+        assert_eq!((told["state"].as_str(), told["summary"].as_str()), (Some("stored"), Some("On a device that keeps everything")), "{told}");
+        assert_eq!(core.info("").await?["stored"], 1);
         let h = {
             let mut st = core.state.write().unwrap();
             let Body::File(f) = &st.index.records["file"].heads[0].body else { panic!("not a file") };

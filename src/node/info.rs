@@ -32,12 +32,12 @@ impl Safety {
         }
     }
 
-    fn summary(&self) -> &'static str {
+    fn summary(&self, keeper: &str) -> String {
         match self {
-            Self::Stored => "On a storage device",
-            Self::Copying => "Copying to a storage device",
-            Self::Saving => "Saving your changes",
-            Self::Missing => "Not on a storage device",
+            Self::Stored => format!("On a {keeper}"),
+            Self::Copying => format!("Copying to a {keeper}"),
+            Self::Saving => "Saving your changes".into(),
+            Self::Missing => format!("Not on a {keeper}"),
         }
     }
 }
@@ -72,8 +72,9 @@ fn file_blobs(st: &State, f: &FileBody) -> Option<Vec<(Hash, u64)>> {
 }
 
 /// Whether a storage device has every blob of a file, and if not, why. `here` says whether
-/// every blob has a full copy on some online device (or this device) to pass on.
-fn judge_blobs(st: &State, blobs: &[(Hash, u64)], boxes: &[StorageBox], here: bool, now: u64) -> (Safety, String) {
+/// every blob has a full copy on some online device (or this device) to pass on. `keeper` is what
+/// the pool calls a storage device.
+fn judge_blobs(st: &State, blobs: &[(Hash, u64)], boxes: &[StorageBox], here: bool, keeper: &str, now: u64) -> (Safety, String) {
     let known = || boxes.iter().filter_map(|b| Some((b.name, b.peer?)));
     // The most recent report counts. One from long ago says little.
     let holder = known()
@@ -108,7 +109,7 @@ fn judge_blobs(st: &State, blobs: &[(Hash, u64)], boxes: &[StorageBox], here: bo
     }
     let names: Vec<&str> = boxes.iter().map(|b| b.name).collect();
     let detail = if boxes.is_empty() {
-        "This pool has no storage device.".into()
+        format!("This pool has no {keeper}.")
     } else if online.is_empty() {
         format!("Offline: {}. It will copy the file when it is back.", list(&names))
     } else if !here {
@@ -117,7 +118,7 @@ fn judge_blobs(st: &State, blobs: &[(Hash, u64)], boxes: &[StorageBox], here: bo
         let names: Vec<&str> = online.iter().map(|(n, _)| *n).collect();
         format!("No room for it on: {}.", list(&names))
     } else {
-        "Waiting for a storage device to copy it.".into()
+        format!("Waiting for a {keeper} to copy it.")
     };
     (Safety::Missing, detail)
 }
@@ -193,18 +194,25 @@ impl Core {
             .filter(|(id, _)| m.view.keeps_copies(id))
             .map(|(id, d)| StorageBox { name: &d.device.name, peer: st.peers.get(id) })
             .collect();
+        // In a pool made in the console any device can be set to keep everything, also this one.
+        let keeper = if m.view.is_governed() { "device that keeps everything" } else { "storage device" };
+        let keeps = m.view.keeps_copies(&self.ep.id());
         let mine = |h: &Hash| st.blobs.get(h).is_some_and(|b| b.complete) && !st.damaged.contains(h);
         let check = |f: &FileBody| match file_blobs(&st, f) {
+            Some(blobs) if keeps && blobs.iter().all(|(h, _)| mine(h)) => {
+                (Safety::Stored, "This device keeps every file and has this exact version.".into())
+            }
+            None if keeps => (Safety::Missing, "This device keeps every file, and is still getting this one.".into()),
             Some(blobs) => {
                 let here = blobs.iter().all(|(h, _)| {
                     mine(h) || st.peers.values().any(|p| p.online() && p.complete.contains(h))
                 });
-                judge_blobs(&st, &blobs, &boxes, here, now)
+                judge_blobs(&st, &blobs, &boxes, here, keeper, now)
             }
-            None if boxes.is_empty() => (Safety::Missing, "This pool has no storage device.".into()),
+            None if boxes.is_empty() => (Safety::Missing, format!("This pool has no {keeper}.")),
             None => (
                 Safety::Missing,
-                "Its chunk list has not been read here yet, so it is not known whether a storage device has all of it.".into(),
+                format!("Its chunk list has not been read here yet, so it is not known whether a {keeper} has all of it."),
             ),
         };
         let saving = || (Safety::Saving, "The latest version has not left this device yet.".to_string());
@@ -220,15 +228,15 @@ impl Core {
             let stored = total - pending.len();
             let summary = match total {
                 0 => "No files in this folder".to_string(),
-                1 if stored == 1 => "The 1 file here is on a storage device".into(),
-                1 => "The 1 file here is not on a storage device yet".into(),
-                _ if stored == total => format!("All {total} files are on a storage device"),
-                _ => format!("{stored} of {total} files are on a storage device"),
+                1 if stored == 1 => format!("The 1 file here is on a {keeper}"),
+                1 => format!("The 1 file here is not on a {keeper} yet"),
+                _ if stored == total => format!("All {total} files are on a {keeper}"),
+                _ => format!("{stored} of {total} files are on a {keeper}"),
             };
-            let detail = match (boxes.is_empty(), stored == total) {
-                (true, _) => "This pool has no storage device.",
-                (_, true) => "",
-                _ => "Not there yet:",
+            let detail = match (boxes.is_empty() && !keeps, stored == total) {
+                (true, _) => format!("This pool has no {keeper}."),
+                (_, true) => String::new(),
+                _ => "Not there yet:".into(),
             };
             return Ok(json!({
                 "path": path, "folder": true, "files": total, "stored": stored, "summary": summary, "detail": detail,
@@ -286,7 +294,7 @@ impl Core {
         let size = local.copied().or(shown.map(|(f, _)| f.len()));
         Ok(json!({
             "path": path, "folder": false, "size": size, "modified": shown.map(|(_, t)| t),
-            "state": safety.name(), "summary": safety.summary(), "detail": detail,
+            "state": safety.name(), "summary": safety.summary(keeper), "detail": detail,
             "record": record, "devices": devices, "versions": versions,
         }))
     }
@@ -317,7 +325,7 @@ mod tests {
     fn says_whether_a_storage_device_has_it() {
         let (h, old, now) = (Hash::new("new"), Hash::new("old"), 100 * DAY);
         let ask = |p: Option<&Peer>, here| {
-            let (safety, detail) = judge_blobs(&State::default(), &[(h, 50)], &[StorageBox { name: "box", peer: p }], here, now);
+            let (safety, detail) = judge_blobs(&State::default(), &[(h, 50)], &[StorageBox { name: "box", peer: p }], here, "storage device", now);
             (safety, detail)
         };
         assert_eq!(ask(Some(&peer(now, true, 0, &[h], &[])), true).0, Safety::Stored);
@@ -334,7 +342,7 @@ mod tests {
         assert!(ask(Some(&peer(now, true, 50, &[], &[])), true).1.starts_with("Waiting"));
         assert!(ask(Some(&peer(now, true, 50, &[], &[])), false).1.starts_with("No device"));
         assert!(ask(None, true).1.starts_with("Offline"));
-        assert!(judge_blobs(&State::default(), &[(h, 50)], &[], true, now).1.contains("no storage device"));
+        assert!(judge_blobs(&State::default(), &[(h, 50)], &[], true, "storage device", now).1.contains("no storage device"));
     }
 
     #[test]
@@ -342,7 +350,7 @@ mod tests {
         let (list_h, c1, c2, now) = (Hash::new("list"), Hash::new("c1"), Hash::new("c2"), 100 * DAY);
         let blobs = [(list_h, 200), (c1, 1000), (c2, 1000)];
         let ask = |p: Option<&Peer>, here| {
-            judge_blobs(&State::default(), &blobs, &[StorageBox { name: "box", peer: p }], here, now)
+            judge_blobs(&State::default(), &blobs, &[StorageBox { name: "box", peer: p }], here, "storage device", now)
         };
         // All three blobs complete -> Stored (online and remembered offline).
         assert_eq!(ask(Some(&peer(now, true, 0, &[list_h, c1, c2], &[])), true).0, Safety::Stored);
