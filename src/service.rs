@@ -65,7 +65,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 pub fn disclosure(service_url: &str) -> String {
     format!(
         "Linking this device to {service_url}.\n\
-         The service will see this device's name, pool names, sizes, roles, storage use and when it is online,\n\
+         The service will see this device's name, system version, free disk space and when it is online,\n\
+         pool names, sizes, roles and storage use,\n\
          and its public keys in each pool: this device's and its owner's.\n\
          An approved console order also reveals its target public keys, value and passkey assertion.\n\
          It never sees file names, contents or private keys."
@@ -79,6 +80,43 @@ fn platform_name() -> &'static str {
         "ios" => "iOS",
         other => other,
     }
+}
+
+/// The system with its version, as `macOS 27.1` or `Ubuntu 26.04`. In a container only the image's
+/// is known, and it says so. `None` if the system does not tell.
+fn system_version() -> Option<String> {
+    let os = if cfg!(any(target_os = "macos", target_os = "ios")) {
+        let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+        format!("{} {}", platform_name(), plist_string(&plist, "ProductVersion")?)
+    } else {
+        let release = std::fs::read_to_string("/etc/os-release").ok()?;
+        let container = ["/.dockerenv", "/run/.containerenv"].iter().any(|p| Path::new(p).exists());
+        format!("{}{}", os_release_name(&release)?, if container { " (container)" } else { "" })
+    };
+    Some(sanitize_text(&os, MAX_NAME_LEN)).filter(|os| !os.is_empty())
+}
+
+fn plist_string<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let rest = plist.split_once(&format!("<key>{key}</key>"))?.1.trim_start().strip_prefix("<string>")?;
+    Some(rest.split_once("</string>")?.0.trim())
+}
+
+fn os_release_name(release: &str) -> Option<String> {
+    let field = |key: &str| release.lines()
+        .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+        .map(|v| v.trim_matches(['"', '\'']).to_string())
+        .filter(|v| !v.is_empty());
+    let name = field("NAME")?;
+    Some(field("VERSION_ID").map_or(name.clone(), |version| format!("{name} {version}")))
+}
+
+/// Free and total bytes of the disk that holds the pools: of the fullest one, if they are on several.
+fn disk_space<'a>(folders: impl Iterator<Item = &'a Path>) -> Option<(u64, u64)> {
+    folders
+        .filter_map(|folder| rustix::fs::statvfs(folder).ok())
+        .map(|v| (v.f_bavail.saturating_mul(v.f_frsize), v.f_blocks.saturating_mul(v.f_frsize)))
+        .filter(|(_, total)| *total > 0)
+        .min_by_key(|(free, _)| *free)
 }
 
 fn is_loopback_host(host: Option<Host<&str>>) -> bool {
@@ -872,6 +910,14 @@ pub struct PoolSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportRequest {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// Of the disk that holds the pools. Filled in as a report is sent: it changes all the time,
+    /// which is no reason to send one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_total: Option<u64>,
     pub used: u64,
     pub limit: u64,
     pub offload: bool,
@@ -974,6 +1020,9 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
 
     ReportRequest {
         version: env!("CARGO_PKG_VERSION").to_string(),
+        os: None,
+        disk_free: None,
+        disk_total: None,
         used,
         limit,
         offload,
@@ -1350,7 +1399,12 @@ async fn run_reporter_with(
 
         if due {
             let mut proven = report.clone();
-            prove_keys(&mut proven, &registry.homes(), &base, &url, &machine_id);
+            let homes = registry.homes();
+            prove_keys(&mut proven, &homes, &base, &url, &machine_id);
+            proven.os = system_version();
+            let space = disk_space(homes.values().map(PathBuf::as_path))
+                .or_else(|| disk_space(std::iter::once(base.as_path())));
+            (proven.disk_free, proven.disk_total) = (space.map(|s| s.0), space.map(|s| s.1));
             let outcome = match join_report(&base, &url, &machine_id, &token) {
                 Ok(join) => {
                     proven.join = join;
@@ -1431,6 +1485,25 @@ mod tests {
 
     #[cfg(feature = "cli")]
     mod pools;
+
+    #[test]
+    fn names_the_system_and_the_fullest_disk() {
+        let plist = "<dict>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t<key>ProductVersion</key>\n\t<string>27.1</string>\n</dict>";
+        assert_eq!(plist_string(plist, "ProductVersion"), Some("27.1"));
+        assert_eq!(plist_string(plist, "Missing"), None);
+        let ubuntu = "PRETTY_NAME=\"Ubuntu 26.04 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\n";
+        assert_eq!(os_release_name(ubuntu).as_deref(), Some("Ubuntu 26.04"));
+        assert_eq!(os_release_name("NAME='Arch Linux'\n").as_deref(), Some("Arch Linux"));
+        assert_eq!(os_release_name("ID=x\n"), None);
+        if cfg!(target_os = "macos") {
+            assert!(system_version().unwrap().starts_with("macOS "));
+        }
+
+        let here = std::env::temp_dir();
+        let (free, total) = disk_space([here.as_path(), Path::new("/no/such/folder")].into_iter()).unwrap();
+        assert!(free <= total && total > 0);
+        assert_eq!(disk_space([Path::new("/no/such/folder")].into_iter()), None);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -2297,6 +2370,10 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(received.lock().unwrap().len(), 2);
+        // The disk changes all the time. That alone must not send another.
+        let last = received.lock().unwrap()[1].clone();
+        assert!(last.disk_total.unwrap() >= last.disk_free.unwrap());
+        assert_eq!(last.os, system_version());
 
         // Unlink while running: further pool changes send nothing.
         assert!(unlink(&base).unwrap());

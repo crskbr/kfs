@@ -140,7 +140,7 @@ struct MainView: View {
                 Text("Sign in to add this Mac to your pools. Puddle keeps encrypted copies on your devices and syncs directly between them.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
                 SignInControls(prominent: true).padding(.vertical, 6)
-                Text("The console sees this Mac's name, its pools' names and sizes, and when it is online. It never sees your files or their names.")
+                Text("The console sees this Mac's name, macOS version and free space, its pools' names and sizes, and when it is online. It never sees your files or their names.")
                     .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
             }
             Menu("Without the Console") {

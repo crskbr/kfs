@@ -808,7 +808,7 @@ make pools there. The device signs in only when you run `puddle up` or start it 
 `puddle up` prints what the service will see and a URL to open in your browser. Approve the
 device there with your passkey, and it belongs to your organization. The link is saved in
 `service.json` (mode `0600`). While `puddle start` runs, the device reports its Puddle version,
-storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
+the version of its system, the free and total space of the disk with its pools, storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
 size, role, held bytes and completeness, with this device's own public key there and its
 owner's. A device that keeps everything also reports how much of the pool it could hold, and how
 many copies the pool asks for. It never sends file names, paths, contents, member lists, addresses, private keys or
