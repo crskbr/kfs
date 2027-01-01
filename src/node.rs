@@ -2617,7 +2617,8 @@ impl Core {
         };
         let role = self.role();
         let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
-        let target = self.copies_target();
+        // Read before the lock below is held: taking it twice can deadlock with a writer.
+        let (target, keep) = (self.copies_target(), self.keep_history());
         let reported = self.members.read().unwrap().view.governed.as_ref().and_then(|g| {
             let mut settings = g.settings.get(&self.ep.id())?.clone();
             settings.limit = self.set.cache_set();
@@ -2627,7 +2628,7 @@ impl Core {
                 settings.keep = if self.set.recent() { crate::orders::KeepMode::Recent } else { crate::orders::KeepMode::Used };
             }
             Some(crate::service::ReportedSettings { settings, can_set_copies: true,
-                history_days: Some(self.keep_history().days().unwrap_or(0)),
+                history_days: Some(keep.days().unwrap_or(0)),
                 short_bytes: counts.copy_progress.filter(|c| c.0 == target).map(|c| c.1),
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()) })
         });
