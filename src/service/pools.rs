@@ -17,13 +17,13 @@ use iroh::{EndpointAddr, EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use super::{JoinKey, StoredLink};
+use super::{AcceptedPool, JoinKey, StoredLink};
 use crate::{
     config::{Config, create_home, write_durable},
     KeyStore, crypto, layout,
     members::{Log, View},
     node::now_ms,
-    orders::{Action, DeviceSettings, Founding, Hex32, Order, SignedOrder, service_pool_id},
+    orders::{Action, DeviceSettings, Founding, Hex32, Order, SignedOrder, service_pool_id, verify},
 };
 
 /// The service passes on no more, and holds one per device and order.
@@ -35,6 +35,9 @@ pub(super) const BACKUP_INFO: &[u8] = b"puddle pool backup v1";
 const DUE: &str = "welcome-";
 const RECOVERY: &str = "recovery.key";
 const BACKUP: &str = "backup.json";
+/// How long the owner of a shared pool has to let in a device that accepted it.
+const ACCEPTED_FOR_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_ACCEPTED: usize = 16;
 
 /// One pool is prepared at a time, since they share a folder and the join key.
 static PREPARING: Mutex<()> = Mutex::new(());
@@ -116,8 +119,8 @@ fn open_welcome(link: &StoredLink, join: &JoinKey, order_id: &Hex32, sealed: &st
     let view = log.view();
     let founding = &view.governed.as_ref().context("this pool was not made in the console")?.founding;
     let pinned = link.pinned.as_ref().context("this device knows no passkey of its owner yet")?;
-    ensure!(founding.create.order.org_id == pinned.org_id, "the pool belongs to somebody else");
-    ensure!(founding.passkeys.iter().all(|key| pinned.passkeys.contains(key)),
+    let shared = founding.create.order.org_id != pinned.org_id;
+    ensure!(shared || founding.passkeys.iter().all(|key| pinned.passkeys.contains(key)),
         "the pool trusts a passkey that this device does not know; run `puddle down` and `puddle up`, and approve it again");
     let order = log.admitting().into_iter().find(|o| o.id == *order_id).context("the pool has no such order")?;
     // Without this, whoever has the order could make another pool from it and pass that off as this one.
@@ -125,12 +128,63 @@ fn open_welcome(link: &StoredLink, join: &JoinKey, order_id: &Hex32, sealed: &st
     let member = view.members.get(&me).context("this device is not in that pool")?;
     ensure!(member.device.seal == join.seal().public(), "the pool has another key for this device");
     ensure!(names(order, me), "the order does not name this device");
+    if shared {
+        // Its passkeys are strangers here. What vouches for them is the pool's ID, which the
+        // owner of this device signed for.
+        let id = service_pool_id(&w.pool);
+        let accepted = link.accepted.iter().find(|a| a.pool_id == id && a.is_kept(now_ms()) && order.issued_ms <= a.until_ms)
+            .context("the pool belongs to somebody else, and the owner of this device has not accepted it")?;
+        ensure!(view.governed.as_ref().is_some_and(|g| g.settings.get(&me) == Some(&accepted.settings)),
+            "the pool has other settings for this device than its owner accepted");
+    }
     let peers = w.peers.into_iter().filter(|p| view.members.contains_key(&p.id)).collect();
     Ok((log, view, peers))
 }
 
 fn names(order: &Order, device: EndpointId) -> bool {
     matches!(&order.action, Action::CreatePool { members, .. } | Action::AddDevices { members } if members.iter().any(|m| m.device == device))
+}
+
+/// Remembers that the owner lets this device join a pool of another organization. Nothing
+/// happens until that pool's owner adds it.
+pub(super) fn accept_with(link: &mut StoredLink, signed: &SignedOrder) -> Result<()> {
+    let me = link.join_key.as_ref().context("no join key")?.device().public();
+    let pinned = link.pinned.as_ref().context("this device knows no passkey of its owner yet")?;
+    let (order, now) = (&signed.order, now_ms());
+    order.check_accept_scope(&me, now)?;
+    let key = pinned.passkeys.iter().find(|k| k.credential_id == signed.assertion.credential_id)
+        .context("the order is signed by a passkey this device does not know")?;
+    verify(order, &signed.assertion, key)?;
+    let Action::AcceptPool { settings } = &order.action else { bail!("not an accept order") };
+    link.accepted.retain(|a| a.pool_id != order.pool_id && a.is_kept(now));
+    ensure!(link.accepted.len() < MAX_ACCEPTED, "too many shared pools are waiting for their owners");
+    link.accepted.push(AcceptedPool { pool_id: order.pool_id.clone(), settings: settings.clone(), until_ms: order.issued_ms.min(now) + ACCEPTED_FOR_MS });
+    Ok(())
+}
+
+/// Only the owner of this device gives orders to it. Another organization's passkeys can add it to
+/// a pool of theirs and remove it there, which is up to the other members, and nothing else.
+pub(super) fn check_owner(link: &StoredLink, order: &Order) -> Result<()> {
+    ensure!(link.pinned.as_ref().is_none_or(|p| p.org_id == order.org_id), "the order is from another organization");
+    Ok(())
+}
+
+/// Accepting a pool is good for joining it once. Left or removed later, it needs another.
+pub(super) fn forget_joined(base: &Path, link: &mut StoredLink) -> Result<bool> {
+    let mut left = Vec::new();
+    for pool in &link.accepted {
+        if pool.is_kept(now_ms()) && !is_here(base, &pool.pool_id)? { left.push(pool.clone()) }
+    }
+    let changed = left.len() != link.accepted.len();
+    link.accepted = left;
+    Ok(changed)
+}
+
+#[cfg(feature = "cli")]
+pub fn accept(base: &Path, signed: &SignedOrder) -> Result<()> {
+    let _one = PREPARING.lock().unwrap();
+    ensure!(!is_here(base, &signed.order.pool_id)?, "this device is already in that pool");
+    super::change_link(base, |link| accept_with(link, signed))
 }
 
 /// Joins the pool a welcome is for. Also fine if that was done before.

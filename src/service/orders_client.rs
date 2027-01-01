@@ -121,9 +121,14 @@ impl LocalExecutor {
 #[cfg(feature = "cli")]
 impl OrderExecutor for LocalExecutor {
     async fn execute(&self, order: Order, assertion: Assertion) -> Result<String> {
+        if let Some(link) = super::load(&self.base)? { pools::check_owner(&link, &order)?; }
         if matches!(order.action, Action::CreatePool { .. }) {
             let home = pools::make(&self.base, SignedOrder { order, assertion })?;
             return Ok(format!("made the pool in {}", home.display()));
+        }
+        if matches!(order.action, Action::AcceptPool { .. }) {
+            pools::accept(&self.base, &SignedOrder { order, assertion })?;
+            return Ok("accepted a shared pool; its owner can now add this device".into());
         }
         let home = self.home(&order.pool_id).await?;
         let reply = request(&home, &Request::RunOrder { order, assertion }).await?;

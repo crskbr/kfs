@@ -184,6 +184,10 @@ fn sanitize_text(value: &str, max_len: usize) -> String {
     trimmed[..end].trim_end().to_string()
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -219,6 +223,23 @@ pub struct StoredLink {
     pub pinned: Option<PinnedPasskeys>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_key: Option<JoinKey>,
+    /// Pools of other organizations that the owner's passkey let this device join.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<AcceptedPool>,
+}
+
+/// The derived ID covers the pool's root key, and that signed the passkeys that decide there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedPool {
+    pub pool_id: String,
+    pub settings: crate::orders::DeviceSettings,
+    /// The pool's owner has to sign by then.
+    pub until_ms: u64,
+}
+
+impl AcceptedPool {
+    /// This device may be away when the owner adds it. The service keeps a welcome for 30 days.
+    fn is_kept(&self, now: u64) -> bool { now < self.until_ms.saturating_add(30 * 86_400_000) }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -328,7 +349,7 @@ fn settle(base: &Path, link: &mut StoredLink) -> Result<bool> {
         Ok(crate::layout::private_homes(base)?.iter()
             .any(|home| crate::config::Config::load_with(home, None).is_ok_and(|cfg| cfg.key().public() == me)))
     };
-    rotate_join_key(link, used)
+    Ok(rotate_join_key(link, used)? | pools::forget_joined(base, link)?)
 }
 
 fn rotate_join_key(link: &mut StoredLink, used: impl FnOnce(&JoinKey) -> Result<bool>) -> Result<bool> {
@@ -337,13 +358,21 @@ fn rotate_join_key(link: &mut StoredLink, used: impl FnOnce(&JoinKey) -> Result<
     Ok(true)
 }
 
-fn settle_join_key(base: &Path) -> Result<()> {
+pub(crate) fn settle_join_key(base: &Path) -> Result<()> {
     let _dir = lock_home(base)?;
     let Some(mut link) = load_unlocked(base)? else { return Ok(()) };
     if link.is_active() && settle(base, &mut link)? {
         write_durable(&file_path(base), &Zeroizing::new(serde_json::to_vec_pretty(&link)?))?;
     }
     Ok(())
+}
+
+#[cfg(feature = "cli")]
+fn change_link(base: &Path, change: impl FnOnce(&mut StoredLink) -> Result<()>) -> Result<()> {
+    let _dir = lock_home(base)?;
+    let mut link = load_unlocked(base)?.filter(StoredLink::is_active).context("this device is not linked")?;
+    change(&mut link)?;
+    write_durable(&file_path(base), &Zeroizing::new(serde_json::to_vec_pretty(&link)?))
 }
 
 impl fmt::Debug for StoredLink {
@@ -388,6 +417,9 @@ pub struct LinkStatus {
     pub passkey_codes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_at_ms: Option<u64>,
+    /// Pools of other organizations that this device may join once their owners add it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub accepted_pools: usize,
 }
 
 fn load_unlocked(base: &Path) -> Result<Option<StoredLink>> {
@@ -422,6 +454,7 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
             pinned_passkeys: 0,
             passkey_codes: vec![],
             pinned_at_ms: None,
+            accepted_pools: 0,
         }),
         Some(s) => Ok(LinkStatus {
             linked: s.is_active(),
@@ -432,6 +465,7 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
             pinned_passkeys: s.pinned.as_ref().map_or(0, |p| p.passkeys.len()),
             passkey_codes: s.pinned.iter().flat_map(|p| &p.passkeys).map(|k| k.device_code()).collect(),
             pinned_at_ms: s.pinned.as_ref().map(|p| p.at_ms),
+            accepted_pools: s.accepted.iter().filter(|a| a.until_ms > now_ms()).count(),
         }),
     }
 }
@@ -479,6 +513,7 @@ fn new_link(url: String, machine_id: String, name: &str, token: String, org: Opt
         ended: false,
         pinned,
         join_key: Some(JoinKey::fresh()),
+        accepted: Vec::new(),
     })
 }
 
@@ -956,6 +991,9 @@ pub struct ReportRequest {
     /// The passkeys this device accepts orders from. Those in the console may be more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<String>,
+    /// This version understands `accept_pool`. An older one cannot read a list with that order.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_accept_pools: bool,
 }
 
 impl ReportRequest {
@@ -1070,6 +1108,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         pools,
         join: None,
         pinned: Vec::new(),
+        can_accept_pools: true,
     }
 }
 

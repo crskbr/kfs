@@ -158,6 +158,9 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
             return Err(e);
         }
     };
+    // Also if it was stopped right after joining. Otherwise the same approval could bring it back.
+    #[cfg(feature = "service")]
+    if store.is_none() { crate::service::settle_join_key(base)?; }
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.

@@ -283,9 +283,16 @@ impl Phone {
             waiting.validate()?;
             // The device may have been suspended since the server sent this batch.
             if waiting.order.expires_ms <= now_ms() { continue }
-            let result = if matches!(waiting.order.action, Action::CreatePool { .. }) {
+            let result = if let Err(e) = pools::check_owner(link, &waiting.order) {
+                Err(e)
+            } else if matches!(waiting.order.action, Action::CreatePool { .. }) {
                 let signed = SignedOrder { order: waiting.order, assertion: waiting.assertion };
                 running.publish(|| pools::make_with(base, link, signed, Some(keys.clone()))).map(drop)
+            } else if matches!(waiting.order.action, Action::AcceptPool { .. }) {
+                let signed = SignedOrder { order: waiting.order, assertion: waiting.assertion };
+                let result = pools::accept_with(link, &signed);
+                if result.is_ok() { save(&*keys, Record::Linked(Box::new(link.clone())))?; }
+                result
             } else {
                 let Some(result) = running.execute(&waiting.order, &waiting.assertion) else { continue };
                 result.map(drop)
@@ -323,15 +330,26 @@ impl Phone {
     }
 }
 
+/// Before a pool here goes: its keys and an acceptance of it are used up, also if the app was
+/// stopped right after joining and has not noted that yet.
+#[cfg(feature = "phone-service")]
+pub(crate) fn before_leaving(base: &Path, keys: &dyn KeyStore) -> Result<()> {
+    if let Some(Record::Linked(mut link)) = load(keys)? && link.is_active() && settle(base, &mut link)? {
+        save(keys, Record::Linked(link))?;
+    }
+    Ok(())
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn settle(base: &Path, link: &mut StoredLink) -> Result<bool> {
-    rotate_join_key(link, |key| {
+    let rotated = rotate_join_key(link, |key| {
         let me = key.device().public();
         Ok(crate::layout::private_homes(base)?.iter().any(|home| Config::external_device(home).is_ok_and(|id| id == me)))
-    })
+    })?;
+    Ok(rotated | pools::forget_joined(base, link)?)
 }
 
 fn pin(link: &mut StoredLink, org: OrgPasskeys) -> Result<bool> {
