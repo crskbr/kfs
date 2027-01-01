@@ -337,7 +337,7 @@ one before it by the same author.
 - **Admins** can remove other admins only if they brought them in, directly or through
   admins they brought in.
 - **The recovery code** is the pool's first admin, kept offline.
-- **Console orders (optional `service` build).** An admin device keeps its own
+- **Console orders (optional).** An admin device keeps its own
   passkey public keys, RP IDs, origins and organization IDs in a private local
   file. A local `puddle passkey add` shows a check code derived from the key
   and the derived pool ID, and asks for that code before saving it; `list` and `remove` use the same

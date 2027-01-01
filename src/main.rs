@@ -203,17 +203,17 @@ enum Cmd {
     /// Link this device to a puddle service, or show the link status
     #[cfg(feature = "service")]
     Up {
-        /// Base URL of the puddle service (https://, or http:// on loopback)
+        /// Base URL of another console than console.puddlefs.com (https://, or http:// on loopback)
         #[arg(long, conflicts_with = "status")]
         service: Option<String>,
-        /// Name for this device in the service [default: the computer's name]
+        /// Name for this device in the console [default: the computer's name]
         #[arg(long, conflicts_with = "status")]
         name: Option<String>,
         /// Show whether this device is linked and when it last reported
         #[arg(long)]
         status: bool,
-        /// Print status as JSON
-        #[arg(long, requires = "status")]
+        /// Print JSON. Without --status, first a line with the `link` to open, then the status
+        #[arg(long)]
         json: bool,
     },
     /// Unlink this device from the puddle service and stop reporting
@@ -1380,7 +1380,7 @@ fn format_up_status(st: &puddle::cli::service::LinkStatus, json: bool) -> Result
         lines.push(format!("Link ended for {}", st.url.as_deref().unwrap_or_default()));
         if let Some(id) = &st.machine_id { lines.push(format!("Machine ID: {id}")); }
         if let Some(ms) = st.last_report { lines.push(format!("Last report: {}", ago(ms))); }
-        lines.push("Run `puddle up --service <URL>` to link again, or `puddle down` to clear it.".to_owned());
+        lines.push("Run `puddle up` to link again, or `puddle down` to clear it.".to_owned());
     } else {
         lines.push("Not linked to a service.".to_owned());
     }
@@ -1395,11 +1395,17 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
         return Ok(());
     }
     let device = device_name(name)?;
-    let url = service_url.context("give --service URL")?;
+    let url = service_url.as_deref().unwrap_or(service::CONSOLE);
     let stop = stop_signal(false)?;
-    match service::link_machine(base, &url, &device, stop, |msg| println!("{msg}"), |link_url| {
+    let outcome = service::link_machine(base, url, &device, stop, |msg| if !json { println!("{msg}") }, |link_url| {
+        if json { return println!("{}", serde_json::json!({ "link": link_url })); }
         println!("\nOpen this URL to link this device:\n  {link_url}\n\nWaiting for confirmation... Press Ctrl-C to cancel.");
-    }).await? {
+    }).await?;
+    if json {
+        println!("{}", serde_json::to_string(&service::status(base)?)?);
+        return Ok(());
+    }
+    match outcome {
         service::LinkOutcome::AlreadyLinked { url, machine_id } => {
             println!("Already linked to {url} (machine {machine_id}). Run `puddle down` first to unlink.");
         }

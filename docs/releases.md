@@ -11,6 +11,8 @@
    `:sha-<short-commit>`, and `:latest`. Share the numbered prerelease link to point
    someone at that specific version.
 
+Each push to `main` publishes the image as `:edge` once the Linux tests pass.
+
 Push CI builds the Docker image and a locally signed Mac artifact. Publishing uses the
 protected `release` environment, which must allow deployments only from the `main`
 branch. Its `VOLUME_PROFILE_B64` secret is the base64 of a Developer ID provisioning profile
