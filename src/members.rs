@@ -135,7 +135,7 @@ pub enum Body {
     /// Names the previous grant hash so every updated peer can trace the permission
     /// back to its human-approved origin epoch.
     RenewEnrollment { user: EndpointId, previous: OpHash },
-    /// Desired copies on distinct storage devices. None restores the old behavior.
+    /// Desired copies on distinct stable devices. None restores the pool default.
     SetCopies { number: u32, copies: Option<u8> },
     /// By the root, right after it admits itself: from now on only orders signed by one of
     /// these passkeys, and the root, change who is in the pool. See `governed`.
@@ -279,7 +279,7 @@ pub struct View {
     epochs: Vec<EpochRec>,
     grants: Vec<GrantRec>,
     /// Devices given a key by a member that had one, see `keyed`. Only they can change the
-    /// pool's key or the history setting. `epochs`, `grants` and `keep` hold nothing else.
+    /// pool's key, history setting or copy target.
     keyed: BTreeSet<EndpointId>,
     /// The number, operation and value of the history setting, if an admin made one.
     keep: Option<(u32, OpHash, Keep)>,
@@ -1018,7 +1018,7 @@ impl Log {
         self.push(me, Body::KeepHistory { number, keep }, now).map(drop)
     }
 
-    /// Admin only. Set the pool's storage-device copy target, or restore the old rule.
+    /// Admin only. Set the pool's copy target, or restore the default.
     pub fn set_copies(&mut self, me: &SecretKey, copies: Option<u8>, now: u64) -> Result<()> {
         ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default");
         let view = self.view();
@@ -1787,6 +1787,12 @@ impl View {
 
     pub fn copies(&self) -> Option<u8> {
         self.copies.and_then(|c| c.2)
+    }
+
+    /// One stable copy extends capacity. Two or more replicate the data.
+    /// Keep the signed setting optional so older logs and resets need no migration.
+    pub fn replicas(&self) -> u8 {
+        self.copies().unwrap_or(2)
     }
 
     pub fn keep(&self) -> Keep {
@@ -2906,6 +2912,22 @@ mod tests {
         b.merge(from_a);
         assert_eq!(a.view().keep(), b.view().keep());
         assert_eq!(Log::decode(a.pool, &a.encode()).unwrap().view().keep(), a.view().keep());
+    }
+
+    #[test]
+    fn pool_replication_defaults_to_two_and_survives_replay() {
+        let (_root, creator, mut log, _) = pool();
+        let editor = join(&mut log, &creator.key, Role::Editor, "editor");
+        let admin = join(&mut log, &creator.key, Role::Admin, "admin");
+        assert_eq!(log.view().replicas(), 2);
+        assert!(log.set_copies(&admin.key, Some(1), NOW).is_err());
+        raw(&mut log, &editor.key, Body::SetCopies { number: 99, copies: Some(1) });
+        assert_eq!(log.view().replicas(), 2);
+        for (setting, expected) in [(Some(1), 1), (Some(3), 3), (None, 2)] {
+            log.set_copies(&creator.key, setting, NOW).unwrap();
+            log = Log::decode(log.pool, &log.encode()).unwrap();
+            assert_eq!(log.view().replicas(), expected);
+        }
     }
 
     #[test]

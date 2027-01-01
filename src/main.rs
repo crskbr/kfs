@@ -231,6 +231,8 @@ enum Cmd {
     /// every admin device, and anyone who has it controls the pool.
     Create {
         name: String,
+        #[command(flatten)]
+        policy: PolicyArgs,
         /// What other members see this device as [default: the computer's name]
         #[arg(long = "name")]
         device: Option<String>,
@@ -418,34 +420,26 @@ enum Cmd {
     },
     /// Show or change a pool's settings; a running pool applies them within seconds
     ///
-    /// With no options, prints the current values. --cache, --replicas, --offload and --mount
-    /// are for this device. A --cache or --replicas given to `puddle start` takes precedence until that
-    /// puddle stops.
-    /// --history and --copies are for the whole pool.
+    /// With no options, prints the current values. Admins set mode, replicas and history
+    /// for the pool. Availability, cache and mount apply to this device.
     Set {
         #[arg(long)]
         json: bool,
-        /// Disk space for other members' files, e.g. 500M or 20G, or "default" [default: 5G]
+        /// Disk space for pool files, e.g. 500M or 20G, or "default" [default: 5G]
         ///
-        /// "default" removes the saved value. With `--offload recent` and no limit, files leave
+        /// "default" removes the saved value. On unstable devices and no limit, files leave
         /// when the disk runs low.
         #[arg(long, value_parser = parse_cache_arg)]
         cache: Option<CacheArg>,
         /// Drop unused copies after 1, 7, 30 or 90 days if safely backed up. 0 turns expiry off.
-        #[arg(long, value_parser = parse_cache_days)]
+        #[arg(long, hide = true, value_parser = parse_cache_days)]
         cache_days: Option<u32>,
-        /// Copies to keep of every file across the pool [default: 2, storage devices: all].
-        /// 0 turns copying off
-        #[arg(long)]
-        replicas: Option<usize>,
-        /// "on" removes files from this device once a storage device has them, "recent" removes
-        /// the least recently used ones when space is needed [default: off]
-        ///
-        /// They are downloaded again when opened. Files marked with `puddle keep` stay. Copies here
-        /// do not count for other members while this is on, and phones never count. While it is
-        /// on, this device makes no automatic copies of other members' files. A pool without a
-        /// storage device removes nothing.
-        #[arg(long, value_name = "on|off|recent")]
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Stable devices hold pool copies. Unstable devices cache files as space permits.
+        #[arg(long, value_parser = ["stable", "unstable"], conflicts_with_all = ["offload", "cache_days"])]
+        availability: Option<String>,
+        #[arg(long, hide = true)]
         offload: Option<settings::Offload>,
         /// "off" unmounts the pool on this device and leaves it running, "on" mounts it again
         /// [default: on]
@@ -462,7 +456,7 @@ enum Cmd {
         history: Option<Keep>,
         /// Copies on distinct storage devices, 1 to 16, or "default" to use the old rule.
         /// Admins only, while puddle is running.
-        #[arg(long, value_parser = parse_copies_arg)]
+        #[arg(long, hide = true, conflicts_with_all = ["mode", "replicas"], value_parser = parse_copies_arg)]
         copies: Option<CopiesArg>,
     },
     /// Leave a pool and delete its data from this device
@@ -496,6 +490,34 @@ enum OverwriteAnswer {
 }
 
 #[derive(Args)]
+struct PolicyArgs {
+    /// Extend keeps one stable copy. Replicate keeps two unless a count is supplied.
+    #[arg(long, value_parser = ["extend", "replicate"])]
+    mode: Option<String>,
+    /// Stable copies across the pool, 2 to 16.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=16))]
+    replicas: Option<u8>,
+    /// Accept possible data loss from extending or reducing the copy count.
+    #[arg(long)]
+    acknowledge_risk: bool,
+}
+
+impl PolicyArgs {
+    fn target(&self) -> Result<Option<u8>> {
+        match (self.mode.as_deref(), self.replicas) {
+            (Some("extend"), Some(_)) => bail!("extend keeps one copy; omit --replicas"),
+            (Some("extend"), None) => {
+                ensure!(self.acknowledge_risk, "extend can lose files if a device fails; pass --acknowledge-risk");
+                Ok(Some(1))
+            }
+            (_, Some(n)) => Ok(Some(n)),
+            (Some("replicate"), None) => Ok(Some(2)),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[derive(Args)]
 struct StartArgs {
     #[arg(long, hide = true)]
     transient: bool,
@@ -508,16 +530,11 @@ struct StartArgs {
     /// Mount the shared read-only Puddle root volume for this session [default: ~/Library/Puddle-Root/Puddle on macOS, ~/puddle-root on Linux]
     #[arg(long, value_name = "PATH", num_args = 0..=1, conflicts_with = "no_mount")]
     root: Option<Option<PathBuf>>,
-    /// Disk space per pool for other members' files, e.g. 500M or 20G [default: 5G, or `puddle set`]
+    /// Disk space per pool, e.g. 500M or 20G [default: 5G, or `puddle set`]
     ///
     /// A value given here takes precedence over `puddle set` until this puddle stops.
     #[arg(long, value_parser = parse_size)]
     cache: Option<u64>,
-    /// Copies to keep of every file across a pool [default: 2, storage devices: all, or `puddle set`]
-    ///
-    /// A value given here takes precedence over `puddle set` until this puddle stops.
-    #[arg(long)]
-    replicas: Option<usize>,
     /// "default", "none", or the URL of your own iroh relay
     #[arg(long, default_value = "default", value_parser = parse_relay)]
     relay: RelayMode,
@@ -937,8 +954,8 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             };
             println!("Enrolled in {name:?} as {role}. {}", next_step(&base, &name));
         }
-        Cmd::Create { name, device, json } => {
-            let (name, code) = puddle::create_pool(&home, selected_pool.as_deref(), &name, device, None)?;
+        Cmd::Create { name, device, json, policy } => {
+            let (name, code) = puddle::create_pool_with_policy(&home, selected_pool.as_deref(), &name, device, None, policy.target()?)?;
             if json {
                 println!("{}", serde_json::json!({ "name": name, "recovery": code }));
                 return Ok(());
@@ -1172,10 +1189,21 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                 running.iter().for_each(print_status);
             }
         }
-        Cmd::Set { json, cache, cache_days, replicas, offload, mount, history, copies } => {
+        Cmd::Set { json, cache, cache_days, policy, availability, offload, mount, history, copies } => {
+            let copies = policy.target()?.map(CopiesArg::Count).or(copies);
+            let acknowledge_risk = policy.acknowledge_risk;
+            let offload = match availability.as_deref() {
+                Some("unstable") => Some(settings::Offload::Recent),
+                Some("stable") => Some(settings::Offload::Off),
+                _ => offload,
+            };
+            let cache_days = availability.as_ref().map(|_| 0).or(cache_days);
             let cfg = Config::load(&first)?;
             let name = &cfg.name;
             let log = Log::decode(cfg.pool, &std::fs::read(first.join("members.bin")).context("reading the member list")?)?;
+            if availability.is_some() && log.view().is_governed() {
+                bail!("set device availability in the pool console");
+            }
             if log.view().keeps_copies(&cfg.key().public()) {
                 if cache_days.is_some_and(|n| n != 0) {
                     bail!("a storage device cannot expire its copies");
@@ -1194,7 +1222,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             }
             if let Some(copies) = copies {
                 let value = match copies { CopiesArg::Count(n) => Some(n), CopiesArg::Default => None };
-                let reply = request(&first, &Request::SetCopies { copies: value }).await?;
+                let reply = request(&first, &Request::SetCopies { copies: value, acknowledge_risk }).await?;
                 if !json { say(reply); }
             }
             let mode = offload.map(|m| m.saved()).unwrap_or_default();
@@ -1203,24 +1231,20 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                     Some(CacheArg::Bytes(bytes)) => Some(bytes),
                     _ => None,
                 },
-                replicas,
                 cache_days,
                 mount,
                 ..mode
             };
-            let changing = cache_days.is_some() || cache.is_some() || replicas.is_some() || offload.is_some() || mount.is_some();
+            let changing = cache_days.is_some() || cache.is_some() || offload.is_some() || mount.is_some();
             if changing {
                 settings::update(&first, changes, cache == Some(CacheArg::Default))?;
             }
             let saved = settings::load(&first)?;
             let view = log.view();
             let me = cfg.key().public();
-            let has_keeper = view.members.keys().any(|id| *id != me && view.keeps_copies(id));
-            if !json { println!("Pool {name:?}: {}", describe(saved)); }
-            if !json && saved.offload == Some(true) {
-                let recent = saved.recent == Some(true);
-                println!("{}", offloading(view.is_governed(), recent, has_keeper, view.copies()));
-            }
+            let unstable = !view.keeps_copies(&me) && (view.is_governed() || saved.offload == Some(true) || saved.cache_days.unwrap_or(0) != 0);
+            let availability = if unstable { "unstable" } else { "stable" };
+            if !json { println!("Pool {name:?}: {}, {availability}", describe(saved)); }
             if !json && saved.mount == Some(false) {
                 println!("Not mounted on this device (saved)");
             }
@@ -1231,7 +1255,9 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                 println!("{}", serde_json::json!({
                     "cache": saved.cache,
                     "cache_days": saved.cache_days.unwrap_or(0),
-                    "replicas": saved.replicas,
+                    "replicas": view.replicas(),
+                    "availability": availability,
+                    "mode": if view.replicas() == 1 { "extend" } else { "replicate" },
                     "offload": saved.offload,
                     "recent": saved.recent,
                     "mount": saved.mount,
@@ -1242,9 +1268,9 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             }
             let source = if view.keep_set().is_some() { "set by an admin" } else { "default" };
             println!("Old versions are kept {} on every device ({source})", view.keep());
-            match view.copies() {
-                Some(n) => println!("Storage devices aim for {n} copies of each blob (set by an admin)"),
-                None => println!("Storage devices keep as much as they can (default)"),
+            match view.replicas() {
+                1 => println!("Extend: one stable copy. Device failure can lose files permanently."),
+                n => println!("Replicate: {n} stable copies per file"),
             }
             if changing {
                 println!("A running pool applies this within a few seconds.");
@@ -1286,7 +1312,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                 mount: (!args.no_mount).then_some(MountOptions { user, path: args.mount }),
                 relay: args.relay,
                 discovery: args.discovery,
-                settings: settings::Saved { cache: args.cache, replicas: args.replicas, ..Default::default() },
+                settings: settings::Saved { cache: args.cache, ..Default::default() },
             };
             if all {
                 supervisor::run(base, options, args.join.as_deref(), args.root, stop, print_event).await?;
@@ -1727,7 +1753,7 @@ fn offloading(governed: bool, recent: bool, has_keeper: bool, target: Option<u8>
     let (keeper, keepers) = if governed {
         ("device set to keep everything", "devices set to keep everything")
     } else {
-        ("storage device", "storage devices")
+        ("stable device", "stable devices")
     };
     if !has_keeper {
         return format!("To free space by offloading, the pool needs a {keeper}");
@@ -1748,12 +1774,8 @@ fn describe(saved: settings::Saved) -> String {
         None if recent => "no limit".into(),
         None => format!("{} (default)", human(settings::DEFAULT_CACHE)),
     };
-    let replicas = match saved.replicas {
-        Some(r) => format!("{r} (saved)"),
-        None => format!("{} (default)", settings::DEFAULT_REPLICAS),
-    };
     let time = saved.cache_days.filter(|&n| n != 0).map(|n| format!(", {}", cache_time(n))).unwrap_or_default();
-    format!("cache {cache}, replicas {replicas}{time}")
+    format!("cache {cache}{time}")
 }
 
 fn cache_time(days: u32) -> String {
@@ -1778,6 +1800,10 @@ fn item_count(n: usize, item: &str) -> String {
 fn backup_line(s: &node::Status, item: &str) -> Option<String> {
     let inventory = s.inventory.as_ref()?;
     let n = inventory.needs_backup;
+    if s.replicas == 1 || s.replicas > 2 {
+        if n > 0 { return Some(format!("{} below the stable copy target", item_count(n, item))) }
+        return (s.files > 0 && s.unindexed == 0).then(|| format!("Every {item} meets the stable copy target"));
+    }
     if n > 0 {
         return Some(format!("{} {} no backup online", item_count(n, item), if n == 1 { "has" } else { "have" }));
     }
@@ -1839,13 +1865,14 @@ fn print_status(s: &node::Status) {
         let room = s.room_bytes.map(|n| format!(", room for {} more", human(n))).unwrap_or_default();
         println!("This device: {held}{} stored{room}", human(used));
     }
+    println!("Pool mode: {}. This device: {}", s.mode, s.availability);
     if let Some(c) = &s.copies {
         println!("Storage target: {} copies per blob, {} short ({} to copy). Online placement capacity: {} total, up to {} at target. Reported copies tolerate {} storage device losses",
             c.target, item_count(c.short_items, item), human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
     }
     if s.cache_days != 0 { println!("Cache time: {}", cache_time(s.cache_days)) }
     if s.offload {
-        let has_keeper = s.peers.iter().any(|p| p.keeper || p.role == "storage");
+        let has_keeper = s.peers.iter().any(|p| p.stable == Some(true) || p.keeper || p.role == "storage");
         println!("{}", offloading(s.governed, s.recent, has_keeper, s.copies.as_ref().map(|c| c.target)));
     }
     for p in &s.peers {
@@ -1895,6 +1922,27 @@ fn stop_signal(stdin: bool) -> Result<watch::Receiver<bool>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pool_policy_is_shared_by_create_and_set() {
+        use super::{Cli, Cmd, Parser};
+        for command in ["create docs", "set"] {
+            let target = |flags: &str| {
+                let args = format!("puddle {command} {flags}");
+                match Cli::try_parse_from(args.split_whitespace())?.cmd {
+                    Cmd::Create { policy, .. } | Cmd::Set { policy, .. } => policy.target(),
+                    _ => unreachable!(),
+                }
+            };
+            assert_eq!(target("").unwrap(), None);
+            assert_eq!(target("--mode replicate").unwrap(), Some(2));
+            assert_eq!(target("--replicas 3").unwrap(), Some(3));
+            assert_eq!(target("--mode extend --acknowledge-risk").unwrap(), Some(1));
+            for bad in ["--mode extend", "--mode extend --replicas 2 --acknowledge-risk", "--replicas 0", "--replicas 17"] {
+                assert!(target(bad).is_err());
+            }
+        }
+    }
+
     #[test]
     fn personal_identity_json_only_contains_public_fields() {
         use super::{Cli, Cmd, Parser, public_identity};

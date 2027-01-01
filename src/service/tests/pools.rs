@@ -385,9 +385,10 @@ async fn running_devices_get_a_pool_from_the_console() {
     })).await;
     use crate::node::control::{Request, request};
     request(&home(1).unwrap(), &Request::Keep { path: Some(".".into()), stop: false }).await.unwrap();
-    until("the keeper sees two cached files without counting them as backups", &|| status(0).is_some_and(|s| {
+    until("the keeper meets Extend while the recent device only caches", &|| status(0).is_some_and(|s| {
         s.used_bytes.is_some_and(|n| n >= 12 << 20) && s.last_copies == 0
-            && s.inventory.is_some_and(|i| i.held == 2 && i.needs_backup == 2)
+            && s.inventory.is_some_and(|i| i.held == 2 && i.needs_backup == 0)
+            && s.copies.is_some_and(|c| c.target == 1 && c.short_items == 0 && c.loss_tolerance == 0)
             && s.peers.iter().any(|p| p.name == "d1" && p.transient == Some(true) && p.files == 0 && p.held_files == Some(2))
     })).await;
 

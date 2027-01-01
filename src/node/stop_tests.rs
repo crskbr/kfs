@@ -21,7 +21,7 @@ impl Home {
 
     fn settings(&self, control: bool) -> Result<Settings> {
         let mut set = Settings::new(self.0.clone(), layout::work(&self.0)?, RelayMode::Disabled,
-            Discovery::default(), Saved { replicas: Some(0), ..Default::default() });
+            Discovery::default(), Saved::default());
         set.control = control;
         Ok(set)
     }

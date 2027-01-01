@@ -317,16 +317,16 @@ struct SettingsTests {
 
         // Older puddle omits recent and cache_limited (and even older ones omit offload).
         let oldest = try decodeStatus("")
-        precondition(oldest.offloadMode == .off)
+        precondition(oldest.deviceAvailability == .stable)
         precondition(oldest.cacheLimited == nil)
         precondition(!PoolSettings(status: oldest).limitSpace)
 
         let olderOff = try decodeStatus(#""offload":false,"cache_limit":\#(10 * gib),"#)
-        precondition(olderOff.offloadMode == .off)
+        precondition(olderOff.deviceAvailability == .stable)
         precondition(!PoolSettings(status: olderOff).limitSpace)
 
         let olderOn = try decodeStatus(#""offload":true,"cache_limit":\#(10 * gib),"#)
-        precondition(olderOn.offloadMode == .on)
+        precondition(olderOn.deviceAvailability == .unstable)
         precondition(!PoolSettings(status: olderOn).limitSpace)
 
         // Unmounting is offered only by a puddle that reports it.
@@ -336,88 +336,50 @@ struct SettingsTests {
             precondition(Pool(name: "docs", status: status, lowDisk: nil, error: nil).unmounted == unmounted)
         }
 
-        // New fields decode into all three modes and limitSpace only starts on in .recent.
-        let newOff = try decodeStatus(#""offload":false,"recent":false,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
-        precondition(newOff.offloadMode == .off)
-        precondition(!PoolSettings(status: newOff).limitSpace)
-
-        let offWithRecent = try decodeStatus(#""offload":false,"recent":true,"cache_limited":true,"#)
-        precondition(offWithRecent.offloadMode == .off)
-        precondition(!PoolSettings(status: offWithRecent).limitSpace)
-
-        let newOn = try decodeStatus(#""offload":true,"recent":false,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
-        precondition(newOn.offloadMode == .on)
-        precondition(!PoolSettings(status: newOn).limitSpace)
-
-        let recentUnbounded = try decodeStatus(#""offload":true,"recent":true,"cache_limited":false,"cache_limit":\#(10 * gib),"#)
-        precondition(recentUnbounded.offloadMode == .recent)
-        precondition(!PoolSettings(status: recentUnbounded).limitSpace)
-
-        let recentLimited = try decodeStatus(#""offload":true,"recent":true,"cache_limited":true,"cache_limit":\#(10 * gib),"#)
-        precondition(recentLimited.offloadMode == .recent)
-        precondition(PoolSettings(status: recentLimited).limitSpace)
-        precondition(PoolSettings(status: recentLimited).gb == 10)
+        let current = try decodeStatus(#""availability":"unstable","mode":"replicate","replicas":3,"copies":{"target":3,"short_items":1,"usable_capacity":1024},"cache_limited":true,"cache_limit":\#(10 * gib),"#)
+        let limited = PoolSettings(status: current)
+        precondition(limited.availability == .unstable && limited.limitSpace && limited.gb == 10)
+        precondition(limited.copies == 3 && current.copies?.shortItems == 1)
+        let extended = try decodeStatus(#""availability":"stable","mode":"extend","replicas":1,"#)
+        precondition(PoolSettings(status: extended).copies == 1)
 
         func check(_ from: PoolSettings, _ to: PoolSettings, _ expected: [String], line: UInt = #line) {
             let actual = settingsArguments(pool: "docs", from: from, to: to)
             precondition(actual == expected, "At line \(line) expected \(expected), got \(actual)")
         }
 
-        let off = PoolSettings(gb: 10, limitSpace: false, copies: 0, offload: .off, history: 0)
-        let on = PoolSettings(gb: 10, limitSpace: false, copies: 0, offload: .on, history: 0)
-        let recentOff = PoolSettings(gb: 10, limitSpace: false, copies: 0, offload: .recent, history: 0)
-        let recentOn = PoolSettings(gb: 10, limitSpace: true, copies: 0, offload: .recent, history: 0)
-
-        // Untouched settings send nothing.
-        check(off, off, [])
-        check(on, on, [])
-        check(recentOff, recentOff, [])
-        check(recentOn, recentOn, [])
-
-        // Turning the limit off in .recent sends --cache default.
-        check(recentOn, recentOff, ["--pool=docs", "set", "--cache", "default"])
-
-        // Turning the limit on in .recent sends the GB value even if the number was not edited.
-        check(recentOff, recentOn, ["--pool=docs", "set", "--cache", "\(10 * gib)"])
-
-        // Editing GB while the limit stays on sends the new GB value.
-        var recent20 = recentOn
-        recent20.gb = 20
-        check(recentOn, recent20, ["--pool=docs", "set", "--cache", "\(20 * gib)"])
-
-        // Switching to .recent with limit off must send --cache default.
-        check(off, recentOff, ["--pool=docs", "set", "--cache", "default", "--offload", "recent"])
-        check(on, recentOff, ["--pool=docs", "set", "--cache", "default", "--offload", "recent"])
-
-        // Switching to .recent with limit on sends GB even if not edited.
-        check(off, recentOn, ["--pool=docs", "set", "--cache", "\(10 * gib)", "--offload", "recent"])
-        check(on, recentOn, ["--pool=docs", "set", "--cache", "\(10 * gib)", "--offload", "recent"])
-
-        // Switching from .recent to another mode does not send --cache unless GB was edited.
-        check(recentOn, off, ["--pool=docs", "set", "--offload", "off"])
-        check(recentOff, on, ["--pool=docs", "set", "--offload", "on"])
-        var off25 = off
-        off25.gb = 25
-        check(recentOn, off25, ["--pool=docs", "set", "--cache", "\(25 * gib)", "--offload", "off"])
-
-        // Other modes send only what changed.
-        check(off, on, ["--pool=docs", "set", "--offload", "on"])
-        var edited = off
+        let stable = PoolSettings(gb: 10, limitSpace: false, copies: 3, availability: .stable, history: 0)
+        var unlimited = limited
+        unlimited.limitSpace = false
+        check(stable, stable, [])
+        check(limited, limited, [])
+        check(limited, unlimited, ["--pool=docs", "set", "--cache", "default"])
+        check(unlimited, limited, ["--pool=docs", "set", "--cache", "\(10 * gib)"])
+        check(stable, unlimited, ["--pool=docs", "set", "--cache", "default", "--availability", "unstable"])
+        check(stable, limited, ["--pool=docs", "set", "--cache", "\(10 * gib)", "--availability", "unstable"])
+        check(limited, stable, ["--pool=docs", "set", "--availability", "stable"])
+        var stableLimited = stable
+        stableLimited.limitSpace = true
+        check(stableLimited, limited, ["--pool=docs", "set", "--availability", "unstable"])
+        precondition(!unlimited.sendsCacheBytes(from: stable))
+        precondition(limited.sendsCacheBytes(from: unlimited))
+        precondition(!stable.sendsCacheBytes(from: limited))
+        precondition(storageArguments(copies: 2).isEmpty)
+        precondition(storageArguments(copies: 1) == ["--mode", "extend", "--acknowledge-risk"])
+        precondition(storageArguments(copies: 16) == ["--mode", "replicate", "--replicas", "16"])
+        var extend = stable
+        extend.copies = 1
+        check(stable, extend, ["--pool=docs", "set", "--mode", "extend", "--acknowledge-risk"])
+        check(extend, stable, ["--pool=docs", "set", "--mode", "replicate", "--replicas", "3"])
+        var edited = stable
         edited.gb = 15
         edited.copies = 2
         edited.history = 30
-        check(off, edited, ["--pool=docs", "set", "--cache", "\(15 * gib)", "--replicas", "2", "--history", "30"])
-        check(edited, PoolSettings(gb: 15, limitSpace: false, copies: 2, offload: .off, history: 0),
-              ["--pool=docs", "set", "--history", "forever"])
-
-        // Validation helper matches when --cache <bytes> will be sent.
-        precondition(!recentOff.sendsCacheBytes(from: off))
-        precondition(recentOn.sendsCacheBytes(from: off))
-        precondition(recentOn.sendsCacheBytes(from: recentOff))
-        precondition(!recentOff.sendsCacheBytes(from: recentOn))
-        precondition(!recentOn.sendsCacheBytes(from: recentOn))
-        precondition(!off.sendsCacheBytes(from: recentOn))
-        precondition(off25.sendsCacheBytes(from: recentOn))
+        check(stable, edited, ["--pool=docs", "set", "--cache", "\(15 * gib)", "--mode", "replicate",
+                              "--replicas", "2", "--acknowledge-risk", "--history", "30"])
+        var forever = edited
+        forever.history = 0
+        check(edited, forever, ["--pool=docs", "set", "--history", "forever"])
 
         // The optional /puddle manifest plans without touching system files, and its exact
         // privileged shell operation is exercised only in this temporary fixture.

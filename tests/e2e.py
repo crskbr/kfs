@@ -48,8 +48,8 @@ SLOW = float(os.environ.get("PUDDLE_E2E_SLOW", "3" if os.environ.get("CI") else 
 # Where `puddle start` mounts pools, below the home folder.
 ROOT_OF_POOLS = "Library/Puddle" if sys.platform == "darwin" else "puddle"
 FORCE_UNMOUNT = ["/sbin/umount", "-f"] if sys.platform == "darwin" else ["fusermount3", "-u", "-z"]
-# Copies off by default, so that a file lives only where it was written.
-DEFAULT_FLAGS = ["--replicas", "0"]
+# No room for background copies unless the scenario gives this device a budget.
+DEFAULT_FLAGS = ["--cache", "0"]
 # What a read-only mount answers to a write.
 READ_ONLY = {errno.EROFS, errno.EACCES, errno.EPERM}
 CONFLICT = re.compile(r"shared \(conflict [0-9a-f]{8}\)\.txt")
@@ -210,8 +210,8 @@ class Node:
             self.proc.send_signal(sig)
             self.proc.wait(30)
 
-    def create(self):
-        self.recovery = json.loads(self.cli("create", POOL, "--name", self.name, "--json"))["recovery"]
+    def create(self, *policy):
+        self.recovery = json.loads(self.cli("create", POOL, "--name", self.name, *policy, "--json"))["recovery"]
         return self
 
     def invite(self, role="editor", uses=1):
@@ -747,7 +747,7 @@ def spread_storage(t):
         (a.work / name).write_bytes(contents)
     a.create().start().wait_role("admin")
     until("writer publishes all eight files", lambda: a.status()["files"] == len(data))
-    assert "Storage devices aim for 2 copies" in a.cli("set", "--copies", "2")
+    a.cli("set", "--availability", "unstable", "--mode", "replicate", "--replicas", "2")
     assert json.loads(a.cli("set", "--json"))["copies"] == 2
     boxes = []
     for i in range(3):
@@ -785,7 +785,7 @@ def growing_storage(t):
         (a.work / name).write_bytes(contents)
     a.create().start().wait_role("admin")
     until("writer publishes the first files", lambda: a.status()["files"] == len(data))
-    a.cli("set", "--copies", "2")
+    a.cli("set", "--availability", "unstable", "--mode", "replicate", "--replicas", "2")
 
     def add_box(i):
         box = t.node(f"box-{i}", flags=["--cache", "7M"])
@@ -1044,8 +1044,10 @@ def repairing(t):
 
 
 def file_info(t):
-    """`puddle info` says whether a storage device has the exact version of a file that is shown."""
-    a = t.node("alice", mount=True).create().start().wait_mounted()
+    """`puddle info` says whether a stable device has the exact version of a file that is shown."""
+    a = t.node("alice", flags=[], mount=True).create().start().wait_mounted()
+    a.cli("set", "--availability", "unstable")
+    until("alice is unstable", lambda: a.status()["availability"] == "unstable")
 
     def info(path):
         return json.loads(a.cli("info", str(path), "--json"))
@@ -1054,7 +1056,7 @@ def file_info(t):
     (a.mnt / "docs/one.txt").write_text("first version")
     assert info("docs/one.txt")["state"] == "saving"
     until("it is saved", lambda: info("docs/one.txt")["state"] == "missing")
-    assert "no storage device" in info("docs/one.txt")["detail"]
+    assert "no stable device" in info("docs/one.txt")["detail"]
     t.ok("without a storage device, a file is saving and then not stored")
 
     box = t.node("box", flags=[])
@@ -1081,7 +1083,7 @@ def file_info(t):
 
     box.start()
     until("box has the edit", lambda: info("docs/one.txt")["state"] == "stored", 60)
-    assert "On a storage device" in a.cli("info", "docs/one.txt")
+    assert "On a stable device" in a.cli("info", "docs/one.txt")
     a.refusal("info", "nothing.txt", contains="there is no file")
     a.refusal("info", "/etc/hosts", contains="not in a pool")
     t.ok("it is stored again once the storage device is back")
@@ -1925,7 +1927,7 @@ def recovery(t):
 
 
 def storage_full(t):
-    """A full storage member gives up old versions that are elsewhere for the sake of current files."""
+    """A full storage member retains a required history copy until its limit increases."""
     if not knows("PUDDLE_TEST_RECENT_SECS"):
         raise Skip("needs a debug build, or it would wait a minute for each file")
     a = t.node("alice", flags=[])
@@ -1939,20 +1941,14 @@ def storage_full(t):
     box.cli("set", "--cache", "5M")
     until("the limit applies", lambda: box.status()["cache_limit"] == 5 * MB)
     (a.work / "video").write_bytes(two)
-    # Both versions have the same size. Wait for the editor to publish the
-    # edit too, since the storage peer can update before the editor's status.
-    until("it makes room for the new version", lambda: (store := box.status()) and store["files"] == 2
-          and store["cached"] == sealed(len(two)) and (editor := a.status()) and editor["unindexed"] == 0
-          and editor["only_here"] == 0 and editor["shared"] == 1, 60)
-    assert a.status()["cached"] == sealed(len(one)), a.status()  # its own current file is not counted
-    t.ok("a full storage member swaps an old version for the current one, and the old one stays with its editor")
-    # Both are current now, so neither may go.
-    (a.work / "other").write_bytes(three)
-    until("it says that there is no room", lambda: box.status()["no_room"] == 1, 60)
+    until("no space for the new version", lambda: box.status()["files"] == 2 and box.status()["no_room"] == 1
+          and a.status()["unindexed"] == 0 and a.status()["only_here"] == 1, 60)
     assert "No room here for 1 blob" in box.cli("status")
+    (a.work / "other").write_bytes(three)
+    until("both current files await copies", lambda: a.status()["only_here"] == 2 and box.status()["files"] == 3, 60)
     time.sleep(8)
-    assert box.status()["cached"] == sealed(len(two)) and a.status()["only_here"] == 1, (a.status(), box.status())
-    t.ok("it never gives up a current file, and says that it is full")
+    assert box.status()["cached"] == sealed(len(one)) and a.status()["only_here"] == 2, (a.status(), box.status())
+    t.ok("the only other copy of the old version stays protected under pressure")
     box.cli("set", "--cache", "20M")
     until("everything fits", lambda: box.status()["cached"] == 3 * sealed(len(one)) and box.status()["no_room"] == 0, 60)
     t.ok("with more room it holds every version again")
@@ -2002,7 +1998,7 @@ def leaving(t):
     a = t.node("alice")
     (a.work / "note.txt").write_text("from alice")
     a.create().start()
-    c = t.node("carol", flags=["--replicas", "1000"], mount=True)
+    c = t.node("carol", flags=[], mount=True)
     b = t.node("bob", flags=[])  # bob runs a plain `puddle start`, which is what this tests
     mnt, log = b.dir / ROOT_OF_POOLS, b.dir / "log"
     (b.work / "docs/deep").mkdir(parents=True)
@@ -2101,7 +2097,7 @@ def leaving_interrupted(t):
     data = os.urandom(MB) * 300
     (a.work / "big.bin").write_bytes(data)
     (a.work / "Readme.txt").write_text("from alice")
-    b = t.admit(a, t.node("bob", flags=["--replicas", "2"]))
+    b = t.admit(a, t.node("bob", flags=[]))
     until("bob copies both", lambda: b.status()["files"] == 2 and b.status()["cached"] > 0
           and (a.peer("bob") or {}).get("files") == 2 and a.status()["only_here"] == 0, 90)
     a.stop()
@@ -2362,7 +2358,7 @@ def snapshots(t):
 def tag_replication(t):
     """A replica keeps a deleted file for an old snapshot and serves it to a newcomer."""
     creator = t.node("creator", flags=[], mount=True).create().start().wait_mounted()
-    replica = t.admit(creator, t.node("replica", flags=["--replicas", "2"]), role="admin")
+    replica = t.admit(creator, t.node("replica", flags=[]), role="admin")
     text = b"historical content " * 6
     (creator.mnt / "history.txt").write_bytes(text)
     (creator.mnt / "empty").touch()
@@ -2823,7 +2819,7 @@ def replicating(t):
     d = t.node("dave", mount=True)
     d.join(a.invite("admin")).start().wait_role("admin").wait_mounted()
     until("precious visible", lambda: (d.mnt / "precious.txt").exists())
-    c = t.node("carol", flags=["--replicas", "2"])
+    c = t.node("carol", flags=[])
     c.join(d.invite()).start().wait_role()  # invited by another admin, not the creator
     until("carol replicates", lambda: "replicated" in (c.dir / "log").read_text(), 60)
     time.sleep(3)
@@ -2847,14 +2843,17 @@ def phone(t):
             (a.mnt / path).write_bytes(contents)
         p = t.admit(a, t.node(prefix + "phone", flags=["--transient"]))
         until("phone knows both files", lambda: p.status()["files"] == len(data))
-        assert p.status()["replicas"] == 0
+        assert p.status()["availability"] == "unstable" and p.status()["replicas"] == 2
         p.cli("keep", ".")
         until("phone has both files", lambda: json.loads(p.cli("keep", "--json"))[0]["complete"])
         a.hears(p.name)
         # Let a heartbeat pass before admitting Bob. Even an old Bob must see
         # just one copy and replicate, without a read through either mount.
         time.sleep(11)
-        assert a.peer(p.name)["files"] == 0 and a.status()["only_here"] == len(data)
+        # A phone still offers its files when all holders predate stable announcements.
+        if binary == BIN:
+            assert a.peer(p.name)["files"] == 0
+        assert a.status()["only_here"] == len(data)
         t.admit(a, b).wait_mounted().hears(p.name)
         total = sum(sealed(len(v)) for v in data.values())
         until("second Mac has every byte", lambda: b.status()["cached"] == total, 60)
@@ -2871,8 +2870,8 @@ def phone(t):
     # Pause automatic copying just long enough to share an index without
     # racing a download on the loopback interface.
     for mac in (a, b):
-        mac.cli("set", "--replicas", "0")
-        until("automatic copies off", lambda: mac.status()["replicas"] == 0)
+        mac.cli("set", "--cache", "0")
+        until("no space for background copies", lambda: mac.status()["cache_limit"] == 0)
     p.start().hears(a.name)
     data["new"] = os.urandom(SEGMENT + 13)
     (p.work / "new").write_bytes(data["new"])
@@ -2883,7 +2882,7 @@ def phone(t):
         mac.loses(p.name)
         until("unavailable", lambda: mac.status()["unavailable"] == 1)
         assert (mac.mnt / "new").stat().st_size == len(data["new"])
-        mac.cli("set", "--replicas", "2")
+        mac.cli("set", "--cache", "default")
     p.start().hears(a.name)
     until("both Macs copied from the returning phone",
           lambda: all(mac.peer(p.name)["files"] == 0 and mac.status()["unavailable"] == 0
@@ -2916,9 +2915,38 @@ def phone(t):
         both_macs("previous-", str(TMP / "bin/previous"))
 
 
+def storage_policy(t):
+    """An unstable writer hands off to stable computers under both pool policies."""
+    laptop = t.node("laptop", flags=[]).create().start().wait_role("admin")
+    assert laptop.status()["mode"] == "replicate" and laptop.status()["replicas"] == 2
+    laptop.refusal("set", "--mode", "extend", contains="acknowledge-risk")
+    laptop.cli("set", "--availability", "unstable")
+    until("writer is unstable", lambda: laptop.status()["availability"] == "unstable")
+    data = os.urandom(MB)
+    (laptop.work / "upload").write_bytes(data)
+    until("the laptop alone has the upload", lambda: laptop.status()["only_here"] == 1)
+    nas = t.admit(laptop, t.node("nas", flags=[]))
+    until("one stable copy", lambda: nas.status()["cached"] == sealed(len(data))
+          and laptop.status()["copies"]["short_bytes"] == sealed(len(data)), 60)
+    nas.refusal("set", "--mode", "extend", "--acknowledge-risk", contains="only an admin")
+    laptop.cli("set", "--mode", "extend", "--acknowledge-risk")
+    until("one stable copy satisfies extend", lambda: nas.status()["mode"] == "extend"
+          and nas.status()["copies"]["short_items"] == 0 and nas.status()["replicas"] == 1)
+    assert "Every file meets the stable copy target" in nas.cli("status")
+    laptop.cli("set", "--mode", "replicate", "--replicas", "2")
+    until("the laptop still does not count", lambda: nas.status()["mode"] == "replicate"
+          and nas.status()["copies"]["short_items"] == 1)
+    backup = t.admit(laptop, t.node("backup", flags=[]), "reader")
+    until("second stable copy", lambda: backup.status()["cached"] == sealed(len(data))
+          and laptop.status()["copies"]["short_bytes"] == 0, 60)
+    laptop.stop()
+    for device in (nas, backup):
+        assert json.loads(device.cli("verify", "--json"))["verified"] == 1
+    t.ok("both stable computers retain the file after the unstable laptop disconnects")
+
+
 def offloading(t):
-    """Files leave devices set to offload only once a storage device has them. An ordinary
-    computer's copy is not enough, and recent mode keeps the recently used files."""
+    """Two unstable computers offload only once both stable devices have their files."""
     a = t.node("alice", flags=[])
     b = t.node("bob", flags=[])
     # Recent mode is tested with a short idle time, and a disk with room: only the limit applies.
@@ -2931,7 +2959,7 @@ def offloading(t):
     total = sum(sealed(len(v)) for v in data.values())
     until("both devices hold every file", lambda: b.status()["cached"] == total and b.status()["files"] == 2, 60)
     a.cli("keep", "kept")
-    # An ordinary computer that holds everything. Its copies must not let the others go.
+    # One stable computer alone cannot satisfy the two-copy target.
     c = t.admit(a, t.node("carol", flags=[]))
     c.cli("keep", ".")
     until("carol holds every file", lambda: c.status()["cached"] == total, 60)
@@ -2939,16 +2967,16 @@ def offloading(t):
     for n in (a, b):
         n.cli("set", "--offload", "on")
     on = time.time()
-    until("both offload", lambda: all(n.status()["offload"] and n.status()["replicas"] == 0 for n in (a, b)))
-    assert "To free space by offloading, the pool needs a storage device" in a.cli("set")
-    assert "To free space by offloading, the pool needs a storage device" in a.cli("status")
+    until("both unstable", lambda: all(n.status()["availability"] == "unstable"
+                                          and n.status()["replicas"] == 2 for n in (a, b)))
     # Long enough for a file to settle, and for each to stop waiting for the other.
     while time.time() - on < 95:
         assert a.status()["cached"] == b.status()["cached"] == total, (a.status(), b.status())
         time.sleep(1)
-    t.ok("an ordinary computer holding every file is no backup for devices that offload")
+    t.ok("one stable copy is insufficient to release either unstable copy")
 
     server = t.admit(a, t.node("server", flags=[]), "storage")
+    server.refusal("set", "--availability", "unstable", contains="storage device")
     server.refusal("set", "--offload", "on", contains="storage device")
     server.refusal("set", "--offload", "recent", contains="storage device")
     server.refusal("set", "--cache-days", "7", contains="storage device")
@@ -2957,15 +2985,16 @@ def offloading(t):
     until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
     until("bob keeps nothing", lambda: b.status()["cached"] == 0, 60)
     assert a.status()["files"] == b.status()["files"] == 2 and a.status()["only_here"] == 0
-    assert "Offloading frees space once an online storage device has a copy" in a.cli("set")
-    t.ok("both free their space once a storage device has the files")
+    t.ok("both free their space once a stable computer and a storage device have the files")
 
-    # Carol's full copies would count for alice's replication, so she goes offline here.
-    c.stop()
+    # Withdraw Carol's copies explicitly. If she just went offline, placement would
+    # reserve them for 15 minutes while the server still has an online copy.
+    c.cli("set", "--availability", "unstable")
+    until("Carol no longer counts", lambda: a.peer("carol")["stable"] is False)
     b.cli("keep", "photo")
     until("photo is back", lambda: b.status()["cached"] == sealed(len(data["photo"])))
     assert json.loads(b.cli("verify", "--json"))["verified"] == 1
-    a.cli("set", "--offload", "off")
+    a.cli("set", "--availability", "stable")
     until("alice copies files again", lambda: json.loads(a.cli("verify", "--json"))["verified"] == 2, 60)
     t.ok("a file downloads again, and turning the setting off brings the copies back")
 
@@ -3020,8 +3049,9 @@ def replicating_many(t):
         if s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total:
             return s["only_here_bytes"]
     expected = until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
-    c = t.node("carol", flags=["--replicas", "1000"])
-    small = t.node("small", flags=["--replicas", "1000", "--cache", "5M"])
+    a.cli("set", "--mode", "replicate", "--replicas", "3")
+    c = t.node("carol", flags=[])
+    small = t.node("small", flags=["--cache", "5M"])
     start = time.time()
     for n in (c, small):
         n.join(a.invite()).start().wait_role()
@@ -3035,16 +3065,17 @@ def replicating_many(t):
 
 
 def keeping(t):
-    """A reader can keep a folder larger than its cache, even with replication off."""
+    """An unstable reader can keep a folder larger than its cache."""
     a = t.node("alice")
     (a.work / "docs").mkdir()
     data = os.urandom(2 * MB)
     (a.work / "docs/one").write_bytes(data)
     (a.work / "other").write_text("outside")
     a.create().start()
-    b = t.admit(a, t.node("bob", flags=["--cache", "1M", "--replicas", "0"], mount=True), "reader").wait_mounted()
-    # Two other holders so eviction is safe regardless of device ids.
-    c = t.admit(a, t.node("carol", flags=["--replicas", "1000"]))
+    b = t.admit(a, t.node("bob", flags=["--cache", "1M"], mount=True), "reader").wait_mounted()
+    b.cli("set", "--availability", "unstable")
+    # Two stable holders allow the reader to release unmarked copies.
+    c = t.admit(a, t.node("carol", flags=[]))
 
     def marks():
         return json.loads(b.cli("keep", "--json"))
@@ -3067,7 +3098,7 @@ def keeping(t):
     (a.work / "docs/two").write_bytes(os.urandom(2 * MB))
     until("a new file arrives after restart", lambda: marks()[0]["here"] == 2)
     until("carol has all three", lambda: c.status()["cached"] == 2 * sealed(len(data)) + sealed(7), 60)
-    until("only the unmarked file is evicted", lambda: not here("other"), 85)
+    until("only the unmarked file is evicted", lambda: not here("other"), 110)
     assert marks()[0]["complete"]
     t.ok("the mark survives restart, covers a new file and protects both from eviction")
     a.stop()
@@ -3119,7 +3150,7 @@ def offline_files(t):
     until("nothing unavailable", lambda: b.status()["unavailable"] == 0)
     # Carol copies before bob reads: a read would leave bob holding copies too.
     assert a.status()["only_here"] == 2
-    c = t.node("carol", flags=["--replicas", "1000"])
+    c = t.node("carol", flags=[])
     c.join(a.invite()).start().wait_role()
     until("carol copies alice's files", lambda: a.status()["only_here"] == 0, 60)
     t.ok(f"after carol copies them, nothing is only on alice ({time.time() - back:.0f}s after alice returned)")
@@ -3170,11 +3201,12 @@ def settings(t):
     b = t.admit(a, t.node("bob", flags=[]))  # bob takes no flags, so only settings.json decides
     copy = sealed(3 * MB)
     until("bob copies keep.bin", lambda: b.status()["cached"] == copy, 60)
-    out = b.cli("--pool", "e2e", "set", "--cache", "7M", "--replicas", "0")
-    assert out.splitlines()[0] == 'Pool "e2e": cache 7.0 MB (saved), replicas 0 (saved)', out
-    until("new settings in status", lambda: b.status()["cache_limit"] == 7 * MB and b.status()["replicas"] == 0, 10)
-    t.ok("set --cache 7M --replicas 0 reaches the running pool without a restart")
-    b.cli("--pool", "e2e", "set", "--cache", "1M")  # below the copy: only recency protects it
+    out = b.cli("--pool", "e2e", "set", "--cache", "7M", "--availability", "unstable")
+    assert "cache 7.0 MB" in out, out
+    until("new settings in status", lambda: b.status()["cache_limit"] == 7 * MB
+          and b.status()["availability"] == "unstable" and b.status()["replicas"] == 2, 10)
+    t.ok("the cache and availability settings reach the running pool without a restart")
+    b.cli("--pool", "e2e", "set", "--cache", "1M")  # below the size of the copy
     until("lowered cache in status", lambda: b.status()["cache_limit"] == MB, 10)
     for _ in range(10):  # several eviction passes
         assert b.status()["cached"] == copy, b.status()
@@ -3183,11 +3215,9 @@ def settings(t):
     b.stop()
     b.start()
     s = b.status()
-    assert s["cache_limit"] == MB and s["replicas"] == 0, s
-    shown = b.cli("--pool", "e2e", "set").splitlines()
-    assert shown == ['Pool "e2e": cache 1.0 MB (saved), replicas 0 (saved)',
-                     "Old versions are kept for 90 days on every device (default)",
-                     "Storage devices keep as much as they can (default)"], shown
+    assert s["cache_limit"] == MB and s["availability"] == "unstable" and s["replicas"] == 2, s
+    shown = b.cli("--pool", "e2e", "set")
+    assert "cache 1.0 MB" in shown and "kept for 90 days" in shown, shown
     t.ok("saved settings survive a restart")
 
     assert a.status()["history_days"] == 90 and s["history_days"] == 90
@@ -3202,11 +3232,13 @@ def settings(t):
     until("forever reaches bob", lambda: b.status()["history_days"] is None)
     b.refusal("set", "--copies", "2", "--cache", "3M", contains="only an admin")
     assert b.status()["cache_limit"] == MB
-    a.cli("set", "--copies", "2")
-    until("copy target reaches bob", lambda: (b.status().get("copies") or {}).get("target") == 2)
-    assert json.loads(b.cli("set", "--json"))["copies"] == 2
-    a.cli("set", "--copies", "default")
-    until("default copy behavior returns", lambda: b.status().get("copies") is None)
+    a.cli("set", "--mode", "replicate", "--replicas", "3")
+    until("copy target reaches bob", lambda: b.status()["copies"]["target"] == 3)
+    assert json.loads(b.cli("set", "--json"))["copies"] == 3
+    assert "1 file below the stable copy target" in b.cli("status")
+    a.refusal("set", "--copies", "default", contains="acknowledge-risk")
+    a.cli("set", "--copies", "default", "--acknowledge-risk")
+    until("default copy behavior returns", lambda: b.status()["copies"]["target"] == 2)
     a.stop()
     a.start()
     assert a.status()["history_days"] is None
@@ -3425,9 +3457,10 @@ def chunked(t):
     a = t.node("alice", flags=[])
     orig = os.urandom(30 * MB)
     (a.work / "video.bin").write_bytes(orig)
-    a.create().start()
+    a.create("--mode", "replicate", "--replicas", "3").start()
+    assert a.status()["replicas"] == 3
     box = t.admit(a, t.node("box", flags=[]), "storage")
-    b = t.admit(a, t.node("bob", flags=["--replicas", "1000"]))
+    b = t.admit(a, t.node("bob", flags=[]))
 
     versions = lambda n: json.loads(n.cli("history", "video.bin", "--json"))["versions"]
 
@@ -3446,7 +3479,7 @@ def chunked(t):
     before_cached = box.status()["cached"]
     before_blobs = box.status()["files"]
     assert a.status()["used_bytes"] == before_cached
-    assert a.status()["inventory"] == {"held": 1, "needs_backup": 0}
+    until("all three confirmed copies count", lambda: a.status()["inventory"] == {"held": 1, "needs_backup": 0})
     assert a.peer("box")["held_files"] == a.peer("bob")["held_files"] == 1
     assert before_blobs > 1, f"expected multiple blobs on storage, got {before_blobs}"
     t.ok(f"30 MB chunked file replicated to storage and bob ({before_cached / MB:.2f} MB in {before_blobs} blobs)")
@@ -3476,7 +3509,8 @@ def chunked(t):
 
     # Verify the new version exports byte-for-byte via a clean `puddle leave` (also exercises
     # a member leaving while storage is running).
-    c = t.admit(a, t.node("carol", flags=["--replicas", "1000"]))
+    a.cli("set", "--mode", "replicate", "--replicas", "4")
+    c = t.admit(a, t.node("carol", flags=[]))
     until("carol holds v2", lambda: (a.peer("carol") or {}).get("files") == 2 and c.status()["cached"] == after_cached, 90)
     r = subprocess.run([BIN, "--home", str(c.home), "--pool", POOL, "leave", "--files-to", str(c.dir)],
                        capture_output=True, text=True, env=c.env(), timeout=120)
@@ -3645,7 +3679,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
              every_pool, sign_in_key, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

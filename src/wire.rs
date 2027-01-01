@@ -56,6 +56,9 @@ pub struct Announcement {
     /// Stable limit for weighted placement, signed but absent from older announcements.
     #[serde(skip)]
     pub capacity: Option<u64>,
+    /// Participates in pool-wide placement and the ordered eviction protocol.
+    #[serde(skip)]
+    pub stable: bool,
     /// Complete current files on a transient device, for display only. Its `holds`
     /// list can omit cached copies, and is still the only list used by the engine.
     #[serde(skip)]
@@ -87,7 +90,7 @@ impl Puddle {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None, capacity: None, held_files: None }
+        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None, capacity: None, stable: false, held_files: None }
     }
 
     /// Whether the sender's build knows chunked files and includes their chunks in `wanted`.
@@ -118,7 +121,7 @@ impl Signed {
                     body.extend(postcard::to_stdvec(older).expect("hash serializes"));
                 }
                 if let Some(capacity) = a.capacity {
-                    body.push(0xff);
+                    body.push(if a.stable { 0xfd } else { 0xff });
                     body.extend(postcard::to_stdvec(&capacity).expect("capacity serializes"));
                 } else if a.transient && let Some(files) = a.held_files {
                     // Distinct short suffix. Older readers ignore it with or without an
@@ -154,10 +157,11 @@ impl Signed {
                         rest
                     } else { &[] }
                 } else { tail };
-                if let Some(bytes) = tail.strip_prefix(&[0xff]) {
+                if let Some((&tag @ (0xfd | 0xff), bytes)) = tail.split_first() {
                     a.capacity = postcard::take_from_bytes::<u64>(bytes).ok()
                         .filter(|(n, rest)| (1..=1 << 60).contains(n) && rest.is_empty())
                         .map(|(n, _)| n);
+                    a.stable = tag == 0xfd && !a.transient && a.capacity.is_some();
                 } else if a.transient && let Some(bytes) = tail.strip_prefix(&[0xfe]) {
                     a.held_files = postcard::take_from_bytes::<u32>(bytes).ok()
                         .filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n);
@@ -357,6 +361,11 @@ mod tests {
         let with_history = Signed::new(&ann, &box_key, &pool).open(&pool).unwrap();
         assert_eq!((with_history.older, with_history.capacity), (ann.older, ann.capacity));
         ann.older = None;
+        assert!(!with_history.stable);
+        ann.stable = true;
+        let updated = Signed::new(&ann, &box_key, &pool).open(&pool).unwrap();
+        assert!(updated.stable);
+        assert_eq!((updated.older, updated.capacity), (ann.older, ann.capacity));
         ann.capacity = Some(1 << 61);
         assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
         ann.capacity = Some(0);

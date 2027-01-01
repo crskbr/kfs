@@ -72,7 +72,7 @@ pub mod cli {
         };
         pub mod control { pub use crate::node::control::{Request, request}; }
     }
-    pub mod settings { pub use crate::settings::{DEFAULT_CACHE, DEFAULT_REPLICAS, Offload, Saved, load, update, valid_cache_days}; }
+    pub mod settings { pub use crate::settings::{DEFAULT_CACHE, Offload, Saved, load, update, valid_cache_days}; }
     #[cfg(feature = "service")]
     pub use crate::service;
     pub mod share { pub use crate::share::Link; }
@@ -89,12 +89,19 @@ use members::Log;
 
 /// Create a pool and return its name and recovery code.
 pub fn create_pool(home: &Path, selected: Option<&str>, name: &str, device: Option<String>, store: Option<Arc<dyn KeyStore>>) -> Result<(String, String)> {
+    create_pool_with_policy(home, selected, name, device, store, None)
+}
+
+/// Sign the initial copy target before publishing any pool files.
+pub fn create_pool_with_policy(home: &Path, selected: Option<&str>, name: &str, device: Option<String>,
+                               store: Option<Arc<dyn KeyStore>>, replicas: Option<u8>) -> Result<(String, String)> {
     let name = layout::nfc(name);
     layout::validate(&name)?;
     let home = layout::new_home(home, &name, selected)?;
     let root = SecretKey::generate();
     let cfg = Config::new(root.public(), name.clone(), device_name(device)?).with_store(store);
-    let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms())?;
+    let (mut log, _) = Log::create(&root, cfg.as_device(), node::now_ms())?;
+    if let Some(n) = replicas { log.set_copies(&cfg.key(), Some(n), node::now_ms())?; }
     cfg.init(&home, &log)?;
     let code = crypto::recovery_encode(&root.to_bytes());
     Ok((name, code))

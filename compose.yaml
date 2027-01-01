@@ -38,7 +38,7 @@ services:
 
     # To use the pools as folders under /srv/puddle on this machine instead, join with
     # an editor or reader invite, which gives this machine the key. Create that
-    # folder, replace --no-mount above with --replicas 1000 and uncomment the lines
+    # folder, remove --no-mount above and uncomment the lines
     # below. PUID must be the user who opens the files.
     #  - /srv/puddle:/data/puddle:rshared
     # devices: [/dev/fuse]

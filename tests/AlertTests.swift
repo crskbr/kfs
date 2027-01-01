@@ -47,6 +47,14 @@ struct AlertTests {
         check(pool(healthy), 386460, [.quiet])
         check(pool(healthy), 386461)
 
+        // Extend is satisfied by one copy. Replicate can be short even with a backup.
+        let extend = pool(#""only_here":1,"copies":{"target":1,"short_items":0,"usable_capacity":1024},"#, online: true)
+        check(extend, 390000)
+        check(extend, 394000)
+        let replicate = pool(#""only_here":0,"copies":{"target":3,"short_items":1,"usable_capacity":1024},"#, online: true)
+        check(replicate, 395000)
+        check(replicate, 398600, [.single])
+
         // Two pools share one banner, but resolving one must not reset the other.
         let first = pool(issues)
         let second = pool(issues, id: "another")

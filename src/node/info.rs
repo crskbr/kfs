@@ -97,7 +97,7 @@ fn judge_blobs(st: &State, blobs: &[(Hash, u64)], boxes: &[StorageBox], here: bo
     };
     let online: Vec<(&str, &Peer)> = known().filter(|(_, p)| p.online()).collect();
     let copying = online.iter().find(|(_, p)| {
-        !p.ann.transient
+        p.ann.stable && !p.ann.transient
             && !st.unconfirmed.contains_key(&p.ann.addr.id)
             && blobs.iter().any(|(h, _)| p.complete.contains(h) || p.partial.contains(h))
     });
@@ -191,11 +191,12 @@ impl Core {
         let st = self.state.read().unwrap();
         let others = || m.view.members.iter().filter(|(id, _)| **id != self.ep.id() && **id != self.pool);
         let boxes: Vec<StorageBox> = others()
-            .filter(|(id, _)| m.view.keeps_copies(id))
+            .filter(|(id, _)| m.view.keeps_copies(id) || !m.view.is_governed()
+                && st.peers.get(*id).is_some_and(|p| p.ann.stable && !p.ann.transient))
             .map(|(id, d)| StorageBox { name: &d.device.name, peer: st.peers.get(id) })
             .collect();
         // In a pool made in the console any device can be set to keep everything, also this one.
-        let keeper = if m.view.is_governed() { "device that keeps everything" } else { "storage device" };
+        let keeper = if m.view.is_governed() { "device that keeps everything" } else { "stable device" };
         let keeps = m.view.keeps_copies(&self.ep.id());
         let mine = |h: &Hash| st.blobs.get(h).is_some_and(|b| b.complete) && !st.damaged.contains(h);
         let check = |f: &FileBody| match file_blobs(&st, f) {
@@ -309,6 +310,7 @@ mod tests {
     fn peer(seq: u64, online: bool, free: u64, complete: &[Hash], partial: &[Hash]) -> Peer {
         let key = SecretKey::generate();
         let mut ann = Announcement::new(EndpointAddr::new(key.public()), seq, Hash::new("l"), Hash::new("h"));
+        ann.stable = true;
         ann.free = free;
         Peer {
             signed: Signed::new(&ann, &key, &key.public()),
@@ -410,6 +412,7 @@ mod tests {
             // Box claims to have list_h + c1 + c2, but alice has NOT read the chunk list yet!
             let box_key = box_cfg.key();
             let mut ann = Announcement::new(EndpointAddr::new(box_key.public()), now_ms(), Hash::new("l"), Hash::new("h"));
+            ann.stable = true;
             ann.free = 100 << 20;
             st.peers.insert(
                 box_key.public(),
