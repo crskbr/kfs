@@ -232,7 +232,7 @@ private struct ConsoleRow: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Pools on this Mac keep working, but the console can no longer change them here. To use the console again, this Mac has to be approved again.")
+            Text("Leave all console-managed pools before signing out. Other pools keep working. This Mac needs approval to sign in again.")
         }
     }
 }

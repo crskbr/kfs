@@ -81,6 +81,12 @@ fn a_pool_is_made_and_joined_once_wherever_it_was_cut_off() {
     std::fs::write(a.join("making-pool/recovery.key"), "old").unwrap();
     let before = link_before(&a);
     let home = pools::make(&a, order.clone()).unwrap();
+    let mut stopped = build_report_from_snapshots(&[]);
+    stopped.check_unlink(&a);
+    assert!(stopped.unlink_blocked);
+    let linked = link_before(&a);
+    assert!(unlink(&a).unwrap_err().to_string().contains("Leave all console-managed pools"));
+    assert_eq!(link_before(&a), linked);
     let (cfg, log) = opened(&home);
     assert!(!a.join("making-pool").exists());
     // And one that stopped right after: the join key still looks unused, and the order comes again.

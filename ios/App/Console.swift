@@ -190,7 +190,7 @@ struct ConsoleSettings: View {
             Button("Sign Out", role: .destructive) { model.console.signOut(model.owner) }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Your pools stay on this device. You can remove this device from the console there.")
+            Text("Leave all console-managed pools before signing out. Other pools stay on this device.")
         }
     }
 }

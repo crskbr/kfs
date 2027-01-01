@@ -207,6 +207,16 @@ fn own_pool(base: &Path, want: impl Fn(&crate::config::Metadata, &Log) -> bool) 
     Ok(None)
 }
 
+/// Check stopped pools too, without reading device secrets or contacting the console.
+pub fn check_sign_out(base: &Path) -> Result<()> {
+    for home in layout::private_homes(base)? {
+        let cfg = crate::config::metadata(&home)?;
+        let log = Log::decode(cfg.pool, &fs::read(home.join("members.bin"))?)?;
+        anyhow::ensure!(!log.view().is_governed(), "Leave all console-managed pools before signing out.");
+    }
+    Ok(())
+}
+
 /// Whether this device has the pool, running or not.
 pub fn is_here(base: &Path, pool_id: &str) -> Result<bool> {
     Ok(own_pool(base, |cfg, _| service_pool_id(&cfg.pool) == pool_id)?.is_some())
