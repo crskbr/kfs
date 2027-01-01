@@ -256,7 +256,9 @@ impl Phone {
         });
         if due {
             let token = link.token.as_deref().context("Missing console credential")?;
-            match send_report(&client, &self.url, token, &report).await? {
+            let mut outgoing = report.clone();
+            outgoing.check_unlink(base);
+            match send_report(&client, &self.url, token, &outgoing).await? {
                 ReportOutcome::Accepted => self.last_report = Some((Instant::now(), report)),
                 ReportOutcome::Unauthorized => {
                     link.token.zeroize();

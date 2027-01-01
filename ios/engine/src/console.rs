@@ -50,8 +50,13 @@ impl Engine {
     }
 
     pub fn console_sign_out(&self) -> Result<()> {
-        guarded(|| self.console.lock().unwrap().sign_out(&*self.keys)
-            .map_err(|_| EngineError::other("Can’t clear console sign-in.")))
+        guarded(|| {
+            let mut console = self.console.lock().unwrap();
+            puddle::service::pools::check_sign_out(&self.base)
+                .map_err(|e| EngineError::other(&e.to_string()))?;
+            console.sign_out(&*self.keys)
+                .map_err(|_| EngineError::other("Can’t clear console sign-in."))
+        })
     }
 }
 

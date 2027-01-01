@@ -489,6 +489,8 @@ pub fn unlink(base: &Path) -> Result<bool> {
         return Ok(false);
     }
     let dir = lock_home(base)?;
+    if !file_path(base).try_exists()? { return Ok(false) }
+    pools::check_sign_out(base)?;
     let removed = match std::fs::remove_file(file_path(base)) {
         Ok(()) => {
             dir.sync_all()?;
@@ -927,6 +929,9 @@ pub struct PoolSnapshot {
 /// Exact payload for `POST /v1/report` per API.md.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportRequest {
+    /// Running pool snapshots can omit a stopped console pool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unlink_blocked: bool,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
@@ -947,6 +952,13 @@ pub struct ReportRequest {
     /// The passkeys this device accepts orders from. Those in the console may be more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned: Vec<String>,
+}
+
+impl ReportRequest {
+    fn check_unlink(&mut self, base: &Path) {
+        self.unlink_blocked = self.pools.iter().any(|p| p.settings.is_some())
+            || pools::check_sign_out(base).is_err();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1041,6 +1053,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
     };
 
     ReportRequest {
+        unlink_blocked: false,
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: None,
         disk_free: None,
@@ -1421,6 +1434,7 @@ async fn run_reporter_with(
 
         if due {
             let mut proven = report.clone();
+            proven.check_unlink(&base);
             let homes = registry.homes();
             prove_keys(&mut proven, &homes, &base, &url, &machine_id);
             proven.os = system_version();

@@ -92,8 +92,8 @@ Puddle and, when enabled in the console, under **Browse → Locations** in Files
 Open Puddle to pick up changes. iOS may also give it time to sync in the background.
 
 Use **Settings** to see whether the device is signed in, open **Manage in Console**,
-or **Sign Out**. Signing out stops console updates. Pools already on the device
-stay connected to their peers. To remove the device from a pool, use the console.
+or **Sign Out**. Leave all console-managed pools before signing out. Other pools
+stay connected to their peers.
 
 You can still use Puddle without signing in. Use **+** to join with an invitation,
 enroll with a Personal Identity and an admin's address, or create a pool.
@@ -812,12 +812,15 @@ the version of its system, the free and total space of the disk with its pools, 
 size, role, held bytes and completeness, with this device's own public key there and its
 owner's. A device that keeps everything also reports how much of the pool it could hold, and how
 many copies the pool asks for. In a pool made in the console, each device also reports the IDs of
-the latest removals you signed that it has heard of. It never sends file names, paths, contents, member lists, addresses, private keys or
+the latest removals you signed that it has heard of. A device also reports whether unlinking
+is blocked, including when a managed pool is stopped. It never sends file names, paths, contents, member lists, addresses, private keys or
 invites.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without
-printing the token. `puddle down` removes `service.json` offline and stops reporting without
-touching any pool. A pool keeps working while the service is down.
+printing the token. Before using **Unlink from console**, remove the device from every
+console-managed pool and wait for it to report that it has left. The same rule applies to
+**Sign Out** and `puddle down`, which check local pools offline and stop reporting without
+touching other pools. A pool keeps working while the service is down.
 
 A device removed in the console can sign in again with `puddle up`. It keeps trusting the
 passkeys it knew. If the console no longer offers any of them, it refuses: run `puddle down`
