@@ -393,6 +393,19 @@ pub fn status(base: &Path) -> Result<LinkStatus> {
     }
 }
 
+/// Signing in again does not change whose orders this device accepts. Otherwise a service could
+/// end the link and offer its own passkeys with the next one. Only `puddle down` forgets them.
+fn keep_pinned(earlier: Option<PinnedPasskeys>, offered: Option<PinnedPasskeys>) -> Result<Option<PinnedPasskeys>> {
+    let (Some(earlier), Some(offered)) = (&earlier, &offered) else { return Ok(earlier.or(offered)) };
+    let codes = |p: &PinnedPasskeys| p.passkeys.iter().map(|k| k.device_code()).collect::<Vec<_>>().join(", ");
+    ensure!(offered.passkeys.iter().any(|key| earlier.passkeys.contains(key)),
+        "the console now offers other passkeys than the ones this device trusts.\n\
+         Trusted here: {}\nOffered now: {}\n\
+         If you replaced them yourself, or are moving this device to another organization, run `puddle down` and then `puddle up` again",
+        codes(earlier), codes(offered));
+    Ok(Some(earlier.clone()))
+}
+
 fn save_linked(base: &Path, url: String, machine_id: String, name: &str, token: String, org: Option<OrgPasskeys>) -> Result<()> {
     let _dir = lock_home(base)?;
     let pinned = match org {
@@ -402,6 +415,8 @@ fn save_linked(base: &Path, url: String, machine_id: String, name: &str, token: 
         }
         None => None,
     };
+    let earlier = load_unlocked(base)?.filter(|link| link.url == url).and_then(|mut link| link.pinned.take());
+    let pinned = keep_pinned(earlier, pinned)?;
     let link = StoredLink {
         url,
         machine_id,
@@ -1368,6 +1383,41 @@ mod tests {
         assert_ne!(join_report(&base, url, &link.machine_id, "token").unwrap().unwrap().device_key, report.device_key);
         unlink(&base).unwrap();
         assert_eq!(status(&base).unwrap().pinned_passkeys, 0);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn signing_in_again_keeps_the_trusted_passkeys() {
+        let base = scratch("pin-again");
+        let url = "https://console.example";
+        let credential = |n: u8| OrgCredential {
+            credential_id: data_encoding::BASE64URL_NOPAD.encode(&[n; 16]),
+            public_key: data_encoding::BASE64URL_NOPAD.encode(
+                p256::ecdsa::SigningKey::from_slice(&[n; 32]).unwrap().verifying_key().to_encoded_point(false).as_bytes()),
+            rp_id: "console.example".into(), origin: url.into(), backup_key: None,
+        };
+        let org = |keys: &[u8]| Some(OrgPasskeys { org_id: "02".repeat(16), passkeys: keys.iter().map(|&n| credential(n)).collect() });
+        let machine = "01".repeat(16);
+        let sign_in = |org| save_linked(&base, url.into(), machine.clone(), "studio", "token".into(), org);
+        let codes = || status(&base).unwrap().passkey_codes;
+        sign_in(org(&[3])).unwrap();
+        let trusted = codes();
+        assert_eq!(trusted.len(), 1);
+        assert!(record_ended(&base, url, &machine, "token").unwrap());
+
+        // Others are refused, and nothing is saved.
+        let error = sign_in(org(&[4])).unwrap_err().to_string();
+        assert!(error.contains(&trusted[0]) && error.contains("puddle down"), "{error}");
+        assert!(status(&base).unwrap().ended);
+        // Neither an empty list nor an added passkey changes the trusted ones.
+        for offered in [None, org(&[]), org(&[3, 4])] {
+            sign_in(offered).unwrap();
+            assert_eq!(codes(), trusted);
+            assert!(record_ended(&base, url, &machine, "token").unwrap());
+        }
+        unlink(&base).unwrap();
+        sign_in(org(&[4])).unwrap();
+        assert_ne!(codes(), trusted);
         std::fs::remove_dir_all(base).unwrap();
     }
 

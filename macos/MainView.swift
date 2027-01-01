@@ -212,14 +212,17 @@ private struct ConsoleRow: View {
             Spacer()
             if link.linked {
                 Button("Open Console") { NSWorkspace.shared.open(link.page) }
+            } else {
+                SignInControls()
+            }
+            // A removed Mac still remembers whose orders it accepts. Signing out forgets that.
+            if link.linked || link.ended == true {
                 Menu {
                     Button("Sign Out…") { signingOut = true }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
                 .menuIndicator(.hidden).fixedSize().accessibilityLabel("More actions for the console")
-            } else {
-                SignInControls()
             }
         }
         .alert("Sign out of the console?", isPresented: $signingOut) {
