@@ -354,6 +354,10 @@ impl State {
         self.all_blobs(f, |h| self.blobs.get(h).is_some_and(|b| b.complete))
     }
 
+    fn holds_blob(&self, h: &Hash) -> bool {
+        self.blobs.get(h).is_some_and(|b| b.complete) && !self.damaged.contains(h)
+    }
+
     /// Whether every blob of `f` has a complete copy on some online, non-transient peer.
     fn file_backed_up(&self, f: &FileBody) -> bool {
         self.all_blobs(f, |h| self.backed_up(h))
@@ -432,8 +436,8 @@ struct StatusKey {
     state: u64,
     tree: u64,
     role: Option<Role>,
-    #[cfg(feature = "service")]
     readable: bool,
+    online: Vec<EndpointId>,
     transient: bool,
     uncounted: bool,
     counted: Vec<EndpointId>,
@@ -449,11 +453,12 @@ struct StatusCounts {
     damaged: usize,
     cached: u64,
     peer_files: HashMap<EndpointId, usize>,
+    inventory: Option<Inventory>,
+    peer_inventory: HashMap<EndpointId, usize>,
     #[cfg(feature = "service")]
     pool_size: u64,
     #[cfg(feature = "service")]
     holds_bytes: u64,
-    #[cfg(feature = "service")]
     used_bytes: u64,
     #[cfg(feature = "service")]
     complete: bool,
@@ -1800,7 +1805,8 @@ impl Core {
             *self.uncounted_since.lock().unwrap() = None;
         }
         let key = self.pool_key();
-        let (holds, index) = {
+        let (holds, index, held_files) = {
+            let tree = uncounted.then(|| self.tree.read().unwrap());
             let st = self.state.read().unwrap();
             let state_ver = TrackedRead::version(&st);
             let list_peers = if uncounted {
@@ -1832,7 +1838,18 @@ impl Core {
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
                 |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets()), st.index.encode_older()),
             );
-            (holds, index)
+            let held_files = tree.as_ref().filter(|_| !leaving && key.is_some()).map(|tree| {
+                let versions = (TrackedRead::version(tree), state_ver);
+                if last.held_files.is_none_or(|(v, _)| v != versions) {
+                    let n = tree.nodes.values().filter(|node| match &node.kind {
+                        crate::index::Kind::File(f) => st.all_blobs(f, |h| st.holds_blob(h)),
+                        _ => false,
+                    }).count();
+                    last.held_files = Some((versions, u32::try_from(n).unwrap_or(u32::MAX)));
+                }
+                last.held_files.unwrap().1
+            });
+            (holds, index, held_files)
         };
         if let Some((complete, partial, holds_key)) = holds {
             if last.holds.as_ref().is_none_or(|(c, p, _)| *c != complete || *p != partial) {
@@ -1920,6 +1937,7 @@ impl Core {
             ann.wanted = last.wanted.as_ref().map(|w| w.hash);
         }
         ann.transient = uncounted;
+        ann.held_files = held_files;
         ann.free = self.free();
         if self.keeps_copies() {
             ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
@@ -2232,7 +2250,7 @@ impl Core {
                     return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
                 }
                 let peer = st.peers.get(&id)?;
-                (peer.online() && peer.ann.capacity.is_some()).then_some((id, peer.ann.capacity.unwrap_or(1)))
+                (peer.online() && !peer.ann.transient).then_some((id, peer.ann.capacity?))
             }).collect();
             let total_capacity = boxes.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(*c));
             let usable_capacity = usable_capacity(boxes.iter().map(|(_, c)| *c).collect(), target as usize);
@@ -2256,9 +2274,10 @@ impl Core {
                 counts.insert(*hash, n);
             }
             let short_items = if m.role == Some(Role::Storage) { short_blobs } else {
-                let mut seen = HashSet::new();
-                st.index.records.values().flat_map(|r| &r.heads).filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None })
-                    .filter(|f| seen.insert(f.hash) && !st.all_blobs(f, |h| counts.get(h).copied().unwrap_or(0) >= target as usize)).count()
+                tree.nodes.values().filter(|n| match &n.kind {
+                    crate::index::Kind::File(f) => !st.all_blobs(f, |h| counts.get(h).copied().unwrap_or(0) >= target as usize),
+                    _ => false,
+                }).count()
             };
             CopiesStatus { target, short_bytes, short_items, total_capacity, usable_capacity,
                 loss_tolerance: if least == usize::MAX { 0 } else { least.saturating_sub(1) } }
@@ -2280,11 +2299,16 @@ impl Core {
             .collect();
         let mut counted: Vec<EndpointId> = others.iter().map(|p| p.ann.addr.id).collect();
         counted.sort_unstable();
+        let mut online: Vec<_> = st.peers.iter().filter_map(|(&id, p)| {
+            (p.online() && !p.ann.transient && !st.pending.contains_key(&id)
+                && !st.unconfirmed.contains_key(&id)).then_some(id)
+        }).collect();
+        online.sort_unstable();
         let key = StatusKey {
             state: TrackedRead::version(&st),
             tree: TrackedRead::version(&tree),
             role: m.role,
-            #[cfg(feature = "service")]
+            online,
             readable: m.role.is_some_and(Role::trusted) && m.view.epoch().is_some_and(|(_, id)| m.ring.contains_key(&id)),
             transient,
             uncounted,
@@ -2377,7 +2401,7 @@ impl Core {
                             }
                         }
                         for h in st.blobs.keys() {
-                            if !st.mine.contains(h) && !covered_other.contains(h) && alone(h) {
+                            if !st.mine.contains(h) && !covered_mine.contains(h) && !covered_other.contains(h) && alone(h) {
                                 last_copies += 1;
                             }
                         }
@@ -2402,46 +2426,60 @@ impl Core {
                         (shared, only_here, only_here_bytes, last_copies, peer_files)
                     };
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
-                    #[cfg(feature = "service")]
-                    let (pool_size, holds_bytes, used_bytes, complete) = {
-                        let mut used_bytes = 0u64;
-                        let mut holds_bytes = 0u64;
-                        for (h, b) in &st.blobs {
-                            used_bytes = used_bytes.saturating_add(b.bytes);
-                            if b.complete && !st.damaged.contains(h) {
-                                holds_bytes = holds_bytes.saturating_add(b.bytes);
+                    let used_bytes = st.blobs.values().fold(0u64, |n, b| n.saturating_add(b.bytes));
+                    let counted_twice = |h: &Hash| {
+                        let local = usize::from(!uncounted && st.holds_blob(h));
+                        key.online.iter().filter(|id| st.peers[*id].complete.contains(h))
+                            .take(2 - local).count() + local == 2
+                    };
+                    let live: Vec<_> = tree.nodes.values().filter_map(|n| match &n.kind {
+                        crate::index::Kind::File(f) => Some(f),
+                        _ => None,
+                    }).collect();
+                    let inventory = if storage {
+                        st.wanted_known.then(|| Inventory {
+                            held: st.wanted.keys().filter(|h| st.holds_blob(h)).count(),
+                            needs_backup: st.wanted.keys().filter(|h| !counted_twice(h)).count(),
+                        })
+                    } else {
+                        key.readable.then(|| Inventory {
+                            held: live.iter().filter(|f| st.all_blobs(f, |h| st.holds_blob(h))).count(),
+                            needs_backup: live.iter().filter(|f| !st.all_blobs(f, counted_twice)).count(),
+                        })
+                    };
+                    // Compare ordinary peers' blob listings to the current tree, without
+                    // treating history, list blobs or individual chunks as extra files.
+                    // Transient peers give their own count, since their lists can omit caches.
+                    let peer_inventory = if key.readable {
+                        st.peers.iter().filter(|(_, p)| !p.ann.transient).filter_map(|(&id, p)| {
+                            let mut held = 0;
+                            for f in &live {
+                                if p.complete.contains(&f.hash) && f.is_chunked() && !st.chunks.contains_key(&f.hash) {
+                                    return None;
+                                }
+                                held += usize::from(st.all_blobs(f, |h| p.complete.contains(h)));
                             }
-                        }
+                            Some((id, held))
+                        }).collect()
+                    } else { HashMap::new() };
+                    #[cfg(feature = "service")]
+                    let (pool_size, holds_bytes, complete) = {
+                        let holds_bytes = st.blobs.iter().filter(|(h, _)| st.holds_blob(h))
+                            .fold(0u64, |n, (_, b)| n.saturating_add(b.bytes));
                         if storage {
                             let mut size = 0u64;
                             let mut complete = st.wanted_known;
                             for (h, &s) in &st.wanted {
-                                if st.past.contains(h) {
-                                    continue;
-                                }
+                                if st.past.contains(h) { continue }
                                 size = size.saturating_add(s);
-                                if complete && (!st.blobs.get(h).is_some_and(|b| b.complete) || st.damaged.contains(h)) {
-                                    complete = false;
-                                }
+                                complete &= st.holds_blob(h);
                             }
-                            (size, holds_bytes, used_bytes, complete)
+                            (size, holds_bytes, complete)
                         } else if key.readable {
-                            let mut size = 0u64;
-                            let mut complete = true;
-                            for node in tree.nodes.values() {
-                                let crate::index::Kind::File(f) = &node.kind else { continue };
-                                size = size.saturating_add(f.len());
-                                if complete
-                                    && !st.all_blobs(f, |h| {
-                                        st.blobs.get(h).is_some_and(|b| b.complete) && !st.damaged.contains(h)
-                                    })
-                                {
-                                    complete = false;
-                                }
-                            }
-                            (size, holds_bytes, used_bytes, complete)
+                            let size = live.iter().fold(0u64, |n, f| n.saturating_add(f.len()));
+                            (size, holds_bytes, inventory.as_ref().is_some_and(|i| i.held == live.len()))
                         } else {
-                            (0, holds_bytes, used_bytes, false)
+                            (0, holds_bytes, false)
                         }
                     };
                     let counts = Arc::new(StatusCounts {
@@ -2453,11 +2491,12 @@ impl Core {
                         damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
                         cached: st.cache_used(uncounted),
                         peer_files,
+                        inventory,
+                        peer_inventory,
                         #[cfg(feature = "service")]
                         pool_size,
                         #[cfg(feature = "service")]
                         holds_bytes,
-                        #[cfg(feature = "service")]
                         used_bytes,
                         #[cfg(feature = "service")]
                         complete,
@@ -2483,6 +2522,12 @@ impl Core {
                 withheld: m.view.withheld(id, now),
                 files: counts.peer_files.get(id).copied().unwrap_or(0),
                 downloaded: down.get(id).copied().unwrap_or(0),
+                keeper: m.view.keeps_copies(id),
+                transient: st.peers.get(id).map(|p| p.ann.transient),
+                held_files: st.peers.get(id).and_then(|p| {
+                    if p.ann.transient { p.ann.held_files.map(|n| n as usize) }
+                    else { counts.peer_inventory.get(id).copied() }
+                }),
             })
             .collect();
         peers.sort_by(|a, b| (!a.online, &a.name, &a.id).cmp(&(!b.online, &b.name, &b.id)));
@@ -2515,6 +2560,9 @@ impl Core {
             unavailable: tree.unavailable,
             damaged: counts.damaged,
             cached: counts.cached,
+            inventory: counts.inventory.clone(),
+            used_bytes: Some(counts.used_bytes),
+            room_bytes: self.status_room(counts.cached),
             // Without a limit, the size of the disk is one that every reader of this can hold.
             cache_limit: if self.set.whole_disk() { self.volume().1 } else { self.set.cache_limit() },
             cache_limited: self.set.cache_limited(),
@@ -2569,7 +2617,7 @@ impl Core {
             limit: if self.set.cache_limited() { self.set.cache_limit() } else { 0 },
             offload: self.set.offload(),
             transient: self.set.transient,
-            complete: counts.complete,
+            complete: counts.complete && self.unindexed.load(Ordering::Relaxed) == 0,
             capacity: self.keeps_copies().then(|| self.room_for_pool(counts.holds_bytes)),
             copies: self.copies_target(),
             recovery_unsaved: self.set.home.join("recovery.key").exists(),
@@ -2635,6 +2683,7 @@ struct Published {
     holds: Option<(BTreeMap<Hash, ()>, Vec<Hash>, Hash)>,
     holds_key: Option<HoldsKey>,
     holds_blobs: HashSet<Hash>,
+    held_files: Option<((u64, u64), u32)>,
     wanted: Option<Wanted>,
     wanted_state: Option<u64>,
     wanted_blobs: HashSet<Hash>,
@@ -2709,6 +2758,14 @@ pub struct Status {
     #[serde(default)]
     pub damaged: usize,
     pub cached: u64,
+    /// All bytes in the blob store for this pool, including own uploads.
+    #[serde(default)]
+    pub used_bytes: Option<u64>,
+    /// Estimated room for more pool data under the cache limit and disk budget.
+    #[serde(default)]
+    pub room_bytes: Option<u64>,
+    #[serde(default)]
+    pub inventory: Option<Inventory>,
     pub cache_limit: u64,
     pub replicas: usize,
     /// Pool-wide storage copy target and progress, when one has been set.
@@ -2736,6 +2793,14 @@ pub struct Status {
     #[serde(default)]
     pub overwrites_paused: Option<usize>,
     pub peers: Vec<PeerStatus>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Inventory {
+    /// Complete current files, or wanted blobs on a storage device.
+    pub held: usize,
+    /// Items with fewer than two online, counted copies of at least one blob.
+    pub needs_backup: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -2782,6 +2847,12 @@ pub struct PeerStatus {
     pub withheld: bool,
     pub files: usize,
     pub downloaded: u64,
+    #[serde(default)]
+    pub keeper: bool,
+    #[serde(default)]
+    pub transient: Option<bool>,
+    #[serde(default)]
+    pub held_files: Option<usize>,
 }
 
 #[cfg(test)]

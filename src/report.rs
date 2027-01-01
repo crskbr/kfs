@@ -73,14 +73,13 @@ impl Reporter {
 
 fn totals(s: &Status) -> String {
     let online = s.peers.iter().filter(|p| p.online).count();
-    let what = if s.role.as_deref() == Some("storage") { "blobs" } else { "files" };
-    format!(
-        "{online} of {} other members online, {} {what} in the pool, holding {} of {}",
-        s.peers.len(),
-        s.files,
-        human(s.cached),
-        human(s.cache_limit)
-    )
+    let what = if s.role.as_deref() == Some("storage") { "blob" } else { "file" };
+    let plural = if s.files == 1 { "" } else { "s" };
+    let used = s.used_bytes.unwrap_or(s.cached);
+    let room = s.room_bytes.map(|n| format!(", room for {} more", human(n))).unwrap_or_default();
+    format!("{online} of {} other members online, {} {what}{plural} in the pool, holding {}{room}",
+        s.peers.len(), s.files, human(used))
+
 }
 
 pub fn ago(ms: u64) -> String {
@@ -130,19 +129,25 @@ mod tests {
             removable: false,
             files: 0,
             downloaded: 0,
+            keeper: false,
+            transient: None,
+            held_files: None,
         }];
         assert_eq!(r.changes(&s, t), ["this device is now a member, as storage", "alice (admin, a1) is online"]);
         s.peers[0].online = false;
         assert_eq!(r.changes(&s, t), ["alice (admin, a1) is offline"]);
 
         s.uptime = 20;
-        assert_eq!(r.changes(&s, t), ["0 of 1 other members online, 0 blobs in the pool, holding 0 B of 0 B"]);
+        assert_eq!(r.changes(&s, t), ["0 of 1 other members online, 0 blobs in the pool, holding 0 B"]);
         s.files = 1;
         assert!(r.changes(&s, t + BUSY / 2).is_empty());
         assert_eq!(r.changes(&s, t + BUSY).len(), 1);
         assert!(r.changes(&s, t + BUSY * 2).is_empty());
         assert_eq!(r.changes(&s, t + BUSY + QUIET).len(), 1);
         s.role = Some("editor".into());
-        assert_eq!(totals(&s), "0 of 1 other members online, 1 files in the pool, holding 0 B of 0 B");
+        s.cached = 1;
+        s.used_bytes = Some(2048);
+        s.room_bytes = Some(4096);
+        assert_eq!(totals(&s), "0 of 1 other members online, 1 file in the pool, holding 2.0 KB, room for 4.0 KB more");
     }
 }

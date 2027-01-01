@@ -575,10 +575,18 @@ handled one by one as they arrive, and a member's lists are refused beyond 4 GB 
 and 256 MB for each of the others.
 
 A full copy counts on any ordinary member, including a reader or a storage device.
-Replication and eviction use online members. Status and the checks before leaving also
-remember offline copies for 30 days on ordinary devices. A transient device such as a phone
-can supply a download, even the only copy, but never counts towards the target. It offers
+Replication and eviction use online members. The checks before leaving also remember
+offline copies for 30 days on ordinary devices. A transient device such as a phone can
+supply a download, even the only copy, but never counts towards the target. It offers
 no free space and defaults to zero automatic copies. Explicitly kept paths still download.
+
+Status reports current files for a readable pool, and wanted encrypted blobs on a storage
+device. The online backup check needs two counted holders of every blob. The device's
+stored bytes include uploads, history and partial blobs; the cache charge used for eviction
+keeps its own accounting. Room for more data is limited by the cache allowance and disk
+budget. A transient device reports how many current files it holds in full as a separate
+count, since its ordinary blob listing can omit copies it may drop. Only the listing is
+used for transfers, replication and eviction.
 
 An admin may set `copies` to 1 through 16 in the signed member log, or clear it. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
@@ -654,9 +662,9 @@ It can fall when a member goes offline. No device can prove that a peer kept wha
 
 A computer can be set to offload (`offload` in `settings.json`). It then announces itself
 as transient, so its copies do not count for the others, and it evicts them. Its copies leave
-only while an online storage device holds a full copy. Another computer's copy is not enough,
-since two offloading computers could each rely on the other, and a pool without a storage device
-removes nothing. Phones keep the rule above. Other members may have counted on the copies until
+only while an online storage device, or a device set to keep everything in a console pool,
+holds a full copy. This keeps offloading computers from relying on each other. Phones keep
+the rule above. Other members may have counted on the copies until
 the announcement is heard, so a run evicts nothing for the first 80 seconds after it announces
 the change. By then each member has heard it or taken the device for offline, and any copy such
 a member dropped before that has been withdrawn, or the member is offline here. Automatic copying
@@ -795,7 +803,10 @@ generated on this device carry that name in the existing ticket field.
   a member, so it refuses to connect to the others and changes nothing.
 - Capacity follows the existing optional announcement fields. Older readers verify the same
   signature, read the fields they know, and ignore the short trailing marker and capacity.
-  An older storage device can still exchange blobs with an updated one.
+  An older storage device can still exchange blobs with an updated one. An announcement from
+  a transient device can carry a short, separately marked file count in place of the capacity
+  suffix. Builds that predate the count ignore it and continue using the same blob listings.
+  New builds show peer holdings as unknown when an older transient device omits the count.
 - Protocol version 2 has its own protocol names and invite prefix (`puddle2`), so incompatible
   formats ignore each other instead of misreading each other.
 - Local preference and state files (`root.json`, `root-mount.json`,

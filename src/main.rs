@@ -1191,14 +1191,13 @@ async fn main() -> Result<()> {
                 settings::update(&first, changes, cache == Some(CacheArg::Default))?;
             }
             let saved = settings::load(&first)?;
-            let storage = { let view = log.view(); view.members.keys().any(|id| view.keeps_copies(id)) };
+            let view = log.view();
+            let me = cfg.key().public();
+            let has_keeper = view.members.keys().any(|id| *id != me && view.keeps_copies(id));
             if !json { println!("Pool {name:?}: {}", describe(saved)); }
             if !json && saved.offload == Some(true) {
                 let recent = saved.recent == Some(true);
-                println!("{}, and no automatic copies are made here (saved)", offloading(recent, saved.cache.is_some()));
-                if !storage {
-                    println!("Nothing leaves this device until the pool has a storage device");
-                }
+                println!("{}", offloading(view.is_governed(), recent, has_keeper, view.copies()));
             }
             if !json && saved.mount == Some(false) {
                 println!("Not mounted on this device (saved)");
@@ -1711,12 +1710,21 @@ fn only_pool(base: &Path) -> Result<PathBuf> {
 }
 
 /// What an offload mode does with this device's files, in one line.
-fn offloading(recent: bool, limited: bool) -> &'static str {
-    match (recent, limited) {
-        (true, true) => "Recently used files stay here. The least recently used leave when the cache is full or the disk runs low",
-        (true, false) => "Recently used files stay here. The least recently used leave when the disk runs low",
-        (false, _) => "Files leave this device once a storage device has them",
+fn offloading(governed: bool, recent: bool, has_keeper: bool, target: Option<u8>) -> String {
+    let (keeper, keepers) = if governed {
+        ("device set to keep everything", "devices set to keep everything")
+    } else {
+        ("storage device", "storage devices")
+    };
+    if !has_keeper {
+        return format!("To free space by offloading, the pool needs a {keeper}");
     }
+    let required = match target {
+        None | Some(1) => format!("an online {keeper} has a copy"),
+        Some(n) => format!("{n} online {keepers} have copies"),
+    };
+    let when = if recent { "when space is needed and" } else { "once" };
+    format!("Offloading frees space {when} {required}")
 }
 
 /// Saved values, and where each comes from.
@@ -1750,22 +1758,17 @@ fn next_step(base: &Path, name: &str) -> String {
     }
 }
 
-/// Whether this device could be turned off without taking its own files away from
-/// the pool. None when there is nothing to say.
-fn copies_line(s: &node::Status) -> Option<String> {
-    if s.only_here == 0 && s.unindexed == 0 {
-        return (s.shared > 0).then(|| "All your files have a copy on another device".into());
+fn item_count(n: usize, item: &str) -> String {
+    format!("{n} {item}{}", if n == 1 { "" } else { "s" })
+}
+
+fn backup_line(s: &node::Status, item: &str) -> Option<String> {
+    let inventory = s.inventory.as_ref()?;
+    let n = inventory.needs_backup;
+    if n > 0 {
+        return Some(format!("{} {} no backup online", item_count(n, item), if n == 1 { "has" } else { "have" }));
     }
-    if s.only_here == 0 {
-        let files = if s.unindexed == 1 { "1 file".to_string() } else { format!("{} files", s.unindexed) };
-        return Some(format!("{files} still being indexed"));
-    }
-    let (count, verb) = if s.only_here == 1 { ("1 file".to_string(), "exists") } else { (format!("{} files", s.only_here), "exist") };
-    let mut line = format!("{count} ({}) {verb} only on this device", human(s.only_here_bytes));
-    if s.unindexed > 0 {
-        line.push_str(&format!(", {} still being indexed", s.unindexed));
-    }
-    Some(line)
+    (s.files > 0 && s.unindexed == 0).then(|| format!("Every {item} has a backup online"))
 }
 
 fn puddle_note(puddle: &Option<node::PuddleStatus>) -> String {
@@ -1789,8 +1792,10 @@ fn connection_note(p: &node::PeerStatus) -> &'static str {
 
 fn print_status(s: &node::Status) {
     let storage = s.role.as_deref() == Some("storage");
-    let items = if storage { "blobs" } else { "files" };
-    println!("Pool {:?}: {} {items}, this device is {}{}", s.pool, s.files, s.role.as_deref().unwrap_or("not a member yet"), puddle_note(&s.puddle));
+    let item = if storage { "blob" } else { "file" };
+    let role = if s.governed && !storage && s.role.is_some() { "member" } else { s.role.as_deref().unwrap_or("not a member yet") };
+    let scope = if storage { " wanted" } else { "" };
+    println!("Pool {:?}: {}{scope}, this device is {role}{}", s.pool, item_count(s.files, item), puddle_note(&s.puddle));
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
@@ -1800,55 +1805,55 @@ fn print_status(s: &node::Status) {
     if let Some(n) = s.overwrites_paused {
         println!("Changing files is paused after {n} files. Run `puddle overwrites undo` to put back what they held or `puddle overwrites allow` to go on");
     }
-    if !storage {
-        println!("Added {} files", s.shared);
+    if s.unindexed > 0 {
+        println!("Still indexing {}", item_count(s.unindexed, "file"));
     }
-    if let Some(line) = copies_line(s) {
+    if let Some(line) = backup_line(s, item) {
         println!("{line}");
     }
-    match s.last_copies {
-        0 => {}
-        1 if storage => println!("1 blob from another member has its last copy on this device"),
-        1 => println!("1 file from another member has its last copy on this device"),
-        n if storage => println!("{n} blobs from other members have their last copy on this device"),
-        n => println!("{n} files from other members have their last copy on this device"),
+    if s.no_room > 0 {
+        println!("No room here for {} of current files. Raise --cache, free some disk space or keep a shorter history", item_count(s.no_room, "blob"));
     }
-    match s.no_room {
-        0 => {}
-        1 => println!("No room here for 1 blob of a current file. Raise --cache, free some disk space or keep a shorter history"),
-        n => println!("No room here for {n} blobs of current files. Raise --cache, free some disk space or keep a shorter history"),
+    if s.damaged > 0 {
+        println!("{} damaged here. Repair needs a device with a good copy online", item_count(s.damaged, "blob"));
     }
-    match s.damaged {
-        0 => {}
-        1 => println!("1 copy stored here is damaged. puddle replaces it once a device with a good copy is online"),
-        n => println!("{n} copies stored here are damaged. puddle replaces them once devices with good copies are online"),
+    if s.unavailable > 0 {
+        let n = s.unavailable;
+        println!("{} currently unavailable to this device", item_count(n, "file"));
     }
-    match s.unavailable {
-        0 => {}
-        1 => println!("1 file is unavailable until the device holding it comes online"),
-        n => println!("{n} files are unavailable until the devices holding them come online"),
-    }
-    if s.cache_limited {
-        println!("Holding {} of {} for the pool", human(s.cached), human(s.cache_limit));
-    } else {
-        println!("Holding {} for the pool", human(s.cached));
+    if let Some(used) = s.used_bytes {
+        let held = s.inventory.as_ref().map(|i| format!("{}, ", item_count(i.held, item))).unwrap_or_default();
+        let room = s.room_bytes.map(|n| format!(", room for {} more", human(n))).unwrap_or_default();
+        println!("This device: {held}{} stored{room}", human(used));
     }
     if let Some(c) = &s.copies {
-        println!("Storage target: {} copies; {} {items} and {} short; capacity {} total, {} usable; {} storage devices can be lost without losing a copy",
-            c.target, c.short_items, human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
+        println!("Storage target: {} copies per blob, {} short ({} to copy). Online placement capacity: {} total, up to {} at target. Reported copies tolerate {} storage device losses",
+            c.target, item_count(c.short_items, item), human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
     }
     if s.cache_days != 0 { println!("Cache time: {}", cache_time(s.cache_days)) }
     if s.offload {
-        println!("{}", offloading(s.recent, s.cache_limited));
-        // Only a storage device in the pool lets files leave, whether it is online or not.
-        let has_storage = storage || s.peers.iter().any(|p| p.role == "storage");
-        if !has_storage {
-            println!("Nothing leaves this device until the pool has a storage device");
-        }
+        let has_keeper = s.peers.iter().any(|p| p.keeper || p.role == "storage");
+        println!("{}", offloading(s.governed, s.recent, has_keeper, s.copies.as_ref().map(|c| c.target)));
     }
     for p in &s.peers {
-        let state = if p.online { "online " } else { "offline" };
-        println!("  {state} {} ({}, {}{}): holds {} {items}, sent you {}{}", p.name, p.role, p.id, connection_note(p), p.files, human(p.downloaded), puddle_note(&p.puddle));
+        let state = if p.online { "online" } else { "offline" };
+        let role = if s.governed {
+            if p.keeper { "keeps everything, ".into() } else { String::new() }
+        } else {
+            format!("{}, ", p.role)
+        };
+        let holds = if let Some(n) = p.held_files {
+            Some(item_count(n, "file"))
+        } else if storage && p.puddle.is_some() {
+            Some(format!("{} listed", item_count(p.files, "blob")))
+        } else { None };
+        let report = match holds {
+            Some(holds) if p.online => format!("holds {holds}"),
+            Some(holds) => format!("held {holds} when last seen"),
+            None => "what it holds is not known".into(),
+        };
+        let cached = if p.transient == Some(true) { " (may drop them to free space)" } else { "" };
+        println!("  {state} {} ({role}{}{}): {report}{cached}{}", p.name, p.id, connection_note(p), puddle_note(&p.puddle));
     }
 }
 
@@ -1964,21 +1969,17 @@ mod tests {
     }
 
     #[test]
-    fn copies_lines() {
-        use super::{copies_line, node::Status};
+    fn backup_lines() {
+        use super::{backup_line, node::{Inventory, Status}};
 
-        let status = |only_here, only_here_bytes, unindexed, shared| Status {
-            only_here, only_here_bytes, unindexed, shared, history_days: Some(90), ..Status::default()
+        let status = |needs_backup, unindexed| Status {
+            files: 2, unindexed, inventory: Some(Inventory { held: 2, needs_backup }), ..Status::default()
         };
-        assert_eq!(copies_line(&status(0, 0, 0, 3)).unwrap(), "All your files have a copy on another device");
-        assert_eq!(copies_line(&status(0, 0, 0, 0)), None);
-        assert_eq!(copies_line(&status(1, 2048, 0, 1)).unwrap(), "1 file (2.0 KB) exists only on this device");
-        assert_eq!(copies_line(&status(2, 0, 0, 2)).unwrap(), "2 files (0 B) exist only on this device");
-        assert_eq!(
-            copies_line(&status(1, 5, 4, 2)).unwrap(),
-            "1 file (5 B) exists only on this device, 4 still being indexed"
-        );
-        assert_eq!(copies_line(&status(0, 0, 1, 2)).unwrap(), "1 file still being indexed");
+        assert_eq!(backup_line(&status(2, 0), "file").as_deref(), Some("2 files have no backup online"));
+        assert_eq!(backup_line(&status(1, 0), "blob").as_deref(), Some("1 blob has no backup online"));
+        assert_eq!(backup_line(&status(0, 0), "file").as_deref(), Some("Every file has a backup online"));
+        assert_eq!(backup_line(&status(0, 1), "file"), None);
+        assert_eq!(backup_line(&Status::default(), "file"), None);
     }
 
     #[test]

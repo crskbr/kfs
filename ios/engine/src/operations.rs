@@ -62,6 +62,9 @@ impl Pool {
                 shared: s.shared as u64, only_here: s.only_here as u64, only_here_bytes: s.only_here_bytes,
                 last_copies: s.last_copies as u64, unindexed: s.unindexed as u64, unavailable: s.unavailable as u64,
                 cached: s.cached, cache_limit: s.cache_limit, history_days: s.history_days,
+                used_bytes: s.used_bytes.unwrap_or(s.cached),
+                held_files: s.inventory.as_ref().map(|i| i.held as u64),
+                needs_backup: s.inventory.as_ref().map(|i| i.needs_backup as u64),
                 deletes_paused: s.deletes_paused.map(|n| n as u64), offload: s.offload,
                 online_peers: s.peers.iter().filter(|p| p.online).count() as u64,
             })

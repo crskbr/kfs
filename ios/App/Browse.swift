@@ -190,7 +190,7 @@ private struct FileLabel: View {
                     .font(.caption).foregroundStyle(.secondary)
                 if item.conflict { Text("Conflict copy").foregroundStyle(.orange) }
                 if uploaded && !backedUp {
-                    Text("Only on this \(deviceKind)").font(.subheadline).foregroundStyle(.secondary)
+                    Text("No backup online").font(.subheadline).foregroundStyle(.secondary)
                 }
             }
         } icon: { Image(systemName: "doc").foregroundStyle(.tint) }

@@ -56,6 +56,10 @@ pub struct Announcement {
     /// Stable limit for weighted placement, signed but absent from older announcements.
     #[serde(skip)]
     pub capacity: Option<u64>,
+    /// Complete current files on a transient device, for display only. Its `holds`
+    /// list can omit cached copies, and is still the only list used by the engine.
+    #[serde(skip)]
+    pub held_files: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -83,7 +87,7 @@ impl Puddle {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None, capacity: None }
+        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None, capacity: None, held_files: None }
     }
 
     /// Whether the sender's build knows chunked files and includes their chunks in `wanted`.
@@ -116,6 +120,11 @@ impl Signed {
                 if let Some(capacity) = a.capacity {
                     body.push(0xff);
                     body.extend(postcard::to_stdvec(&capacity).expect("capacity serializes"));
+                } else if a.transient && let Some(files) = a.held_files {
+                    // Distinct short suffix. Older readers ignore it with or without an
+                    // older-history hash. Capacity keeps its existing exact-length encoding.
+                    body.push(0xfe);
+                    body.extend(postcard::to_stdvec(&files).expect("file count serializes"));
                 }
             }
         }
@@ -149,6 +158,9 @@ impl Signed {
                     a.capacity = postcard::take_from_bytes::<u64>(bytes).ok()
                         .filter(|(n, rest)| (1..=1 << 60).contains(n) && rest.is_empty())
                         .map(|(n, _)| n);
+                } else if a.transient && let Some(bytes) = tail.strip_prefix(&[0xfe]) {
+                    a.held_files = postcard::take_from_bytes::<u32>(bytes).ok()
+                        .filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n);
                 }
             }
         }
@@ -349,6 +361,26 @@ mod tests {
         assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
         ann.capacity = Some(0);
         assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
+    }
+
+    #[test]
+    fn transient_file_count_is_optional_and_preserves_older_fields() {
+        let (device, pool) = (SecretKey::generate(), SecretKey::generate().public());
+        let mut ann = Announcement::new(EndpointAddr::new(device.public()), 1, Hash::new("log"), Hash::new("holds"));
+        ann.cancelled = Some(vec![]);
+        ann.transient = true;
+        for older in [None, Some(Hash::new("older"))] {
+            ann.older = older;
+            for count in [None, Some(0), Some(300_000)] {
+                ann.held_files = count;
+                let signed = Signed::new(&ann, &device, &pool);
+                let latest = signed.open(&pool).unwrap();
+                assert_eq!((latest.holds, latest.transient, latest.older, latest.capacity, latest.held_files),
+                    (ann.holds, true, older, None, count));
+                let legacy = old_open(&signed, &pool).unwrap();
+                assert_eq!((legacy.holds, legacy.puddle), (ann.holds, ann.puddle.clone()));
+            }
+        }
     }
 
     // The previous reader, including how it discarded bytes after the build.

@@ -893,8 +893,13 @@ pub struct ReportPool {
     pub name: String,
     pub size: u64,
     pub role: String,
+    /// Complete encrypted blobs on this device, including history and cached copies.
     pub holds: u64,
+    /// This device holds the current data. See `transient` before treating it as a backup.
     pub complete: bool,
+    /// Its reported copies may be dropped and do not count as backups.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transient: bool,
     /// Public keys that a passkey order has to name. A device reports only its own.
     #[serde(default)]
     pub device_id: Option<String>,
@@ -942,6 +947,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 role: role.to_string(),
                 holds: cap(s.holds),
                 complete: s.complete,
+                transient: s.transient || s.offload,
                 device_id: Some(s.device.to_string()),
                 person_id: s.person.map(|id| id.to_string()),
                 device_proof: None,
@@ -2339,6 +2345,11 @@ mod tests {
         core.insert_test_file_for_service(secret_file_name, body.clone(), true);
 
         let snap = core.service_snapshot();
+        let mut cached = snap.clone();
+        cached.offload = true;
+        let cached_report = build_report_from_snapshots(&[cached]);
+        assert_eq!(cached_report.pools[0].holds, body.sealed());
+        assert!(cached_report.pools[0].complete && cached_report.pools[0].transient);
         let report = build_report_from_snapshots(&[snap]);
         let json = serde_json::to_string(&report)?;
 

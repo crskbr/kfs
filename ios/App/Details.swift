@@ -28,7 +28,10 @@ struct PoolDetails: View {
                     PoolStateView(row: row)
                     if let status = row.status {
                         LabeledContent("Files", value: status.files.formatted())
-                        LabeledContent("Storage used", value: bytes(status.cached))
+                        if let held = status.heldFiles {
+                            LabeledContent("Files stored here", value: held.formatted())
+                        }
+                        LabeledContent("Pool data stored", value: bytes(status.usedBytes))
                         LabeledContent("Last background sync", value: BackgroundSync.state)
                         if let memory = memoryUsed() { LabeledContent("App memory", value: bytes(memory)) }
                     }

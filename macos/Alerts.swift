@@ -16,7 +16,7 @@ enum PoolAlert: String, Codable {
         switch self {
         case .conflict: return ("Conflicting edits", "Both versions were kept. Look for conflict copies in Finder and compare them.")
         case .disk: return ("Disk almost full", "Free up space on this Mac so Puddle can keep saving files.")
-        case .single: return ("Files may have only one copy", "Bring another device online or add one to the pool.")
+        case .single: return ("Files need a backup", "Bring another device online or add one to the pool.")
         case .quiet: return ("Storage device offline", "Choose Devices from the pool’s menu in Puddle, then check the device’s power and connection.")
         }
     }
@@ -76,8 +76,8 @@ struct AlertHistory: Codable, Equatable {
                 incomplete = true
                 continue
             }
-            check(.single, (s.onlyHere ?? 0) > 0 || (s.lastCopies ?? 0) > 0, s.id)
-            for peer in s.peers where peer.role == "storage" && peer.withheld != true {
+            check(.single, s.inventory.map { $0.needsBackup > 0 } ?? ((s.onlyHere ?? 0) > 0 || (s.lastCopies ?? 0) > 0), s.id)
+            for peer in s.peers where (peer.keeper == true || peer.role == "storage") && peer.withheld != true {
                 check(.quiet, !peer.online, "\(s.id)/\(peer.id)")
             }
         }
