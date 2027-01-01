@@ -23,6 +23,9 @@ services:
     command: start --no-mount --cache 100G
     environment:
       PUID: 1000
+      # Optional console sign-in on first start. Keep /data across restarts.
+      PUDDLE_KEY: ${PUDDLE_KEY:-}
+      PUDDLE_SERVICE: ${PUDDLE_SERVICE:-}
       PGID: 1000
       # Invites to the pools to join, separated by spaces. Pools already joined are skipped.
       PUDDLE_JOIN: ${PUDDLE_JOIN:-}

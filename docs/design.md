@@ -377,7 +377,12 @@ one before it by the same author.
 
 ### Pools made in the console
 
-The owner approves a device once, in the console. From then on any pool can be sent to it, with
+A device links once, by browser approval or an organization admin’s sign-in key.
+Both ways save the same machine token and pin the same first passkeys. Before sending
+a key the device saves a private random seed and derives a retry secret from it, the
+console address and the key. A lost reply can then be retried after a restart. The
+console can replace the token of that same device until the token is used, while the
+key is valid. Sign-in changes no pool and issues no pool key. From then on any pool can be sent to it, with
 nothing to type there. All members are equal; a "storage device" is only one that is told to
 keep everything. The owner's passkeys decide who is in the pool, not any device, so there is no
 admin device to lose or to steal.
