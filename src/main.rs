@@ -209,6 +209,12 @@ enum Cmd {
         /// Name for this device in the console [default: the computer's name]
         #[arg(long, conflicts_with = "status")]
         name: Option<String>,
+        /// Sign in without a browser. Prefer --key-file or PUDDLE_KEY to keep it out of process lists
+        #[arg(long, conflicts_with_all = ["status", "key_file"])]
+        key: Option<String>,
+        /// Read the sign-in key from this file
+        #[arg(long, conflicts_with = "status", value_name = "PATH")]
+        key_file: Option<PathBuf>,
         /// Show whether this device is linked and when it last reported
         #[arg(long)]
         status: bool,
@@ -706,9 +712,9 @@ async fn main() -> Result<()> {
         return identity(&base, action.unwrap_or(IdentityAction::Show), json);
     }
     #[cfg(feature = "service")]
-    if let Cmd::Up { service, name, status, json } = cli.cmd {
+    if let Cmd::Up { service, name, status, json, key, key_file } = cli.cmd {
         ensure!(pool_empty, "linking applies to the whole home, omit --pool");
-        return run_up(&base, service, name, status, json).await;
+        return run_up(&base, service, name, status, json, key, key_file).await;
     }
     #[cfg(feature = "service")]
     if let Cmd::Down = cli.cmd {
@@ -1222,6 +1228,22 @@ async fn main() -> Result<()> {
                 bail!("--root covers all pools; omit --pool");
             }
             let stop = stop_signal(args.exit_with_stdin)?;
+            #[cfg(feature = "service")]
+            if all && std::env::var_os("PUDDLE_KEY").is_some_and(|v| !v.is_empty())
+                && puddle::cli::service::load(&base)?.is_none() && let Some(key) = environment_key()?
+            {
+                use puddle::cli::service;
+                let url = environment_service()?;
+                let url = url.as_deref().unwrap_or(service::CONSOLE);
+                println!("{}", service::disclosure(&service::validate_service_url(url)?));
+                match service::link_with_key(&base, url, &device_name(None)?, &key, stop.clone()).await {
+                    Ok(service::LinkOutcome::Cancelled) => return Ok(()),
+                    Ok(_) => {}
+                    // The pools that are here must not stay offline because of an old key.
+                    Err(e) if !layout::private_homes(&base)?.is_empty() => tracing::warn!("could not sign in to the console: {e:#}"),
+                    Err(e) => return Err(e),
+                }
+            }
             println!("Press Ctrl-C to stop.");
             tracing::info!("puddle {} started, data in {}", env!("CARGO_PKG_VERSION"), home.display());
             let options = StartOptions {
@@ -1388,19 +1410,58 @@ fn format_up_status(st: &puddle::cli::service::LinkStatus, json: bool) -> Result
 }
 
 #[cfg(feature = "service")]
-async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool) -> Result<()> {
+fn environment_service() -> Result<Option<String>> {
+    std::env::var_os("PUDDLE_SERVICE").filter(|s| !s.is_empty())
+        .map(|url| url.into_string().map_err(|_| anyhow::anyhow!("invalid PUDDLE_SERVICE"))).transpose()
+}
+
+#[cfg(feature = "service")]
+fn environment_key() -> Result<Option<zeroize::Zeroizing<String>>> {
+    match std::env::var("PUDDLE_KEY") {
+        Ok(key) => Ok((!key.is_empty()).then(|| zeroize::Zeroizing::new(key))),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => bail!("invalid PUDDLE_KEY"),
+    }
+}
+
+#[cfg(feature = "service")]
+async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool, key: Option<String>, key_file: Option<PathBuf>) -> Result<()> {
     use puddle::cli::service;
     if show_status {
         println!("{}", format_up_status(&service::status(base)?, json)?);
         return Ok(());
     }
     let device = device_name(name)?;
+    let service_url = match service_url {
+        Some(url) => Some(url),
+        None => environment_service()?,
+    };
     let url = service_url.as_deref().unwrap_or(service::CONSOLE);
     let stop = stop_signal(false)?;
-    let outcome = service::link_machine(base, url, &device, stop, |msg| if !json { println!("{msg}") }, |link_url| {
-        if json { return println!("{}", serde_json::json!({ "link": link_url })); }
-        println!("\nOpen this URL to link this device:\n  {link_url}\n\nWaiting for confirmation... Press Ctrl-C to cancel.");
-    }).await?;
+    let outcome = if let Some(link) = service::load(base)? && link.is_active() {
+        service::LinkOutcome::AlreadyLinked { url: link.url.clone(), machine_id: link.machine_id.clone() }
+    } else {
+        let key = if let Some(path) = key_file {
+            use std::io::Read;
+            let mut s = zeroize::Zeroizing::new(String::new());
+            std::fs::File::open(path)?.take(257).read_to_string(&mut s)?;
+            ensure!(s.len() <= 256, "sign-in key file is too long");
+            Some(s)
+        } else if let Some(key) = key {
+            Some(zeroize::Zeroizing::new(key))
+        } else {
+            environment_key()?
+        };
+        if let Some(key) = key {
+            if !json { println!("{}", service::disclosure(&service::validate_service_url(url)?)); }
+            service::link_with_key(base, url, &device, &key, stop).await?
+        } else {
+            service::link_machine(base, url, &device, stop, |msg| if !json { println!("{msg}") }, |link_url| {
+                if json { return println!("{}", serde_json::json!({ "link": link_url })); }
+                println!("\nOpen this URL to link this device:\n  {link_url}\n\nWaiting for confirmation... Press Ctrl-C to cancel.");
+            }).await?
+        }
+    };
     if json {
         println!("{}", serde_json::to_string(&service::status(base)?)?);
         return Ok(());

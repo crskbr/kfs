@@ -583,6 +583,86 @@ pub enum LinkOutcome {
     Cancelled,
 }
 
+fn lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// One private retry secret per unfinished sign-in. Keep it across a crash, even
+/// if the service committed the request before we received the response.
+pub async fn link_with_key(base: &Path, service_url: &str, name: &str, key: &str,
+    mut stop: watch::Receiver<bool>) -> Result<LinkOutcome> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let url = validate_service_url(service_url)?;
+    drop(lock_home(base)?);
+    let guard = File::options().write(true).create(true).truncate(false).mode(0o600)
+        .open(base.join("sign-in.lock"))?;
+    guard.try_lock().context("another sign-in is in progress")?;
+    if let Some(link) = load(base)? && link.is_active() {
+        return Ok(LinkOutcome::AlreadyLinked { url: link.url.clone(), machine_id: link.machine_id.clone() });
+    }
+    let key = key.trim();
+    ensure!(key.strip_prefix("puddle-key-").is_some_and(|s| lower_hex(s, 64)), "invalid sign-in key");
+    let pending = base.join("sign-in.pending");
+    let seed = match std::fs::read(&pending) {
+        Ok(bytes) => Zeroizing::new(<[u8; 32]>::try_from(bytes).map_err(|_| anyhow!("damaged sign-in state"))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let seed = Zeroizing::new(rand::random::<[u8; 32]>());
+            write_durable(&pending, &seed[..])?;
+            seed
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut hash = blake3::Hasher::new_keyed(&seed);
+    hash.update(url.as_bytes()).update(key.as_bytes());
+    let secret = Zeroizing::new(hash.finalize().to_hex().to_string());
+    #[derive(Serialize)]
+    struct Request<'a> {
+        key: &'a str,
+        poll_secret: &'a str,
+        #[serde(flatten)]
+        device: LinkStartRequest<'a>,
+    }
+    let body = Zeroizing::new(serde_json::to_vec(&Request {
+        key, poll_secret: &secret,
+        device: LinkStartRequest { name, platform: platform_name(), version: env!("CARGO_PKG_VERSION") },
+    })?);
+    let client = build_client()?;
+    // Never display service text or JSON parser errors: a reply can echo a credential.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::select! {
+                _ = stop.wait_for(|s| *s) => return Ok(LinkOutcome::Cancelled),
+                _ = tokio::time::sleep(MIN_POLL_INTERVAL) => {}
+            }
+        }
+        let send = client.post(format!("{url}/v1/link/key"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec()).send();
+        let resp = tokio::select! {
+            _ = stop.wait_for(|s| *s) => return Ok(LinkOutcome::Cancelled),
+            r = send => match r { Ok(resp) => resp, Err(_) => continue },
+        };
+        if resp.status().is_server_error() { continue }
+        ensure!(resp.status() != reqwest::StatusCode::TOO_MANY_REQUESTS, "too many sign-in requests; try again later");
+        ensure!(resp.status() == reqwest::StatusCode::OK, "sign-in key refused; check the key and console address");
+        let bytes = match read_bounded(resp, MAX_RESPONSE_BYTES).await {
+            Ok(b) => Zeroizing::new(b),
+            Err(e) if e.is::<reqwest::Error>() => continue,
+            Err(e) => return Err(e),
+        };
+        let mut reply: LinkPollResponse = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow!("invalid sign-in response"))?;
+        let machine_id = reply.machine_id.take().unwrap_or_default();
+        let token = Zeroizing::new(reply.token.take().unwrap_or_default());
+        ensure!(reply.status == "linked" && lower_hex(&machine_id, 32) && lower_hex(&token, 64)
+            && reply.org.as_ref().is_some_and(|org| lower_hex(&org.org_id, 32)), "invalid sign-in response");
+        save_linked(base, url.clone(), machine_id.clone(), name, token.to_string(), reply.org.take())
+            .map_err(|_| anyhow!("could not validate or save the service link"))?;
+        let _ = std::fs::remove_file(pending);
+        return Ok(LinkOutcome::Linked { url, machine_id });
+    }
+    bail!("could not reach the console; try signing in again")
+}
+
 /// The hosted console, where `puddle up` links a device unless it is told another.
 pub const CONSOLE: &str = "https://console.puddlefs.com";
 
@@ -1593,6 +1673,38 @@ mod tests {
             let hi = backoff_delay(attempt, base, max, 1.0);
             assert!(lo <= hi && hi <= max);
         }
+    }
+
+    #[tokio::test]
+    async fn key_sign_in_rejects_hostile_replies_without_echoing_secrets() {
+        let base = scratch("key-link");
+        let key = format!("puddle-key-{}", "a".repeat(64));
+        let (_tx, stop) = watch::channel(false);
+        let calls = AtomicUsize::new(0);
+        let (url, srv) = start_server(move |req| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(req.path, "/v1/link/key");
+                match n {
+                    0 => TestReply::redirect("/trap"),
+                    1 => TestReply::json(200, "OK", &serde_json::json!({"status": body["key"]})),
+                    2 => TestReply::json(200, "OK", &serde_json::json!({"status":"linked",
+                        "machine_id":"1".repeat(32), "token":"2".repeat(64),
+                        "org":{"org_id":"3".repeat(32),"passkeys":[{
+                            "origin":"https://elsewhere.example","rp_id":"elsewhere.example",
+                            "public_key":"bad","credential_id":"bad"}]}})),
+                    _ => TestReply::json(200, "OK", &serde_json::json!({"status":"x".repeat(MAX_RESPONSE_BYTES)})),
+                }
+            }
+        }).await;
+        for _ in 0..4 {
+            let err = link_with_key(&base, &url, "rack", &key, stop.clone()).await.unwrap_err();
+            assert!(!format!("{err:#}").contains(&key));
+            assert!(load(&base).unwrap().is_none());
+        }
+        srv.abort();
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]

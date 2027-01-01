@@ -773,13 +773,15 @@ Verify that address independently before giving it to a joining device.
 In the container `HOME` is `/data`, so data lives in `/data/.puddle`.
 
 Published images are `ghcr.io/puddlefs/puddle:latest`, the last numbered release, and `:edge`,
-which follows `main`. To add a container to the console instead of giving it an invite, run
-`docker compose exec puddle puddle up` and approve it there.
+which follows `main`. To sign a container in to the console on first start, put
+`PUDDLE_KEY` in the private `.env` file and keep the data volume. Remove the key from the
+environment after sign-in. Restarts use the saved link even if the key has expired. To sign
+in by hand, run `docker compose exec puddle puddle up` and approve the link there.
 
 ## The console
 
 Optional. Sign in at [console.puddlefs.com](https://console.puddlefs.com) to add devices and
-make pools there. Nothing is sent before you run `puddle up`.
+make pools there. The device signs in only when you run `puddle up` or start it with `PUDDLE_KEY`.
 
     puddle up --name laptop
     puddle up --status
@@ -803,6 +805,25 @@ touching any pool. A pool keeps working while the service is down.
 A device removed in the console can sign in again with `puddle up`. It keeps trusting the
 passkeys it knew. If the console no longer offers any of them, it refuses: run `puddle down`
 first if you replaced them yourself.
+
+### Sign in a server without a browser
+
+In **Add a device**, an organization admin can make a sign-in key. Give it a label and,
+if you like, tags for the new devices. It works once by default. Choose reusable for a
+group of servers. It expires in 1, 7 (the default), 30 or 90 days. Copy it when shown
+and save it in a file only the server account can read.
+
+    puddle up --key-file /run/secrets/puddle-key
+
+You can also set `PUDDLE_KEY` for `puddle up` or `puddle start`. Avoid `puddle up --key KEY`
+on shared machines because the key can appear in shell history and process lists.
+For your own console set `PUDDLE_SERVICE` to its address. If a reply is lost, retry with
+the same key and data directory. An older console refuses key sign-in. Use the browser
+flow with older versions.
+
+A key only links devices to the organization. Adding one to a pool still takes an order
+signed with a passkey. **Revoke** stops new sign-ins and leaves linked devices alone.
+Remove the environment variable before running `puddle down` to avoid signing in again.
 
 ### Make a pool in the console
 

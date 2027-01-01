@@ -30,6 +30,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
+# Never let a developer's sign-in key reach a test process.
+os.environ.pop("PUDDLE_KEY", None)
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BUILT = os.environ.get("PUDDLE_BIN", str(ROOT / "target/debug/puddle"))
 # On Linux /tmp is often held in memory, which these files would fill. /var/tmp is on disk.
@@ -2512,6 +2514,88 @@ def every_pool(t):
         b.stop()
 
 
+def sign_in_key(t):
+    """A lost response, hostile replies and unattended restarts, with no real console."""
+    key = "puddle-key-" + os.urandom(32).hex()
+    attempts = []
+    mode = "error"
+
+    class Console(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_error(403)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path != "/v1/link/key":
+                self.send_error(403)
+                return
+            attempts.append((body["poll_secret"], body["key"] == key))
+            if mode == "drop" and len(attempts) == 1:
+                self.close_connection = True
+                return
+            reply = {"status": "linked", "machine_id": "1" * 32, "token": "2" * 64,
+                     "org": {"org_id": "3" * 32, "passkeys": []}}
+            if mode == "error":
+                reply = {"error": key}
+            elif mode == "echo":
+                reply["machine_id"] = key
+            elif mode == "redirect":
+                self.send_response(307)
+                self.send_header("Location", "/trap")
+                self.end_headers()
+                return
+            self.send_response(404 if mode == "error" else 200)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Console) as srv:
+        url = f"http://127.0.0.1:{srv.server_port}"
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        a = t.node("server")
+        path = a.dir / "key"
+        path.write_text(key + "\n")
+        for mode in ("error", "echo", "redirect"):
+            r = a.run("up", "--service", url, "--key-file", str(path), "--json")
+            assert r.returncode and key not in r.stdout + r.stderr
+            assert not (a.home / "service.json").exists()
+        assert len(attempts) == 3 and len(set(attempts)) == 1
+        original = attempts[0]
+        attempts.clear()
+        mode = "drop"
+        result = a.cli("up", "--service", url, "--key", key, "--json")
+        assert json.loads(result)["linked"] and key not in result
+        assert attempts == [original, original] and original[1]
+        assert key not in (a.home / "service.json").read_text()
+        path.unlink()
+        assert json.loads(a.cli("up", "--key-file", str(path), "--json"))["linked"]
+        assert not (a.home / "config.json").exists()
+        t.ok("retry survives restart and a lost reply, no key in output or link state")
+
+        b = t.node("container")
+        for value in (key, "expired"):
+            env = {**b.env(), "PUDDLE_KEY": value, "PUDDLE_SERVICE": url}
+            b.proc = subprocess.Popen([BIN, "--home", str(b.home), "start", "--no-mount", "--relay", "none", "--no-discovery"],
+                                      stdout=open(b.log, "a"), stderr=subprocess.STDOUT, env=env)
+            until("container running", lambda: b.log.read_text().count("Press Ctrl-C") == (1 if value == key else 2))
+            assert json.loads(b.cli("up", "--status", "--json"))["linked"]
+            b.stop()
+        assert len(attempts) == 3 and attempts[-1][0] != original[0] and attempts[-1][1]
+        assert key not in b.log.read_text()
+        t.ok("the container uses the key only on first start")
+
+        c = t.node("existing").create()
+        c.proc = subprocess.Popen([BIN, "--home", str(c.home), "start", "--no-mount", "--relay", "none", "--no-discovery"],
+                                  stdout=open(c.log, "a"), stderr=subprocess.STDOUT,
+                                  env={**c.env(), "PUDDLE_KEY": "expired", "PUDDLE_SERVICE": url})
+        until("its pool runs", lambda: (c.status() or {}).get("role") == "admin")
+        assert "could not sign in to the console" in c.log.read_text()
+        srv.shutdown()
+        t.ok("a refused key does not keep the pools that are here offline")
+
+
 def join_at_start(t):
     """PUDDLE_JOIN: `puddle start` joins by itself, every start is given the same invites, a dead invite can be replaced."""
     a = t.node("alice").create().start()
@@ -3543,7 +3627,7 @@ def shared_root(t):
 
 
 SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
-             every_pool, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
+             every_pool, sign_in_key, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
