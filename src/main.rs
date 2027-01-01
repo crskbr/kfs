@@ -1454,6 +1454,9 @@ fn format_up_status(st: &puddle::cli::service::LinkStatus, json: bool) -> Result
         });
         // To compare with another device: the service named these.
         lines.extend(st.passkey_codes.iter().map(|code| format!("  {code}")));
+        if st.accepted_pools > 0 {
+            lines.push(format!("Shared pools waiting for their owner to add this device: {}", st.accepted_pools));
+        }
         match st.last_report {
             Some(ms) => lines.push(format!("Last report: {}", ago(ms))),
             None => lines.push("Last report: none yet".to_owned()),

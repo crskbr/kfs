@@ -654,6 +654,7 @@ impl Core {
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("cache time orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
+            Action::AcceptPool { .. } => bail!("accept order is for the device, not a pool"),
             Action::SetCopies { .. } | Action::SetHistory { .. } | Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
@@ -893,7 +894,7 @@ mod tests {
         a.init(&home, &log).unwrap();
         let key: Passkey = passkey(7).0;
         let link = StoredLink { url: "https://console.example".into(), machine_id: "01".repeat(16), name: None, token: Some("t".into()),
-            last_report: None, ended: false, join_key: None, pinned: Some(PinnedPasskeys { org_id: key.org_id.clone(), at_ms: 1, passkeys: vec![key] }) };
+            last_report: None, ended: false, join_key: None, accepted: vec![], pinned: Some(PinnedPasskeys { org_id: key.org_id.clone(), at_ms: 1, passkeys: vec![key] }) };
         std::fs::write(base.join("service.json"), serde_json::to_vec(&link).unwrap()).unwrap();
         let core = running(&home).await;
         let s = sign(Some(root.public()), a.key().public(), Action::RemoveDevice { device: b.key().public() }, now_ms());

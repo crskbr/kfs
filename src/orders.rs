@@ -76,6 +76,8 @@ pub enum Action {
     SetCopies { previous: u8, copies: u8 },
     /// How many days old versions are kept, 0 for ever.
     SetHistory { previous: u32, days: u32 },
+    /// For a pool of another organization, named in `Order::pool_id`: this device may join it.
+    AcceptPool { settings: DeviceSettings },
 }
 
 /// Orders and reports write the time old versions are kept as days, with 0 for ever.
@@ -205,6 +207,10 @@ impl Order {
                 settings.validate()?;
                 ensure!(*device == self.executor, "device setting must be executed by its target");
             }
+            Action::AcceptPool { settings } => {
+                settings.validate()?;
+                ensure!(self.pool_id != "00".repeat(32), "accept order names no pool");
+            }
             _ => {}
         }
         Ok(())
@@ -254,6 +260,7 @@ impl Order {
             Action::SetDevice { device, settings } => {
                 action.push(9); action.extend_from_slice(device.as_bytes()); settings.encode(&mut action);
             }
+            Action::AcceptPool { settings } => { action.push(11); settings.encode(&mut action); }
         }
         field(&mut out, &action);
         field(&mut out, &self.id.0);
@@ -269,6 +276,7 @@ impl Order {
     pub fn check_scope(&self, pool: &EndpointId, me: &EndpointId, now: u64) -> Result<()> {
         self.validate()?;
         ensure!(!matches!(&self.action, Action::CreatePool { .. }), "create order has no pool yet");
+        ensure!(!matches!(&self.action, Action::AcceptPool { .. }), "accept order is for the device, not a pool");
         ensure!(self.pool_id == service_pool_id(pool), "order is for another pool");
         ensure!(self.executor == *me, "order is for another admin device");
         ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
@@ -280,6 +288,15 @@ impl Order {
         self.validate()?;
         ensure!(matches!(&self.action, Action::CreatePool { .. }), "not a create order");
         ensure!(self.executor == *me, "create order is for another device");
+        ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
+        ensure!(self.expires_ms > now, "order has expired");
+        Ok(())
+    }
+
+    pub fn check_accept_scope(&self, me: &EndpointId, now: u64) -> Result<()> {
+        self.validate()?;
+        ensure!(matches!(&self.action, Action::AcceptPool { .. }), "not an accept order");
+        ensure!(self.executor == *me, "accept order is for another device");
         ensure!(self.issued_ms <= now.saturating_add(MAX_FUTURE), "order was issued too far in the future");
         ensure!(self.expires_ms > now, "order has expired");
         Ok(())
@@ -487,6 +504,7 @@ fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
         Action::SetCopies { .. } => (10, [0; 32]),
         Action::SetHistory { .. } => (12, [0; 32]),
         Action::SetDevice { device, .. } => (9, *device.as_bytes()),
+        Action::AcceptPool { .. } => (11, id.0),
     }
 }
 
@@ -750,12 +768,15 @@ mod tests {
         add.action = Action::AddDevices { members: members.into_iter().filter(|m| m.device != base.executor).collect() };
         let mut set = base.clone();
         set.id = Hex32([12; 32]);
-        set.action = Action::SetDevice { device: base.executor, settings };
+        set.action = Action::SetDevice { device: base.executor, settings: settings.clone() };
+        let mut accept = base.clone();
+        accept.id = Hex32([13; 32]);
+        accept.action = Action::AcceptPool { settings };
         let mut extended = serde_json::to_value(&set).unwrap();
         extended["action"]["settings"]["cache_days"] = 7.into();
         assert!(serde_json::from_value::<Order>(extended).is_err());
         let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
-            ("add_devices", add), ("set_device", set)].into_iter().map(|(name, order)| {
+            ("add_devices", add), ("set_device", set), ("accept_pool", accept)].into_iter().map(|(name, order)| {
             serde_json::json!({"name":name, "order":order,
                 "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
                 "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())})
@@ -787,8 +808,20 @@ mod tests {
         let mut altered = order.clone();
         altered.action = Action::CreatePool { name: "pool".into(), copies: None, members: vec![member.clone(), member.clone()] };
         assert!(altered.validate().is_err());
-        altered.action = Action::SetDevice { device: base.executor, settings: DeviceSettings { limit: Some(0), ..good } };
+        altered.action = Action::SetDevice { device: base.executor, settings: DeviceSettings { limit: Some(0), ..good.clone() } };
         altered.pool_id = base.pool_id.clone();
+        assert!(altered.validate().is_err());
+        // Accepting names a pool, and is never carried out by one.
+        let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        altered.action = Action::AcceptPool { settings: good.clone() };
+        altered.check_accept_scope(&base.executor, base.issued_ms).unwrap();
+        assert!(altered.check_accept_scope(&pool, base.issued_ms).is_err());
+        assert!(altered.check_accept_scope(&base.executor, base.expires_ms).is_err());
+        assert!(altered.check_scope(&pool, &base.executor, base.issued_ms).is_err());
+        altered.pool_id = "00".repeat(32);
+        assert!(altered.validate().is_err());
+        altered.pool_id = base.pool_id.clone();
+        altered.action = Action::AcceptPool { settings: DeviceSettings { limit: Some(0), ..good } };
         assert!(altered.validate().is_err());
     }
 
