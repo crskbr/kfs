@@ -439,6 +439,11 @@ admin device to lose or to steal.
   before issuing the usual local `SetCopies` operation. Only that operation goes
   into the log, so 0.4.0 peers can apply it. Reports include the missing replica
   bytes from status so spread copies count even without a complete device.
+- **How long old versions are kept.** Order 12 signs the current and requested days, four bytes
+  each, with 0 for ever. It is checked and carried out like order 10 and leaves an ordinary
+  `KeepHistory` operation. A report of `history_days` gives the current time and says that the
+  device understands the order. The console asks for consent before a shorter time, since the
+  versions it removes cannot come back.
 - **Size.** Approved orders, and that a device left, are the last things dropped from a full log,
   next to the root's operations. Each counts once, so a member cannot push them out with repeats.
   Orders are stored as the canonical JSON that was signed. A welcome holds all of them and may be

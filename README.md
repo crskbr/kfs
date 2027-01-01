@@ -529,6 +529,10 @@ This applies to the whole pool, and only an admin can change it, while Puddle is
 shorter time removes older versions within seconds on every device that is online. Setting
 it back does not return them.
 
+For a pool made in the console, you can also open **Pools**, select the pool and look under
+**Old versions**. Approve the change with a founding passkey. At least one device that is online
+must run a Puddle version with this setting.
+
 Each version takes the space of the whole file, on every device that keeps a copy, unless the
 file is large. A large file shares its unchanged parts with the versions before it, so a version
 takes only the space of what changed. If large files change often, a shorter time saves space.

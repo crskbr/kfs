@@ -2627,6 +2627,7 @@ impl Core {
                 settings.keep = if self.set.recent() { crate::orders::KeepMode::Recent } else { crate::orders::KeepMode::Used };
             }
             Some(crate::service::ReportedSettings { settings, can_set_copies: true,
+                history_days: Some(self.keep_history().days().unwrap_or(0)),
                 short_bytes: counts.copy_progress.filter(|c| c.0 == target).map(|c| c.1),
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()) })
         });

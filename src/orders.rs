@@ -11,7 +11,7 @@ use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier};
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::config::write_durable;
+use crate::{config::write_durable, index::Keep};
 
 /// Fixed BLAKE3 derive_key context for `pools[].id`. Members of a pool derive the
 /// same opaque ID without sending the raw pool public key.
@@ -74,6 +74,13 @@ pub enum Action {
     AddDevices { members: Vec<OrderMember> },
     SetDevice { device: EndpointId, settings: DeviceSettings },
     SetCopies { previous: u8, copies: u8 },
+    /// How many days old versions are kept, 0 for ever.
+    SetHistory { previous: u32, days: u32 },
+}
+
+/// Orders and reports write the time old versions are kept as days, with 0 for ever.
+pub fn keep_of(days: u32) -> Keep {
+    if days == 0 { Keep::Forever } else { Keep::Days(days) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +198,9 @@ impl Order {
             Action::SetCopies { previous, copies } => {
                 ensure!((1..=16).contains(previous) && (1..=16).contains(copies) && previous != copies, "invalid copy targets");
             }
+            Action::SetHistory { previous, days } => {
+                ensure!(keep_of(*previous).valid() && keep_of(*days).valid() && previous != days, "invalid history times");
+            }
             Action::SetDevice { device, settings } => {
                 settings.validate()?;
                 ensure!(*device == self.executor, "device setting must be executed by its target");
@@ -237,6 +247,9 @@ impl Order {
                 encode_members(&mut action, members);
             }
             Action::SetCopies { previous, copies } => action.extend_from_slice(&[10, *previous, *copies]),
+            Action::SetHistory { previous, days } => {
+                action.push(12); action.extend_from_slice(&previous.to_be_bytes()); action.extend_from_slice(&days.to_be_bytes());
+            }
             Action::AddDevices { members } => { action.push(8); encode_members(&mut action, members); }
             Action::SetDevice { device, settings } => {
                 action.push(9); action.extend_from_slice(device.as_bytes()); settings.encode(&mut action);
@@ -472,6 +485,7 @@ fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
         Action::CreatePool { .. } => (7, id.0),
         Action::AddDevices { .. } => (8, id.0),
         Action::SetCopies { .. } => (10, [0; 32]),
+        Action::SetHistory { .. } => (12, [0; 32]),
         Action::SetDevice { device, .. } => (9, *device.as_bytes()),
     }
 }
@@ -776,6 +790,25 @@ mod tests {
         altered.action = Action::SetDevice { device: base.executor, settings: DeviceSettings { limit: Some(0), ..good } };
         altered.pool_id = base.pool_id.clone();
         assert!(altered.validate().is_err());
+    }
+
+    #[test]
+    fn history_orders_check_the_times_and_sign_both() {
+        let (mut order, key, signing) = sample();
+        for (previous, days) in [(90, 90), (0, 0), (90, 3651), (3651, 90)] {
+            order.action = Action::SetHistory { previous, days };
+            assert!(order.validate().is_err(), "accepted {previous} to {days}");
+        }
+        order.action = Action::SetHistory { previous: 90, days: 30 };
+        let signed = assertion(&order, &key, &signing);
+        verify(&order, &signed, &key).unwrap();
+        // The console's page tests have the same bytes.
+        assert!(HEXLOWER.encode(&order.encode().unwrap()).contains("00090c0000005a0000001e"));
+        for (previous, days) in [(0, 30), (90, 0), (90, 1), (90, 3650)] {
+            order.action = Action::SetHistory { previous, days };
+            order.validate().unwrap();
+            assert!(verify(&order, &signed, &key).is_err());
+        }
     }
 
     #[test]
