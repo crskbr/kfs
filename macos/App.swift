@@ -38,11 +38,10 @@ struct PuddleApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var engine = Engine.shared
     @ObservedObject private var updater = Updater.shared
-    @StateObject private var actions = PoolActions.shared
 
     var body: some Scene {
         Window("Puddle", id: "main") {
-            MainView().environmentObject(engine).environmentObject(updater).environmentObject(actions)
+            MainView().environmentObject(engine).environmentObject(updater)
         }
         .defaultSize(width: 600, height: 520)
         // Links only open file info. Without this, SwiftUI also opens this window for each one.
@@ -60,7 +59,7 @@ struct PuddleApp: App {
             AdvancedSettingsView().environmentObject(engine).environmentObject(updater)
         }
         MenuBarExtra {
-            MenuContent().environmentObject(engine).environmentObject(updater).environmentObject(actions)
+            MenuContent().environmentObject(engine).environmentObject(updater)
         } label: {
             if !updater.available, let mascot = NSImage(named: "MenuBarTemplate") {
                 Image(nsImage: mascot).accessibilityLabel("Puddle")
@@ -74,7 +73,6 @@ struct PuddleApp: App {
 struct MenuContent: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var updater: Updater
-    @EnvironmentObject private var actions: PoolActions
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -88,9 +86,9 @@ struct MenuContent: View {
             .disabled(pool.folder == nil)
         }
         if !engine.pools.isEmpty { Divider() }
-        Button("Join Pool…") { send(.join) }
-        Button("Create Pool…") { send(.create) }
-        Divider()
+        if let link = engine.link, link.linked {
+            Button("Open Console") { NSWorkspace.shared.open(link.page) }
+        }
         Button("Show Puddle") {
             openWindow(id: "main")
             NSApp.activate()
@@ -99,12 +97,6 @@ struct MenuContent: View {
         if updater.supported && updater.available { UpdateButton() }
         Divider()
         Button("Quit Puddle") { NSApp.terminate(nil) }
-    }
-
-    private func send(_ mode: AddMode) {
-        actions.requestedMode = mode
-        openWindow(id: "main")
-        NSApp.activate()
     }
 }
 

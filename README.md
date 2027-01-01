@@ -31,7 +31,11 @@ the app adds **Puddle** to Finder’s **Favorites** when the shared volume first
 Open it to see all your mounted pools, or choose **Open Puddle in Finder** from the menu bar.
 You can close the app window and keep working in Finder.
 
-Click **+** in the Puddle window to add a pool:
+Click **Sign In** and approve this Mac in the browser page that opens. Then add it to a pool in
+[the console](#the-console), and the pool appears by itself. The console also manages the devices
+and settings of its pools; **Manage in Console** in a pool's ⋯ menu opens it.
+
+To use Puddle without the console, click **+** in the Puddle window:
 
 - **Join Pool** accepts an invitation or an admin's public address.
   You can also scan a QR code. Compare the pool ID and admin ID with the admin

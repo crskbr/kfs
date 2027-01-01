@@ -147,7 +147,7 @@ jobs:
       - name: Test Mac notifications, transfer estimates and diagnostics privacy
         run: |
           mkdir -p target
-          for test in AlertTests TransferTests DiagnosticsTests InviteCodeTests SettingsTests; do
+          for test in AlertTests TransferTests DiagnosticsTests InviteCodeTests SettingsTests ConsoleLinkTests; do
             swiftc -import-objc-header macos/FinderFavorite.h ios/Shared/IdentityKeychain.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift "tests/$test.swift" -o "target/$test"
             "target/$test"
           done
