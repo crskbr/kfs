@@ -332,8 +332,12 @@ one before it by the same author.
   the same share.
 - **Removal.** It names the last operation of the removed device that still counts, so the
   device cannot rewrite its past. If it held the pool key, a new key is sealed to the
-  remaining devices. A member that has not heard of the removal keeps serving the device
-  until it does.
+  remaining devices. The removal stands even if the key cannot be changed at that moment; that
+  is tried again until it is done. A member that has not heard of the removal keeps serving the
+  device until it does.
+- **A new key** is sealed to at most 256 devices at once, and the others are granted it
+  afterwards. At most 256 older keys travel with it, taking turns between the members that made
+  them. Every key opens the older ones that came with it, so the rest are still found.
 - **Admins** can remove other admins only if they brought them in, directly or through
   admins they brought in.
 - **The recovery code** is the pool's first admin, kept offline.
@@ -408,7 +412,9 @@ admin device to lose or to steal.
   public halves with a signature. They are used for one pool only, so pools cannot be linked by
   their members' keys. An order names a device by those keys.
 - **Pinned passkeys.** A device takes the owner's passkeys from the service with its approval
-  and never changes them after that. A pool made there trusts exactly these.
+  and never changes them after that, also when it signs in again. If none of them is offered then,
+  it refuses and shows both lists. `puddle down` forgets them. A pool made there trusts exactly
+  these.
 - **Welcome.** The executor seals to each new device the pool's ID, some addresses and the
   operations that prove its membership, and signs that. The service passes it on. The device joins
   only if the sender is the executor named in the order, and every founding passkey is one it

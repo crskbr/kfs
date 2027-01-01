@@ -29,6 +29,14 @@ const RENEW_MAX_OPS: usize = MAX_OPS - MAX_OPS / 10;
 const RENEW_MAX_BYTES: usize = MAX_LOG_BYTES - MAX_LOG_BYTES / 10;
 const MAX_OP_BYTES: usize = 64 * 1024;
 const MAX_NAME: usize = 64;
+/// Older keys that travel with a new one. The current key always does, and opens the ring that
+/// came with it, so a key left out is still found through that one.
+const MAX_RING: usize = 256;
+/// Devices that a new key is sealed to at once. The others are granted it one by one.
+const MAX_SEALED: usize = 256;
+/// Keys are counted up by one, so an honest pool never gets here. A removed device that did
+/// must not stop the next key.
+const ABSURD_EPOCH: u32 = 1 << 31;
 /// Times are milliseconds since the epoch.
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A device let in just before its invite expired still gets the key this much later.
@@ -576,7 +584,13 @@ impl Log {
                 // The removal must stand even if nobody has the current key: a member can announce
                 // one that nobody was given, and only its removal ends that. Without the
                 // key here, another device changes it.
-                if view.needs_rotation() && view.epoch().is_some_and(|(_, k)| ring.contains_key(&k)) { self.rotate(me, ring, now)?; }
+                // For the same reason it stands if the key cannot be changed now. Every member
+                // tries that again while it is due.
+                if view.needs_rotation() && view.epoch().is_some_and(|(_, k)| ring.contains_key(&k))
+                    && let Err(e) = self.rotate(me, ring, now)
+                {
+                    tracing::warn!("the device was removed, but the pool key was not changed yet: {e:#}");
+                }
             }
             _ => {}
         }
@@ -943,8 +957,10 @@ impl Log {
         let (seen, last) = self.last(&device);
         let upto = if device == by { self.next_n(&by)? } else { seen };
         self.push(me, Body::Remove { device, upto, last }, now)?;
-        if was_trusted && device != by && self.view().may_rotate(&by) {
-            self.rotate(me, ring, now)?;
+        // The removal stands even if the key cannot be changed now, or a member could prevent its
+        // own removal. Admins try again while it is due.
+        if was_trusted && device != by && self.view().may_rotate(&by) && let Err(e) = self.rotate(me, ring, now) {
+            tracing::warn!("the device was removed, but the pool key was not changed yet: {e:#}");
         }
         Ok(())
     }
@@ -965,12 +981,14 @@ impl Log {
         let key: Key = rand::random();
         let kid = key_id(&key);
         let mut sealed = Vec::new();
-        for m in view.members.values().filter(|m| m.role.trusted() && !view.withheld(&m.device.id, now)) {
+        let mut to: Vec<_> = view.members.values().filter(|m| m.role.trusted() && !view.withheld(&m.device.id, now)).collect();
+        to.sort_by_key(|m| (m.device.id != by, !view.keyed.contains(&m.device.id)));
+        for m in to.into_iter().take(MAX_SEALED) {
             let env = seal_to(&m.device.seal, &envelope_ctx(&self.pool, &kid, &m.device.id), &key)?;
             sealed.push((m.device.id, env));
         }
         // Older keys travel with the new one, so a new member can read old files.
-        let ring_sealed = seal_bytes(&key, &ring_ctx(&self.pool, &kid), &postcard::to_stdvec(ring)?);
+        let ring_sealed = seal_bytes(&key, &ring_ctx(&self.pool, &kid), &postcard::to_stdvec(&view.older_keys(ring))?);
         self.push(me, Body::Epoch { number, key: kid, sealed, ring: ring_sealed }, now)?;
         Ok(key)
     }
@@ -1473,7 +1491,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     // An invite used too often still lets a device into the list, but honest members give it
     // no key. It must not get around that by setting a key of its own, or shorten the history.
     let keyed = keyed(pool, &epochs, &grants);
-    epochs.retain(|e| keyed.contains(&e.author));
+    epochs.retain(|e| keyed.contains(&e.author) && (e.number < ABSURD_EPOCH || !removed.contains(&e.author)));
     grants.retain(|g| keyed.contains(&g.author));
     revocations.retain(|r| keyed.contains(&r.by));
 
@@ -1764,6 +1782,26 @@ impl View {
 
     pub fn epoch(&self) -> Option<(u32, KeyId)> {
         self.current().map(|e| (e.number, e.key))
+    }
+
+    /// The keys to pass on with a new one: the current key, and then those that members made,
+    /// taking turns between the members. A member can make up any number of keys, and may not
+    /// crowd out the others with them, or make the operation too large to record.
+    fn older_keys(&self, ring: &Ring) -> Ring {
+        let mut by_author: BTreeMap<EndpointId, Vec<&EpochRec>> = BTreeMap::new();
+        for e in self.all_epochs() { by_author.entry(e.author).or_default().push(e) }
+        let mut turns = Vec::new();
+        for (author, mut list) in by_author {
+            list.sort_by_key(|e| (e.number, e.hash));
+            turns.extend(list.into_iter().enumerate().map(|(turn, e)| (turn, !self.members.contains_key(&author), e.number, e.hash, e.key)));
+        }
+        turns.sort();
+        let mut out = Ring::new();
+        for id in self.current().map(|e| e.key).into_iter().chain(turns.into_iter().map(|t| t.4)) {
+            if out.len() == MAX_RING { break }
+            if let Some(key) = ring.get(&id) { out.insert(id, *key); }
+        }
+        out
     }
 
     /// The current key was sealed or granted to a device that has since been removed.
@@ -3532,6 +3570,82 @@ mod tests {
         assert_eq!(log.view().governed.unwrap().settings[&b.device.id].keep, KeepMode::All);
         // The log is saved and sent as bytes.
         assert_eq!(format!("{:?}", Log::decode(log.pool, &log.encode()).unwrap().view()), format!("{:?}", log.view()));
+    }
+
+    fn announce(log: &mut Log, by: &Who, to: &[&Who], number: u32, older: &Ring) {
+        let key: Key = rand::random();
+        let kid = key_id(&key);
+        let sealed = to.iter().map(|w| (w.device.id, seal_to(&w.device.seal, &envelope_ctx(&log.pool, &kid, &w.device.id), &key).unwrap())).collect();
+        let ring = seal_bytes(&key, &ring_ctx(&log.pool, &kid), &postcard::to_stdvec(older).unwrap());
+        raw(log, &by.key, Body::Epoch { number, key: kid, sealed, ring });
+    }
+
+    fn made_up_keys() -> Ring {
+        (0..900).map(|_| { let k: Key = rand::random(); (key_id(&k), k) }).collect()
+    }
+
+    #[test]
+    fn a_member_cannot_make_its_own_removal_fail() {
+        // Many made-up older keys, too many for one operation.
+        let root = SecretKey::generate();
+        let (a, b, evil) = (who("a"), who("b"), who("evil"));
+        let mut log = found(&root, &[&a, &b, &evil]);
+        let first = log.view().epoch().unwrap().1;
+        for number in [2, 3] { announce(&mut log, &evil, &[&a, &b, &evil], number, &made_up_keys()) }
+        for _ in 0..300 { announce(&mut log, &evil, &[&a, &b, &evil], 4, &Ring::new()) }
+        assert!(ring_of(&log, &a).len() > 2_000);
+        order(&mut log, &a, Action::RemoveDevice { device: evil.device.id }).unwrap();
+        let v = log.view();
+        assert!(v.removed.contains(&evil.device.id) && !v.needs_rotation());
+        assert!(holds_current(&log, &a) && holds_current(&log, &b) && !holds_current(&log, &evil));
+        // A device that only has the newest key finds the keys of the others in it.
+        let c = who("c");
+        order(&mut log, &b, Action::AddDevices { members: named(&[&c]) }).unwrap();
+        assert!(ring_of(&log, &c).contains_key(&first));
+
+        // The highest number, by two of them. Each removal stands, and the second one frees the key.
+        let (a, b, evil, twin) = (who("a"), who("b"), who("evil"), who("twin"));
+        let mut log = found(&root, &[&a, &b, &evil, &twin]);
+        for w in [&evil, &twin] { announce(&mut log, w, &[&a, &b, &evil, &twin], u32::MAX, &Ring::new()) }
+        order(&mut log, &a, Action::RemoveDevice { device: evil.device.id }).unwrap();
+        assert!(log.view().removed.contains(&evil.device.id));
+        order(&mut log, &b, Action::RemoveDevice { device: twin.device.id }).unwrap();
+        let v = log.view();
+        assert!(v.removed.contains(&twin.device.id) && !v.needs_rotation());
+        assert!(holds_current(&log, &a) && holds_current(&log, &b) && !holds_current(&log, &evil) && !holds_current(&log, &twin));
+    }
+
+    #[test]
+    fn a_removed_admin_cannot_stop_the_next_key() {
+        let (root, creator, mut log, _) = pool();
+        let evil = join(&mut log, &creator.key, Role::Admin, "evil");
+        give_key(&mut log, &creator, &evil);
+        for number in [2, 3] { announce(&mut log, &evil, &[&creator, &evil], number, &made_up_keys()) }
+        announce(&mut log, &evil, &[&creator, &evil], u32::MAX, &made_up_keys());
+        let ring = ring_of(&log, &creator);
+        log.remove(&creator.key, evil.device.id, &ring, NOW).unwrap();
+        let v = log.view();
+        assert!(v.removed.contains(&evil.device.id) && !v.needs_rotation());
+        assert!(holds_current(&log, &creator) && !holds_current(&log, &evil));
+        assert!(log.rotate(&creator.key, &ring_of(&log, &creator), NOW).is_ok());
+        // Every order of arrival leads to the same.
+        let mut ops = log.ops();
+        ops.reverse();
+        let mut other = Log::new(log.pool);
+        for op in ops { other.merge(vec![op]); }
+        assert_eq!(other.view().epoch(), log.view().epoch());
+        drop(root);
+    }
+
+    #[test]
+    fn a_new_key_reaches_more_devices_than_one_operation_holds() {
+        let (_root, creator, mut log, _) = pool();
+        let many: Vec<_> = (0..MAX_SEALED + 300).map(|n| who(&format!("d{n}"))).collect();
+        for w in &many { log.add(&creator.key, w.device.clone(), Role::Reader, NOW).unwrap(); }
+        let ring = ring_of(&log, &creator);
+        log.rotate(&creator.key, &ring, NOW).unwrap();
+        assert!(holds_current(&log, &creator));
+        assert_eq!(log.view().without_key(NOW).len(), many.len() + 2 - MAX_SEALED);
     }
 
     #[test]

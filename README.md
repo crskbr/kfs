@@ -800,6 +800,10 @@ invites.
 printing the token. `puddle down` removes `service.json` offline and stops reporting without
 touching any pool. A pool keeps working while the service is down.
 
+A device removed in the console can sign in again with `puddle up`. It keeps trusting the
+passkeys it knew. If the console no longer offers any of them, it refuses: run `puddle down`
+first if you replaced them yourself.
+
 ### Make a pool in the console
 
 Choose a name, the devices, and one of them to make it, then approve with your passkey. That
