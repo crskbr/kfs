@@ -119,8 +119,8 @@ files in `/var/tmp`. Tests that have to run on the server puddle run alone, with
 Every push runs the Linux tests, then the Docker image. The `apple-check` job type-checks the
 Rust code for macOS and iOS on Linux. The `macos` job, with the Mac tests and both apps, runs
 only on `main` and for releases. On a branch it is skipped, or fails if `apple-check` failed.
-Only a numbered release dispatched from `main` publishes the app and image
-(see [docs/releases.md](docs/releases.md)). A new push cancels the same branch's older run,
+Only a numbered release dispatched from `main` publishes the app and the `latest` image
+(see [docs/releases.md](docs/releases.md)). Each push to `main` publishes the `edge` image. A new push cancels the same branch's older run,
 except on `main`. A branch that changes only Markdown files skips the tests and builds, and
 GitHub counts the skipped jobs as passed. `main` always runs everything.
 Mac runners are scarce: GitHub cancels a job that has queued for 15 minutes. If that is why a
