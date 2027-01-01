@@ -12,16 +12,9 @@ enum AddMode: String, Identifiable {
     var id: String { rawValue }
 }
 
-@MainActor
-final class PoolActions: ObservableObject {
-    static let shared = PoolActions()
-    @Published var requestedMode: AddMode?
-}
-
 struct MainView: View {
     @EnvironmentObject private var engine: Engine
     @EnvironmentObject private var updater: Updater
-    @EnvironmentObject private var actions: PoolActions
     @LocalState private var adding: AddMode?
     @LocalState private var leaving: Pool?
     @LocalState private var showingIdentity = false
@@ -75,6 +68,10 @@ struct MainView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
+                        if let link = engine.link, link.linked || !engine.pools.isEmpty {
+                            ConsoleRow(link: link).padding(.vertical, 14)
+                            Divider()
+                        }
                         if let root = engine.root {
                             SharedRootRow(root: root).padding(.vertical, 14)
                             Divider()
@@ -96,8 +93,6 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             finderMenuOn = FIFinderSyncController.isExtensionEnabled
         }
-        .onAppear(perform: consumeRequestedMode)
-        .onChange(of: actions.requestedMode) { _, _ in consumeRequestedMode() }
         .dropDestination(for: URL.self) { urls, _ in
             let files = urls.filter(\.isFileURL).prefix(10)
             files.forEach { InfoWindow.show(path: $0.path) }
@@ -136,30 +131,106 @@ struct MainView: View {
                 Image(nsImage: mascot).resizable().scaledToFit().frame(height: 112).accessibilityHidden(true)
             }
             Text("Your files, together in Finder").font(.title2.bold())
-            Text("Create a pool or join one to open its files from Finder. Puddle keeps encrypted copies on your devices and syncs directly between them.")
-                .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
-            HStack(spacing: 10) {
+            if let link = engine.link, link.linked {
+                Text("This Mac is signed in. Add it to a pool in the console, and the pool appears here by itself.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
+                Button("Open Console") { NSWorkspace.shared.open(link.page) }
+                    .buttonStyle(.borderedProminent).controlSize(.large).padding(.vertical, 6)
+            } else {
+                Text("Sign in to add this Mac to your pools. Puddle keeps encrypted copies on your devices and syncs directly between them.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 380)
+                SignInControls(prominent: true).padding(.vertical, 6)
+                Text("The console sees this Mac's name, its pools' names and sizes, and when it is online. It never sees your files or their names.")
+                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 380)
+            }
+            Menu("Without the Console") {
                 Button("Join Pool…") { adding = .join }
-                Button("Create Pool…") { adding = .create }.buttonStyle(.borderedProminent)
+                Button("Create Pool…") { adding = .create }
+                Button("Set Up Personal Identity…") { showingIdentity = true }
+                Button("Use a Recovery Code…") { recovering = true }
             }
-            .controlSize(.large).padding(.vertical, 6)
-            HStack(spacing: 16) {
-                Button("Set Up Personal Identity…") { showingIdentity = true }.buttonStyle(.link)
-                Button("Use a Recovery Code…") { recovering = true }.buttonStyle(.link)
-            }
-            VStack(spacing: 5) {
-                Label("Save your recovery code offline when you create a pool.", systemImage: "key.horizontal")
-                Text("Keep a separate backup of important files.")
-            }
-            .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.top, 8)
+            .menuStyle(.borderlessButton).fixedSize().padding(.top, 8)
         }
         .padding(20).frame(maxWidth: .infinity)
     }
+}
 
-    private func consumeRequestedMode() {
-        guard let mode = actions.requestedMode else { return }
-        actions.requestedMode = nil
-        adding = mode
+/// The button that signs this Mac in, and what to do while the console waits for the user.
+private struct SignInControls: View {
+    @EnvironmentObject private var engine: Engine
+    var prominent = false
+    @LocalState private var error: String?
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if engine.signingIn {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(engine.approvalPage == nil ? "Contacting the console…" : "Approve this Mac in your browser")
+                    if let page = engine.approvalPage {
+                        Button("Open Again") { NSWorkspace.shared.open(page) }
+                    }
+                    Button("Cancel") { engine.cancelSignIn() }
+                }
+            } else if prominent {
+                Button("Sign In…", action: signIn).buttonStyle(.borderedProminent).controlSize(.large)
+            } else {
+                Button("Sign In…", action: signIn)
+            }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func signIn() {
+        error = nil
+        Task {
+            do { try await engine.signIn() } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct ConsoleRow: View {
+    @EnvironmentObject private var engine: Engine
+    let link: ConsoleLink
+    @LocalState private var signingOut = false
+    @LocalState private var error: String?
+
+    private var summary: String {
+        if link.linked { return "Signed in" }
+        return link.ended == true ? "This Mac was removed from the console" : "Not signed in"
+    }
+
+    var body: some View {
+        HStack {
+            Image(systemName: "person.crop.circle").font(.title2).foregroundStyle(.teal)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Console").font(.headline)
+                Text(error ?? summary).font(.callout).foregroundStyle(error == nil ? Color.secondary : Color.red)
+            }
+            Spacer()
+            if link.linked {
+                Button("Open Console") { NSWorkspace.shared.open(link.page) }
+                Menu {
+                    Button("Sign Out…") { signingOut = true }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuIndicator(.hidden).fixedSize().accessibilityLabel("More actions for the console")
+            } else {
+                SignInControls()
+            }
+        }
+        .alert("Sign out of the console?", isPresented: $signingOut) {
+            Button("Sign Out", role: .destructive) {
+                error = nil
+                Task { do { try await engine.signOut() } catch { self.error = error.localizedDescription } }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Pools on this Mac keep working, but the console can no longer change them here. To use the console again, this Mac has to be approved again.")
+        }
     }
 }
 
@@ -247,11 +318,15 @@ struct PoolRow: View {
                         Button("Unmount") { mount(false) }.disabled(switching)
                     }
                     Button("Devices…") { showDevices = true }.disabled(pool.status == nil)
-                    if role == "admin" {
-                        Button("Invite…") { showInvite = true }
-                        Button("Device Enrollment…") { showEnrollment = true }
+                    if pool.status?.governed == true {
+                        Button("Manage in Console…") { NSWorkspace.shared.open(engine.link?.page ?? ConsoleLink.console) }
+                    } else {
+                        if role == "admin" {
+                            Button("Invite…") { showInvite = true }
+                            Button("Device Enrollment…") { showEnrollment = true }
+                        }
+                        Button("Settings…") { showSettings = true }
                     }
-                    Button("Settings…") { showSettings = true }
                     if role != nil && role != "storage" {
                         Button("File Info…", action: chooseFile).disabled(pool.folder == nil)
                         Button("History…") { showHistory = true }
@@ -503,7 +578,8 @@ struct DevicesSheet: View {
     }
 
     private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
-        var facts = [roleTitle(role)]
+        // Devices are equals in a pool made in the console.
+        var facts = pool.status?.governed == true && role != nil ? [] : [roleTitle(role)]
         if role != nil { facts.append(online ? "Online" : "Offline") }
         switch connection {
         case "direct": facts.append("Direct")

@@ -381,6 +381,7 @@ async fn running_devices_get_a_pool_from_the_console() {
     // Without a limit in the console, the disk is the limit.
     until("the limits apply", &|| [(0, false), (1, true), (3, true)].iter().all(|&(n, limited)| status(n).is_some_and(|s| s.cache_limited == limited))).await;
     assert_eq!(status(3).unwrap().cache_limit, 7_000_000_000);
+    assert!(status(3).unwrap().governed);
     until("all are reported", &|| state.lock().unwrap().results.len() == 4).await;
     assert!(state.lock().unwrap().results.iter().all(|r| r.1 == "done"));
     until("no welcome is left", &|| state.lock().unwrap().welcomes.is_empty()).await;

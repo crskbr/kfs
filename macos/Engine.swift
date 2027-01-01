@@ -95,6 +95,8 @@ struct PoolStatus: Decodable {
     let role: String?
     /// Why this device is not taking part (yet).
     let waiting: String?
+    /// Made in the console, which also manages its devices and their settings.
+    let governed: Bool?
     let files: Int
     let uptime: Int
     let shared: Int
@@ -128,6 +130,34 @@ struct PoolStatus: Decodable {
     var offloadMode: OffloadMode {
         guard offload == true else { return .off }
         return recent == true ? .recent : .on
+    }
+}
+
+/// `puddle up --status --json`: whether this Mac is signed in to the console.
+struct ConsoleLink: Decodable, Equatable {
+    static let console = URL(string: "https://console.puddlefs.com")!
+
+    let linked: Bool
+    /// The console removed this Mac. Missing when it did not.
+    let ended: Bool?
+    let url: String?
+
+    /// Where to manage this Mac: its own console, if that is not the usual one.
+    var page: URL { url.flatMap(Self.webPage) ?? Self.console }
+
+    private static func webPage(_ text: String) -> URL? {
+        guard let url = URL(string: text), url.scheme == "https", url.host() != nil else { return nil }
+        return url
+    }
+
+    /// The page to approve this Mac on, from a line of `puddle up --json`. The service chose
+    /// it, so nothing but a page of the console itself is opened.
+    static func approvalPage(from line: String) -> URL? {
+        struct Line: Decodable { let link: String }
+        guard let text = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)).link,
+              let url = webPage(text), url.host() == console.host(), url.port == nil, url.user() == nil,
+              url.path().hasPrefix("/d/") else { return nil }
+        return url
     }
 }
 
@@ -230,6 +260,15 @@ struct HistoryReply: Decodable {
 struct CommandError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
+}
+
+extension CommandError {
+    /// What puddle wrote before it failed. The first line is the message; technical causes follow it.
+    init(output: String) {
+        var text = output.split(separator: "\n").first.map(String.init) ?? ""
+        if text.hasPrefix("Error: ") { text.removeFirst(7) }
+        message = text.isEmpty ? "puddle failed" : text
+    }
 }
 
 /// Roles a device can be given, in the order the app offers them.
@@ -592,6 +631,12 @@ final class Engine: ObservableObject {
     @Published private(set) var transfers: [String: TransferStatus] = [:]
     @Published private(set) var loaded = false
     @Published private(set) var problem: String?
+    /// Nil until puddle has said.
+    @Published private(set) var link: ConsoleLink?
+    /// The page on which the user approves this Mac, while puddle waits for that.
+    @Published private(set) var approvalPage: URL?
+    @Published private(set) var signingIn = false
+    private var signInProcess: Process?
 
     /// True while a pool or the shared root waits for the user to turn on the Puddle file system extension.
     var needsFileSystemExtension: Bool { pools.contains(where: \.waitsForExtension) || root?.waitsForExtension == true }
@@ -675,6 +720,7 @@ final class Engine: ObservableObject {
     /// Unmount everything, then call `done`.
     func stop(done: @escaping () -> Void) {
         quitting = true
+        cancelSignIn()
         guard let daemon else { return done() }
         onExit = done
         daemon.terminate()
@@ -689,10 +735,13 @@ final class Engine: ObservableObject {
         let sequence = refreshSequence
         let text = try? await run("pools", "--json")
         let rootText = try? await run("root", "status", "--json")
+        let linkText = try? await run("up", "--status", "--json")
         guard sequence > appliedRefresh else { return }
         appliedRefresh = sequence
         let previousFolder = root?.folder
         root = rootText.flatMap { try? decode(RootStatus.self, $0) }
+        let newLink = linkText.flatMap { try? decode(ConsoleLink.self, $0) }
+        if link != newLink { link = newLink }
         if let folder = root?.folder, folder != previousFolder {
             Task { _ = await finderFavorite.add(folder) }
         }
@@ -888,6 +937,47 @@ final class Engine: ObservableObject {
         return text
     }
 
+    /// Open the console for the user to approve this Mac, and wait until they have. Returns
+    /// without an error if the user cancels.
+    func signIn() async throws {
+        guard !signingIn else { return }
+        signingIn = true
+        let process = Process()
+        defer {
+            signingIn = false
+            approvalPage = nil
+            signInProcess = nil
+        }
+        let (out, err) = (Pipe(), Pipe())
+        process.executableURL = Self.binary
+        process.arguments = ["up", "--json"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = out
+        process.standardError = err
+        try process.run()
+        signInProcess = process
+        for try await line in out.fileHandleForReading.bytes.lines {
+            if approvalPage == nil, let page = ConsoleLink.approvalPage(from: line) {
+                approvalPage = page
+                NSWorkspace.shared.open(page)
+            }
+        }
+        let failure = try await Task.detached {
+            let text = String(decoding: try err.fileHandleForReading.readToEnd() ?? Data(), as: UTF8.self)
+            process.waitUntilExit()
+            return process.terminationStatus == 0 ? nil : text
+        }.value
+        if let failure { throw CommandError(output: failure) }
+        await refresh()
+    }
+
+    func cancelSignIn() { signInProcess?.terminate() }
+
+    func signOut() async throws {
+        _ = try await run("down")
+        await refresh()
+    }
+
     private func run(_ arguments: String...) async throws -> String {
         try await run(arguments)
     }
@@ -914,10 +1004,7 @@ final class Engine: ObservableObject {
             let failure = String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
-                // The first line is the message; technical causes follow it.
-                var message = failure.split(separator: "\n").first.map(String.init) ?? ""
-                if message.hasPrefix("Error: ") { message.removeFirst(7) }
-                throw CommandError(message: message.isEmpty ? "puddle failed" : message)
+                throw CommandError(output: failure)
             }
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }.value

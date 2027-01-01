@@ -2491,6 +2491,7 @@ impl Core {
                 downloads: self.swarm.download_progress(),
             }),
             uptime: self.started.elapsed().as_secs(),
+            governed: m.view.governed.is_some(),
             pool: self.name.clone(),
             id: self.ep.id().fmt_short().to_string(),
             device: self.device.clone(),
@@ -2663,6 +2664,9 @@ pub struct Status {
     pub role: Option<String>,
     /// Why this device is not taking part (yet).
     pub waiting: Option<String>,
+    /// Made in the console, where its devices and their settings are managed.
+    #[serde(default)]
+    pub governed: bool,
     /// Where the pool is mounted, if it is.
     pub mount: Option<PathBuf>,
     /// Whether `puddle set --mount` has it mounted. It can differ from `mount` for a while, as a
