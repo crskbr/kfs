@@ -798,6 +798,36 @@ which follows `main`. To sign a container in to the console on first start, put
 environment after sign-in. Restarts use the saved link even if the key has expired. To sign
 in by hand, run `docker compose exec puddle puddle up` and approve the link there.
 
+### Give another Docker container access to a pool
+
+On a trusted Linux server, choose **Storage box with folder** for the device in the
+console. It stores copies for the pool and lets apps read and write files. For example,
+a downloader can save videos to `/puddle/YouTube`. The server holds the pool key.
+A device joined with a storage invite cannot mount the folder.
+
+1. Create an empty directory such as `/srv/puddle` owned by the Puddle container's
+   `PUID` and `PGID`. Its host mount must support shared propagation.
+2. In `compose.yaml`, set `command: start` so the console controls mounting and
+   space limits. Uncomment the `rshared` bind mount and FUSE settings. Keep the
+   existing `/data` volume private to Puddle.
+3. Run the app as the same user and group. Add this bind mount under the app's
+   `volumes` so it sees the pools even after Puddle restarts.
+
+   ```yaml
+   - type: bind
+     source: /srv/puddle
+     target: /puddle
+     read_only: true
+     bind:
+       propagation: rslave
+       recursive: writable
+   ```
+
+Run `docker compose up -d` and check that the pool is mounted before starting a
+download. The parent directory is read-only so the app cannot write there while
+Puddle is down. The app can change files in **every mounted pool** under it.
+To stop showing a pool, close open files and choose **Storage box** for that pool.
+
 ## The console
 
 Optional. Sign in at [console.puddlefs.com](https://console.puddlefs.com) to add devices and
@@ -862,14 +892,14 @@ An order can expire while the device is away, in which case approve it again.
 All devices in such a pool are equals: each one can read and change every file. What differs is
 how each is set up, which you also choose in the console:
 
-- **Keep everything**: holds a copy of every file, up to its limit, for a server that is always
-  on. Without a limit it uses the free space of its disk, but leaves 5% of the disk free (at
-  least 2 GB, at most 20 GB). With several of these you can instead choose how many of them
-  hold each file. It has the pool key, so do not use it on a computer that you do not trust.
-  For that, make a pool on the command line and add a [storage device](#storage-devices).
-- **Keep what is used**: keeps the files you open there, up to its limit, or 5 GB if none is set.
-- **Keep recent files**: keeps recently used files until it needs space and enough online
-  devices set to **Keep everything** report copies.
+- **Storage box** provides stable storage without showing the folder. **Storage box with
+  folder** also lets apps open and change files there. Both follow the pool's Extend or
+  Replicate setting and the device's space limit. Without a limit, Puddle leaves 5% of
+  the disk free (at least 2 GB, at most 20 GB). Both have the pool key. For an untrusted
+  server, make a pool on the command line and add a [storage device](#storage-devices).
+- **Computer** keeps the files you open there, up to its limit, or 5 GB if none is set.
+- **Laptop** keeps recently used files until it needs space and enough online
+  storage boxes report copies.
 
 Adding a device, removing one and changing its settings are also approved with a passkey. No
 device can do these by itself, so `puddle invite` and `puddle remove` refuse in such a pool. A
