@@ -16,10 +16,11 @@ should then hold for families, small teams and, later, companies.
 3. **The Puddle folder is enough.** Puddle does not sync an existing folder in place. That would
    take twice the space, since files are kept encrypted.
 4. **Editors can delete other people's files.** History makes that safe, so it is not optional.
-5. **Only admins invite.** There is no pool setting for it.
+5. **Only admins invite.** There is no pool setting for it. In a pool made in the console no
+   device invites: the owner's passkeys decide.
 6. **No upgrade from version 1.** Copy files by hand into a new pool.
 7. **Discovery is opt-in.** Local mDNS and the public BitTorrent Mainline DHT are independent
-   (`--local-discovery` and `--dht`) and off by default for `start`, `get` and `recover`.
+   (`--local-discovery` and `--dht`) and off by default for `start`, `get`, `recover` and `enroll`.
    The DHT library can answer unrelated directory requests. Only create each service when
    requested, even for a short-lived download. Relays work independently of discovery.
    Devices rely on invites, links, saved addresses and other members by default. If all
@@ -457,8 +458,8 @@ admin device to lose or to steal.
 - **Join keys.** A linked device makes the keys for its next pool ahead of time and reports the
   public halves with a signature. They are used for one pool only, so pools cannot be linked by
   their members' keys. An order names a device by those keys.
-- **Pinned passkeys.** A device takes the owner's passkeys from the service with its approval
-  and never changes them after that, also when it signs in again. If none of them is offered then,
+- **Pinned passkeys.** A device takes the owner's passkeys from the service with its approval,
+  or the first ones offered later if there were none, and never changes them after that, also when it signs in again. If none of them is offered then,
   it refuses and shows both lists. `puddle down` forgets them. A pool made there trusts exactly
   these.
 - **Welcome.** The executor seals to each new device the pool's ID, some addresses and the
@@ -476,6 +477,15 @@ admin device to lose or to steal.
   HPKE, bound to the pool and the passkey, uploads it once, reads it back and then deletes its own copy. The
   service refuses to replace a backup, and can still lose it. Without such a key the code stays on that device, and
   `puddle leave` refuses until `puddle recovery-code` has shown it.
+
+- **People.** The owner of an organization can invite others with a link that works once, within seven
+  days. An invited person links their own devices, and can approve nothing. Access is per device and
+  for a whole pool: an order adds the device, which then has the key and is an equal. Read-only
+  access is not offered, since nothing in such a pool would enforce it. The console refuses to remove a person
+  while it knows of a device of theirs in a pool, because that would not take the device out.
+- **Changing passkeys.** The passkeys in the `Founding` operation never change. Deleting one in the
+  console stops new orders there, but pools and devices still trust it, and a new one works only
+  for pools made by devices linked after it was added.
 
 ## Encryption
 
@@ -584,8 +594,8 @@ still learns neither. A large file's grant names its list. See [Large files](#la
   it is a file and the maker of the link is still a member that may edit. For a large file it
   sends the chunks as well, once they match the commitment.
 - **Cancelling.** Each device lists the links it cancelled in its announcements. The member log
-  would have been the other place, but a new operation there makes older versions reject the
-  log. A device that has no announcement from the maker of a link refuses it, since it cannot
+  would have been the other place, but the versions of that time rejected a log with an operation
+  they did not know. A device that has no announcement from the maker of a link refuses it, since it cannot
   know. A device keeps 500 links at most, so that the list fits in a gossip message.
 - **Versions are not kept for links.** The version goes when its history does. Keeping it
   longer would need shared state for a rare case: links last 30 days at most, and history 90
@@ -630,7 +640,8 @@ for more data is limited by both that allowance and the disk budget. A transient
 count, since its ordinary blob listing can omit copies it may drop. Only the listing is
 used for transfers, replication and eviction.
 
-An admin may set `copies` to 1 through 16 in the signed member log, or clear it. Selecting
+An admin may set `copies` to 1 through 16 in the signed member log, or clear it. In a pool made
+in the console any device may. Selecting
 Extend or lowering the target requires acknowledging possible data loss. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
 tie. Wall clocks do not choose the value. Storage devices can read this operation without a
@@ -868,8 +879,9 @@ generated on this device carry that name in the existing ticket field.
 The app uses its usual local pool status poll. The conflict count comes from the tree,
 so a file with a name that happens to look like a conflict does not trigger an alert.
 The pools command checks free space even when a full disk keeps the pool from running.
-Only the Mac holding the last known copy can warn about that copy. Its evidence is
-the same remembered peer inventory used in the window.
+A Mac warns about files with fewer stable copies than the pool asks for, whether or not it
+holds them. Only copies on stable devices that are online count, its own included if it is
+one.
 
 The app saves incident times and delivery state under short device IDs in local
 preferences. Time away counts toward the grace periods. After a pool starts, the app

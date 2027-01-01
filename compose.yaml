@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
-# An always-on storage member: keeps an encrypted copy of every file in its pools, so
-# they stay available while other devices are off. It cannot read any of them.
+# An always-on storage member: keeps encrypted copies of files, as many as the storage policy of
+# each pool asks for, so they stay available while other devices are off. Joined with a storage
+# invite as below, it cannot read any of them.
 #
 # Make an invite on an admin device with `puddle invite --role storage`. Put it in a file
 # named .env next to this one, as PUDDLE_JOIN=<invite>, and run
@@ -19,7 +20,7 @@ services:
     restart: unless-stopped
     # Use the host network for direct connections. Discovery stays off by default.
     network_mode: host
-    # Copy everything, up to 100 GB per pool.
+    # Store up to 100 GB per pool.
     command: start --no-mount --cache 100G
     environment:
       PUID: 1000
