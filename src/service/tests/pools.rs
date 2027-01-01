@@ -270,6 +270,8 @@ struct Fake {
     machines: BTreeMap<String, String>,
     welcomes: Vec<(String, String, String)>,
     backups: BTreeMap<String, serde_json::Value>,
+    /// The last report of each machine.
+    reports: BTreeMap<String, serde_json::Value>,
 }
 
 fn answer(state: &Mutex<Fake>, req: &TestReq) -> TestReply {
@@ -280,7 +282,10 @@ fn answer(state: &Mutex<Fake>, req: &TestReq) -> TestReply {
     let body = || serde_json::from_slice::<serde_json::Value>(&req.body).unwrap();
     let text = |v: &serde_json::Value, key: &str| v[key].as_str().unwrap().to_owned();
     match (req.method.as_str(), parts.as_slice()) {
-        ("POST", ["v1", "report"]) => TestReply::status(204, "OK"),
+        ("POST", ["v1", "report"]) => {
+            st.reports.insert(token, body());
+            TestReply::status(204, "OK")
+        }
         ("GET", ["v1", "actions"]) => {
             let list: Vec<_> = st.orders.get(&token).into_iter().flatten()
                 .map(|(id, o)| serde_json::json!({ "id": id, "order": o.order, "assertion": o.assertion })).collect();
@@ -408,6 +413,8 @@ async fn running_devices_get_a_pool_from_the_console() {
 
     let gone = opened(&home(0).unwrap()).0.key().public();
     let out = order(Some(cfg.pool), first, Action::RemoveDevice { device: gone });
+    let removal = serde_json::json!([out.order.id]);
+    assert!(state.lock().unwrap().reports.values().all(|r| r["pools"][0].get("removals") == Some(&serde_json::json!([]))));
     state.lock().unwrap().orders.insert("d1".into(), vec![("a4".repeat(16), out)]);
     until("the others hear of the removal", &|| (1..4).all(|n| {
         let (cfg, log) = opened(&home(n).unwrap());
@@ -415,6 +422,11 @@ async fn running_devices_get_a_pool_from_the_console() {
         view.removed.contains(&gone) && !view.needs_rotation() && view.epoch().is_some_and(|(number, key)| number > 1
             && view.unlock(&cfg.key().public(), &cfg.seal()).contains_key(&key))
     })).await;
+    // Not only the one that carried it out says so.
+    until("the others report the removal", &|| {
+        let st = state.lock().unwrap();
+        ["d1", "d2", "d3"].iter().all(|n| st.reports[*n]["pools"][0]["removals"] == removal)
+    }).await;
     stop.send(true).unwrap();
     for r in running { r.await.unwrap().unwrap(); }
     server.abort();

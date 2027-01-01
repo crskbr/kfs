@@ -900,6 +900,7 @@ pub struct ReportedSettings {
 /// Per-pool summary published by each running pool to the supervisor's registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSnapshot {
+    pub removals: Option<Vec<crate::orders::Hex32>>,
     pub settings: Option<ReportedSettings>,
     pub pool: EndpointId,
     /// This device's own public key in the pool.
@@ -980,6 +981,9 @@ pub struct ReportPool {
     pub capacity: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copies: Option<u8>,
+    /// Signed removals that this device has in the member log of a pool made in the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removals: Option<Vec<crate::orders::Hex32>>,
 }
 
 pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
@@ -1018,6 +1022,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 recovery_unsaved: s.recovery_unsaved,
                 capacity: s.capacity.map(cap),
                 copies: s.copies,
+                removals: s.removals.clone(),
             });
         }
     }
@@ -2257,7 +2262,7 @@ mod tests {
         assert!(received.lock().unwrap().is_empty(), "reported no pools while they were still opening");
 
         let mut snap = PoolSnapshot {
-            settings: None,
+            removals: None, settings: None,
             pool: iroh::SecretKey::generate().public(),
             device: iroh::SecretKey::generate().public(),
             person: None,
@@ -2321,7 +2326,7 @@ mod tests {
         }).await;
         save_linked(&base, url, "55".repeat(16), "studio", "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
-        registry.update(home.clone(), PoolSnapshot { settings: None, pool, device: me, person: None, name: "studio".into(),
+        registry.update(home.clone(), PoolSnapshot { removals: None, settings: None, pool, device: me, person: None, name: "studio".into(),
             role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, capacity: None, copies: None, recovery_unsaved: false });
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
@@ -2381,7 +2386,7 @@ mod tests {
         registry.update(
             base.join("pool-a"),
             PoolSnapshot {
-                settings: None,
+                removals: None, settings: None,
                 pool: pool_id,
                 device: iroh::SecretKey::generate().public(),
                 person: None,
