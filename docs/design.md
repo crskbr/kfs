@@ -588,7 +588,9 @@ placement moves per two-second pass, with the existing transfer budget, and chec
 again before each transfer. Joining, removal and a changed limit alter the candidate set.
 Extra copies may remain while there is room; they are removed only to free needed space.
 A blob that has its N copies moves only when that lets a nearly full box drop one: the new
-holder must rank ahead of that box in the fixed order below.
+holder must rank ahead of that box in the fixed order below. A storage device fills any
+shortfalls it can before taking on these moves, so moving an extra copy cannot take space
+from a repair the device is ready to make.
 
 An offline storage member's last complete listing is reserved for 15 minutes after its last
 live announcement. The timer is monotonic, not the sender's clock; after restart an old
@@ -606,9 +608,10 @@ strictly earlier in one order that never changes. Even if the devices have stale
 different capacity views and delete concurrently, the earliest N holders in that chain
 cannot all delete; following the chain ends at N retained holders. When N holders already
 exist, a device makes a placement move only while another storage device has less than a tenth
-of its capacity free, or no room for one more blob of that size, and only with at least three blob sizes free itself. So nothing moves
-while every box has room, and a box that just freed space under pressure does not
-immediately copy the surplus again. An incomplete download may always be dropped. Before every individual
+of its capacity free, or no room for one more blob of that size. The receiving device needs room
+for two blobs of that size, so one slot stays free after the move. A box that just freed a slot
+under pressure does not immediately copy the surplus again. An incomplete download may always
+be dropped. Before every individual
 deletion, it rereads membership and holdings, checks the setting and generation again, and
 aborts on a change. A false or malicious claim of a complete copy remains outside this
 guarantee, as it did before. A copy used in the last minute, explicitly kept, staged,
