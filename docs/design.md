@@ -159,6 +159,11 @@ and Puddle does the rest. A write is answered only once it is in the `work` fold
 file or folder changes on another device, Puddle tells the extension, which drops what it had
 cached. Linux uses FUSE.
 
+The CLI has its own control socket. On Linux it uses the pool home if the socket path fits.
+Otherwise it uses a short name under the user's private temporary directory, as on macOS.
+With a shared temporary directory it makes a private subdirectory. If the name still exceeds
+the system limit, the error asks for a shorter `TMPDIR`.
+
 `puddle set --mount off` unmounts a pool that keeps running (`mount` in `settings.json`). It is
 separate from ejecting, which macOS and other programs also do, and which Puddle undoes. Puddle
 never forces this unmount: a program with a file open could then not save it, so Puddle keeps
