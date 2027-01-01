@@ -680,6 +680,12 @@ An admin chooses one storage policy for the whole pool. Changes require a runnin
 device and spread through the signed member log. New pools and pools without an
 explicit target use **Replicate ×2**.
 
+For a pool made in the console, open **Pools**, select the pool and look under
+**Pool storage**. Approve changes with a founding passkey. At least one online
+member must support console storage changes. Version 0.4.0 can receive the new
+target from that member. When creating a pool in the console, choose up to eight
+copies. After creation you can raise the target to sixteen.
+
     puddle create family --mode replicate --replicas 3
     puddle set --mode replicate --replicas 3
     puddle set --mode extend --acknowledge-risk

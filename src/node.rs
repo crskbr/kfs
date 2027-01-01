@@ -447,6 +447,8 @@ struct StatusCounts {
     #[cfg(feature = "service")]
     pool_size: u64,
     #[cfg(feature = "service")]
+    copy_progress: Option<(u8, u64)>,
+    #[cfg(feature = "service")]
     holds_bytes: u64,
     used_bytes: u64,
     #[cfg(feature = "service")]
@@ -2493,6 +2495,8 @@ impl Core {
                         #[cfg(feature = "service")]
                         pool_size,
                         #[cfg(feature = "service")]
+                        copy_progress: copies.as_ref().map(|c| (c.target, c.short_bytes)),
+                        #[cfg(feature = "service")]
                         holds_bytes,
                         used_bytes,
                         #[cfg(feature = "service")]
@@ -2613,6 +2617,7 @@ impl Core {
         };
         let role = self.role();
         let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
+        let target = self.copies_target();
         let reported = self.members.read().unwrap().view.governed.as_ref().and_then(|g| {
             let mut settings = g.settings.get(&self.ep.id())?.clone();
             settings.limit = self.set.cache_set();
@@ -2621,7 +2626,8 @@ impl Core {
             if self.set.transient || settings.keep != crate::orders::KeepMode::All {
                 settings.keep = if self.set.recent() { crate::orders::KeepMode::Recent } else { crate::orders::KeepMode::Used };
             }
-            Some(crate::service::ReportedSettings { settings,
+            Some(crate::service::ReportedSettings { settings, can_set_copies: true,
+                short_bytes: counts.copy_progress.filter(|c| c.0 == target).map(|c| c.1),
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()) })
         });
         let removals = {
@@ -2644,7 +2650,7 @@ impl Core {
             transient: self.set.transient,
             complete: counts.complete && self.unindexed.load(Ordering::Relaxed) == 0,
             capacity: self.keeps_copies().then(|| self.room_for_pool(counts.holds_bytes)),
-            copies: Some(self.copies_target()),
+            copies: Some(target),
             recovery_unsaved: self.set.home.join("recovery.key").exists(),
         }
     }

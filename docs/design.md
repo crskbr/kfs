@@ -433,6 +433,12 @@ admin device to lose or to steal.
   Older devices refuse it. Adding a field to signed settings would make an older member
   unable to read that order in the log. Instead only reports include `cache_days`, including
   zero to advertise support without setting a time limit.
+- **Pool storage.** A member advertising `can_set_copies` checks the founding
+  passkey on order 10, which signs the current and requested targets as two bytes.
+  Under the member writer lock it checks the current value and consumes the order
+  before issuing the usual local `SetCopies` operation. Only that operation goes
+  into the log, so 0.4.0 peers can apply it. Reports include the missing replica
+  bytes from status so spread copies count even without a complete device.
 - **Size.** Approved orders, and that a device left, are the last things dropped from a full log,
   next to the root's operations. Each counts once, so a member cannot push them out with repeats.
   Orders are stored as the canonical JSON that was signed. A welcome holds all of them and may be

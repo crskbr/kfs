@@ -73,6 +73,7 @@ pub enum Action {
     CreatePool { name: String, copies: Option<u8>, members: Vec<OrderMember> },
     AddDevices { members: Vec<OrderMember> },
     SetDevice { device: EndpointId, settings: DeviceSettings },
+    SetCopies { previous: u8, copies: u8 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +188,9 @@ impl Order {
                 ensure!(!members.iter().any(|member| member.device == self.executor),
                     "executor is already a member");
             }
+            Action::SetCopies { previous, copies } => {
+                ensure!((1..=16).contains(previous) && (1..=16).contains(copies) && previous != copies, "invalid copy targets");
+            }
             Action::SetDevice { device, settings } => {
                 settings.validate()?;
                 ensure!(*device == self.executor, "device setting must be executed by its target");
@@ -232,6 +236,7 @@ impl Order {
                 action.push(copies.unwrap_or(0));
                 encode_members(&mut action, members);
             }
+            Action::SetCopies { previous, copies } => action.extend_from_slice(&[10, *previous, *copies]),
             Action::AddDevices { members } => { action.push(8); encode_members(&mut action, members); }
             Action::SetDevice { device, settings } => {
                 action.push(9); action.extend_from_slice(device.as_bytes()); settings.encode(&mut action);
@@ -466,6 +471,7 @@ fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
         Action::RemovePerson { person } => (6, *person.as_bytes()),
         Action::CreatePool { .. } => (7, id.0),
         Action::AddDevices { .. } => (8, id.0),
+        Action::SetCopies { .. } => (10, [0; 32]),
         Action::SetDevice { device, .. } => (9, *device.as_bytes()),
     }
 }

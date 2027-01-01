@@ -654,7 +654,7 @@ impl Core {
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("cache time orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
-            Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
+            Action::SetCopies { .. } | Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
@@ -685,6 +685,21 @@ impl Core {
     #[cfg(feature = "service")]
     fn carry_out(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
         use crate::orders::{Action, SignedOrder};
+        // Only the executor needs the new order. Peers receive the same SetCopies
+        // operation as a local admin change, including on 0.4.
+        if let Action::SetCopies { previous, copies } = order.action {
+            order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+            let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
+            self.change_members(|log, _| {
+                let view = log.view();
+                let governed = view.governed.as_ref().context("not a console pool")?;
+                governed.founding.approves(&signed)?;
+                ensure!(view.replicas() == previous, "copy target changed; check the pool and try again");
+                crate::orders::consume_order(&self.set.home, order)?;
+                log.set_copies(&self.key, Some(copies), now_ms())
+            })?;
+            return Ok(format!("Changed the pool copy target to {copies}"));
+        }
         // A local setting. Do not put it in the log: older members only understand
         // orders that change membership or the shared device settings there.
         if let Action::SetCacheDays { days, .. } = &order.action {

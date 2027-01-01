@@ -897,6 +897,10 @@ pub struct ReportedSettings {
     /// None on a phone, which has no cache time to set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_days: Option<u32>,
+    #[serde(default)]
+    pub can_set_copies: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_bytes: Option<u64>,
 }
 
 /// Per-pool summary published by each running pool to the supervisor's registry.
