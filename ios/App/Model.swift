@@ -28,6 +28,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         #endif
         return (try Storage.live(), KeychainStore(service: keyService), relays)
     }
+    let console = ConsoleModel()
     private var life = Lifecycle()
     private var assertion = UIBackgroundTaskIdentifier.invalid
     private var revision = 0
@@ -54,6 +55,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         } else if phase == .background {
             // iOS also says this when it starts the app only to sync.
             guard !life.syncing else { return }
+            console.pause()
             BackgroundSync.schedule()
             owner.allow(false)
             revision += 1
@@ -99,6 +101,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
     private func arrived() async {
         await refresh()
         watch()
+        console.resume(owner) { [weak self] in await self?.refresh(quietly: true) }
         await matchFiles()
     }
 
@@ -112,21 +115,36 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         advance(life.sync(true))
         var met: ContinuousClock.Instant?
         var done = false
+        var consoleWork: Task<Void, Never>?
+        var consolePolled = false
         while life.syncing && !Task.isCancelled && start.duration(to: .now) < limit {
             try? await Task.sleep(for: .milliseconds(500))
             guard life.phase == .running, issue == nil else {
                 if issue != nil { break }
                 continue
             }
+            if consoleWork == nil {
+                consoleWork = Task {
+                    _ = await console.step(owner)
+                    consolePolled = true
+                }
+            }
             guard let rows = try? await owner.refresh() else { continue }
+            await applyConsoleFiles(rows)
             let open = rows.filter { $0.status != nil && !$0.waiting }
             done = rows.allSatisfy { $0.leaving || ($0.status != nil && ($0.filesWaiting?.changes ?? 0) == 0) }
-            if open.isEmpty { break }
+            if open.isEmpty && consolePolled && rows.isEmpty {
+                // The poll may have just delivered a pool. Give the engine a chance to open it.
+                if (try? await owner.refresh().isEmpty) == true { break }
+                continue
+            }
+            if open.isEmpty { continue }
             if met == nil, open.allSatisfy({ ($0.status?.onlinePeers ?? 0) > 0 }) { met = .now }
             // The others need a moment to say what is new.
             let shared = open.allSatisfy { $0.status?.onlyHere == 0 && $0.status?.unindexed == 0 }
             if done, shared, let met, met.duration(to: .now) > .seconds(8) { break }
         }
+        consoleWork?.cancel()
         if !life.foreground { owner.allow(false) }
         advance(life.sync(false))
         // Of its own, as waiting in a cancelled task returns at once.
@@ -161,8 +179,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         issue = nil
         Task {
             do { try await open() } catch { if !(error is CancellationError) { issue = message(error) } }
-            await refresh()
-            watch()
+            if ready { await arrived() }
         }
     }
 
@@ -202,6 +219,8 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
             do {
                 let next = try await owner.refresh()
                 guard revision == before && ready else { continue }
+                await applyConsoleFiles(next)
+                guard revision == before && ready else { continue }
                 if quiet && loaded && rows == next { continue }
                 rows = next
                 loaded = true
@@ -209,6 +228,13 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
             } catch is CancellationError {
             } catch { if before == revision { issue = message(error) } }
         } while dirty && ready
+    }
+
+    private func applyConsoleFiles(_ rows: [Summary]) async {
+        if (try? await owner.matchConsoleFiles(rows)) == true {
+            await matchFiles()
+            invalidate()
+        }
     }
 
     func report(_ error: Error) {

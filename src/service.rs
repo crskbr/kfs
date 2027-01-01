@@ -23,10 +23,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{config::write_durable, crypto::SealKey, members::Role, node::now_ms};
 
-#[cfg(feature = "cli")]
 pub mod orders_client;
-#[cfg(feature = "cli")]
 pub mod pools;
+#[cfg(any(test, feature = "phone-service"))]
+pub mod phone;
 
 pub use crate::orders::{POOL_ID_CONTEXT, service_pool_id};
 
@@ -326,12 +326,15 @@ fn settle(base: &Path, link: &mut StoredLink) -> Result<bool> {
         Ok(crate::layout::private_homes(base)?.iter()
             .any(|home| crate::config::Config::load_with(home, None).is_ok_and(|cfg| cfg.key().public() == me)))
     };
+    rotate_join_key(link, used)
+}
+
+fn rotate_join_key(link: &mut StoredLink, used: impl FnOnce(&JoinKey) -> Result<bool>) -> Result<bool> {
     if match &link.join_key { Some(key) => !used(key)?, None => false } { return Ok(false) }
     link.join_key = Some(JoinKey::fresh());
     Ok(true)
 }
 
-#[cfg(feature = "cli")]
 fn settle_join_key(base: &Path) -> Result<()> {
     let _dir = lock_home(base)?;
     let Some(mut link) = load_unlocked(base)? else { return Ok(()) };
@@ -446,6 +449,17 @@ fn keep_pinned(earlier: Option<PinnedPasskeys>, offered: Option<PinnedPasskeys>)
 
 fn save_linked(base: &Path, url: String, machine_id: String, name: &str, token: String, org: Option<OrgPasskeys>) -> Result<()> {
     let _dir = lock_home(base)?;
+    let earlier = load_unlocked(base)?.filter(|link| link.url == url).and_then(|mut link| link.pinned.take());
+    let link = new_link(url, machine_id, name, token, org, earlier)?;
+    let bytes = Zeroizing::new(serde_json::to_vec_pretty(&link)?);
+    write_durable(&file_path(base), &bytes)?;
+    Ok(())
+}
+
+fn new_link(url: String, machine_id: String, name: &str, token: String, org: Option<OrgPasskeys>,
+    earlier: Option<PinnedPasskeys>) -> Result<StoredLink>
+{
+    let mut token = Zeroizing::new(token);
     let pinned = match org {
         Some(org) => {
             let keys = checked_passkeys(&url, &org)?;
@@ -453,21 +467,17 @@ fn save_linked(base: &Path, url: String, machine_id: String, name: &str, token: 
         }
         None => None,
     };
-    let earlier = load_unlocked(base)?.filter(|link| link.url == url).and_then(|mut link| link.pinned.take());
     let pinned = keep_pinned(earlier, pinned)?;
-    let link = StoredLink {
+    Ok(StoredLink {
         url,
         machine_id,
         name: Some(name.into()),
-        token: Some(token),
+        token: Some(std::mem::take(&mut *token)),
         last_report: None,
         ended: false,
         pinned,
         join_key: Some(JoinKey::fresh()),
-    };
-    let bytes = Zeroizing::new(serde_json::to_vec_pretty(&link)?);
-    write_durable(&file_path(base), &bytes)?;
-    Ok(())
+    })
 }
 
 /// Remove `service.json` under lock. Works offline and touches no pool.
@@ -584,6 +594,9 @@ struct LinkStartResponse {
     poll_secret: String,
     link_code: String,
     url: String,
+    #[cfg(any(test, feature = "phone-service"))]
+    #[serde(default)]
+    expires: u64,
 }
 
 impl Drop for LinkStartResponse {
@@ -877,7 +890,9 @@ async fn link_machine_with(
 pub struct ReportedSettings {
     #[serde(flatten)]
     pub settings: crate::orders::DeviceSettings,
-    pub cache_days: u32,
+    /// None on a phone, which has no cache time to set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_days: Option<u32>,
 }
 
 /// Per-pool summary published by each running pool to the supervisor's registry.
@@ -1051,7 +1066,7 @@ fn prove_keys(report: &mut ReportRequest, homes: &BTreeMap<String, PathBuf>, bas
             let message = key_proof_message(kind, url, machine_id, &pool.id);
             Some(data_encoding::HEXLOWER.encode(&key.sign(&message).to_bytes()))
         };
-        let device = homes.get(&pool.id).and_then(|home| crate::config::Config::load(home).ok()).map(|c| c.key());
+        let device = homes.get(&pool.id).and_then(|home| crate::config::Config::load_with(home, None).ok()).map(|c| c.key());
         let device_proof = sign("device", &pool.device_id, device.as_ref());
         let person_proof = sign("person", &pool.person_id, person.as_ref().map(|p| p.signing_key()));
         if device_proof.is_none() { pool.device_id = None }

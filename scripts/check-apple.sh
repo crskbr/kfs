@@ -35,3 +35,4 @@ fi
 cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
 # On its own, so that puddle is built without the cli feature, as in the app.
 cargo check --locked -p puddle-engine --lib --target aarch64-apple-ios
+cargo check --locked -p puddle-engine --lib --features console --target aarch64-apple-ios

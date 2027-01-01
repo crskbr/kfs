@@ -36,6 +36,7 @@ extension DispatchQueue {
 final class EngineOwner: @unchecked Sendable {
     let imports = ImportQueue()
     private let queue = DispatchQueue(label: "com.puddlefs.engine", qos: .userInitiated)
+    private let consoleQueue = DispatchQueue(label: "com.puddlefs.console", qos: .utility)
     private let enrollment = DispatchQueue(label: "com.puddlefs.enrollment", qos: .userInitiated)
     private let enabled = Mutex(false)
     private let patient = Mutex(false)
@@ -99,6 +100,17 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
+    /// Network waits never hold up opening or closing pools.
+    func console<T: Sendable>(_ work: @escaping @Sendable (Engine, Transfer) throws -> T) async throws -> T {
+        let engine = try await run { engine, _ in engine }
+        let transfer = Transfer()
+        return try await withTaskCancellationHandler {
+            try await consoleQueue.perform { try work(engine, transfer) }
+        } onCancel: {
+            transfer.cancel()
+        }
+    }
+
     func refresh() async throws -> [Summary] {
         try await run { [self] engine, storage in
             // A damaged request must not hide the pools. Leaving still refuses.
@@ -149,9 +161,29 @@ final class EngineOwner: @unchecked Sendable {
 
     func setFiles(_ name: String, _ on: Bool) async throws {
         // iOS drops what it has not handed over yet when a place is removed.
-        if !on, let base = try await filesBase() { await FilesApp.shared.handOver(base, name) }
+        if !on, let base = try await filesBase() { _ = await FilesApp.shared.handOver(base, name) }
         try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
         if let base = try await filesBase() { try await FilesApp.shared.match(base) }
+    }
+
+    /// Match the console's Files setting while preserving edits not yet handed over by iOS.
+    func matchConsoleFiles(_ rows: [Summary]) async throws -> Bool {
+        guard let base = try await filesBase() else { return false }
+        var changed = false
+        for row in rows {
+            guard let wanted = row.status?.consoleMount, let shown = row.inFiles, wanted != shown else { continue }
+            try Task.checkCancellation()
+            if !wanted, !(await FilesApp.shared.handOver(base, row.id)) { continue }
+            let applied = try await run { [self] engine, _ in
+                guard let pool = handles[row.id], try pool.status().consoleMount == wanted else { return false }
+                guard try engine.filesEnabled(name: row.id) != wanted else { return false }
+                do { try engine.setFilesEnabled(name: row.id, on: wanted) }
+                catch EngineError.Waiting { return false }
+                return true
+            }
+            changed = changed || applied
+        }
+        return changed
     }
 
     /// In a folder of their own, next to files saved from other pools.

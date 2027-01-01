@@ -280,15 +280,7 @@ impl Core {
             }
             #[cfg(all(feature = "service", feature = "cli"))]
             Request::Welcomes { order } => {
-                let online: Vec<_> = self.state.read().unwrap().peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).collect();
-                // An order is marked before it is written down. If that never happened, nobody
-                // has to be told.
-                let _order_gate = self.order_gate.lock().unwrap();
-                let m = self.members.read().unwrap();
-                if !m.log.admitting().iter().any(|o| o.id == order) { return Ok(json!([])) }
-                let list = crate::service::pools::welcomes(&self.key, self.pool, &m.log, &order,
-                    std::iter::once(self.addr()).chain(online).collect())?;
-                return Ok(json!(list));
+                return Ok(json!(self.console_welcomes(&order)?));
             }
             Request::KeepHistory { keep } => {
                 self.change_members(|log, _| log.keep_history(&self.key, keep, now_ms()))?;
@@ -550,7 +542,18 @@ impl Core {
     }
 
     #[cfg(feature = "service")]
-    fn run_order(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
+    pub(crate) fn console_welcomes(&self, order: &crate::orders::Hex32) -> Result<Vec<(iroh::EndpointId, String)>> {
+        let online: Vec<_> = self.state.read().unwrap().peers.values().filter(|p| p.online()).map(|p| p.ann.addr.clone()).collect();
+        // A marker can survive interruption before the order was written.
+        let _order_gate = self.order_gate.lock().unwrap();
+        let m = self.members.read().unwrap();
+        if !m.log.admitting().iter().any(|o| o.id == *order) { return Ok(vec![]) }
+        crate::service::pools::welcomes(&self.key, self.pool, &m.log, order,
+            std::iter::once(self.addr()).chain(online).collect())
+    }
+
+    #[cfg(feature = "service")]
+    pub(crate) fn run_order(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
         use crate::orders::{Action, OffloadMode, Registry};
 
         let _order_gate = self.order_gate.lock().unwrap();
@@ -628,6 +631,7 @@ impl Core {
         // A local setting. Do not put it in the log: older members only understand
         // orders that change membership or the shared device settings there.
         if let Action::SetCacheDays { days, .. } = &order.action {
+            ensure!(!self.set.transient, "a phone has no cache time");
             order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
             {
                 let members = self.members.read().unwrap();
@@ -652,7 +656,6 @@ impl Core {
             // The service did not hear that this was done.
             return Ok("This was done before".into());
         }
-        #[cfg(feature = "cli")]
         if let Action::AddDevices { .. } = &order.action {
             crate::service::pools::mark_due(&self.set.home, &order.id)?;
         }
@@ -661,7 +664,7 @@ impl Core {
         if let Action::SetDevice { .. } = &order.action {
             let settings = self.members.read().unwrap().view.governed.as_ref()
                 .and_then(|g| g.settings.get(&self.ep.id()).cloned()).context("settings were not recorded")?;
-            crate::settings::apply(&self.set.home, &settings)?;
+            crate::settings::apply(&self.set.home, &settings, self.set.transient)?;
             self.set.reload();
         }
         crate::orders::consume_order(&self.set.home, order)?;

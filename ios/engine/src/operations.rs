@@ -66,6 +66,7 @@ impl Pool {
                 held_files: s.inventory.as_ref().map(|i| i.held as u64),
                 needs_backup: s.inventory.as_ref().map(|i| i.needs_backup as u64),
                 deletes_paused: s.deletes_paused.map(|n| n as u64), offload: s.offload,
+                console_mount: session.console_mount(),
                 online_peers: s.peers.iter().filter(|p| p.online).count() as u64,
             })
         })

@@ -23,7 +23,7 @@ if [ "$engine" = yes ]; then
     done
     ./build-engine.sh
 fi
-if [ ! -d build/PuddleEngine.xcframework ] || [ ! -s build/puddle_engine.swift ]; then
+if [ ! -d build/PuddleEngine.xcframework ] || [ ! -d build/files/PuddleFilesEngine.xcframework ] || [ ! -s build/puddle_engine.swift ]; then
     echo "Run ios/build.sh without --skip-engine first." >&2
     exit 1
 fi

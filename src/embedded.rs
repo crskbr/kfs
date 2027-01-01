@@ -274,6 +274,31 @@ impl Session {
         Ok(Self { core, _lock: lock })
     }
 
+    /// Whether the console wants this pool shown in Files. Manual pools have their own switch.
+    pub fn console_mount(&self) -> Option<bool> {
+        self.core.console_settings().map(|s| s.mount)
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub fn console_pool_id(&self) -> String {
+        self.core.console_pool_id()
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub fn phone_snapshot(&self, machine_id: &str) -> crate::service::phone::Snapshot {
+        self.core.phone_snapshot(machine_id)
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub fn run_console_order(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
+        self.core.run_order(order, assertion)
+    }
+
+    #[cfg(any(test, feature = "phone-service"))]
+    pub fn console_welcomes(&self, order: &crate::orders::Hex32) -> Result<Vec<(String, String)>> {
+        Ok(self.core.console_welcomes(order)?.into_iter().map(|(id, sealed)| (id.to_string(), sealed)).collect())
+    }
+
     pub fn failed(&self) -> bool { self.core.tasks.failed() }
     pub fn files(&self) -> Files { Files::new(self.core.clone()) }
     pub async fn body(&self, path: &str) -> Result<FileBody, crate::files::Error> { self.files().file_body(path).await }

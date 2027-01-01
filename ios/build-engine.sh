@@ -22,19 +22,43 @@ if [ "${1:-}" = --host ]; then
     generate "$CARGO_TARGET_DIR/debug/libpuddle_engine.a" "$out/host"
     exit
 fi
-for triple in aarch64-apple-ios aarch64-apple-ios-sim; do
-    cargo rustc --locked -p puddle-engine --lib --crate-type staticlib --release --target "$triple"
-done
-device="$CARGO_TARGET_DIR/aarch64-apple-ios/release/libpuddle_engine.a"
-sim="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libpuddle_engine.a"
-generate "$device" "$out"
+package() {
+    destination="$1"
+    framework="$2"
+    shift 2
+    for triple in aarch64-apple-ios aarch64-apple-ios-sim; do
+        cargo rustc --locked -p puddle-engine --lib --crate-type staticlib --release --target "$triple" "$@"
+    done
+    device="$CARGO_TARGET_DIR/aarch64-apple-ios/release/libpuddle_engine.a"
+    sim="$CARGO_TARGET_DIR/aarch64-apple-ios-sim/release/libpuddle_engine.a"
+    if [ "$framework" = PuddleFilesEngine ]; then
+        files_device="$(dirname "$device")/libpuddle_files_engine.a"
+        files_sim="$(dirname "$sim")/libpuddle_files_engine.a"
+        cp "$device" "$files_device"
+        cp "$sim" "$files_sim"
+        device="$files_device"
+        sim="$files_sim"
+    fi
+    generate "$device" "$destination"
+    if [ "$framework" = PuddleFilesEngine ]; then
+        # Xcode copies the headers of both engines into one folder, so this module gets its own.
+        module="$destination/Headers/puddle_files_engineFFI"
+        rm -rf "$module"
+        mkdir "$module"
+        mv "$destination/Headers/puddle_engineFFI.h" "$module/puddle_files_engineFFI.h"
+        mv "$destination/Headers/module.modulemap" "$module/"
+        sed -i '' 's/puddle_engineFFI/puddle_files_engineFFI/g' "$destination/puddle_engine.swift" "$module/module.modulemap"
+    fi
+    rm -rf "$destination/$framework.xcframework"
+    xcodebuild -create-xcframework -library "$device" -headers "$destination/Headers" \
+        -library "$sim" -headers "$destination/Headers" -output "$destination/$framework.xcframework"
+    wc -c "$device" "$sim"
+}
+package "$out/files" PuddleFilesEngine
+package "$out" PuddleEngine --features console
 version=$(cargo metadata --no-deps --format-version 1 --locked | python3 -c '
 import json, sys
 print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "puddle"))')
 build="${PUDDLE_BUILD:-$(git log -1 --format=%ct 2>/dev/null || echo 1)}"
 case "$build" in ''|*[!0-9]*) build=1 ;; esac
 printf 'MARKETING_VERSION = %s\nCURRENT_PROJECT_VERSION = %s\n' "$version" "$build" >"$out/Version.xcconfig"
-rm -rf "$out/PuddleEngine.xcframework"
-xcodebuild -create-xcframework -library "$device" -headers "$out/Headers" \
-    -library "$sim" -headers "$out/Headers" -output "$out/PuddleEngine.xcframework"
-wc -c "$device" "$sim"

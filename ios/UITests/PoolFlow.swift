@@ -19,11 +19,17 @@ import XCTest
             shot.lifetime = .keepAlways
             add(shot)
         }
-        XCTAssertTrue(app.buttons["Join a pool"].waitForExistence(timeout: 10))
-        capture("empty")
+        XCTAssertTrue(app.buttons["Sign In"].waitForExistence(timeout: 15))
+        capture("console-onboarding")
+        tap("Settings")
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
+        capture("console-settings")
+        app.navigationBars["Settings"].buttons.firstMatch.tap()
+        tap("Add pool")
         tap("Join a pool")
         capture("join")
         tap("Cancel")
+        tap("Add pool")
         tap("Create a pool")
         capture("create")
         let field = app.textFields["Pool name"]
@@ -131,6 +137,8 @@ import XCTest
             || files.buttons["Welcome, Actions Menu"].waitForExistence(timeout: 5))
 
         app.activate()
+        // Below the switch, at the end of a list that only makes the rows it shows.
+        if !app.buttons["Edit as another app"].waitForExistence(timeout: 5) { app.swipeUp() }
         tap(app.buttons["Edit as another app"], "edit")
         XCUIDevice.shared.press(.home)
         sleep(25)

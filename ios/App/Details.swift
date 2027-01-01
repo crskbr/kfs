@@ -37,7 +37,15 @@ struct PoolDetails: View {
                     }
                 }
                 if !row.waiting, let status = row.status {
-                    OffloadToggle(pool: row.id, on: status.offload)
+                    if status.consoleMount != nil {
+                        Section {
+                            Link("Manage in Console", destination: ConsolePage.home)
+                        } footer: {
+                            Text("This device keeps files you open. Use a computer or server to keep a full copy.")
+                        }
+                    } else {
+                        OffloadToggle(pool: row.id, on: status.offload)
+                    }
                 }
                 if !row.waiting {
                     Section("Devices") {
@@ -52,7 +60,13 @@ struct PoolDetails: View {
                     }
                 }
                 if let waiting = row.filesWaiting, waiting.changes > 0 { FilesWaitingView(pool: row.id, waiting: waiting) }
-                if let on = row.inFiles, !row.waiting { FilesToggle(pool: row.id, on: on) }
+                if let on = row.inFiles, !row.waiting {
+                    if let wanted = row.status?.consoleMount {
+                        LabeledContent("Show in Files app", value: wanted == on ? (on ? "On" : "Off") : "Updating")
+                    } else {
+                        FilesToggle(pool: row.id, on: on)
+                    }
+                }
                 LeaveButton(row: row)
             }
             .navigationTitle(row.id).navigationBarTitleDisplayMode(.inline)

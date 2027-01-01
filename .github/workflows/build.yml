@@ -86,7 +86,9 @@ jobs:
         run: python3 tests/release.py
       - if: steps.changes.outputs.code == 'true'
         run: cargo test --workspace --locked
-      # The app for iOS has no console sign-in yet.
+      # The engine of the iPhone app itself. Its Files extension has no console sign-in.
+      - if: steps.changes.outputs.code == 'true'
+        run: cargo test --locked -p puddle-engine --features console console
       - if: steps.changes.outputs.code == 'true'
         run: cargo check --locked --no-default-features --features cli
       - if: steps.changes.outputs.code == 'true'

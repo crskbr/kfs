@@ -84,6 +84,27 @@ text file before sharing it. It includes app and macOS versions, roles, file
 counts and connection counts. Puddle leaves out names, paths and logs and sends
 nothing automatically.
 
+## iPhone and iPad app
+
+Tap **Sign In**, approve this device in the browser, and return to Puddle.
+Add the device to a pool in [the console](#the-console). The pool appears in
+Puddle and, when enabled in the console, under **Browse → Locations** in Files.
+Open Puddle to pick up changes. iOS may also give it time to sync in the background.
+
+Use **Settings** to see whether the device is signed in, open **Manage in Console**,
+or **Sign Out**. Signing out stops console updates. Pools already on the device
+stay connected to their peers. To remove the device from a pool, use the console.
+
+You can still use Puddle without signing in. Use **+** to join with an invitation,
+enroll with a Personal Identity and an admin's address, or create a pool.
+For those pools, turn on **Show in Files app** in the pool’s details.
+
+A phone or tablet keeps files you open or mark to keep. **Keep everything** uses
+the same on-demand cache as **Keep what is used** on these devices. **Keep recent
+files** clears older cached files first as space is needed. The cache uses the
+pool's limit, or 5 GB by default, and has no cache time. Pinned files and edits that still need another
+copy can take extra space. A phone or tablet never counts as a lasting copy.
+
 ## Start from the command line
 
     puddle start
@@ -797,7 +818,8 @@ in by hand, run `docker compose exec puddle puddle up` and approve the link ther
 ## The console
 
 Optional. Sign in at [console.puddlefs.com](https://console.puddlefs.com) to add devices and
-make pools there. The device signs in only when you run `puddle up` or start it with `PUDDLE_KEY`.
+make pools there. The device signs in only when you choose **Sign In** in the app, run `puddle up`
+or start it with `PUDDLE_KEY`.
 
     puddle up --name laptop
     puddle up --status
@@ -845,7 +867,8 @@ Remove the environment variable before running `puddle down` to avoid signing in
 
 Choose a name, the devices, and one of them to make it, then approve with your passkey. That
 device makes the pool and tells the others, which join when they are next online. You type
-nothing on any of them.
+nothing on any of them. A phone may be asleep. Open Puddle to let it pick up work.
+An order can expire while the device is away, in which case approve it again.
 
 All devices in such a pool are equals: each one can read and change every file. What differs is
 how each is set up, which you also choose in the console:

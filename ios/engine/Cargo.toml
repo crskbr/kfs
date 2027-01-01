@@ -13,6 +13,7 @@ required-features = ["bindgen"]
 
 [features]
 bindgen = ["uniffi/cli"]
+console = ["puddle/phone-service"]
 
 [dependencies]
 anyhow = "1"
