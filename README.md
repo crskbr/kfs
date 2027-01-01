@@ -834,7 +834,8 @@ and save it in a file only the server account can read.
 
 You can also set `PUDDLE_KEY` for `puddle up` or `puddle start`. Avoid `puddle up --key KEY`
 on shared machines because the key can appear in shell history and process lists.
-For your own console set `PUDDLE_SERVICE` to its address. If a reply is lost, retry with
+Puddle removes `PUDDLE_KEY` from its environment at startup so child processes do not
+inherit it. For your own console set `PUDDLE_SERVICE` to its address. If a reply is lost, retry with
 the same key and data directory. An older console refuses key sign-in. Use the browser
 flow with older versions.
 
