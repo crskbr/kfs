@@ -676,66 +676,47 @@ already disappeared from the local inventory.
 
 ## Settings
 
-    puddle set --cache 20G --replicas 3    # saves the values for this pool
-    puddle set                             # prints them; "(default)" marks unset ones
+An admin chooses one storage policy for the whole pool. Changes require a running
+device and spread through the signed member log. New pools and pools without an
+explicit target use **Replicate ×2**.
 
-`--cache` is the disk space this device uses for other members' files, per pool (default
-5G). `--replicas` is how many copies of each file ordinary devices try to keep (default 2).
-Without a pool-wide copy target, a storage device keeps as many as it can fit.
-`--replicas 0` stops automatic replication on ordinary devices. Files
-kept with `puddle keep` still download. Other members’ files kept this way count toward
-the cache limit and can take it over the limit. A running pool
-applies a change within seconds. `puddle set --history` and `puddle set --copies` change the whole
-pool (see History and restore, and Storage devices). A `--cache` or `--replicas` given to `puddle start` wins
-until that process stops. Lowering the cache never removes a copy used in the last minute.
+    puddle create family --mode replicate --replicas 3
+    puddle set --mode replicate --replicas 3
+    puddle set --mode extend --acknowledge-risk
+    puddle set --mode replicate --replicas 2
+    puddle set                       # show pool policy and local settings
+    puddle status                    # check progress and available capacity
 
-To keep little on this device, let files leave it once a storage device has them:
+**Extend** aims for one durable copy of each part of each file across the stable
+devices. Losing a device can permanently lose files. **Replicate** aims for 2 to 16
+copies on distinct stable devices. Reducing the target requires `--acknowledge-risk`.
+Changing the target takes effect gradually. Check the shortfall before disconnecting
+a device. Extra copies may remain until space is needed.
 
-    puddle --pool family set --offload on         # files leave once a storage device has them
-    puddle --pool family set --offload recent     # keep recently used files, see below
-    puddle --pool family set --offload off        # keep them, the default
+Choose availability separately on each computer, in the Mac pool settings or with:
 
-The Mac app has this in a pool's settings under "Files on this Mac", and the iPhone app,
-without `recent`, in the pool's details. It is off by default and belongs to one pool on one
-device. A file goes once an online storage device has a full copy and it has not been used
-here for a minute; one added on a computer first stays readable for a minute after its last
-change. Turning it on takes about a minute and a half to have an effect. Then:
+    puddle set --availability unstable    # laptop
+    puddle set --availability stable      # always-on computer
+    puddle set --cache 20G                # limit for this device and pool
+    puddle set --cache default            # clear the saved limit
 
-- Files still show, and download again when you open them. That needs a device with a copy
-  to be online. Files marked with `puddle keep` stay.
-- A computer offloads a copy only while an online storage device holds it. In a pool made
-  in the console, a device set to **Keep everything** fills this role. With `--copies N`,
-  offloading waits for N distinct online devices that count towards the storage target.
-  `puddle set` and `puddle status` show when the pool lacks a device that can serve this role.
-- A device with this setting does not count its copies for the other members. A phone never
-  counts. A phone's file can still leave once another computer holds a full copy.
-- This device makes no automatic copies for the pool, whatever `--replicas` says.
+Computers start stable. Storage-only servers are always stable and phones always
+unstable. In a console-managed pool, the console chooses which devices keep copies.
+Availability does not grant permission to read or edit files.
 
-`recent` keeps the files this device used lately, and removes the least recently used ones
-when space is needed. Space is needed when a `--cache` limit has been set and the cache
-is over it, or when the disk has less than 5% of its size free. That threshold stays between
-2 GB and 20 GB. Without a `--cache` limit, only a low disk triggers this rule. Removing a copy
-does not always free the space at once (snapshots of the disk, such as Time Machine's, hold
-it), so Puddle removes only what it needs, waits 90 seconds, and if the disk did not get back
-half of what was removed, waits an hour before it removes more, then two hours, and up to a
-day. Copies of old versions go before current ones. Files used in the last minute stay. When
-Puddle restarts it forgets when each file was used, so the order starts again then.
+With a stable NAS, a stable backup server and an unstable laptop, Replicate ×2
+needs a copy on each server. The laptop keeps new work while the servers are away.
+It caches opened files and can free space once both servers confirm their copies.
+Use `puddle keep` to retain files offline. Pins and files awaiting protection can
+take the device over its limit. Stable computers default to 5G. An unstable computer
+without a saved limit frees space when its disk runs low. A limit given to
+`puddle start` overrides the saved limit until it stops.
 
-    puddle set --cache 2G       # a limit for recent mode
-    puddle set --cache default  # removes the saved limit: 5G in the other modes, none in recent
-
-To remove unused copies even when there is space, choose **Keep unused files** in the
-device's pool settings in the console and save the cache time separately, or run:
-
-    puddle set --cache-days 7   # 1, 7, 30 or 90 days since last use
-    puddle set --cache-days 0   # turn expiry off
-
-With a time limit, this computer stops making automatic copies for others. The same backup
-and keep rules as for `recent` apply. Space limits can still remove copies sooner, and
-`--offload on` still removes them as soon as it can. Restarting Puddle starts the timer
-again. Check the setting with `puddle status`.
-
-Storage devices and phones ignore cache time. A phone also ignores `recent`.
+Upgrade every device before relying on this policy. Earlier builds can transfer files
+but their copies do not satisfy the new target. Existing signed copy targets carry
+over. Old per-device replica counts are ignored. Computers with offloading or cache
+expiry enabled remain unstable and retain their previous cache behavior until you
+choose availability again.
 
 ## Leave a pool
 
@@ -764,20 +745,16 @@ interrupted, Puddle will not start that pool until you finish with
 A storage device keeps encrypted copies of files for the other members. It cannot read
 file names, folder names or contents, and it never gets the pool key. It can see how large
 each stored part is, including each part of a large file. Run one on a server
-that is always on, so the pool stays available while your laptops are off. By default it keeps as
-many files as its cache allows (5G by default). For several smaller storage devices, an admin can set
-`puddle set --copies 2` (1 to 16). They then spread blobs across devices, aiming for that many
-complete copies on distinct storage devices. Ordinary computers do not count toward this target.
-`puddle set --copies default` restores the old behavior. `puddle set --json` and `puddle status --json`
+that is always on, so the pool stays available while your laptops are off. It participates in the same
+storage policy as other stable computers. `puddle set --json` and `puddle status --json`
 show the setting. A storage device that fills is passed over for one with room. An offline device
-gets 15 minutes to return before a replacement copy is made, unless no online storage device has
+gets 15 minutes to return before a replacement copy is made, unless no online stable device has
 the blob. A removed device counts as gone immediately. A spare copy stays until a device needs room.
 `puddle status` shows the shortfall, the total and usable capacity for the target, and how many
-storage devices can currently be lost without losing a copy. Usable capacity can be much less than
+stable devices can currently be lost without losing a copy. Usable capacity can be much less than
 total capacity divided by the target: one device cannot hold two copies of the same blob.
-When the cache is full, a device also gives up old versions
-that an online device also has, to make room for current files. If there is still no room,
-`puddle status` there says so.
+A full device can retain extra copies until enough other holders confirm them.
+Check `puddle status` for files that still need space.
 
 On an admin device, `puddle invite --role storage`. On the storage device,
 `puddle join <ticket> --name server`. The repository's `compose.yaml` runs one in Docker

@@ -37,6 +37,7 @@ struct Peer: Decodable, Identifiable {
     /// Missing from older versions of puddle.
     let withheld: Bool?
     let files: Int
+    let stable: Bool?
     let keeper: Bool?
 }
 
@@ -114,6 +115,15 @@ struct PoolStatus: Decodable {
     let unavailable: Int?
     let damaged: Int?
     let replicas: Int?
+    let mode: String?
+    let availability: Availability?
+    let copies: Copies?
+
+    struct Copies: Decodable {
+        let target: Int
+        let shortItems: Int
+        let usableCapacity: UInt64
+    }
     let usedBytes: UInt64?
     let inventory: Inventory?
 
@@ -125,20 +135,16 @@ struct PoolStatus: Decodable {
     let cacheLimit: Int?
     /// Whether the user set a space limit. Missing from older versions of puddle.
     let cacheLimited: Bool?
-    /// Files leave this Mac once a storage device has them.
+    /// Older daemons report offload instead of availability.
     let offload: Bool?
-    /// Whether files leave only when space is needed, least recently used first.
-    /// Missing from older versions of puddle.
-    let recent: Bool?
     /// Days old versions are kept in this pool. Nil means forever.
     let historyDays: Int?
     /// Files deleted on this Mac before puddle stopped to ask. Nil while it has not.
     let deletesPaused: Int?
     let overwritesPaused: Int?
 
-    var offloadMode: OffloadMode {
-        guard offload == true else { return .off }
-        return recent == true ? .recent : .on
+    var deviceAvailability: Availability {
+        availability ?? (offload == true ? .unstable : .stable)
     }
 }
 
@@ -297,33 +303,8 @@ enum DeviceRole: String, CaseIterable, Identifiable, Decodable {
     }
 }
 
-/// How files on this Mac are kept or removed. Raw values match `puddle set --offload`.
-enum OffloadMode: String, CaseIterable, Identifiable {
-    case off, recent, on
-    var id: String { rawValue }
-
-    var removesFiles: Bool { self != .off }
-
-    var title: String {
-        switch self {
-        case .off: return "Keep all"
-        case .recent: return "Remove when space is needed"
-        case .on: return "Remove soon after use"
-        }
-    }
-
-    func detail(governed: Bool) -> String {
-        let holders = governed ? "online devices set to keep everything" : "online storage devices"
-        let backup = "Offloading requires a backup on \(holders). Files marked “Keep on this Mac” stay."
-        switch self {
-        case .off:
-            return "Your own files stay on this Mac. Copies of other members’ files stay while they fit in the space below."
-        case .recent:
-            return "When space is needed, the least recently used files leave first. " + backup
-        case .on:
-            return "A file can leave this Mac after it has been idle for about a minute. " + backup
-        }
-    }
+enum Availability: String, Decodable {
+    case stable, unstable
 }
 
 /// How `--cache` is passed to `puddle set`.
@@ -346,21 +327,21 @@ struct PoolSettings: Equatable {
     var gb: Double
     var limitSpace: Bool
     var copies: Int
-    var offload: OffloadMode
+    var availability: Availability
     var history: Int
 
     /// True when saving `self` over `original` sends `--cache <bytes>` using `gb`.
     func sendsCacheBytes(from original: PoolSettings) -> Bool {
-        if offload == .recent {
-            return limitSpace && (original.offload != .recent || !original.limitSpace || gb != original.gb)
+        if availability == .unstable {
+            return limitSpace && (!original.limitSpace || gb != original.gb)
         }
         return gb != original.gb
     }
 
     /// The `--cache` value to send when saving `self` over `original`, or nil to leave it untouched.
     func cacheChange(from original: PoolSettings) -> CacheSetting? {
-        if offload == .recent && !limitSpace {
-            return (original.offload != .recent || original.limitSpace) ? .default : nil
+        if availability == .unstable && !limitSpace {
+            return (original.availability != .unstable || original.limitSpace) ? .default : nil
         }
         return sendsCacheBytes(from: original) ? .bytes(Int(gb * Self.gigabyte)) : nil
     }
@@ -368,21 +349,28 @@ struct PoolSettings: Equatable {
 
 extension PoolSettings {
     init(status: PoolStatus?) {
-        let mode = status?.offloadMode ?? .off
+        availability = status?.deviceAvailability ?? .stable
         gb = Double(status?.cacheLimit ?? 0) / Self.gigabyte
-        limitSpace = mode == .recent && (status?.cacheLimited ?? false)
-        copies = status?.replicas ?? 0
-        offload = mode
+        limitSpace = status?.cacheLimited ?? false
+        copies = status?.copies?.target ?? (status?.mode == nil ? 2 : status?.replicas ?? 2)
         history = status?.historyDays ?? 0
     }
+}
+
+/// Creating a pool defaults to two copies. The sheet confirms any reduction first.
+func storageArguments(copies: Int, previous: Int = 2) -> [String] {
+    guard copies != previous else { return [] }
+    var args = copies == 1 ? ["--mode", "extend"] : ["--mode", "replicate", "--replicas", String(copies)]
+    if copies < previous { args.append("--acknowledge-risk") }
+    return args
 }
 
 /// Arguments of `puddle set` that change `original` into `updated`. Empty when nothing changed.
 func settingsArguments(pool: String, from original: PoolSettings, to updated: PoolSettings) -> [String] {
     var changes: [String] = []
     if let cache = updated.cacheChange(from: original) { changes += ["--cache", cache.argument] }
-    if updated.copies != original.copies { changes += ["--replicas", String(updated.copies)] }
-    if updated.offload != original.offload { changes += ["--offload", updated.offload.rawValue] }
+    changes += storageArguments(copies: updated.copies, previous: original.copies)
+    if updated.availability != original.availability { changes += ["--availability", updated.availability.rawValue] }
     if updated.history != original.history {
         changes += ["--history", updated.history == 0 ? "forever" : String(updated.history)]
     }
@@ -858,8 +846,8 @@ final class Engine: ObservableObject {
     }
 
     /// Creates the pool. The caller shows its recovery code once.
-    func create(_ name: String) async throws -> NewPool {
-        let text = try await run("create", "--json", "--", name)
+    func create(_ name: String, copies: Int) async throws -> NewPool {
+        let text = try await run(["create", "--json"] + storageArguments(copies: copies) + ["--", name])
         let pool = try decode(NewPool.self, text)
         await refresh()
         return pool

@@ -133,7 +133,7 @@ the same name is kept. The live tree gives the current blobs under each marked p
 including visible conflict copies. Names are compared in NFC. Eviction waits for this
 set to catch up after a change. History and snapshots get no extra protection.
 
-Marked copies go first in the same queue as replicas, even with replication off. They
+Marked copies go first in the same queue as replicas, even on unstable devices. They
 count against the cache like other copies but can exceed the limit. Background copies
 reserve their missing bytes and leave 256 MiB plus room for overhead on disk. The space
 offered to peers is bounded by both the cache and the disk after reservations. A long
@@ -331,7 +331,7 @@ one before it by the same author.
   clock, and cannot tell which of two joins came first. So a dishonest member can still add
   a device to the list. The others then do not hand it the pool key.
 - **Having the key is what makes an admin count.** Such an extra device could hold an admin
-  invite. So a new pool key or a history setting only counts from a device that was given the
+  invite. So a new pool key, history setting or copy target only counts from a device given the
   key by the recovery code, or by a device that was itself given it that way. A device let in
   by an admin without the key is not handed it either. This needs no clock and does not depend
   on order. A new admin can invite once it has the key, usually within seconds.
@@ -532,7 +532,7 @@ blob of its own.
 - **A list that cannot be read.** An editor keeps its last complete list and adds any new blobs
   to it, so storage never keeps less than before. If it has never had a complete list, it
   publishes none. While a list is unread, the editor drops nothing for being unwanted. It can
-  still offload a copy that a storage device has. It retries a failed read after 15 seconds.
+  still release a surplus copy under the normal placement rules. It retries a failed read after 15 seconds.
   `puddle info` says that the chunk list has not been read on this device, so it is not known
   whether a storage device has all of the file. A damaged local copy of a list is repaired like
   any other damaged copy.
@@ -549,12 +549,9 @@ blob of its own.
   changes, and once an hour. If it cannot be read, the device waits for every editor in the pool. An editor removed before its
   list was read counts as a damaged `departed.bin`.
 - **Old versions.** After its blobs, each bucket of `wanted` has a bit for each one that only
-  old versions need. A device copies those only once every current file it should hold fits. A
-  storage device without room for a current file drops an old version's blob if an online editor
-  that marks it as old holds a full copy. That editor in turn never drops its copy because of a
-  storage device's, or both could go at once. So under pressure an old version can be left with
-  one copy, but never none. If that frees too little, `puddle status` on the storage device and its
-  log say that there is no room.
+  old versions need. A device copies those only once every current file it should hold fits.
+  Old versions still have the pool's copy target. A device that cannot free enough space
+  without losing a required copy reports the shortage in `puddle status` and its log.
 - **Copies.** A large file counts as held on a device only with its list and every chunk.
 - **Links.** A link to a large file holds the list's key and two grants with the same id,
   maker and expiry. The first names the list. The second names a commitment: a BLAKE3 hash of
@@ -600,63 +597,72 @@ every chunk of a large file. Buckets are
 handled one by one as they arrive, and a member's lists are refused beyond 4 GB for the index
 and 256 MB for each of the others.
 
-A full copy counts on any ordinary member, including a reader or a storage device.
-Replication and eviction use online members. The checks before leaving also remember
-offline copies for 30 days on ordinary devices. A transient device such as a phone can
-supply a download, even the only copy, but never counts towards the target. It offers
-no free space and defaults to zero automatic copies. Explicitly kept paths still download.
+The pool sets how many distinct stable devices should hold each encrypted blob. Extend
+asks for one copy, so losing its holder can lose the data. Replicate asks for two to
+sixteen, with two as the default. A file split into chunks needs its list and every chunk
+protected. Different chunks can be on different devices.
+
+In a manually created pool any stable computer can hold a copy, including a reader.
+Storage members are stable and phones are unstable. A computer in a pool made in the console
+also needs the owner's instruction to keep everything before its copies count toward
+placement. The permission to read or edit files is independent of placement.
+An unstable device can supply a download, even the only copy, but never counts toward
+the target. It offers no free space and makes no automatic replicas. It can still cache
+what it reads and download explicitly kept paths. Replication and eviction use online
+members. The checks before leaving also remember offline copies for 30 days on ordinary
+devices.
 
 Status reports current files for a readable pool, and wanted encrypted blobs on a storage
-device. The online backup check needs two counted holders of every blob. The device's
-stored bytes include uploads, history and partial blobs; the cache charge used for eviction
-keeps its own accounting. Room for more data is limited by the cache allowance and disk
-budget. A transient device reports how many current files it holds in full as a separate
+device. The online protection check needs the configured number of stable holders of every
+blob. Uploads, history and partial blobs all count toward the local storage limit. Room
+for more data is limited by both that allowance and the disk budget. A transient device reports how many current files it holds in full as a separate
 count, since its ordinary blob listing can omit copies it may drop. Only the listing is
 used for transfers, replication and eviction.
 
-An admin may set `copies` to 1 through 16 in the signed member log, or clear it. Like the
+An admin may set `copies` to 1 through 16 in the signed member log, or clear it. Selecting
+Extend or lowering the target requires acknowledging possible data loss. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
 tie. Wall clocks do not choose the value. Storage devices can read this operation without a
-pool key. With no value, replication and eviction use the old rules exactly. With a value N,
-updated storage devices aim to put each wanted blob on N distinct storage devices. Copies on
-computers and phones do not count. An updated storage device signs its stable capacity in a
-trailing announcement field: the smaller of its cache limit and volume size. A device that the
+pool key. A missing or cleared value means two copies, regardless of any old local
+`replicas` setting. A stable device signs its availability and capacity in trailing
+announcement fields. Capacity is the smaller of its cache limit and volume size. A device that the
 console told to keep every file, with no limit set, has only its volume as a limit. A device without
-that field still supplies downloads but does not count toward the new target. Free space is
+the stable marker still supplies downloads but does not count toward the target. Free space is
 announced separately and can change often. Both the size of a wanted blob and a peer's claim
-to free space are untrusted; the existing limits and local disk check still apply.
+to free space are untrusted. The existing limits and local disk check still apply.
 
-For each blob, storage devices use a rendezvous score `-ln(U) / capacity`, where U is made
+For each blob, stable devices use a rendezvous score `-ln(U) / capacity`, where U is made
 from the blob hash and device ID. The N lowest eligible scores win. A complete holder is
-eligible; a missing holder must announce enough free space. This spreads equal-sized boxes
+eligible. A missing holder must announce enough free space. This spreads equal-sized boxes
 roughly evenly and gives a larger box proportionally more blobs. A full box falls out of the
 missing candidates, so the next box takes its place. Free space is only a claim: a box that
 has completed nothing for 15 minutes while copies are owed is passed over until it does. A single blob owed for a day is copied by the next box in
 any case. The copy loop launches at most eight
 placement moves per two-second pass, with the existing transfer budget, and checks disk space
 again before each transfer. Joining, removal and a changed limit alter the candidate set.
-Extra copies may remain while there is room; they are removed only to free needed space.
-A blob that has its N copies moves only when that lets a nearly full box drop one: the new
-holder must rank ahead of that box in the fixed order below. A storage device fills any
-shortfalls it can before taking on these moves, so moving an extra copy cannot take space
-from a repair the device is ready to make.
+In Replicate, extra copies may remain while there is room. A blob that has its N copies
+moves only when that lets a nearly full device drop one. Extend also moves uploads off
+a writer with room to spare, and releases idle surplus copies even without space pressure.
+In both modes the new holder must rank ahead of the old one in the fixed order below.
+A stable device repairs shortages before making these moves, so moving an extra copy
+cannot take space from a repair the device is ready to make.
 
-An offline storage member's last complete listing is reserved for 15 minutes after its last
+An offline stable member's last complete listing is reserved for 15 minutes after its last
 live announcement. The timer is monotonic, not the sender's clock; after restart an old
 listing gets a fresh 15-minute grace period. A removed member is excluded immediately. If
-no online storage device has a complete copy, the grace period is bypassed so an online
-computer can supply it. A partition can therefore produce extra copies; reconnection does
-not force a deletion. It cannot make an unavailable file readable without a source.
+no online stable device has a complete copy, the grace period is bypassed so an online
+computer can supply it. A partition can therefore produce extra copies. After reconnection,
+the normal surplus checks apply. An unavailable file still needs a source.
 
-Until a storage device knows the wanted list, for example after a restart, it treats every
-complete blob as wanted. A storage device drops a wanted surplus copy only under space pressure and only after it
-still sees N other online, confirmed, complete storage holders ranking ahead in a fixed
+Until a stable device knows the wanted list, for example after a restart, it treats every
+complete blob as wanted. A stable device drops a wanted surplus copy only if it
+still sees N other online, confirmed, complete stable holders ranking ahead in a fixed
 hash-and-ID order. Capacity can change while announcements are delayed, so the weighted
 placement order is unsuitable for deciding deletion. Every deletion therefore points to N holders
 strictly earlier in one order that never changes. Even if the devices have stale holdings or
 different capacity views and delete concurrently, the earliest N holders in that chain
 cannot all delete; following the chain ends at N retained holders. When N holders already
-exist, a device makes a placement move only while another storage device has less than a tenth
+exist in Replicate, a device makes a placement move only while another stable device has less than a tenth
 of its capacity free, or no room for one more blob of that size. The receiving device needs room
 for two blobs of that size, so one slot stays free after the move. A box that just freed a slot
 under pressure does not immediately copy the surplus again. An incomplete download may always
@@ -665,41 +671,35 @@ deletion, it rereads membership and holdings, checks the setting and generation 
 aborts on a change. A false or malicious claim of a complete copy remains outside this
 guarantee, as it did before. A copy used in the last minute, explicitly kept, staged,
 unpublished or needed by an unread listing keeps its existing protection. History and
-snapshots remain wanted until their normal expiry. With `copies` set, the device does not
-use the old one-online-editor exception for old versions; it may run out of room sooner.
-Fixed-order caution can leave extra
+snapshots remain wanted until their normal expiry. Fixed-order caution can leave extra
 copies on a full box, so a pool may need more capacity than the theoretical minimum.
 
-An offloading computer needs N distinct online updated storage holders before it drops
-its own copy. The phone rule stays unchanged. Status counts the actual complete holdings
-reported by online updated storage devices. Its shortfall sums missing copies times sealed
-blob size; a readable device counts affected current files and a storage device counts
+An unstable device needs N distinct online stable holders before it drops a wanted
+copy. Status counts the actual complete holdings reported by online stable devices. Its shortfall sums missing copies times sealed
+blob size. A readable device counts affected current files and a storage device counts
 blobs. Loss tolerance is the smallest reported holder count for a wanted blob, minus one.
 For capacities sorted largest first, usable unique data at N copies is the minimum, for
 `k = 0..N-1`, of the sum of capacities after the k largest divided by `N-k`, rounded down.
 This enforces that a single box cannot hold two copies of one blob. It is a capacity bound,
 not a promise of successful placement or a backup of unannounced edits.
 
-On a phone, only a full copy reported by another online, non-transient member counts as a
-backup. Until then the phone lists its copy and keeps its own uploads even over the cache
-limit. Afterwards they can be evicted like other cached files. Ordinary devices always
-keep their own current files. The backup count includes unsaved edits as still waiting.
-It can fall when a member goes offline. No device can prove that a peer kept what it listed.
+An unstable device retains uploads over its cache limit while protection is pending.
+Unsaved edits count as waiting. Protection can fall when a device goes offline.
+No device can prove that a peer kept what it listed.
 
-A computer can be set to offload (`offload` in `settings.json`). It then announces itself
-as transient, so its copies do not count for the others, and it evicts them. Its copies leave
-only while an online storage device, or a device set to keep everything in a console pool,
-holds a full copy. This keeps offloading computers from relying on each other. Phones keep
-the rule above. Other members may have counted on the copies until
+Selecting Unstable on a computer saves `offload` and `recent` together. It announces itself
+as transient, so other devices stop counting its copies. Selecting Stable clears offload
+and timed expiry. Other members may have counted on the copies until
 the announcement is heard, so a run evicts nothing for the first 80 seconds after it announces
 the change. By then each member has heard it or taken the device for offline, and any copy such
 a member dropped before that has been withdrawn, or the member is offline here. Automatic copying
-is off, since copies that do not count would be made and dropped forever. A storage device
-ignores the setting. Turning it off makes the copies count again with the next announcement.
-Evicting stops first.
+is off while unstable, since copies that do not count would be made and dropped forever.
+A storage device ignores the setting. On returning to Stable the device stops offloading
+before it announces that its copies can count again.
 
 `recent` is a second key, read only together with `offload`, so `offload` stays a bool that
-older builds can read. With both, copies stay until space is needed or they expire. A limit set with
+older builds can read. Legacy offload without recent still releases eligible copies immediately.
+With both, copies stay until space is needed or they expire. A limit set with
 `--cache` applies as before, and without one there is no limit. Space is needed when the
 cache is over a set limit, or when less than 5% of the volume is free, kept between 2 GB and
 20 GB. The rounds that free space remove only the shortfall, copies of old versions before
@@ -714,7 +714,7 @@ the order starts again there. Phones ignore `recent`.
 A nonzero `cache_days` also withdraws copies from replica counts and stops automatic
 copying, even without `offload`. Expiry uses the monotonic last use of each blob, initialized
 when the store opens. It supplies a reason to free space through the same eviction checks
-as a full cache, including the announcement delay and required online storage copies.
+as a full cache, including the announcement delay and required online stable copies.
 Older devices ignore this local setting. Storage devices and phones do too.
 
 An append-only log was the alternative. It needs compaction, and a device that was away for
@@ -817,13 +817,15 @@ generated on this device carry that name in the existing ticket field.
   kind must be safe to ignore: a device with an older Puddle build goes on as if it had not been sent.
   Contents of a new kind that a newer Puddle build cannot use are ignored too, never rejected, so that
   all versions hold the same log.
-- The `SetCopies` operation is kept but ignored by an older build. An older storage device
-  therefore continues to keep everything it can fit; it announces no placement capacity and
-  is not counted toward the new target by updated devices. An older computer keeps its own
-  replica and offload rules, including offloading after one storage copy. An older phone keeps
-  its previous backup rule. Updated readers and editors see the target but still use their
-  existing ordinary-device replica rule. A mixed-version pool reaches the full new offload
-  guarantee only after its offloading computers have been updated.
+- Pool modes reuse `SetCopies`. Builds predating that operation keep it without acting on it.
+  Builds that already understand it apply the target only to storage devices or console
+  keepers. They keep their old local replication and eviction rules when the target is unset.
+  Stable devices use tag `0xfd` on the capacity field. Older readers ignore this suffix,
+  so they cannot mistake these devices for holders following the former placement rules.
+  Updated readers recognize the previous capacity tag `0xff` but treat it as unconfirmed
+  availability. They can download from peers without the stable marker but do not rely on them to
+  satisfy the target or release a wanted copy. Upgrade all holders before relying on the
+  displayed protection level. A mixed pool can keep extra copies or show a shortfall.
 - `Founding` and `Ordered` operations are kept but ignored by an older build. It cannot join a
   pool made in the console, and a device that goes back to one stops there: it sees only the root as
   a member, so it refuses to connect to the others and changes nothing.

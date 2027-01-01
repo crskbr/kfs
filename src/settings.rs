@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::config::write_private;
 
 pub const DEFAULT_CACHE: u64 = 5 << 30;
-pub const DEFAULT_REPLICAS: usize = 2;
+
 
 /// Settings that may be set. Absent fields mean "not set"; unknown fields are ignored.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,8 +21,6 @@ pub struct Saved {
     /// Zero leaves unused copies here until space is needed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_days: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replicas: Option<usize>,
     /// Remove copies from this device once a storage device has them. It stays a bool, since
     /// older puddle versions reject the file otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,10 +176,9 @@ mod tests {
         let home = scratch("settings-merge");
         assert_eq!(load(&home).unwrap(), Saved::default());
         std::fs::write(home.join("settings.json"), br#"{"cache": 10, "future": [1, 2]}"#).unwrap();
-        save(&home, Saved { replicas: Some(0), ..Default::default() }).unwrap();
         save(&home, Saved { offload: Some(true), ..Default::default() }).unwrap();
         save(&home, Saved { mount: Some(false), ..Default::default() }).unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), cache_days: None, replicas: Some(0), offload: Some(true), recent: None, mount: Some(false) });
+        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), cache_days: None, offload: Some(true), recent: None, mount: Some(false) });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], serde_json::json!([1, 2]));
         std::fs::remove_dir_all(&home).ok();
@@ -221,8 +218,8 @@ mod tests {
     fn cache_reset_preserves_unknown_fields_and_applies_other_changes() {
         let home = scratch("settings-forget");
         std::fs::write(home.join("settings.json"), br#"{"cache": 10, "replicas": 1, "future": true}"#).unwrap();
-        update(&home, Saved { replicas: Some(2), ..Default::default() }, true).unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { replicas: Some(2), ..Default::default() });
+        update(&home, Saved { mount: Some(true), ..Default::default() }, true).unwrap();
+        assert_eq!(load(&home).unwrap(), Saved { mount: Some(true), ..Default::default() });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], true);
         std::fs::remove_dir_all(&home).ok();

@@ -484,13 +484,13 @@ impl Pressure {
 impl State {
     fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
         self.copies(self.peers.values().filter(|p| p.online()
-            && storage.contains(&p.ann.addr.id) && p.ann.capacity.is_some()
+            && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
             && !self.pending.contains_key(&p.ann.addr.id)), hash).count()
     }
 
     fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
         self.copies(self.peers.values().filter(|p| p.online()
-            && storage.contains(&p.ann.addr.id) && p.ann.capacity.is_some()
+            && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
             && !self.pending.contains_key(&p.ann.addr.id)), hash)
             .filter(|p| fixed_ahead(hash, p.ann.addr.id, me))
             .take(target).count() >= target
@@ -499,7 +499,7 @@ impl State {
     /// On a storage device: whether a blob here must keep the pool's number of copies. Until the
     /// wanted list is known, that is every full copy: this one may be wanted.
     fn counts_as_copy(&self, hash: &Hash) -> bool {
-        self.blobs[hash].complete && (!self.wanted_known || self.wanted.contains_key(hash))
+        self.blobs[hash].complete && (!self.wanted_known || self.wanted.contains_key(hash) || self.mine.contains(hash))
     }
 
     fn storage_place(&self, hash: &Hash, size: u64, me: EndpointId, capacity: u64,
@@ -509,14 +509,14 @@ impl State {
         }
         let live = self.storage_holders(hash, storage);
         if live >= target {
-            return if allow_move && live == target { self.move_place(hash, size, me, storage, stalled) } else { Place::Leave };
+            return if allow_move && live == target { self.move_place(hash, size, me, storage, stalled, target == 1) } else { Place::Leave };
         }
         // Wait for an offline box only while another online box holds the blob.
         // A restart starts its own monotonic grace period for previously known peers.
         if live > 0 && live < target {
             let waiting = self.copies(self.peers.values().filter(|p| {
                 let id = p.ann.addr.id;
-                storage.contains(&id) && p.ann.capacity.is_some() && !p.online()
+                storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some() && !p.online()
                     && !self.pending.contains_key(&id)
                     && p.last_seen.map_or(started.elapsed() < offline_wait(), |t| t.elapsed() < offline_wait())
             }), hash).count();
@@ -525,7 +525,7 @@ impl State {
         let mine = (me, capacity);
         let ahead = self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
-            p.online() && storage.contains(&id) && p.ann.capacity.is_some()
+            p.online() && !p.ann.transient && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some()
                 && !self.unconfirmed.contains_key(&id) && !self.pending.contains_key(&id)
                 && (p.complete.contains(hash) || p.ann.free >= size && !stalled.contains(&id))
                 && ahead(hash, (id, p.ann.capacity.unwrap()), mine)
@@ -533,84 +533,39 @@ impl State {
         if ahead < target { Place::Take } else if live < target { Place::Owed } else { Place::Leave }
     }
 
-    /// Take a blob that has its copies if that lets a nearly full device drop its own. Only the last holder in the
+    /// Spread uploads in Extend even if the writer has plenty of space. Otherwise only
+    /// move to relieve a nearly full device. Only the last holder in the
     /// fixed order may drop one, so any other move would use up space here for nothing. Moves
     /// only go to an earlier device in that order, so they come to an end.
-    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>) -> Place {
+    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>, extend: bool) -> Place {
         let boxes = || self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
-            p.online() && storage.contains(&id) && p.ann.capacity.is_some() && !self.pending.contains_key(&id)
+            p.online() && !p.ann.transient && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some() && !self.pending.contains_key(&id)
         });
         let last = self.copies(boxes(), hash).reduce(|a, b| {
             if fixed_ahead(hash, a.ann.addr.id, b.ann.addr.id) { b } else { a }
         });
-        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded(size)) { return Place::Leave }
+        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && (extend || p.crowded(size))) { return Place::Leave }
         // One device takes it, the first that has the room. The others wait for it only so long.
         let first = boxes().any(|p| !p.complete.contains(hash) && !stalled.contains(&p.ann.addr.id)
             && room_to_move(p.ann.free, size) && fixed_ahead(hash, p.ann.addr.id, me));
         if first { Place::Owed } else { Place::Take }
     }
 
-    fn needs_replica(&self, online: &[&Peer], hash: &Hash, replicas: usize) -> usize {
-        if !online.iter().any(|p| p.complete.contains(hash)) {
-            return 0;
+    /// A stable holder may rely only on earlier holders in the fixed order. An
+    /// unstable one never counts, so its handoff need not break a tie.
+    fn can_release(&self, hash: &Hash, me: EndpointId, stable: bool, storage: &HashSet<EndpointId>, target: usize) -> bool {
+        if !self.counts_as_copy(hash) { return true }
+        if stable {
+            self.safe_storage_surplus(hash, me, storage, target)
+        } else {
+            self.backed_up_by_n(hash, storage, target)
         }
-        replicas.saturating_sub(self.copies(online.iter().copied(), hash).count())
-    }
-
-    /// `over` means that the space is needed, or that nothing should stay here. `keepers` are
-    /// the storage devices whose copy a computer needs first. None is the phone rule.
-    fn evictable(&self, hash: &Hash, me: EndpointId, uncounted: bool, over: bool, keepers: Option<&HashSet<EndpointId>>) -> bool {
-        if !self.mine.contains(hash) {
-            if self.wanted_known && !self.wanted.contains_key(hash) { return true }
-            if !self.blobs[hash].complete { return over }
-        }
-        over && self.spare(hash, me, uncounted, keepers)
-    }
-
-    fn spare(&self, hash: &Hash, me: EndpointId, uncounted: bool, keepers: Option<&HashSet<EndpointId>>) -> bool {
-        if uncounted {
-            // Updated peers never rely on us, so there is no tie to break.
-            return match keepers {
-                Some(keepers) => self.backed_up_by(hash, keepers),
-                None => self.backed_up(hash),
-            };
-        }
-        if self.mine.contains(hash) { return false }
-        // A storage device may drop an old version because of the copy here, so its own copy
-        // of one does not count. See `old_and_elsewhere`.
-        let past = self.past.contains(hash);
-        let live = self.peers.values().filter(|p| p.online() && !(past && self.storage.contains(&p.ann.addr.id)));
-        // With just two ordinary holders only the smaller id may evict.
-        let mut holders = self.copies(live, hash);
-        match (holders.next(), holders.next()) {
-            (Some(_), Some(_)) => true,
-            (Some(p), None) => me < p.ann.addr.id,
-            _ => false,
-        }
-    }
-
-    /// On a storage device: whether only old versions need this blob and an online device keeps
-    /// a full copy. An editor that calls the blob old never drops its copy because of ours.
-    fn old_and_elsewhere(&self, hash: &Hash) -> bool {
-        let live = self.peers.values().filter(|p| {
-            p.online() && !self.pending.contains_key(&p.ann.addr.id) && p.past.as_ref().is_some_and(|old| old.contains(hash))
-        });
-        self.past.contains(hash) && self.copies(live, hash).next().is_some()
-    }
-
-    /// Whether one of `keepers` is online and holds a full copy that counts, as `backed_up`
-    /// asks of any member. Ordinary members do not count here.
-    fn backed_up_by(&self, hash: &Hash, keepers: &HashSet<EndpointId>) -> bool {
-        let live = self.peers.values().filter(|p| {
-            p.online() && !self.pending.contains_key(&p.ann.addr.id) && keepers.contains(&p.ann.addr.id)
-        });
-        self.copies(live, hash).next().is_some()
     }
 
     fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
         self.copies(self.peers.values().filter(|p| {
-            p.online() && p.ann.capacity.is_some() && !self.pending.contains_key(&p.ann.addr.id)
+            p.online() && p.ann.stable && p.ann.capacity.is_some() && !self.pending.contains_key(&p.ann.addr.id)
                 && keepers.contains(&p.ann.addr.id)
         }), hash).take(target).count() >= target
     }
@@ -639,13 +594,7 @@ impl Core {
     /// lock, since members come first.
     fn storage_ids(&self) -> HashSet<EndpointId> {
         let m = self.members.read().unwrap();
-        m.view.members.keys().copied().filter(|id| m.view.keeps_copies(id)).collect()
-    }
-
-    /// Who must hold a copy before a computer's copy may leave: the online storage devices.
-    /// A phone keeps the rule it has always had, so it has none.
-    fn keepers(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync)) -> Option<HashSet<EndpointId>> {
-        (!self.set.transient).then(storage)
+        m.view.members.keys().copied().filter(|id| !m.view.is_governed() || m.view.keeps_copies(id)).collect()
     }
 
     pub(super) async fn tagged(&self, prefix: &str) -> HashSet<Hash> {
@@ -999,7 +948,6 @@ impl Core {
             wanted.keys().filter(|h| !current.contains(*h)).copied().collect()
         };
         st.past = past;
-        st.storage = m.view.members.keys().copied().filter(|id| m.view.keeps_copies(id)).collect();
         let me = self.ep.id();
         let mut mine = HashSet::new();
         for h in st.index.records.values().flat_map(|r| &r.heads).filter(|h| h.author == me) {
@@ -2121,15 +2069,14 @@ impl Core {
     /// A device that may evict its own uploads budgets for them too, even while they stay.
     pub(super) fn cache_used(&self, st: &TrackedRead<'_, State>) -> u64 {
         let ver = TrackedRead::version(st);
-        let uncounted = self.set.uncounted();
         let mut cache = self.cached_used.lock().unwrap();
-        if let Some((v, u, bytes)) = *cache
-            && v == ver && u == uncounted
+        if let Some((v, bytes)) = *cache
+            && v == ver
         {
             return bytes;
         }
-        let bytes = st.cache_used(uncounted);
-        *cache = Some((ver, uncounted, bytes));
+        let bytes = st.cache_used();
+        *cache = Some((ver, bytes));
         bytes
     }
 
@@ -2140,7 +2087,7 @@ impl Core {
     }
 
     pub(super) fn free(&self) -> u64 {
-        if self.set.uncounted() || self.set.replicas() == 0 && self.copies_target().is_none() || self.leaving.load(Ordering::Relaxed) {
+        if self.set.uncounted() || self.leaving.load(Ordering::Relaxed) {
             return 0;
         }
         let st = self.state.read().unwrap();
@@ -2250,11 +2197,9 @@ impl Core {
         }
     }
 
-    /// Drop blobs the pool no longer needs, then copies while over the limit or, in recent
-    /// mode, while the disk is low. Ordinary devices always keep their own files. A device
-    /// whose copies do not count can drop an upload once another device has a full copy.
-    /// A computer whose copies do not count drops one only once a storage device has a full
-    /// copy too, and without waiting for the limit if it is set to offload.
+    /// Remove obsolete blobs and release spare copies under pressure. In Extend,
+    /// release idle duplicates after redistribution. An upload stays until the
+    /// stable group has enough copies, even on a phone with no cache budget.
     pub(super) async fn evict(&self) -> Result<()> {
         self.evict_with(&|| self.storage_ids(), self.volume()).await
     }
@@ -2278,12 +2223,11 @@ impl Core {
         let days = self.set.cache_days();
         let copies_target = self.copies_target();
         let storage_member = self.keeps_copies();
-        let storage_set = if storage_member && copies_target.is_some() { storage() } else { HashSet::new() };
+        let storage_set = storage();
         // Others may still be counting on the copies here, and dropping theirs.
         let was_keeper = self.was_keeper();
         let relied_on = was_keeper || uncounted && !self.may_rely_on_others();
         let trusted = self.role().is_some_and(Role::trusted);
-        let keepers = if uncounted { self.keepers(storage) } else { None };
         let quiet = quiet_for();
         let generation;
         // The free bytes at the start, when the disk was low and this pass needs room for it.
@@ -2299,7 +2243,7 @@ impl Core {
             // An upload must be published and its readable work copy settled
             // before its encrypted copy can leave this device.
             let mut staged = HashSet::new();
-            if uncounted {
+            if uncounted || !st.mine.is_empty() {
                 if st.generation != st.wanted_generation || st.generation != st.published { return Ok(()) }
                 for path in st.staged.keys() {
                     if let Some(record) = st.index.records.get(path) {
@@ -2335,7 +2279,6 @@ impl Core {
             } else {
                 HashSet::new()
             });
-            let protected = if uncounted { &staged } else { &st.mine };
             // Bytes to free: all of them in plain offload, otherwise the excess over the limit
             // and what the disk is short of. Nothing while others may rely on the copies.
             let need = if relied_on {
@@ -2352,7 +2295,7 @@ impl Core {
                 } else {
                     0
                 };
-                let short = if storage_member && copies_target.is_some() {
+                let short = if storage_member {
                     short.max(self.room.lock().unwrap().short)
                 } else { short };
                 over.max(short)
@@ -2374,7 +2317,7 @@ impl Core {
                 .blobs
                 .iter()
                 .filter(|(h, b)| {
-                    !protected.contains(*h) && !marks.blobs.contains(*h)
+                    !staged.contains(*h) && !marks.blobs.contains(*h)
                         && !flight.contains_key(*h) && b.used.elapsed() > quiet
                 })
                 .collect();
@@ -2383,21 +2326,13 @@ impl Core {
             let mut room = self.room.lock().unwrap();
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
-                    let normal = if let Some(target) = copies_target.filter(|_| storage_member && st.counts_as_copy(h)) {
-                        freed < need && st.safe_storage_surplus(h, me, &storage_set, target as usize)
-                    } else {
-                        // A timeout supplies a reason to free space, never permission.
-                        // Item::used is monotonic and starts afresh when the store opens.
-                        let expired = days != 0 && uncounted && !relied_on && !storage_member
-                            && now.saturating_duration_since(b.used) >= Duration::from_secs(u64::from(days) * 86400);
-                        st.evictable(h, me, uncounted, freed < need || expired, keepers.as_ref())
-                    };
-                    let offload_safe = if uncounted {
-                        copies_target.is_none_or(|n| keepers.as_ref().is_none_or(|ids| st.backed_up_by_n(h, ids, n as usize)))
-                    } else { true };
-                    let old_fallback = !was_keeper && !(storage_member && copies_target.is_some())
-                        && freed < room.short && st.old_and_elsewhere(h);
-                    let go = ((normal || old_fallback) && offload_safe)
+                    let expired = days != 0 && uncounted && !relied_on
+                        && now.saturating_duration_since(b.used) >= Duration::from_secs(u64::from(days) * 86400);
+                    let obsolete = st.wanted_known && !st.wanted.contains_key(*h) && !st.mine.contains(*h);
+                    // Extend converges to one durable copy even without disk pressure.
+                    let redistribute = storage_member && copies_target == 1 && b.complete && !relied_on;
+                    let go = (obsolete || freed < need || expired || redistribute)
+                        && st.can_release(h, me, storage_member, &storage_set, copies_target as usize)
                         && !trusted_lists.contains(*h);
                     if go {
                         freed = freed.saturating_add(b.bytes);
@@ -2413,10 +2348,10 @@ impl Core {
             drop
         };
         for (h, used) in drop {
-            // Members before state. The storage devices may have changed since the list.
-            let keepers = if uncounted { self.keepers(storage) } else { None };
+            // Membership, placement and availability can all change between deletions.
             let latest_target = self.copies_target();
-            let latest_storage = if storage_member && latest_target.is_some() { storage() } else { HashSet::new() };
+            let latest_storage = storage();
+            if self.keeps_copies() != storage_member { break }
             {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
@@ -2431,13 +2366,8 @@ impl Core {
                 if latest_target != copies_target || self.set.cache_days() != days { break }
                 // Other candidates may have taken time to delete. The backup must still
                 // be there, even if the holder just changed its list.
-                if uncounted && (st.blobs[&h].used.elapsed() <= quiet || !st.evictable(&h, me, true, !relied_on, keepers.as_ref())) {
-                    continue;
-                }
-                if uncounted && let (Some(n), Some(ids)) = (copies_target, keepers.as_ref())
-                    && !st.backed_up_by_n(&h, ids, n as usize) { continue }
-                if storage_member && let Some(n) = copies_target
-                    && st.counts_as_copy(&h) && !st.safe_storage_surplus(&h, me, &latest_storage, n as usize)
+                if st.blobs[&h].used.elapsed() <= quiet
+                    || !st.can_release(&h, me, storage_member, &latest_storage, latest_target as usize)
                     { continue }
                 let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
                 // Before the deletion, which can fail: a pass cut short must count as a round too,
@@ -2460,13 +2390,12 @@ impl Core {
     fn next_replicas(&self, now: Instant) -> Vec<Candidate> {
         // Let the listings settle first, or everything looks short of copies. Read the
         // setting once: it can change while this runs.
-        let replicas = self.set.replicas();
         let Some(role) = self.role() else { return vec![] };
         let keeper = self.keeps_copies();
-        let target = if keeper { self.copies_target() } else { None };
-        let storage = if target.is_some() { self.storage_ids() } else { HashSet::new() };
+        let target = self.copies_target() as usize;
+        let storage = if keeper { self.storage_ids() } else { HashSet::new() };
         let capacity = self.set.cache_limit().min(self.volume().1).max(1);
-        let automatic = (replicas != 0 || target.is_some()) && now.duration_since(self.started) >= Duration::from_secs(8);
+        let automatic = keeper && now.duration_since(self.started) >= Duration::from_secs(8);
         let me = self.ep.id();
         let skip = {
             let mut skip = self.skip.lock().unwrap();
@@ -2483,9 +2412,9 @@ impl Core {
         let mut disk = self.disk_room(&st, &flight);
         let mut free = self.copy_room(&st).saturating_sub(owed(&st, &flight));
         let online: Vec<_> = st.peers.values().filter(|p| p.online()).collect();
-        let held: HashMap<EndpointId, usize> = if target.is_some() {
-            online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
-        } else { HashMap::new() };
+        let held: HashMap<EndpointId, usize> = online.iter()
+            .filter(|p| !p.ann.transient && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some())
+            .map(|p| (p.ann.addr.id, p.complete.len())).collect();
         let mut stalls = self.stalls.lock().unwrap();
         let stalled = stalls.stalled(now, &held);
         let everyone: HashSet<EndpointId> = held.keys().copied().collect();
@@ -2525,34 +2454,24 @@ impl Core {
             {
                 continue;
             }
-            let chosen = if let Some(target) = target {
-                let passed_over = if stalls.overdue(now, hash) { &everyone } else { &stalled };
-                let place = st.storage_place(hash, size, me, capacity, &storage, passed_over, target as usize, self.started,
-                    room_to_move(free, size));
-                if place == Place::Owed { owed_blobs.insert(*hash); }
-                if place == Place::Take && st.storage_holders(hash, &storage) >= target as usize {
-                    if moves.len() < PLACEMENT_BATCH { moves.push((*hash, size)) }
-                    continue;
-                }
-                place == Place::Take
-            } else {
-                let needed = st.needs_replica(&online, hash, replicas);
-                let score = |id: &EndpointId| *blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat()).as_bytes();
-                let my = score(&me);
-                let ahead = online.iter()
-                    .filter(|p| !p.ann.transient && !p.complete.contains(hash) && p.ann.free >= size && score(&p.ann.addr.id) > my)
-                    .count();
-                needed > 0 && ahead < needed
-            };
+            let passed_over = if stalls.overdue(now, hash) { &everyone } else { &stalled };
+            let place = st.storage_place(hash, size, me, capacity, &storage, passed_over, target, self.started,
+                room_to_move(free, size));
+            if place == Place::Owed { owed_blobs.insert(*hash); }
+            if place == Place::Take && st.storage_holders(hash, &storage) >= target {
+                if moves.len() < PLACEMENT_BATCH { moves.push((*hash, size)) }
+                continue;
+            }
+            let chosen = place == Place::Take;
             if chosen && size > free {
                 (blocked, bytes) = (blocked + 1, bytes.saturating_add(size));
             } else if chosen {
                 free -= size;
                 batch.push(Candidate { hash: *hash, size, marked: false });
-                if target.is_some() && batch.len() >= PLACEMENT_BATCH { break }
+                if batch.len() >= PLACEMENT_BATCH { break }
             }
         }
-        if target.is_some() { stalls.passed(now, &held, owed_blobs, batch.is_empty()) }
+        stalls.passed(now, &held, owed_blobs, batch.is_empty());
         drop(stalls);
         // Only once nothing here repairs a shortage: a move must not take the space for one.
         if batch.is_empty() {
@@ -2895,7 +2814,7 @@ mod tests {
         let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
         let (_tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
-        assert_eq!(core.copies_target(), Some(2));
+        assert_eq!(core.copies_target(), 2);
         let id = core.ep.id();
         let h = Hash::new("its only other copy is here");
         core.store.tags().set(blob_tag(&h), raw(h)).await?;
@@ -3263,7 +3182,7 @@ mod tests {
         let (_tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
         let files = Files::new(core.clone());
-        assert_eq!(core.set.replicas(), 0);
+        assert!(!core.keeps_copies());
         assert_eq!(core.free(), 0);
         std::fs::write(work.join("photo"), b"one")?;
         core.import_now().await;
@@ -3283,11 +3202,19 @@ mod tests {
         assert_eq!(core.status().only_here, 1);
         core.evict().await?;
         assert!(core.store.tags().get(blob_tag(&h)).await?.is_some());
-        let mac = holder(h, false);
-        core.state.write().unwrap().peers.insert(mac.ann.addr.id, mac);
+        let mut mac = holder(h, false);
+        mac.ann.capacity = Some(1000);
+        let mac_id = mac.ann.addr.id;
+        core.state.write().unwrap().peers.insert(mac_id, mac);
         assert_eq!(files.backup("").await?, Backup { files: 1, backed_up: 1 });
         assert_eq!(core.status().only_here, 0);
-        core.evict().await?;
+        core.evict_with(&|| HashSet::from([mac_id]), HEALTHY_DISK).await?;
+        assert!(core.store.tags().get(blob_tag(&h)).await?.is_some(), "one copy short");
+        let mut nas = holder(h, false);
+        nas.ann.capacity = Some(1000);
+        let nas_id = nas.ann.addr.id;
+        core.state.write().unwrap().peers.insert(nas_id, nas);
+        core.evict_with(&|| HashSet::from([mac_id, nas_id]), HEALTHY_DISK).await?;
         assert!(core.store.tags().get(blob_tag(&h)).await?.is_none());
         std::fs::write(work.join("photo"), b"two")?;
         std::fs::write(work.join("new"), b"three")?;
@@ -3306,6 +3233,7 @@ mod tests {
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
         let (_tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        core.change_members(|log, _| log.set_copies(&core.key, Some(1), now_ms()))?;
         for name in ["kept", "photo"] {
             std::fs::write(work.join(name), name)?;
         }
@@ -3323,9 +3251,11 @@ mod tests {
         core.rebuild();
         core.mark("kept", false).await?;
         core.rebuild();
-        // An ordinary computer with both copies: it does not count until it is a storage device.
+        // Rank the peer after this writer so Extend keeps our copy while we are stable.
         let other = {
-            let mut other = holder(photo, false);
+            let mut other = std::iter::repeat_with(|| holder(photo, false))
+                .find(|p| fixed_ahead(&photo, core.ep.id(), p.ann.addr.id)).unwrap();
+            other.ann.capacity = Some(1000);
             other.complete.insert(kept);
             other
         };
@@ -3346,7 +3276,7 @@ mod tests {
 
         core.set_offload(true)?;
         assert!(core.set.uncounted());
-        assert_eq!((core.set.replicas(), core.free()), (0, 0));
+        assert_eq!(core.free(), 0);
         since(None);
         assert_eq!(evict(storage.clone()).await, (true, true), "nobody has been told yet");
         since(Some(Instant::now()));
@@ -3440,7 +3370,14 @@ mod tests {
         *core.keeper_until.lock().unwrap() = Instant::now();
         others();
         core.evict_with(&HashSet::new, HEALTHY_DISK).await?;
-        assert!(!present(), "two others have it");
+        assert!(present(), "two nonkeepers do not satisfy the pool target");
+        *core.uncounted_since.lock().unwrap() = Some(Instant::now() - NOT_COUNTED_AFTER);
+        let mut server = holder(h, false);
+        server.ann.capacity = Some(1000);
+        let id = server.ann.addr.id;
+        core.state.write().unwrap().peers.insert(id, server);
+        core.evict_with(&|| HashSet::from([id]), HEALTHY_DISK).await?;
+        assert!(!present(), "a confirmed keeper has the file");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         Ok(())
@@ -3466,6 +3403,7 @@ mod tests {
         let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
         let (_tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        core.change_members(|log, _| log.set_copies(&core.key, Some(1), now_ms()))?;
         for name in ["kept", "old", "recent"] {
             std::fs::write(work.join(name), name)?;
         }
@@ -3486,6 +3424,7 @@ mod tests {
         // A storage device with a full copy of everything. The ordinary computer has none.
         let server = {
             let mut server = holder(kept, false);
+            server.ann.capacity = Some(1000);
             server.complete.extend([old, recent]);
             server
         };
@@ -3506,7 +3445,7 @@ mod tests {
             settings::save(&home, settings::Saved { cache_days: Some(1), ..mode.saved() })?;
             core.set.reload();
             assert!(core.set.uncounted());
-            assert_eq!(core.set.replicas(), 0);
+            assert!(!core.keeps_copies());
             let later = Instant::now() + Duration::from_secs(86400 - 300);
             core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
             assert_eq!(present(), (true, true, true), "not old enough");
@@ -3585,61 +3524,33 @@ mod tests {
     }
 
     #[test]
-    fn transient_only_file_is_copied() {
-        let st = State::default();
-        let h = Hash::new("photo");
-        let phone = holder(h, true);
-        let mac = holder(h, false);
-        assert_eq!(st.needs_replica(&[&phone], &h, 2), 2);
-        assert_eq!(st.needs_replica(&[&phone, &mac], &h, 2), 1);
-        assert_eq!(st.needs_replica(&[&phone, &mac], &h, 1), 0);
-        assert_eq!(st.needs_replica(&[&phone], &Hash::new("other"), 2), 0);
-    }
-
-    #[test]
-    fn transient_eviction_needs_a_backup() {
+    fn unstable_sources_never_delay_repair_or_satisfy_the_target() {
         let h = Hash::new("photo");
         let mut st = State::default();
-        let phone = holder(h, true);
-        st.peers.insert(phone.ann.addr.id, phone);
-        let mac = holder(h, false);
-        let id = mac.ann.addr.id;
-        let me = SecretKey::generate().public().max(id);
-        st.mine.insert(h);
-        assert!(!st.spare(&h, me, true, None));
-        st.peers.insert(id, mac);
-        assert!(st.spare(&h, me, true, None));
-        assert!(!st.spare(&h, me, false, None), "ordinary devices keep their own files");
-        st.mine.clear();
-        assert!(!st.spare(&h, me, false, None), "a phone cannot break the tie between two Macs");
-        st.peers.get_mut(&id).unwrap().last_seen = None;
-        assert!(!st.spare(&h, me, true, None));
-    }
-
-    #[test]
-    fn computers_leave_only_when_a_storage_device_holds_a_copy() {
-        let h = Hash::new("photo");
-        let mut st = State::default();
-        let mac = holder(h, false);
-        let id = mac.ann.addr.id;
         let me = SecretKey::generate().public();
-        let storage = HashSet::from([id]);
-        st.mine.insert(h);
-        st.peers.insert(id, mac);
-        assert!(!st.spare(&h, me, true, Some(&HashSet::new())), "an ordinary computer with a full copy is not enough");
-        assert!(st.spare(&h, me, true, Some(&storage)), "an online storage device is");
-        st.peers.get_mut(&id).unwrap().last_seen = None;
-        assert!(!st.spare(&h, me, true, Some(&storage)), "an offline storage device is not");
-        st.peers.get_mut(&id).unwrap().last_seen = Some(Instant::now());
-        st.unconfirmed.insert(id, 1);
-        assert!(!st.spare(&h, me, true, Some(&storage)), "a listing that is unconfirmed is not");
-        st.unconfirmed.clear();
+        let mut laptop = holder(h, true);
+        laptop.ann.capacity = Some(u64::MAX);
+        laptop.ann.free = u64::MAX;
+        let id = laptop.ann.addr.id;
+        let storage = HashSet::from([id, me]);
+        st.peers.insert(id, laptop);
+        let place = |st: &State| st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 1, Instant::now(), false);
+        assert_eq!(place(&st), Place::Take);
+        assert!(!st.backed_up_by_n(&h, &storage, 1));
+        // A legacy peer can serve data but has not agreed to the pool's eviction rule.
+        st.peers.get_mut(&id).unwrap().ann.transient = false;
+        assert_eq!(place(&st), Place::Take);
+        assert!(!st.backed_up_by_n(&h, &storage, 1));
+        st.peers.get_mut(&id).unwrap().ann.stable = true;
+        assert_eq!(place(&st), Place::Leave);
+        assert!(st.backed_up_by_n(&h, &storage, 1));
+        assert!(!st.backed_up_by_n(&h, &storage, 2));
+        assert!(!st.backed_up_by_n(&h, &HashSet::new(), 1));
         st.pending.insert(id, 1);
-        assert!(!st.spare(&h, me, true, Some(&storage)), "a device with a newer announcement pending is not");
+        assert!(!st.backed_up_by_n(&h, &storage, 1));
         st.pending.clear();
-        assert!(st.spare(&h, me, true, Some(&storage)));
-        // Ordinary mode keeps its replica rule, whatever storage devices there are.
-        assert!(!st.spare(&h, me, false, Some(&storage)), "ordinary devices keep their own files");
+        st.peers.get_mut(&id).unwrap().last_seen = None;
+        assert!(!st.backed_up_by_n(&h, &storage, 1));
     }
 
     #[test]
@@ -4228,7 +4139,7 @@ mod tests {
         assert_eq!((s.files, s.shared, s.only_here, s.only_here_bytes), (1, 1, 1, total_bytes));
         assert_eq!(s.last_copies, 0, "chunks of my current file are not other members’ files");
         assert_eq!(s.used_bytes, Some(total_bytes));
-        assert!(s.cached < total_bytes, "the cache charge does not include own uploads");
+        assert_eq!(s.cached, total_bytes, "own uploads use the storage budget too");
         let i = s.inventory.unwrap();
         assert_eq!((i.held, i.needs_backup), (1, 1));
         assert_eq!(files.backup("movie.bin").await?, Backup { files: 1, backed_up: 0 });
@@ -4273,27 +4184,35 @@ mod tests {
     }
 
     #[test]
-    fn only_one_side_drops_an_old_version() {
-        let h = Hash::new("old");
-        for _ in 0..20 {
-            let mut editor = holder(h, false);
-            editor.past = Some(HashSet::from([h]));
-            let server = holder(h, false);
-            let (editor_id, server_id) = (editor.ann.addr.id, server.ann.addr.id);
-            let mut on_server = State { past: HashSet::from([h]), ..Default::default() };
-            on_server.peers.insert(editor_id, editor);
-            assert!(on_server.old_and_elsewhere(&h));
-            let mut on_editor = State { past: HashSet::from([h]), storage: HashSet::from([server_id]), ..Default::default() };
-            on_editor.peers.insert(server_id, server);
-            assert!(!on_editor.spare(&h, editor_id, false, None), "the server may be dropping its copy");
-
-            // An editor from before this rule may drop its copy, and one that is away cannot serve it.
-            on_server.peers.get_mut(&editor_id).unwrap().past = None;
-            assert!(!on_server.old_and_elsewhere(&h));
-            let p = on_server.peers.get_mut(&editor_id).unwrap();
-            (p.past, p.last_seen) = (Some(HashSet::from([h])), None);
-            assert!(!on_server.old_and_elsewhere(&h));
+    fn extend_distributes_a_stable_writers_files_without_disk_pressure() {
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let storage = HashSet::from([a, b]);
+        let mut moved = 0;
+        for n in 0..100u64 {
+            let h = Hash::new(n.to_le_bytes());
+            let mut writer = holder(h, false);
+            writer.ann.addr.id = a;
+            writer.ann.capacity = Some(1000);
+            writer.ann.free = 900;
+            let mut receiver = State::default();
+            receiver.peers.insert(a, writer);
+            let place = receiver.storage_place(&h, 10, b, 1000, &storage, &HashSet::new(), 1, Instant::now(), true);
+            if place != Place::Take { continue }
+            moved += 1;
+            let mut source = State::default();
+            source.blobs.insert(h, Item { bytes: 10, complete: true, used: Instant::now() });
+            source.mine.insert(h);
+            assert!(!source.can_release(&h, a, true, &storage, 1));
+            let mut peer = holder(h, false);
+            peer.ann.addr.id = b;
+            peer.ann.capacity = Some(1000);
+            source.peers.insert(b, peer);
+            assert!(source.can_release(&h, a, true, &storage, 1));
+            assert!(!source.can_release(&h, a, true, &storage, 2));
+            assert!(!receiver.safe_storage_surplus(&h, b, &storage, 1));
         }
+        assert!((1..100).contains(&moved));
     }
 
     #[tokio::test]
@@ -4305,6 +4224,7 @@ mod tests {
             settings::Saved { cache: Some(1), ..Default::default() });
         let (_tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        core.change_members(|log, _| log.set_copies(&core.key, Some(1), now_ms()))?;
 
         let orig = test_noise(8 << 20, 333);
         let mut edited = Vec::with_capacity(orig.len() + 10);
@@ -4360,6 +4280,7 @@ mod tests {
 
         // On an offloading computer with a storage backup, chunks can leave while the list stays.
         let mut storage_peer = holder(list_b, false);
+        storage_peer.ann.capacity = Some(1000);
         for &(h, _) in &core.state.read().unwrap().chunks[&list_b] {
             storage_peer.complete.insert(h);
         }

@@ -88,8 +88,6 @@ const MAX_LIST: u64 = 256 << 20;
 /// Announcements being loaded at once, per device and for all that are not members (yet).
 const MAX_LOADS: usize = 3;
 const MAX_STRANGERS: usize = 8;
-/// Copies a storage member keeps unless told otherwise: of everything.
-const EVERYTHING: usize = 1000;
 
 #[derive(Clone, Copy, Default)]
 #[cfg_attr(feature = "cli", derive(clap::Args))]
@@ -119,6 +117,7 @@ pub struct Settings {
     saved: RwLock<settings::Saved>,
     /// Whether this device is there to hold copies, see `View::keeps_copies`.
     storage: AtomicBool,
+    governed_client: AtomicBool,
     /// Whether the console told this device to keep every file. Without a limit it then uses
     /// the free space of its disk.
     keeps_all: AtomicBool,
@@ -138,6 +137,7 @@ impl Settings {
             flags,
             saved: Default::default(),
             storage: AtomicBool::new(false),
+            governed_client: AtomicBool::new(false),
             keeps_all: AtomicBool::new(false),
             bad: AtomicBool::new(false),
         };
@@ -158,16 +158,6 @@ impl Settings {
     /// Whether only the free space of the disk limits what is kept here.
     pub fn whole_disk(&self) -> bool {
         self.keeps_all.load(Ordering::Relaxed) && self.cache_set().is_none()
-    }
-
-    /// Copies to keep of every file across the pool. Zero turns copying off.
-    pub fn replicas(&self) -> usize {
-        // Copies made here would not count, so there would be no end to making them.
-        if self.offload() || self.cache_days() != 0 { return 0 }
-        let default = if self.transient { 0 }
-            else if self.storage.load(Ordering::Relaxed) { EVERYTHING }
-            else { settings::DEFAULT_REPLICAS };
-        self.flags.replicas.or(self.saved.read().unwrap().replicas).unwrap_or(default)
     }
 
     /// Whether copies leave this device once a storage device has them. A storage device
@@ -202,7 +192,7 @@ impl Settings {
 
     /// Whether to tell other members not to count on the copies here.
     pub fn uncounted(&self) -> bool {
-        self.transient || self.offload() || self.cache_days() != 0
+        self.transient || self.governed_client.load(Ordering::Relaxed) || self.offload() || self.cache_days() != 0
     }
 
     /// Pick up changes made by `puddle set`. A missing file means the defaults. A damaged
@@ -246,8 +236,6 @@ struct State {
     wanted: HashMap<Hash, u64>,
     /// Those that only old versions need. On a storage device, as the online editors say.
     past: HashSet<Hash>,
-    /// The storage devices of the pool.
-    storage: HashSet<EndpointId>,
     /// On a storage device: editors heard from in an earlier run whose `wanted` list is not
     /// loaded yet, with that announcement. It is None if `peers.bin` could not be read.
     awaited: HashMap<EndpointId, Option<Signed>>,
@@ -255,7 +243,7 @@ struct State {
     wanted_known: bool,
     /// The index version used for wanted and mine.
     wanted_generation: u64,
-    /// Blobs of files this device added or changed last. Permanent on ordinary devices.
+    /// Blobs of files this device added or changed last.
     mine: HashSet<Hash>,
     /// File blobs stored here, whole or in part.
     blobs: HashMap<Hash, storage::Item>,
@@ -296,7 +284,7 @@ impl State {
     /// window. A phone can still supply a download, as can a peer updating its list.
     fn copies<'a>(&'a self, peers: impl IntoIterator<Item = &'a Peer>, hash: &'a Hash) -> impl Iterator<Item = &'a Peer> {
         peers.into_iter().filter(move |p| {
-            !p.ann.transient && p.complete.contains(hash) && !self.unconfirmed.contains_key(&p.ann.addr.id)
+            p.ann.stable && !p.ann.transient && p.complete.contains(hash) && !self.unconfirmed.contains_key(&p.ann.addr.id)
         })
     }
 
@@ -318,8 +306,8 @@ impl State {
         true
     }
 
-    fn cache_used(&self, uncounted: bool) -> u64 {
-        self.blobs.iter().filter(|(h, _)| uncounted || !self.mine.contains(*h)).map(|(_, b)| b.bytes).sum()
+    fn cache_used(&self) -> u64 {
+        self.blobs.values().map(|b| b.bytes).sum()
     }
 
     /// Whether `pred` holds for every blob of `f` (its list and every chunk when chunked).
@@ -438,6 +426,7 @@ struct StatusKey {
     role: Option<Role>,
     readable: bool,
     online: Vec<EndpointId>,
+    target: usize,
     transient: bool,
     uncounted: bool,
     counted: Vec<EndpointId>,
@@ -507,8 +496,8 @@ pub struct Core {
     pub(crate) latest: Mutex<Option<serde_json::Value>>,
     /// Cached blob/file counts for `status()`, taken only as a leaf lock after `state`.
     status_counts: Mutex<Option<CachedCounts>>,
-    /// Cached `cache_used` result: `(state_version, uncounted, bytes)`. Leaf lock only.
-    cached_used: Mutex<Option<(u64, bool, u64)>>,
+    /// Cached `cache_used` result: `(state_version, bytes)`. Leaf lock only.
+    cached_used: Mutex<Option<(u64, u64)>>,
     room: Mutex<storage::Room>,
     /// Decoded chunk lists for reading, bounded LRU by memory. Leaf lock only.
     chunk_lists: Mutex<storage::ListCache>,
@@ -1132,11 +1121,11 @@ impl Core {
 
     /// Whether others count on this device to hold copies. A phone never does.
     fn keeps_copies(&self) -> bool {
-        !self.set.transient && self.members.read().unwrap().view.keeps_copies(&self.ep.id())
+        !self.set.uncounted()
     }
 
-    fn copies_target(&self) -> Option<u8> {
-        self.members.read().unwrap().view.copies()
+    fn copies_target(&self) -> u8 {
+        self.members.read().unwrap().view.replicas()
     }
 
     /// The current pool key, if this device has it.
@@ -1225,8 +1214,13 @@ impl Core {
             let members: HashSet<EndpointId> = m.view.members.keys().copied().collect();
             (members, m.role, m.view.removed.contains(&self.ep.id()), (m.role == Some(Role::Storage)).then(|| m.view.clone()))
         };
-        self.set.storage.store(self.keeps_copies(), Ordering::Relaxed);
-        self.set.keeps_all.store(self.keeps_copies() && self.members.read().unwrap().view.governed.is_some(), Ordering::Relaxed);
+        {
+            let m = self.members.read().unwrap();
+            let forced = m.view.keeps_copies(&self.ep.id());
+            self.set.storage.store(forced, Ordering::Relaxed);
+            self.set.governed_client.store(m.view.is_governed() && !forced, Ordering::Relaxed);
+            self.set.keeps_all.store(forced && m.view.is_governed(), Ordering::Relaxed);
+        }
         let save_departed = {
             let mut st_guard = self.state.write().unwrap();
             let st = &mut *st_guard;
@@ -1385,7 +1379,7 @@ impl Core {
                 && (p.ann.log, p.ann.holds, p.ann.index, p.ann.wanted) == (a.log, a.holds, a.index, a.wanted)
             {
                 let was_online = p.online();
-                let changed = p.ann.transient != a.transient;
+                let changed = p.ann.transient != a.transient || p.ann.stable != a.stable;
                 let chunks_changed = p.ann.knows_chunks() != a.knows_chunks();
                 p.ann = a.clone();
                 p.signed = s;
@@ -1409,7 +1403,7 @@ impl Core {
             // Ordinary pools keep using the last loaded listing as before.
             if (self.set.uncounted() || a.transient) && self.gate.allows(&id)
                 && (st.unconfirmed.contains_key(&id)
-                    || st.peers.get(&id).is_none_or(|p| p.ann.holds != a.holds || p.ann.transient != a.transient))
+                    || st.peers.get(&id).is_none_or(|p| p.ann.holds != a.holds || p.ann.transient != a.transient || p.ann.stable != a.stable))
             {
                 let seq = st.unconfirmed.entry(id).or_default();
                 *seq = (*seq).max(a.seq);
@@ -1813,7 +1807,7 @@ impl Core {
                 let stopping = deadline.is_some();
                 let mut ids: Vec<EndpointId> = st.peers.values()
                     .filter(|p| {
-                        !p.ann.transient
+                        p.ann.stable && !p.ann.transient
                             && !st.unconfirmed.contains_key(&p.ann.addr.id)
                             && (p.online() || stopping && p.last_seen.is_some())
                     })
@@ -1939,7 +1933,8 @@ impl Core {
         ann.transient = uncounted;
         ann.held_files = held_files;
         ann.free = self.free();
-        if self.keeps_copies() {
+        if !uncounted {
+            ann.stable = true;
             ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
         }
         ann.cancelled = Some(self.cancelled());
@@ -2242,15 +2237,16 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
-        let copies = m.view.copies().map(|target| {
-            let here = !self.set.transient && m.view.keeps_copies(&self.ep.id());
+        let copies = Some({
+            let target = m.view.replicas();
+            let here = !self.set.uncounted();
             let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
-                if !m.view.keeps_copies(&id) { return None }
+                if m.view.is_governed() && !m.view.keeps_copies(&id) { return None }
                 if id == self.ep.id() && here {
                     return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
                 }
                 let peer = st.peers.get(&id)?;
-                (peer.online() && !peer.ann.transient).then_some((id, peer.ann.capacity?))
+                (peer.online() && peer.ann.stable && !peer.ann.transient).then_some((id, peer.ann.capacity?))
             }).collect();
             let total_capacity = boxes.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(*c));
             let usable_capacity = usable_capacity(boxes.iter().map(|(_, c)| *c).collect(), target as usize);
@@ -2292,7 +2288,7 @@ impl Core {
         let uncounted = self.set.uncounted();
         let others: Vec<_> = st.peers.values()
             .filter(|p| {
-                !p.ann.transient
+                p.ann.stable && !p.ann.transient
                     && !st.unconfirmed.contains_key(&p.ann.addr.id)
                     && if transient { p.online() } else { p.remembered(now) }
             })
@@ -2300,7 +2296,7 @@ impl Core {
         let mut counted: Vec<EndpointId> = others.iter().map(|p| p.ann.addr.id).collect();
         counted.sort_unstable();
         let mut online: Vec<_> = st.peers.iter().filter_map(|(&id, p)| {
-            (p.online() && !p.ann.transient && !st.pending.contains_key(&id)
+            (p.online() && p.ann.stable && !p.ann.transient && !st.pending.contains_key(&id)
                 && !st.unconfirmed.contains_key(&id)).then_some(id)
         }).collect();
         online.sort_unstable();
@@ -2309,6 +2305,7 @@ impl Core {
             tree: TrackedRead::version(&tree),
             role: m.role,
             online,
+            target: m.view.replicas() as usize,
             readable: m.role.is_some_and(Role::trusted) && m.view.epoch().is_some_and(|(_, id)| m.ring.contains_key(&id)),
             transient,
             uncounted,
@@ -2427,10 +2424,10 @@ impl Core {
                     };
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
                     let used_bytes = st.blobs.values().fold(0u64, |n, b| n.saturating_add(b.bytes));
-                    let counted_twice = |h: &Hash| {
+                    let at_target = |h: &Hash| {
                         let local = usize::from(!uncounted && st.holds_blob(h));
                         key.online.iter().filter(|id| st.peers[*id].complete.contains(h))
-                            .take(2 - local).count() + local == 2
+                            .take(key.target - local).count() + local == key.target
                     };
                     let live: Vec<_> = tree.nodes.values().filter_map(|n| match &n.kind {
                         crate::index::Kind::File(f) => Some(f),
@@ -2439,12 +2436,12 @@ impl Core {
                     let inventory = if storage {
                         st.wanted_known.then(|| Inventory {
                             held: st.wanted.keys().filter(|h| st.holds_blob(h)).count(),
-                            needs_backup: st.wanted.keys().filter(|h| !counted_twice(h)).count(),
+                            needs_backup: st.wanted.keys().filter(|h| !at_target(h)).count(),
                         })
                     } else {
                         key.readable.then(|| Inventory {
                             held: live.iter().filter(|f| st.all_blobs(f, |h| st.holds_blob(h))).count(),
-                            needs_backup: live.iter().filter(|f| !st.all_blobs(f, counted_twice)).count(),
+                            needs_backup: live.iter().filter(|f| !st.all_blobs(f, at_target)).count(),
                         })
                     };
                     // Compare ordinary peers' blob listings to the current tree, without
@@ -2489,7 +2486,7 @@ impl Core {
                         only_here_bytes,
                         last_copies,
                         damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
-                        cached: st.cache_used(uncounted),
+                        cached: st.cache_used(),
                         peer_files,
                         inventory,
                         peer_inventory,
@@ -2524,6 +2521,7 @@ impl Core {
                 downloaded: down.get(id).copied().unwrap_or(0),
                 keeper: m.view.keeps_copies(id),
                 transient: st.peers.get(id).map(|p| p.ann.transient),
+                stable: st.peers.get(id).map(|p| p.ann.stable && !p.ann.transient),
                 held_files: st.peers.get(id).and_then(|p| {
                     if p.ann.transient { p.ann.held_files.map(|n| n as usize) }
                     else { counts.peer_inventory.get(id).copied() }
@@ -2566,7 +2564,9 @@ impl Core {
             // Without a limit, the size of the disk is one that every reader of this can hold.
             cache_limit: if self.set.whole_disk() { self.volume().1 } else { self.set.cache_limit() },
             cache_limited: self.set.cache_limited(),
-            replicas: self.set.replicas(),
+            replicas: m.view.replicas() as usize,
+            mode: if m.view.replicas() == 1 { "extend" } else { "replicate" }.into(),
+            availability: if uncounted { "unstable" } else { "stable" }.into(),
             copies,
             no_room: self.room.lock().unwrap().blobs,
             offload: self.set.offload(),
@@ -2644,7 +2644,7 @@ impl Core {
             transient: self.set.transient,
             complete: counts.complete && self.unindexed.load(Ordering::Relaxed) == 0,
             capacity: self.keeps_copies().then(|| self.room_for_pool(counts.holds_bytes)),
-            copies: self.copies_target(),
+            copies: Some(self.copies_target()),
             recovery_unsaved: self.set.home.join("recovery.key").exists(),
         }
     }
@@ -2793,7 +2793,11 @@ pub struct Status {
     pub inventory: Option<Inventory>,
     pub cache_limit: u64,
     pub replicas: usize,
-    /// Pool-wide storage copy target and progress, when one has been set.
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub availability: String,
+    /// Pool-wide storage copy target and progress. Absent on older daemons.
     #[serde(default)]
     pub copies: Option<CopiesStatus>,
     /// On a storage device: blobs of current files that do not fit here.
@@ -2824,7 +2828,7 @@ pub struct Status {
 pub struct Inventory {
     /// Complete current files, or wanted blobs on a storage device.
     pub held: usize,
-    /// Items with fewer than two online, counted copies of at least one blob.
+    /// Items with at least one blob below the pool target on online stable devices.
     pub needs_backup: usize,
 }
 
@@ -2877,6 +2881,8 @@ pub struct PeerStatus {
     #[serde(default)]
     pub transient: Option<bool>,
     #[serde(default)]
+    pub stable: Option<bool>,
+    #[serde(default)]
     pub held_files: Option<usize>,
 }
 
@@ -2885,6 +2891,7 @@ fn holder(hash: Hash, transient: bool) -> Peer {
     let key = SecretKey::generate();
     let mut ann = Announcement::new(EndpointAddr::new(key.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
     ann.transient = transient;
+    ann.stable = !transient;
     Peer {
         signed: Signed::new(&ann, &key, &key.public()),
         ann, complete: HashSet::from([hash]), partial: HashSet::new(),
@@ -3134,6 +3141,8 @@ mod tests {
             // Alice wants all of it, and has the whole movie and not the note.
             let mut ann = Announcement::new(EndpointAddr::new(alice), now_ms(), Hash::new("l"), Hash::new("h"));
             ann.free = 0;
+            ann.stable = true;
+            ann.capacity = Some(1 << 30);
             let wanted = HashMap::from([(list_h, 256), (c1, 6 << 20), (c2, 6 << 20), (note_h, 5)]);
             let alice_key = alice_cfg.key();
             st.peers.insert(alice, Peer {

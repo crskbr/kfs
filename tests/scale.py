@@ -121,7 +121,7 @@ def main():
     nodes, out = [], {"files": a.files, "size": a.size, "nodes": a.nodes}
     say = lambda text: print(text, file=sys.stderr, flush=True)
     try:
-        one = Node(root, "one", ["--replicas", "0"])
+        one = Node(root, "one", [])
         nodes.append(one)
         rng = random.Random(1)
         for i in range(a.files):
@@ -139,7 +139,7 @@ def main():
         until("the readable copies are gone", lambda: not left(), patience)
         out["settled_s"] = round(time.monotonic() - began, 1)
         if a.nodes == 2:
-            two = Node(root, "two", ["--replicas", "2", "--cache", "1T"])
+            two = Node(root, "two", ["--cache", "1T"])
             nodes.append(two)
             two.cli("join", one.cli("invite"), "--name", "two")
             began = time.monotonic()

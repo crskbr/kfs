@@ -131,6 +131,7 @@ mod tests {
             downloaded: 0,
             keeper: false,
             transient: None,
+            stable: None,
             held_files: None,
         }];
         assert_eq!(r.changes(&s, t), ["this device is now a member, as storage", "alice (admin, a1) is online"]);

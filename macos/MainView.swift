@@ -466,6 +466,17 @@ struct PoolRow: View {
     private var safety: (text: String, symbol: String, color: Color)? {
         guard let status = pool.status else { return nil }
         let unindexed = status.unindexed ?? 0
+        if let copies = status.copies, status.mode != nil {
+            let item = status.role == "storage" ? "blob" : "file"
+            if copies.shortItems > 0 {
+                return ("\(count(copies.shortItems, item)) awaiting \(copies.target == 1 ? "stable storage" : "replication")", "exclamationmark.circle", .orange)
+            }
+            if unindexed > 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
+            guard status.files > 0 || status.role == "storage" else { return nil }
+            return copies.target == 1
+                ? ("Extend · One stable copy required", "externaldrive", .secondary)
+                : ("Replicate ×\(copies.target) · Copy target met", "checkmark.circle", .secondary)
+        }
         let needsBackup = status.inventory?.needsBackup ?? status.onlyHere ?? 0
         if needsBackup > 0 {
             let item = status.role == "storage" ? "blob" : "file"
@@ -575,19 +586,20 @@ struct DevicesSheet: View {
 
     private func list(_ status: PoolStatus) -> some View {
         VStack(spacing: 0) {
-            deviceLine(status.device, thisDevice: true, puddle: status.puddle, role: status.role, online: true, files: nil, remove: nil)
+            deviceLine(status.device, thisDevice: true, availability: status.availability, puddle: status.puddle, role: status.role, online: true, files: nil, remove: nil)
             ForEach(status.peers) { peer in
                 Divider().padding(.leading, 26)
-                deviceLine(peer.name, withheld: peer.withheld == true, puddle: peer.puddle, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
+                deviceLine(peer.name, withheld: peer.withheld == true, availability: peer.stable.map { $0 ? .stable : .unstable }, puddle: peer.puddle, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
                            remove: peer.removable ? { removing = peer } : nil)
             }
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
+    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, availability: Availability?, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
         // Devices are equals in a pool made in the console.
         var facts = pool.status?.governed == true && role != nil ? [] : [roleTitle(role)]
+        if let availability, pool.status?.governed != true { facts.append(availability.rawValue.capitalized) }
         if role != nil { facts.append(online ? "Online" : "Offline") }
         switch connection {
         case "direct": facts.append("Direct")
@@ -638,6 +650,29 @@ struct DevicesSheet: View {
     }
 }
 
+private struct StoragePicker: View {
+    @Binding var copies: Int
+    let original: Int
+
+    var body: some View {
+        Picker("Mode", selection: Binding(
+            get: { copies == 1 },
+            set: { copies = $0 ? 1 : max(2, original) }
+        )) {
+            Text("Extend").tag(true)
+            Text("Replicate").tag(false)
+        }
+        if copies > 1 {
+            Stepper("Stable copies per file: \(copies)", value: $copies, in: 2...16)
+        }
+        Text(copies == 1
+             ? "The pool keeps one copy per file. Losing a stable device can permanently lose files."
+             : "Each copy needs a different stable device. Only admins can change the pool’s storage policy.")
+            .font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 struct SettingsSheet: View {
     @EnvironmentObject private var engine: Engine
     @Environment(\.dismiss) private var dismiss
@@ -647,12 +682,11 @@ struct SettingsSheet: View {
     @LocalState private var limitSpace: Bool
     @LocalState private var copies: Int
     @LocalState private var history: Int
-    @LocalState private var offload: OffloadMode
+    @LocalState private var availability: Availability
+    @LocalState private var confirmReduction = false
     @LocalState private var error: String?
     @LocalState private var busy = false
 
-    /// Replicas value that means a copy of every file.
-    private static let everyFile = 1000
     /// Day counts offered for old versions. Forever is 0, added last.
     private static let historyChoices = [7, 30, 90, 180, 365]
 
@@ -664,16 +698,10 @@ struct SettingsSheet: View {
         _limitSpace = LocalState(initialValue: initial.limitSpace)
         _copies = LocalState(initialValue: initial.copies)
         _history = LocalState(initialValue: initial.history)
-        _offload = LocalState(initialValue: initial.offload)
+        _availability = LocalState(initialValue: initial.availability)
     }
 
-    private var everyFileOn: Bool { copies == Self.everyFile }
-
     private var isAdmin: Bool { pool.status?.role == "admin" }
-
-    private var governed: Bool { pool.status?.governed == true }
-
-    private var hasStoragePeer: Bool { pool.status?.peers.contains { $0.keeper == true || $0.role == "storage" } == true }
 
     /// The choices, plus the current value if it is not one of them. Forever comes last.
     private var historyOptions: [Int] {
@@ -685,71 +713,43 @@ struct SettingsSheet: View {
         return days + [0]
     }
 
-    /// puddle makes no automatic copies while files are being removed.
-    private var copiesOff: Bool { offload.removesFiles || original.offload.removesFiles }
-
-    private var copiesText: String {
-        if everyFileOn { return "All" }
-        return copies == 0 ? "Off" : "\(copies)"
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Settings for \(pool.name)").font(.title3.bold())
             Form {
-                if pool.status?.role != "storage" {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Picker("Files on this Mac", selection: $offload) {
-                            ForEach(OffloadMode.allCases) { Text($0.title).tag($0) }
+                Section("Pool storage") {
+                    StoragePicker(copies: $copies, original: original.copies)
+                        .disabled(!isAdmin || pool.status?.mode == nil)
+                    if let current = pool.status?.copies, current.target == copies {
+                        let usable = ByteCountFormatter.string(fromByteCount: Int64(clamping: current.usableCapacity), countStyle: .file)
+                        LabeledContent("Usable capacity online", value: usable)
+                    }
+                }
+                Section("This Mac") {
+                    Picker("Availability", selection: $availability) {
+                        Text("Stable").tag(Availability.stable)
+                        Text("Unstable").tag(Availability.unstable)
+                    }
+                    .disabled(pool.status?.governed == true || pool.status?.role == "storage" || pool.status?.availability == nil)
+                    Text(availability == .stable
+                         ? "The pool relies on this Mac to store files. Choose this for a device that stays online."
+                         : "This Mac caches files without counting toward the pool’s copies. Edits stay here until stable devices have them. Files marked “Keep on this Mac” stay.")
+                        .font(.callout).foregroundStyle(.secondary)
+                    if availability == .unstable {
+                        Toggle("Limit cache space", isOn: $limitSpace)
+                    }
+                    LabeledContent("Cache space") {
+                        HStack {
+                            TextField("GB", value: $gb, format: .number)
+                                .labelsHidden()
+                                .frame(width: 70)
+                                .multilineTextAlignment(.trailing)
+                                .accessibilityLabel("Cache space in GB")
+                            Text("GB")
                         }
-                        Text(offload.detail(governed: governed))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if offload.removesFiles && !hasStoragePeer {
-                            Label(governed ? "Offloading needs a device set to keep everything." : "Offloading needs a storage device.",
-                                  systemImage: "exclamationmark.circle")
-                                .font(.callout)
-                                .foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
                     }
+                    .disabled(availability == .unstable && !limitSpace)
                 }
-                if offload == .recent {
-                    Toggle("Limit the space used", isOn: $limitSpace)
-                }
-                LabeledContent {
-                    HStack {
-                        TextField("GB", value: $gb, format: .number)
-                            .labelsHidden()
-                            .frame(width: 70)
-                            .multilineTextAlignment(.trailing)
-                            .accessibilityLabel(offload == .recent ? "Space for files, in GB" : "Space for other members' files, in GB")
-                        Text("GB")
-                    }
-                } label: {
-                    Text(offload == .recent ? "Space for files" : "Space for other members' files")
-                }
-                .disabled(offload == .recent && !limitSpace)
-                LabeledContent {
-                    HStack {
-                        Text(copiesText).monospacedDigit()
-                        Stepper("Copies to keep of each file", value: $copies, in: 0...10)
-                            .labelsHidden()
-                            .disabled(everyFileOn || copiesOff)
-                    }
-                } label: {
-                    Text("Copies to keep of each file")
-                    Text("Counted across all devices in the pool. This Mac adds a copy when a file has fewer.")
-                }
-                Toggle(isOn: Binding(
-                    get: { everyFileOn },
-                    set: { copies = $0 ? Self.everyFile : (original.copies == Self.everyFile ? 2 : original.copies) }
-                )) {
-                    Text("Keep every file on this Mac")
-                    Text("As far as the space above allows.")
-                }
-                .disabled(copiesOff)
                 Picker(selection: $history) {
                     ForEach(historyOptions, id: \.self) { days in
                         Text(days == 0 ? "Forever" : days == 1 ? "1 day" : "\(days) days").tag(days)
@@ -768,18 +768,28 @@ struct SettingsSheet: View {
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Save", action: save)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(pool.status == nil || busy)
+                Button("Save") {
+                    if copies < original.copies { confirmReduction = true } else { save() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(pool.status == nil || busy)
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .frame(width: 450, height: 580)
+        .alert("Reduce protection for the whole pool?", isPresented: $confirmReduction) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reduce Protection", role: .destructive) { save() }
+        } message: {
+            Text(copies == 1
+                 ? "Extend keeps just one stable copy of each file. If a device fails, its files can be lost permanently."
+                 : "The pool may remove extra copies. With \(copies) stable copies per file, fewer device failures can be tolerated.")
+        }
     }
 
     private func save() {
         guard !busy else { return }
-        let updated = PoolSettings(gb: gb, limitSpace: limitSpace, copies: copies, offload: offload, history: history)
+        let updated = PoolSettings(gb: gb, limitSpace: limitSpace, copies: copies, availability: availability, history: history)
         guard !updated.sendsCacheBytes(from: original) || (1...1_000_000).contains(gb) else {
             error = "Space must be between 1 and 1,000,000 GB."
             return
@@ -870,6 +880,9 @@ struct AddSheet: View {
     @LocalState private var showingIdentity = false
     @LocalState private var localName = ""
 
+    @LocalState private var copies = 2
+    @LocalState private var confirmExtend = false
+
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
@@ -883,6 +896,9 @@ struct AddSheet: View {
             TextField(mode == .create ? "Family photos" : "Invitation or admin address", text: $text)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(submit)
+            if mode == .create {
+                StoragePicker(copies: $copies, original: 2)
+            }
             if mode == .join {
                 HStack {
                     Button("Paste") { text = NSPasteboard.general.string(forType: .string) ?? text }
@@ -905,6 +921,12 @@ struct AddSheet: View {
         .frame(width: 380)
         .disabled(busy)
         .interactiveDismissDisabled(busy)
+        .alert("Create a pool with one copy per file?", isPresented: $confirmExtend) {
+            Button("Cancel", role: .cancel) {}
+            Button("Create with Extend", role: .destructive) { performSubmit() }
+        } message: {
+            Text("If a stable device fails, the files it holds can be lost permanently.")
+        }
         .sheet(isPresented: $scanning) { InviteScanner { text = $0 } }
         .sheet(isPresented: $showingIdentity) {
             IdentitySheet(initialAddress: addressInput ?? "",
@@ -915,11 +937,16 @@ struct AddSheet: View {
 
     private func submit() {
         guard !trimmed.isEmpty, !busy else { return }
+        if mode == .create && copies == 1 { confirmExtend = true } else { performSubmit() }
+    }
+
+    private func performSubmit() {
+        guard !trimmed.isEmpty, !busy else { return }
         busy = true
         Task {
             do {
                 if mode == .create {
-                    onCreated(try await engine.create(trimmed))
+                    onCreated(try await engine.create(trimmed, copies: copies))
                 } else {
                     guard let ticket = InviteCode.address(from: trimmed) else {
                         throw CommandError(message: "Paste an invitation or an admin’s public address (starting with puddle2).")
