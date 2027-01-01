@@ -91,10 +91,16 @@ jobs:
         run: cargo check --locked --no-default-features --features cli
       - if: steps.changes.outputs.code == 'true'
         run: cargo build --locked
-      - if: steps.changes.outputs.code == 'true'
+      - id: e2e
+        if: steps.changes.outputs.code == 'true'
         run: python3 tests/e2e.py
+        env:
+          TMPDIR: /var/tmp
       - name: Check interoperability with main
+        id: interoperability
         if: steps.changes.outputs.code == 'true' && github.event_name == 'push' && github.ref != 'refs/heads/main'
+        env:
+          TMPDIR: /var/tmp
         run: |
           git worktree add --detach "$RUNNER_TEMP/baseline" origin/main
           if ! grep -q '^name = "puddle"$' "$RUNNER_TEMP/baseline/Cargo.toml"; then
@@ -105,6 +111,17 @@ jobs:
           rm -f target/debug/puddle
           cargo build --locked --manifest-path "$RUNNER_TEMP/baseline/Cargo.toml" --target-dir "$PWD/target"
           PUDDLE_BIN="$RUNNER_TEMP/candidate" PUDDLE_PREVIOUS="$PWD/target/debug/puddle" python3 tests/e2e.py mixed_versions
+      - &e2e-logs
+        name: Upload failed end-to-end test logs
+        if: failure() && (steps.e2e.outcome == 'failure' || steps.interoperability.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-logs-${{ runner.os }}
+          # Only scenario/device process logs, never the adjacent home and mount directories.
+          path: |
+            /var/tmp/puddle-e2e-*/*/*/log
+            /var/tmp/puddle-e2e-*/*/*/root.log
+          retention-days: 3
 
   apple-check:
     runs-on: ubuntu-24.04
@@ -201,9 +218,12 @@ jobs:
         run: |
           swiftc -import-objc-header macos/FinderFavorite.h -D MAC_IDENTITY_TEST ios/Shared/IdentityKeychain.swift macos/IdentitySync.swift macos/{Alerts,Engine,MainView,InfoWindow,Updater,InviteCode,InviteScanner}.swift tests/IdentityKeychainTests.swift -o target/IdentitySyncTests
           HOME=$(mktemp -d) target/IdentitySyncTests dist/Puddle.app/Contents/Helpers/puddle
-      - run: python3 tests/e2e.py
+      - id: e2e
+        run: python3 tests/e2e.py
         env:
           PUDDLE_BIN: dist/Puddle.app/Contents/Helpers/puddle
+          TMPDIR: /var/tmp
+      - *e2e-logs
       - uses: actions/upload-artifact@v7
         with:
           path: dist/Puddle.dmg

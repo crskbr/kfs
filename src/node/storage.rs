@@ -179,8 +179,9 @@ impl Stalls {
 }
 
 /// Whether a storage device with this much free may take over a blob that has its copies.
+/// Room for one more stays free, in case another blob comes to need a copy here.
 fn room_to_move(free: u64, size: u64) -> bool {
-    free >= size.saturating_mul(3)
+    free >= size.saturating_mul(2)
 }
 
 /// A smaller exponential-race score ranks first. The capacity is stable between
@@ -2174,7 +2175,7 @@ impl Core {
         let mut queue: std::collections::VecDeque<Candidate> = Default::default();
         loop {
             if queue.is_empty() {
-                queue = self.next_replicas().into();
+                queue = self.next_replicas(Instant::now()).into();
             }
             while let Some(&Candidate { hash, size, marked }) = queue.front() {
                 let in_use: u64 = self.inflight.lock().unwrap().values().map(|&s| units(s)).sum();
@@ -2438,7 +2439,7 @@ impl Core {
     /// Pick blobs with too few copies that this device should hold, up to `BATCH`.
     /// Rendezvous hashing makes peers agree on who takes which one without talking.
     /// The space each pick needs is reserved, so the batch as a whole fits.
-    fn next_replicas(&self) -> Vec<Candidate> {
+    fn next_replicas(&self, now: Instant) -> Vec<Candidate> {
         // Let the listings settle first, or everything looks short of copies. Read the
         // setting once: it can change while this runs.
         let replicas = self.set.replicas();
@@ -2447,7 +2448,7 @@ impl Core {
         let target = if keeper { self.copies_target() } else { None };
         let storage = if target.is_some() { self.storage_ids() } else { HashSet::new() };
         let capacity = self.set.cache_limit().min(self.volume().1).max(1);
-        let automatic = (replicas != 0 || target.is_some()) && self.started.elapsed() >= Duration::from_secs(8);
+        let automatic = (replicas != 0 || target.is_some()) && now.duration_since(self.started) >= Duration::from_secs(8);
         let me = self.ep.id();
         let skip = {
             let mut skip = self.skip.lock().unwrap();
@@ -2468,7 +2469,7 @@ impl Core {
             online.iter().filter(|p| storage.contains(&p.ann.addr.id)).map(|p| (p.ann.addr.id, p.complete.len())).collect()
         } else { HashMap::new() };
         let mut stalls = self.stalls.lock().unwrap();
-        let stalled = stalls.stalled(Instant::now(), &held);
+        let stalled = stalls.stalled(now, &held);
         let everyone: HashSet<EndpointId> = held.keys().copied().collect();
         let mut owed_blobs = HashSet::new();
         let mut batch = Vec::new();
@@ -2491,6 +2492,7 @@ impl Core {
         free = free.min(disk);
         let limit = self.set.cache_limit();
         let (mut blocked, mut bytes) = (0, 0u64);
+        let mut moves = Vec::new();
         // Old versions only get the space that current files leave.
         let (old, current): (Vec<_>, Vec<_>) = st.wanted.iter().partition(|(h, _)| st.past.contains(*h));
         let currents = current.len();
@@ -2506,10 +2508,14 @@ impl Core {
                 continue;
             }
             let chosen = if let Some(target) = target {
-                let passed_over = if stalls.overdue(Instant::now(), hash) { &everyone } else { &stalled };
+                let passed_over = if stalls.overdue(now, hash) { &everyone } else { &stalled };
                 let place = st.storage_place(hash, size, me, capacity, &storage, passed_over, target as usize, self.started,
                     room_to_move(free, size));
                 if place == Place::Owed { owed_blobs.insert(*hash); }
+                if place == Place::Take && st.storage_holders(hash, &storage) >= target as usize {
+                    if moves.len() < PLACEMENT_BATCH { moves.push((*hash, size)) }
+                    continue;
+                }
                 place == Place::Take
             } else {
                 let needed = st.needs_replica(&online, hash, replicas);
@@ -2528,8 +2534,17 @@ impl Core {
                 if target.is_some() && batch.len() >= PLACEMENT_BATCH { break }
             }
         }
-        if target.is_some() { stalls.passed(Instant::now(), &held, owed_blobs, batch.is_empty()) }
+        if target.is_some() { stalls.passed(now, &held, owed_blobs, batch.is_empty()) }
         drop(stalls);
+        // Only once nothing here repairs a shortage: a move must not take the space for one.
+        if batch.is_empty() {
+            for (hash, size) in moves {
+                if room_to_move(free, size) {
+                    free -= size;
+                    batch.push(Candidate { hash, size, marked: false });
+                }
+            }
+        }
         if keeper {
             let mut room = self.room.lock().unwrap();
             (room.blobs, room.short) = (blocked, bytes.saturating_sub(free));
@@ -2885,6 +2900,60 @@ mod tests {
         assert!(core.state.read().unwrap().blobs.contains_key(&h), "deleted one of the two copies");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_repairs_copy_shortfalls_before_moving_other_blobs() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-repair-placement-{:016x}", rand::random::<u64>()));
+        let root = SecretKey::generate();
+        let admin = Config::new(root.public(), "Archive".into(), "admin".into());
+        let me = Config::new(root.public(), "Archive".into(), "replacement".into());
+        let donor = Config::new(root.public(), "Archive".into(), "donor".into());
+        let other = Config::new(root.public(), "Archive".into(), "other".into());
+        let (mut log, _) = Log::create(&root, admin.as_device(), now_ms())?;
+        for box_config in [&me, &donor, &other] {
+            log.add(&root, box_config.as_device(), Role::Storage, now_ms())?;
+        }
+        log.set_copies(&root, Some(2), now_ms())?;
+        me.init(&home, &log)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(),
+            settings::Saved { cache: Some(697), ..Default::default() });
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        let (me, donor, other) = (core.ep.id(), donor.key().public(), other.key().public());
+        let short = Hash::new("missing its second storage copy");
+        let moveable = (0u64..).map(|n| Hash::new(n.to_le_bytes()))
+            .find(|h| fixed_ahead(h, me, donor) && fixed_ahead(h, other, donor)).unwrap();
+        {
+            let mut st = core.state.write().unwrap();
+            st.wanted.extend([(short, 100), (moveable, 100)]);
+            for (id, has_short) in [(donor, false), (other, true)] {
+                let mut p = holder(moveable, false);
+                p.ann.addr.id = id;
+                p.ann.capacity = Some(697);
+                p.ann.free = 97;
+                if has_short { p.complete.insert(short); }
+                st.peers.insert(id, p);
+            }
+        }
+        // Both blobs fit, but a move spends space before we know which other copies need repair.
+        let now = core.started + Duration::from_secs(8);
+        let repairs: Vec<_> = core.next_replicas(now).into_iter().map(|c| c.hash).collect();
+
+        // After repairing the shortage, take over a blob to make room on the full donor.
+        // Four held blobs leave space for two more, including one to repair a new shortfall.
+        {
+            let mut st = core.state.write().unwrap();
+            for hash in [short, Hash::new("local 1"), Hash::new("local 2"), Hash::new("local 3")] {
+                st.blobs.insert(hash, Item { bytes: 100, complete: true, used: now });
+            }
+        }
+        let moves: Vec<_> = core.next_replicas(now).into_iter().map(|c| c.hash).collect();
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        assert_eq!((repairs, moves), (vec![short], vec![moveable]));
         Ok(())
     }
 
