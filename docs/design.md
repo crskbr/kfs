@@ -207,7 +207,8 @@ one before it by the same author.
 
 - **Connections.** The transport proves which device is at the other end. Each side checks it
   against the member list, which is what makes removal real. Only asking to join and
-  downloading a file with a link are open to others.
+  downloading a file with a link are open to others. A device answers up to eight join
+  requests at once and up to two per device. A nonmember has five seconds to send its request.
 - **User directory.** A keyed admin signs a label for a personal ID in this
   pool. Seal it with the current pool key and bind the ciphertext to the pool
   and ID. An empty payload clears the label. Keep that operation as the head

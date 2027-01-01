@@ -11,7 +11,6 @@ use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
-use tokio::sync::Semaphore;
 
 use super::*;
 use crate::members::{Device, check_enrollment, enrollment_message};
@@ -23,8 +22,10 @@ use crate::{
 /// Requests come from strangers, so they stay small.
 const MAX_REQUEST: usize = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// Strangers being answered at once.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Requests being answered at once, including two successive requests from one device.
 const AT_ONCE: usize = 8;
+const PER_DEVICE: usize = 2;
 
 #[derive(Serialize, Deserialize)]
 enum Request {
@@ -54,15 +55,36 @@ fn recovery_message(pool: &EndpointId, device: &EndpointId) -> Vec<u8> {
     [b"puddle-recover-v2".as_slice(), pool.as_bytes(), device.as_bytes()].concat()
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Joins {
     core: Arc<OnceLock<Weak<Core>>>,
-    slots: Arc<Semaphore>,
+    slots: Arc<Slots>,
 }
 
-impl Default for Joins {
-    fn default() -> Self {
-        Self { core: Default::default(), slots: Arc::new(Semaphore::new(AT_ONCE)) }
+#[derive(Debug, Default)]
+struct Slots(Mutex<Vec<EndpointId>>);
+
+struct Slot<'a> {
+    slots: &'a Slots,
+    peer: EndpointId,
+}
+
+impl Slots {
+    fn acquire(&self, peer: EndpointId) -> Option<Slot<'_>> {
+        let mut active = self.0.lock().unwrap();
+        if active.len() >= AT_ONCE || active.iter().filter(|&&id| id == peer).count() >= PER_DEVICE {
+            return None;
+        }
+        active.push(peer);
+        Some(Slot { slots: self, peer })
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut active = self.slots.0.lock().unwrap();
+        let i = active.iter().position(|&id| id == self.peer).expect("slot was acquired");
+        active.swap_remove(i);
     }
 }
 
@@ -83,9 +105,18 @@ impl Joins {
     }
 
     async fn respond(core: &Core, conn: &Connection) -> Result<()> {
-        let (mut send, mut recv) = conn.accept_bi().await?;
-        let request: Request = postcard::from_bytes(&recv.read_to_end(MAX_REQUEST).await?)?;
-        let reply: Reply = core.let_in(conn.remote_id(), request).map_err(|e| format!("{e:#}"));
+        let peer = conn.remote_id();
+        let read = async {
+            let (send, mut recv) = conn.accept_bi().await?;
+            anyhow::Ok((send, recv.read_to_end(MAX_REQUEST).await?))
+        };
+        let (mut send, bytes) = if core.gate.allows(&peer) {
+            read.await?
+        } else {
+            tokio::time::timeout(REQUEST_TIMEOUT, read).await.context("reading join request")??
+        };
+        let request: Request = postcard::from_bytes(&bytes)?;
+        let reply: Reply = core.let_in(peer, request).map_err(|e| format!("{e:#}"));
         send.write_all(&postcard::to_stdvec(&reply)?).await?;
         send.finish()?;
         // Wait until the other side has read the reply and hangs up.
@@ -96,7 +127,7 @@ impl Joins {
 
 impl ProtocolHandler for Joins {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        let Ok(_slot) = self.slots.try_acquire() else {
+        let Some(_slot) = self.slots.acquire(conn.remote_id()) else {
             conn.close(1u32.into(), b"busy");
             return Ok(());
         };
@@ -107,6 +138,24 @@ impl ProtocolHandler for Joins {
         }
         Ok(())
     }
+}
+
+#[test]
+fn join_slots_limit_each_device_and_release_on_drop() {
+    let slots = Slots::default();
+    let peer = SecretKey::generate().public();
+    let first = slots.acquire(peer).unwrap();
+    let second = slots.acquire(peer).unwrap();
+    assert!(slots.acquire(peer).is_none());
+    let others: Vec<_> = (0..AT_ONCE - PER_DEVICE)
+        .map(|_| slots.acquire(SecretKey::generate().public()).unwrap()).collect();
+    let next = SecretKey::generate().public();
+    assert!(slots.acquire(next).is_none());
+    drop(first);
+    let _next = slots.acquire(next).unwrap();
+    drop(second);
+    assert!(slots.acquire(peer).is_some());
+    drop(others);
 }
 
 const MAX_PENDING: usize = 64;
