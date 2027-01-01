@@ -522,6 +522,18 @@ async fn running_devices_get_a_pool_from_the_console() {
     until("every member sees the new target", &|| (0..4).all(|n|
         status(n).is_some_and(|s| s.copies.is_some_and(|c| c.target == 3)))).await;
 
+    // The pool keeps 90 days, so an order signed for another time changes nothing.
+    let stale = order(Some(cfg.pool), first, Action::SetHistory { previous: 30, days: 1 });
+    let history = order(Some(cfg.pool), first, Action::SetHistory { previous: 90, days: 0 });
+    state.lock().unwrap().orders.insert("d1".into(), vec![("a7".repeat(16), stale), ("a8".repeat(16), history)]);
+    until("every member keeps old versions for ever", &|| (0..4).all(|n|
+        status(n).is_some_and(|s| s.history_days.is_none()))).await;
+    until("both history orders are answered", &|| {
+        let s = state.lock().unwrap();
+        let result = |id: &str| s.results.iter().find(|r| r.0 == id.repeat(16)).map(|r| r.1.clone());
+        result("a7").is_some_and(|r| r != "done") && result("a8").as_deref() == Some("done")
+    }).await;
+
     let gone = opened(&home(0).unwrap()).0.key().public();
     let out = order(Some(cfg.pool), first, Action::RemoveDevice { device: gone });
     let removal = serde_json::json!([out.order.id]);
@@ -684,7 +696,7 @@ async fn a_phone_gets_pools_and_settings_from_the_console() {
     let (reported, sent) = (&report.pools[0], serde_json::to_value(&report).unwrap());
     assert_eq!(report.kind, "phone");
     assert!(!reported.complete && reported.capacity.is_none() && reported.device_proof.is_some());
-    assert_eq!(sent["pools"][0]["settings"], serde_json::json!({ "keep": "used", "limit": crate::settings::DEFAULT_CACHE, "mount": true, "can_set_copies": true, "short_bytes": 0 }));
+    assert_eq!(sent["pools"][0]["settings"], serde_json::json!({ "keep": "used", "limit": crate::settings::DEFAULT_CACHE, "mount": true, "can_set_copies": true, "short_bytes": 0, "history_days": 90 }));
     app.step(&base, keys.clone(), &running).await.unwrap();
     assert_eq!(state.lock().unwrap().results, [("b1".repeat(16), "done".to_owned()), ("b2".repeat(16), "refused".to_owned())]);
     assert_eq!(running.0.as_ref().unwrap().console_mount(), Some(false));

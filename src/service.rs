@@ -936,6 +936,10 @@ pub struct ReportedSettings {
     pub can_set_copies: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_bytes: Option<u64>,
+    /// How long the pool keeps old versions, 0 for ever. Also says that this device can carry
+    /// out an order to change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_days: Option<u32>,
 }
 
 /// Per-pool summary published by each running pool to the supervisor's registry.

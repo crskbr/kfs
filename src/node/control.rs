@@ -655,7 +655,7 @@ impl Core {
             Action::SetCacheDays { .. } => bail!("cache time orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
             Action::AcceptPool { .. } => bail!("accept order is for the device, not a pool"),
-            Action::SetCopies { .. } | Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
+            Action::SetCopies { .. } | Action::SetHistory { .. } | Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
@@ -700,6 +700,21 @@ impl Core {
                 log.set_copies(&self.key, Some(copies), now_ms())
             })?;
             return Ok(format!("Changed the pool copy target to {copies}"));
+        }
+        // As for the copy target: peers receive an ordinary KeepHistory operation.
+        if let Action::SetHistory { previous, days } = order.action {
+            use crate::orders::keep_of;
+            order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+            let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
+            self.change_members(|log, _| {
+                let view = log.view();
+                let governed = view.governed.as_ref().context("not a console pool")?;
+                governed.founding.approves(&signed)?;
+                ensure!(view.keep() == keep_of(previous), "the time old versions are kept has changed; check the pool and try again");
+                crate::orders::consume_order(&self.set.home, order)?;
+                log.keep_history(&self.key, keep_of(days), now_ms())
+            })?;
+            return Ok(format!("Every device in the pool now keeps old versions {}", keep_of(days)));
         }
         // A local setting. Do not put it in the log: older members only understand
         // orders that change membership or the shared device settings there.
