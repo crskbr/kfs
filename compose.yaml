@@ -36,10 +36,11 @@ services:
     volumes:
       - data:/data
 
-    # To use the pools as folders under /srv/puddle on this machine instead, join with
-    # an editor or reader invite, which gives this machine the key. Create that
-    # folder, remove --no-mount above and uncomment the lines
-    # below. PUID must be the user who opens the files.
+    # For a trusted console server, choose "Storage box with folder" and set
+    # command: start above so the console controls mounting and space limits.
+    # With invites, use an editor or reader invite and remove --no-mount.
+    # Create /srv/puddle owned by PUID:PGID and uncomment the lines below.
+    # See "Give another Docker container access to a pool" in the README.
     #  - /srv/puddle:/data/puddle:rshared
     # devices: [/dev/fuse]
     # cap_add: [SYS_ADMIN]
