@@ -334,7 +334,7 @@ struct PoolRow: View {
                         Button("File Info…", action: chooseFile).disabled(pool.folder == nil)
                         Button("History…") { showHistory = true }
                     }
-                    if role != nil {
+                    if role != nil && pool.status?.governed != true {
                         Button("Copy Address", action: copyAddress)
                     }
                     Divider()
