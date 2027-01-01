@@ -150,19 +150,21 @@ pub fn validate_service_url(raw: &str) -> Result<String> {
 }
 
 /// Validate a URL returned by the service before displaying it to the user.
-fn validate_display_url(raw: &str) -> Result<String> {
+fn validate_display_url(raw: &str, service_url: &str) -> Result<String> {
     ensure!(!raw.is_empty(), "service returned an empty URL");
     ensure!(raw.len() <= MAX_URL_LEN, "service returned an oversized URL");
     ensure!(!raw.chars().any(char::is_control), "service returned a URL with control characters");
     let url = Url::parse(raw).context("service returned an invalid URL")?;
     ensure!(url.username().is_empty() && url.password().is_none(), "service returned a URL with credentials");
     ensure!(url.host().is_some(), "service returned a URL without a host");
+    let service = Url::parse(service_url).context("invalid service URL")?;
+    ensure!(url.host() == service.host(), "service returned a URL on a different host");
     match url.scheme() {
         "https" => {}
-        "http" if is_loopback_host(url.host()) => {}
+        "http" if service.scheme() == "http" => {}
         _ => bail!("service returned a non-https URL"),
     }
-    Ok(raw.to_string())
+    Ok(url.into())
 }
 
 fn validate_field(field: &str, value: &str, max_len: usize) -> Result<String> {
@@ -773,7 +775,7 @@ async fn link_machine_with(
         serde_json::from_slice(&body).context("service returned a malformed link response")?;
     let poll_secret = zeroize::Zeroizing::new(validate_field("poll_secret", &started.poll_secret, MAX_POLL_SECRET_LEN)?);
     let _link_code = validate_field("link_code", &started.link_code, MAX_LINK_CODE_LEN)?;
-    let display_url = validate_display_url(&started.url)?;
+    let display_url = validate_display_url(&started.url, &base_url)?;
 
     on_url(&display_url);
 
@@ -1743,10 +1745,24 @@ mod tests {
         assert!(validate_service_url("https://example.com?a=1").is_err());
         assert!(validate_service_url("https://example.com\n").is_err());
         assert!(validate_service_url("https://example.com/\x1b[31m").is_err());
-        assert!(validate_display_url("http://example.com/d/12345678").is_err());
-        assert!(validate_display_url("https://example.com/d/1234\x1b[2J").is_err());
-        assert!(validate_display_url("javascript:alert(1)").is_err());
-        assert!(validate_display_url("http://127.0.0.1:8787/d/ABCD1234").is_ok());
+    }
+
+    #[test]
+    fn display_urls_use_the_configured_console_host() {
+        let console = "https://console.example";
+        let link = "https://console.example/d/ABCD1234";
+        assert_eq!(validate_display_url(link, console).unwrap(), link);
+        assert!(validate_display_url("https://other.example/d/ABCD1234", console).is_err());
+        assert!(validate_display_url("https://console.example/d/1234\x1b[2J", console).is_err());
+        assert!(validate_display_url("https://user@console.example/d/ABCD1234", console).is_err());
+        assert!(validate_display_url("javascript:alert(1)", console).is_err());
+
+        let local = "http://127.0.0.1:8787";
+        let local_link = "http://127.0.0.1:8787/d/ABCD1234";
+        assert_eq!(validate_display_url(local_link, local).unwrap(), local_link);
+        assert!(validate_display_url(local_link, "https://127.0.0.1:8787").is_err());
+        assert!(validate_display_url("http://localhost:8787/d/ABCD1234", local).is_err());
+        assert!(validate_display_url("https://127.0.0.1:8787/d/ABCD1234", local).is_ok());
     }
 
     #[test]
@@ -1814,7 +1830,7 @@ mod tests {
                         &serde_json::json!({
                             "poll_secret": "a".repeat(64),
                             "link_code": "ABCD1234",
-                            "url": "https://service.example/d/ABCD1234",
+                            "url": format!("http://{}/d/ABCD1234", req.header("host").unwrap()),
                             "expires": now_ms() + 60_000,
                         }),
                     ),
@@ -1861,7 +1877,7 @@ mod tests {
             }
         );
         assert!(disclosed.contains("never sees file names, contents or private keys"));
-        assert_eq!(shown_url, "https://service.example/d/ABCD1234");
+        assert_eq!(shown_url, format!("{url}/d/ABCD1234"));
 
         // File mode must be 0600.
         let mode = std::fs::metadata(file_path(&base)).unwrap().permissions().mode() & 0o777;
@@ -1907,7 +1923,7 @@ mod tests {
                     &serde_json::json!({
                         "poll_secret": "b".repeat(64),
                         "link_code": "WXYZ5678",
-                        "url": "https://service.example/d/WXYZ5678",
+                        "url": format!("http://{}/d/WXYZ5678", req.header("host").unwrap()),
                         "expires": now_ms() + 60_000,
                     }),
                 ),
@@ -1933,7 +1949,7 @@ mod tests {
                     &serde_json::json!({
                         "poll_secret": "c".repeat(64),
                         "link_code": "INT12345",
-                        "url": "https://service.example/d/INT12345",
+                        "url": format!("http://{}/d/INT12345", req.header("host").unwrap()),
                         "expires": now_ms() + 60_000,
                     }),
                 ),
@@ -1972,7 +1988,7 @@ mod tests {
                         &serde_json::json!({
                             "poll_secret": "d".repeat(64),
                             "link_code": "LOST1234",
-                            "url": "https://service.example/d/LOST1234",
+                            "url": format!("http://{}/d/LOST1234", req.header("host").unwrap()),
                             // As seen by a device whose clock runs far ahead.
                             "expires": 1,
                         }),

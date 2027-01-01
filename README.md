@@ -805,7 +805,8 @@ make pools there. The device signs in only when you run `puddle up` or start it 
 
 `--service https://service.example` uses a console of your own instead.
 
-`puddle up` prints what the service will see and a URL to open in your browser. Approve the
+`puddle up` prints what the service will see and a sign-in URL on the configured console host.
+It requires HTTPS unless the console itself uses HTTP on a loopback address. Approve the
 device there with your passkey, and it belongs to your organization. The link is saved in
 `service.json` (mode `0600`). While `puddle start` runs, the device reports its Puddle version,
 the version of its system, the free and total space of the disk with its pools, storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
