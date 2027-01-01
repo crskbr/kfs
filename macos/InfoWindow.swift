@@ -214,7 +214,7 @@ struct InfoView: View {
     }
 
     private func waiting(_ paths: [String]) -> some View {
-        section("Not on a storage device") {
+        section("Not there yet") {
             ForEach(paths.prefix(200), id: \.self) { Text($0).font(.callout).lineLimit(1).truncationMode(.middle) }
             if paths.count > 200 { Text("and more").font(.callout).foregroundStyle(.secondary) }
         }
