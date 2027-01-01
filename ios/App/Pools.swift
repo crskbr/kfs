@@ -104,8 +104,8 @@ struct PoolStateView: View {
         else if row.waiting { Text("Waiting for another device to let you in.") }
         else if let status = row.status {
             Text(status.onlinePeers == 1 ? "1 other device online" : "\(status.onlinePeers) other devices online")
-            if status.onlyHere > 0 {
-                Text("\(fileCount(status.onlyHere)) only on this \(deviceKind)").foregroundStyle(.orange)
+            if let n = status.needsBackup, n > 0 {
+                Text("\(fileCount(n)) \(n == 1 ? "has" : "have") no backup online").foregroundStyle(.orange)
             }
             if !row.pending.isEmpty { Text("Some files still need to be added.") }
         }

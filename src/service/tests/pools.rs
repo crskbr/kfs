@@ -357,7 +357,7 @@ async fn running_devices_get_a_pool_from_the_console() {
     let home = |n: usize| layout::private_homes(&bases[n]).unwrap().first().cloned();
     let status = |n: usize| home(n).and_then(|h| crate::node::control::latest_status(&h).ok());
 
-    let made = create(&[(&bases[0], KeepMode::All), (&bases[1], KeepMode::Used), (&bases[2], KeepMode::Used)]);
+    let made = create(&[(&bases[0], KeepMode::All), (&bases[1], KeepMode::Recent), (&bases[2], KeepMode::Recent)]);
     state.lock().unwrap().orders.insert("d0".into(), vec![("a1".repeat(16), made)]);
     until("three devices see each other", &|| (0..3).all(|n| status(n).is_some_and(|s| s.peers.iter().filter(|p| p.online).count() == 2))).await;
     until("the order is reported", &|| state.lock().unwrap().results == [("a1".repeat(16), "done".to_owned())]).await;
@@ -367,6 +367,25 @@ async fn running_devices_get_a_pool_from_the_console() {
 
     // Each has the name it was linked with, once it said so itself.
     until("the names arrive", &|| ["d0", "d1", "d2"].iter().all(|n| opened(&home(0).unwrap()).1.view().members.values().any(|m| m.device.name == *n))).await;
+    let work = layout::work(&home(0).unwrap()).unwrap();
+    // Give each large file multiple blobs, and let the recent device fetch them as a read would.
+    for name in ["one", "two"] {
+        let mut bytes = vec![0; 6 << 20];
+        use rand::RngExt;
+        rand::rng().fill(bytes.as_mut_slice());
+        std::fs::write(work.join(name), bytes).unwrap();
+    }
+    until("the recent device sees the files and their keeper", &|| status(1).is_some_and(|s| {
+        s.offload && s.recent && s.files == 2 && s.peers.iter().any(|p| p.name == "d0" && p.keeper && p.role != "storage")
+    })).await;
+    use crate::node::control::{Request, request};
+    request(&home(1).unwrap(), &Request::Keep { path: Some(".".into()), stop: false }).await.unwrap();
+    until("the keeper sees two cached files without counting them as backups", &|| status(0).is_some_and(|s| {
+        s.used_bytes.is_some_and(|n| n >= 12 << 20) && s.last_copies == 0
+            && s.inventory.is_some_and(|i| i.held == 2 && i.needs_backup == 2)
+            && s.peers.iter().any(|p| p.name == "d1" && p.transient == Some(true) && p.files == 0 && p.held_files == Some(2))
+    })).await;
+
     let (cfg, _) = opened(&home(0).unwrap());
     let first = opened(&home(1).unwrap()).0.key().public();
     let add = order(Some(cfg.pool), first, Action::AddDevices { members: members(&[(&bases[3], KeepMode::Recent)]) });

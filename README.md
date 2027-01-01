@@ -109,8 +109,13 @@ shows why. Puddle keeps its data in `~/.puddle`. Use `--home DIR` for another pl
 
 Only copy files into a running mount. Puddle will not mount over a folder that has files in
 it. On Linux, if Puddle stops, the mount shows an error until you restart it or run
-`fusermount3 -u <mount>`. Before you turn a device off, run `puddle status`. If it says "All
-your files have a copy on another device", they stay available without this one.
+`fusermount3 -u <mount>`. Run `puddle status` to see which devices report copies, which
+files still need a backup, and how much pool data is stored here. The backup check uses
+online devices that count towards replication. A phone or a computer set to keep recent
+files can report a full copy even though it may drop it later. Offline devices show their
+last reported holdings. The stored bytes include your uploads, old versions and partly
+downloaded blobs. Room for more data is an estimate based on current free space and the
+cache limit, if set.
 
 By default, Puddle uses addresses from invites, links, other members and previous connections.
 Relays stay enabled. The Mac app and Docker use the same defaults. If all known addresses
@@ -677,10 +682,10 @@ change. Turning it on takes about a minute and a half to have an effect. Then:
 
 - Files still show, and download again when you open them. That needs a device with a copy
   to be online. Files marked with `puddle keep` stay.
-- A computer removes a file only while an online storage device holds a full copy. If the pool
-  has `--copies N`, it waits for N distinct online storage devices instead. A copy on
-  another computer is not enough. A pool without a storage device removes nothing, and
-  `puddle set` and `puddle status` say so.
+- A computer offloads a copy only while an online storage device holds it. In a pool made
+  in the console, a device set to **Keep everything** fills this role. With `--copies N`,
+  offloading waits for N distinct online devices that count towards the storage target.
+  `puddle set` and `puddle status` show when the pool lacks a device that can serve this role.
 - A device with this setting does not count its copies for the other members. A phone never
   counts. A phone's file can still leave once another computer holds a full copy.
 - This device makes no automatic copies for the pool, whatever `--replicas` says.
@@ -718,8 +723,8 @@ Storage devices and phones ignore cache time. A phone also ignores `recent`.
 Leaving stops the pool here and deletes its data from this device. Puddle first checks your
 files. It refuses, and says how many are affected, while any of these is true:
 
-- Some of your files exist only on this device.
-- This device holds the last copy of files from other members.
+- Some of your files have no other copy that counts towards replication.
+- Some data kept on behalf of the pool has no other counted copy.
 - Some files are still being indexed.
 
 `--force` skips the check. Leaving while Puddle is not running also needs it.
@@ -851,7 +856,8 @@ how each is set up, which you also choose in the console:
   hold each file. It has the pool key, so do not use it on a computer that you do not trust.
   For that, make a pool on the command line and add a [storage device](#storage-devices).
 - **Keep what is used**: keeps the files you open there, up to its limit, or 5 GB if none is set.
-- **Keep recent files**: frees space sooner, once other devices hold a file.
+- **Keep recent files**: keeps recently used files until it needs space and enough online
+  devices set to **Keep everything** report copies.
 
 Adding a device, removing one and changing its settings are also approved with a passkey. No
 device can do these by itself, so `puddle invite` and `puddle remove` refuse in such a pool. A

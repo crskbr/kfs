@@ -34,7 +34,7 @@ pub use files::Files;
 #[cfg(feature = "cli")]
 pub use leave::leave;
 pub use members::Role;
-pub use node::{Discovery, PuddleStatus, PeerStatus, Status};
+pub use node::{Discovery, PuddleStatus, PeerStatus, Inventory, Status};
 pub use settings::Saved;
 pub use swarm::TransferSample;
 
@@ -66,7 +66,7 @@ pub mod cli {
     pub mod members { pub use crate::members::{Log, Role}; }
     pub mod node {
         pub use crate::node::{
-            ApprovalResult, Discovery, PuddleStatus, PeerStatus, PendingSummary, Status,
+            ApprovalResult, Discovery, PuddleStatus, PeerStatus, Inventory, PendingSummary, Status,
             all_pending_enrollments, cancel_pending_enrollment, enroll, get, now_ms, pending_enrollment, recover,
             request_approval,
         };

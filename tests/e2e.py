@@ -2934,7 +2934,8 @@ def offloading(t):
         n.cli("set", "--offload", "on")
     on = time.time()
     until("both offload", lambda: all(n.status()["offload"] and n.status()["replicas"] == 0 for n in (a, b)))
-    assert "Nothing leaves this device until the pool has a storage device" in a.cli("set")
+    assert "To free space by offloading, the pool needs a storage device" in a.cli("set")
+    assert "To free space by offloading, the pool needs a storage device" in a.cli("status")
     # Long enough for a file to settle, and for each to stop waiting for the other.
     while time.time() - on < 95:
         assert a.status()["cached"] == b.status()["cached"] == total, (a.status(), b.status())
@@ -2950,7 +2951,7 @@ def offloading(t):
     until("alice keeps only the marked file", lambda: a.status()["cached"] == sealed(len(data["kept"])), 60)
     until("bob keeps nothing", lambda: b.status()["cached"] == 0, 60)
     assert a.status()["files"] == b.status()["files"] == 2 and a.status()["only_here"] == 0
-    assert "Nothing leaves" not in a.cli("set")
+    assert "Offloading frees space once an online storage device has a copy" in a.cli("set")
     t.ok("both free their space once a storage device has the files")
 
     # Carol's full copies would count for alice's replication, so she goes offline here.
@@ -3088,12 +3089,15 @@ def offline_files(t):
     until("both files listed", lambda: listing(b.mnt) == {"docs/", "docs/deep.txt", "note.txt"})
     until("only alice has them", lambda: a.status()["only_here"] == 2)
     assert a.status()["only_here_bytes"] == sealed(len("alice's note")) + sealed(len("deep down"))
-    t.ok("status counts the two files that exist only on alice, at their encrypted size")
+    assert "2 files have no backup online" in a.cli("status")
+    assert a.status()["used_bytes"] == a.status()["only_here_bytes"]
+    t.ok("status counts two files needing backup and includes their encrypted bytes in space used")
     start = time.time()
     b.hears("alice")
     a.stop()
     b.loses("alice")
     until("bob counts two unavailable", lambda: b.status()["unavailable"] == 2)
+    assert "2 files currently unavailable to this device" in b.cli("status")
     assert listing(b.mnt) == {"docs/", "docs/deep.txt", "note.txt"} and os.listdir(b.mnt / "docs") == ["deep.txt"]
     read = time.time()
     try:
@@ -3435,6 +3439,9 @@ def chunked(t):
     assert not leaks(box.home, [b"video.bin", orig[:1024], orig[15 * MB:15 * MB + 1024]])
     before_cached = box.status()["cached"]
     before_blobs = box.status()["files"]
+    assert a.status()["used_bytes"] == before_cached
+    assert a.status()["inventory"] == {"held": 1, "needs_backup": 0}
+    assert a.peer("box")["held_files"] == a.peer("bob")["held_files"] == 1
     assert before_blobs > 1, f"expected multiple blobs on storage, got {before_blobs}"
     t.ok(f"30 MB chunked file replicated to storage and bob ({before_cached / MB:.2f} MB in {before_blobs} blobs)")
 

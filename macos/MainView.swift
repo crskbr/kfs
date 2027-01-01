@@ -392,10 +392,13 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(safety.color)
             }
-            if let last = pool.status?.lastCopies, last > 0 {
-                Label("Last copy of \(count(last, "file")) from other members", systemImage: "exclamationmark.circle")
+            if let status = pool.status, let used = status.usedBytes {
+                let space = ByteCountFormatter.string(fromByteCount: Int64(clamping: used), countStyle: .file)
+                let item = status.role == "storage" ? "blob" : "file"
+                let text = status.inventory.map { "\(count($0.held, item)) · \(space) stored" } ?? "\(space) stored"
+                Label(text, systemImage: "internaldrive")
                     .font(.callout)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
             }
             if let damaged = pool.status?.damaged, damaged > 0 {
                 Label("\(damaged) damaged \(damaged == 1 ? "copy" : "copies") waiting for a good one from another device", systemImage: "exclamationmark.triangle")
@@ -453,22 +456,26 @@ struct PoolRow: View {
         if let error = pool.error { return error }
         guard let status = pool.status else { return "Starting…" }
         if status.role == nil { return "Joining" }
-        if status.peers.isEmpty { return "\(count(status.files, "file")) · only on this device" }
+        let items = count(status.files, status.role == "storage" ? "blob" : "file")
+        if status.peers.isEmpty { return items }
         let online = status.peers.filter(\.online).count
-        return "\(count(status.files, "file")) · \(online) of \(count(status.peers.count, "other device")) online"
+        return "\(items) · \(online) of \(count(status.peers.count, "other device")) online"
     }
 
     /// Nil when there is nothing to say, or when puddle is too old to report it.
     private var safety: (text: String, symbol: String, color: Color)? {
-        guard let status = pool.status, let onlyHere = status.onlyHere, let unindexed = status.unindexed,
-              status.shared > 0 || unindexed > 0
-        else { return nil }
-        if status.shared > 0 && onlyHere == 0 && unindexed == 0 {
-            return ("All your files have a copy on another device", "checkmark.circle", .secondary)
+        guard let status = pool.status else { return nil }
+        let unindexed = status.unindexed ?? 0
+        let needsBackup = status.inventory?.needsBackup ?? status.onlyHere ?? 0
+        if needsBackup > 0 {
+            let item = status.role == "storage" ? "blob" : "file"
+            let text = "\(count(needsBackup, item)) \(needsBackup == 1 ? "has" : "have") no backup online"
+            return (unindexed > 0 ? text + " · still indexing \(count(unindexed, "file"))" : text,
+                    "exclamationmark.circle", .orange)
         }
-        if onlyHere == 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
-        let text = "\(count(onlyHere, "file")) \(onlyHere == 1 ? "exists" : "exist") only on this device"
-        return (unindexed > 0 ? text + " · still indexing" : text, "exclamationmark.circle", .orange)
+        if unindexed > 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
+        guard status.files > 0, status.inventory != nil else { return nil }
+        return ("Every \(status.role == "storage" ? "blob" : "file") has a backup online", "checkmark.circle", .secondary)
     }
 
     private func transferBytes(_ bytes: Double) -> String {
@@ -486,9 +493,7 @@ struct PoolRow: View {
 
     private var unavailable: String? {
         guard let n = pool.status?.unavailable, n > 0 else { return nil }
-        return n == 1
-            ? "1 file is unavailable until the device holding it comes online"
-            : "\(n) files are unavailable until the devices holding them come online"
+        return "\(count(n, "file")) currently unavailable"
     }
 
     private func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
@@ -666,7 +671,9 @@ struct SettingsSheet: View {
 
     private var isAdmin: Bool { pool.status?.role == "admin" }
 
-    private var hasStoragePeer: Bool { pool.status?.peers.contains { $0.role == "storage" } == true }
+    private var governed: Bool { pool.status?.governed == true }
+
+    private var hasStoragePeer: Bool { pool.status?.peers.contains { $0.keeper == true || $0.role == "storage" } == true }
 
     /// The choices, plus the current value if it is not one of them. Forever comes last.
     private var historyOptions: [Int] {
@@ -695,12 +702,13 @@ struct SettingsSheet: View {
                         Picker("Files on this Mac", selection: $offload) {
                             ForEach(OffloadMode.allCases) { Text($0.title).tag($0) }
                         }
-                        Text(offload.detail)
+                        Text(offload.detail(governed: governed))
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if offload.removesFiles && !hasStoragePeer {
-                            Label("Nothing is removed until the pool has a storage device.", systemImage: "exclamationmark.circle")
+                            Label(governed ? "Offloading needs a device set to keep everything." : "Offloading needs a storage device.",
+                                  systemImage: "exclamationmark.circle")
                                 .font(.callout)
                                 .foregroundStyle(.orange)
                                 .fixedSize(horizontal: false, vertical: true)

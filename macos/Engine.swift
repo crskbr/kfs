@@ -37,6 +37,7 @@ struct Peer: Decodable, Identifiable {
     /// Missing from older versions of puddle.
     let withheld: Bool?
     let files: Int
+    let keeper: Bool?
 }
 
 struct TransferSample: Decodable {
@@ -113,6 +114,14 @@ struct PoolStatus: Decodable {
     let unavailable: Int?
     let damaged: Int?
     let replicas: Int?
+    let usedBytes: UInt64?
+    let inventory: Inventory?
+
+    struct Inventory: Decodable {
+        let held: Int
+        let needsBackup: Int
+    }
+
     let cacheLimit: Int?
     /// Whether the user set a space limit. Missing from older versions of puddle.
     let cacheLimited: Bool?
@@ -303,14 +312,16 @@ enum OffloadMode: String, CaseIterable, Identifiable {
         }
     }
 
-    var detail: String {
+    func detail(governed: Bool) -> String {
+        let holders = governed ? "online devices set to keep everything" : "online storage devices"
+        let backup = "Offloading requires a backup on \(holders). Files marked “Keep on this Mac” stay."
         switch self {
         case .off:
             return "Your own files stay on this Mac. Copies of other members’ files stay while they fit in the space below."
         case .recent:
-            return "Least recently used files leave this Mac when space is needed, once an online storage device has a full copy. They download again when you open them, while that device is online. Other computers don’t count. Files marked “Keep on this Mac” stay."
+            return "When space is needed, the least recently used files leave first. " + backup
         case .on:
-            return "A file leaves this Mac about a minute after you last use it, once an online storage device has a full copy. It downloads again when you open it, while that device is online. Other computers don’t count. Files marked “Keep on this Mac” stay."
+            return "A file can leave this Mac after it has been idle for about a minute. " + backup
         }
     }
 }
@@ -1029,7 +1040,8 @@ func diagnostics(_ pools: [Pool]) -> String {
         lines.append("Waiting: \(s.waiting != nil), mounted: \(s.mount != nil)")
         lines.append("Peers online: \(s.peers.filter(\.online).count) of \(s.peers.count)")
         lines.append("Files: \(s.files)")
-        for (label, count) in [("Only here", s.onlyHere), ("Last copies", s.lastCopies),
+        if let used = s.usedBytes { lines.append("Pool data stored: \(used) bytes") }
+        for (label, count) in [("Only here", s.onlyHere), ("Files or blobs needing backup", s.inventory?.needsBackup),
                                ("Unindexed", s.unindexed), ("Unavailable", s.unavailable), ("Damaged", s.damaged),
                                ("Replica target", s.replicas)] {
             if let count { lines.append("\(label): \(count)") }

@@ -1755,6 +1755,11 @@ impl View {
         }).collect()
     }
 
+    /// Whether this pool was made in the console, where all devices are equal.
+    pub fn is_governed(&self) -> bool {
+        self.governed.is_some()
+    }
+
     /// Whether this device is there to hold copies for the others: a storage device, or a
     /// member that the console told to keep everything.
     pub fn keeps_copies(&self, id: &EndpointId) -> bool {

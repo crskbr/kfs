@@ -2154,6 +2154,14 @@ impl Core {
         copy_room(limit, self.cache_used(st), self.disk_available(), self.volume().1)
     }
 
+    pub(super) fn status_room(&self, cached: u64) -> Option<u64> {
+        let (available, total) = self.volume();
+        (total > 0).then(|| {
+            let limit = self.set.cache_limited().then(|| self.set.cache_limit());
+            copy_room(limit, cached, available, total)
+        })
+    }
+
     /// How much of the pool this device could hold in all, now that it holds `holds`. Free
     /// space moves all the time, so the room is rounded down to 100 MB unless a limit sets it.
     #[cfg(feature = "service")]
@@ -4214,6 +4222,11 @@ mod tests {
 
         let s = core.fresh_status();
         assert_eq!((s.files, s.shared, s.only_here, s.only_here_bytes), (1, 1, 1, total_bytes));
+        assert_eq!(s.last_copies, 0, "chunks of my current file are not other members’ files");
+        assert_eq!(s.used_bytes, Some(total_bytes));
+        assert!(s.cached < total_bytes, "the cache charge does not include own uploads");
+        let i = s.inventory.unwrap();
+        assert_eq!((i.held, i.needs_backup), (1, 1));
         assert_eq!(files.backup("movie.bin").await?, Backup { files: 1, backed_up: 0 });
         assert_eq!(core.only_here(), HashSet::from([body.hash]));
 
@@ -4235,6 +4248,7 @@ mod tests {
         core.state.write().unwrap().peers.insert(peer2.ann.addr.id, peer2);
         let s = core.fresh_status();
         assert_eq!((s.only_here, s.only_here_bytes), (0, 0));
+        assert_eq!(s.inventory.unwrap().needs_backup, 0);
         assert_eq!(files.backup("movie.bin").await?, Backup { files: 1, backed_up: 1 });
         assert!(core.only_here().is_empty());
 
