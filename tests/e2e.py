@@ -2586,6 +2586,12 @@ def sign_in_key(t):
         assert key not in b.log.read_text()
         t.ok("the container uses the key only on first start")
 
+        manual = t.node("manual")
+        manual.extra_env = {"PUDDLE_KEY": key, "PUDDLE_SERVICE": url}
+        assert json.loads(manual.cli("up", "--json"))["linked"]
+        assert len(attempts) == 4 and attempts[-1][1] and attempts[-1][0] != attempts[-2][0]
+        t.ok("puddle up also accepts a sign-in key from its startup environment")
+
         c = t.node("existing").create()
         c.proc = subprocess.Popen([BIN, "--home", str(c.home), "start", "--no-mount", "--relay", "none", "--no-discovery"],
                                   stdout=open(c.log, "a"), stderr=subprocess.STDOUT,

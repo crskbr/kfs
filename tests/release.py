@@ -1,11 +1,28 @@
-"""Exercise the release gate without contacting GitHub or publishing anything."""
+"""Check the build workflows and exercise the release gate offline."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import tomllib
+
+for workflow in Path(".github/workflows").iterdir():
+    if workflow.suffix not in (".yml", ".yaml"):
+        continue
+    for number, line in enumerate(workflow.read_text().splitlines(), 1):
+        use = re.match(r"\s*(?:-\s+)?uses:\s+(\S+)(.*)", line)
+        if use is None:
+            continue
+        action, comment = use.groups()
+        action = action.strip("'\"")
+        if action.startswith(("./", "docker://")):
+            continue
+        _, _, ref = action.rpartition("@")
+        assert re.fullmatch(r"[0-9a-f]{40}", ref) and re.fullmatch(r"\s+# v\d[^\s]*\s*", comment), (
+            f"{workflow}:{number}: pin the action to a full commit SHA with a version comment"
+        )
 
 version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
 build = int(subprocess.check_output(["git", "log", "-1", "--format=%ct"]))

@@ -159,6 +159,11 @@ and Puddle does the rest. A write is answered only once it is in the `work` fold
 file or folder changes on another device, Puddle tells the extension, which drops what it had
 cached. Linux uses FUSE.
 
+The CLI has its own control socket. On Linux it uses the pool home if the socket path fits.
+Otherwise it uses a short name under the user's private temporary directory, as on macOS.
+With a shared temporary directory it makes a private subdirectory. If the name still exceeds
+the system limit, the error asks for a shorter `TMPDIR`.
+
 `puddle set --mount off` unmounts a pool that keeps running (`mount` in `settings.json`). It is
 separate from ejecting, which macOS and other programs also do, and which Puddle undoes. Puddle
 never forces this unmount: a program with a file open could then not save it, so Puddle keeps
@@ -210,7 +215,8 @@ one before it by the same author.
 
 - **Connections.** The transport proves which device is at the other end. Each side checks it
   against the member list, which is what makes removal real. Only asking to join and
-  downloading a file with a link are open to others.
+  downloading a file with a link are open to others. A device answers up to eight join
+  requests at once and up to two per device. A nonmember has five seconds to send its request.
 - **User directory.** A keyed admin signs a label for a personal ID in this
   pool. Seal it with the current pool key and bind the ciphertext to the pool
   and ID. An empty payload clears the label. Keep that operation as the head

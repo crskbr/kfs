@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Commands from the command line to a running pool, over a local socket. Only the
 //! daemon touches the member list, the index and the blob store.
-use std::path::Path;
+use std::{
+    os::unix::{fs::{DirBuilderExt, MetadataExt}, net::SocketAddr},
+    path::Path,
+};
 
 use anyhow::bail;
 use serde_json::{Value, json};
@@ -78,18 +81,67 @@ pub struct Checkout {
     tree: Arc<Tree>,
 }
 
-// Unix socket paths are limited to 103 bytes on macOS and 107 on Linux. macOS has
-// a per-user temporary directory, so use that with a digest of the canonical pool
-// path. On Linux /tmp is shared with other users, so it is only the fallback for
-// a pool path that is too long.
+// Keep the socket in the pool home on Linux when it fits. macOS normally has a
+// private temporary directory, where the canonical home is represented by a digest.
 pub(super) fn socket_path(home: &Path) -> Result<PathBuf> {
-    let home = home.canonicalize()?;
+    socket_path_in(&home.canonicalize()?, &std::env::temp_dir())
+}
+
+fn socket_path_in(home: &Path, temp: &Path) -> Result<PathBuf> {
     let private = home.join("control.sock");
-    if cfg!(target_os = "linux") && private.as_os_str().len() <= 107 {
+    if cfg!(target_os = "linux") && SocketAddr::from_pathname(&private).is_ok() {
         return Ok(private);
     }
     let id = blake3::hash(home.as_os_str().as_encoded_bytes());
-    Ok(std::env::temp_dir().join(format!("puddle2-{}", &id.to_hex()[..24])))
+    let name = format!("puddle2-{}", &id.to_hex()[..24]);
+    let uid = rustix::process::geteuid().as_raw();
+    let is_private = |info: &std::fs::Metadata| info.is_dir() && info.uid() == uid && info.mode() & 0o777 == 0o700;
+    let info = temp.metadata().context("checking the control socket temporary directory")?;
+    ensure!(temp.is_absolute() && info.is_dir(), "the control socket needs an absolute temporary directory");
+    let dir = if is_private(&info) {
+        temp.to_owned()
+    } else {
+        ensure!((info.uid() == uid || info.uid() == 0) && (info.mode() & 0o022 == 0 || info.mode() & 0o1000 != 0),
+            "the control socket needs a private temporary directory");
+        temp.join(format!("puddle-{uid}"))
+    };
+    let socket = dir.join(name);
+    SocketAddr::from_pathname(&socket).context("control socket path is too long; set TMPDIR to a shorter directory")?;
+    if dir != temp {
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).context("creating the private control socket directory"),
+        }
+        let info = dir.symlink_metadata().context("checking the private control socket directory")?;
+        ensure!(is_private(&info), "the control socket directory must be owned by this user and have mode 0700");
+    }
+    Ok(socket)
+}
+
+#[test]
+fn long_control_socket_paths_use_a_private_directory_or_report_the_length() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Path::new("/tmp").join(format!("puddle-control-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&temp)?;
+    let result = (|| {
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))?;
+        let home = temp.join("pool".repeat(32));
+        let socket = socket_path_in(&home, &temp)?;
+        let parent = socket.parent().unwrap();
+        assert_ne!(parent, temp);
+        assert_eq!(parent.metadata()?.mode() & 0o777, 0o700);
+        assert_eq!(socket_path_in(&home, &temp)?, socket);
+        std::os::unix::net::UnixListener::bind(socket)?;
+
+        let long_temp = temp.join("directory".repeat(16));
+        std::fs::DirBuilder::new().mode(0o700).create(&long_temp)?;
+        let error = socket_path_in(&home, &long_temp).unwrap_err();
+        assert!(error.to_string().contains("control socket path is too long"));
+        Ok(())
+    })();
+    std::fs::remove_dir_all(temp)?;
+    result
 }
 
 #[cfg(feature = "cli")]

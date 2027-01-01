@@ -659,8 +659,30 @@ async fn pool_path(base: &Path, name: &str) -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[cfg(feature = "service")]
+type StartupKey = Option<Result<zeroize::Zeroizing<String>>>;
+
+fn main() -> Result<()> {
+    let key = std::env::var_os("PUDDLE_KEY");
+    if key.is_some() {
+        // SAFETY: This is the binary entry point, before the runtime or any threads start.
+        unsafe { std::env::remove_var("PUDDLE_KEY") };
+    }
+    #[cfg(feature = "service")]
+    let key: StartupKey = key.filter(|key| !key.is_empty()).map(|key| {
+        key.into_string().map(zeroize::Zeroizing::new).map_err(|_| anyhow::anyhow!("invalid PUDDLE_KEY"))
+    });
+    #[cfg(not(feature = "service"))]
+    drop(key);
+
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(
+        #[cfg(feature = "service")]
+        key,
+    ))
+}
+
+async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> {
+    debug_assert!(std::env::var_os("PUDDLE_KEY").is_none());
     let filter = tracing_subscriber::EnvFilter::try_from_env("PUDDLE_LOG")
         .unwrap_or_else(|_| "error,puddle=info".into());
     let cli = Cli::parse();
@@ -722,7 +744,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "service")]
     if let Cmd::Up { service, name, status, json, key, key_file } = cli.cmd {
         ensure!(pool_empty, "linking applies to the whole home, omit --pool");
-        return run_up(&base, service, name, status, json, key, key_file).await;
+        return run_up(&base, service, name, status, json, key, key_file, startup_key).await;
     }
     #[cfg(feature = "service")]
     if let Cmd::Down = cli.cmd {
@@ -1241,10 +1263,10 @@ async fn main() -> Result<()> {
             }
             let stop = stop_signal(args.exit_with_stdin)?;
             #[cfg(feature = "service")]
-            if all && std::env::var_os("PUDDLE_KEY").is_some_and(|v| !v.is_empty())
-                && puddle::cli::service::load(&base)?.is_none() && let Some(key) = environment_key()?
+            if let Some(key) = startup_key && all && puddle::cli::service::load(&base)?.is_none()
             {
                 use puddle::cli::service;
+                let key = key?;
                 let url = environment_service()?;
                 let url = url.as_deref().unwrap_or(service::CONSOLE);
                 println!("{}", service::disclosure(&service::validate_service_url(url)?));
@@ -1428,16 +1450,7 @@ fn environment_service() -> Result<Option<String>> {
 }
 
 #[cfg(feature = "service")]
-fn environment_key() -> Result<Option<zeroize::Zeroizing<String>>> {
-    match std::env::var("PUDDLE_KEY") {
-        Ok(key) => Ok((!key.is_empty()).then(|| zeroize::Zeroizing::new(key))),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(_) => bail!("invalid PUDDLE_KEY"),
-    }
-}
-
-#[cfg(feature = "service")]
-async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool, key: Option<String>, key_file: Option<PathBuf>) -> Result<()> {
+async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, show_status: bool, json: bool, key: Option<String>, key_file: Option<PathBuf>, startup_key: StartupKey) -> Result<()> {
     use puddle::cli::service;
     if show_status {
         println!("{}", format_up_status(&service::status(base)?, json)?);
@@ -1462,7 +1475,7 @@ async fn run_up(base: &Path, service_url: Option<String>, name: Option<String>, 
         } else if let Some(key) = key {
             Some(zeroize::Zeroizing::new(key))
         } else {
-            environment_key()?
+            startup_key.transpose()?
         };
         if let Some(key) = key {
             if !json { println!("{}", service::disclosure(&service::validate_service_url(url)?)); }

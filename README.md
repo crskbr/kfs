@@ -827,7 +827,8 @@ or start it with `PUDDLE_KEY`.
 
 `--service https://service.example` uses a console of your own instead.
 
-`puddle up` prints what the service will see and a URL to open in your browser. Approve the
+`puddle up` prints what the service will see and a sign-in URL on the configured console host.
+It requires HTTPS unless the console itself uses HTTP on a loopback address. Approve the
 device there with your passkey, and it belongs to your organization. The link is saved in
 `service.json` (mode `0600`). While `puddle start` runs, the device reports its Puddle version,
 the version of its system, the free and total space of the disk with its pools, storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
@@ -855,7 +856,8 @@ and save it in a file only the server account can read.
 
 You can also set `PUDDLE_KEY` for `puddle up` or `puddle start`. Avoid `puddle up --key KEY`
 on shared machines because the key can appear in shell history and process lists.
-For your own console set `PUDDLE_SERVICE` to its address. If a reply is lost, retry with
+Puddle removes `PUDDLE_KEY` from its environment at startup so child processes do not
+inherit it. For your own console set `PUDDLE_SERVICE` to its address. If a reply is lost, retry with
 the same key and data directory. An older console refuses key sign-in. Use the browser
 flow with older versions.
 
