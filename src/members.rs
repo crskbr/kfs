@@ -606,6 +606,19 @@ impl Log {
             .collect()
     }
 
+    /// The latest signed orders that removed a device here. A device says so to the console, which
+    /// then need not take the word of the one that carried it out.
+    #[cfg(feature = "service")]
+    pub fn removal_orders(&self, view: &View) -> Vec<crate::orders::Hex32> {
+        let Some((by, founding)) = founding(self.pool, &self.ops) else { return vec![] };
+        let mut orders: Vec<_> = self.ops.values().filter_map(|s| s.order(&by, founding)).map(|s| &s.order)
+            .filter(|o| matches!(&o.action, Action::RemoveDevice { device } if view.removed.contains(device)))
+            .map(|o| (std::cmp::Reverse(o.issued_ms), o.id.0)).collect();
+        orders.sort_unstable();
+        orders.dedup();
+        orders.into_iter().take(16).map(|(_, id)| crate::orders::Hex32(id)).collect()
+    }
+
     #[cfg(feature = "service")]
     pub fn has_order(&self, order: &crate::orders::Order) -> bool {
         self.ops.values().any(|s| matches!(&s.op.body, Body::Ordered { signed } if signed.order == *order))

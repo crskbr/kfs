@@ -833,7 +833,8 @@ device there with your passkey, and it belongs to your organization. The link is
 the version of its system, the free and total space of the disk with its pools, storage use, limit, offload setting, which passkeys it trusts, and each pool's derived ID, name,
 size, role, held bytes and completeness, with this device's own public key there and its
 owner's. A device that keeps everything also reports how much of the pool it could hold, and how
-many copies the pool asks for. It never sends file names, paths, contents, member lists, addresses, private keys or
+many copies the pool asks for. In a pool made in the console, each device also reports the IDs of
+the latest removals you signed that it has heard of. It never sends file names, paths, contents, member lists, addresses, private keys or
 invites.
 
 `puddle up --status` shows whether this device is linked and when it last reported, without

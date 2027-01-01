@@ -2624,8 +2624,13 @@ impl Core {
             Some(crate::service::ReportedSettings { settings,
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()) })
         });
+        let removals = {
+            let m = self.members.read().unwrap();
+            m.view.governed.is_some().then(|| m.log.removal_orders(&m.view))
+        };
         crate::service::PoolSnapshot {
             settings: reported,
+            removals,
             pool: self.pool,
             device: self.ep.id(),
             person,
