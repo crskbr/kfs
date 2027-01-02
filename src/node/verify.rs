@@ -100,6 +100,9 @@ struct Progress {
     started: u64,
 }
 
+#[cfg(test)]
+thread_local! { static CURSOR_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl Progress {
     /// Whether there is something to check now. Starts the next round when it is time.
     fn due(&mut self, now: u64) -> bool {
@@ -113,8 +116,15 @@ impl Progress {
     }
 
     fn rest(&self, mut copies: Vec<(Hash, u64)>) -> Vec<(Hash, u64)> {
-        copies.sort_unstable_by_key(|(h, _)| h.to_hex().to_string());
-        copies.retain(|(h, _)| self.after.as_ref().is_none_or(|a| *h.to_hex().to_string() > **a));
+        copies.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        if let Some(after) = &self.after {
+            let skip = copies.partition_point(|(h, _)| {
+                #[cfg(test)]
+                CURSOR_CHECKS.with(|n| n.set(n.get() + 1));
+                h.to_hex().as_str() <= after.as_str()
+            });
+            copies.drain(..skip);
+        }
         copies
     }
 }
@@ -599,11 +609,15 @@ mod tests {
         let mut p = Progress::default();
         assert!(p.due(1000));
         let all = p.rest(copies.clone());
-        assert_eq!(all.len(), 20);
+        let mut reference = copies.clone();
+        reference.sort_by_key(|(h, _)| h.to_hex().to_string());
+        assert_eq!(all, reference);
         p.after = Some(all[7].0.to_hex().to_string());
         let mut p: Progress = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
         assert!(p.due(2000) && p.started == 1000);
+        CURSOR_CHECKS.with(|n| n.set(0));
         assert_eq!(p.rest(copies), all[8..]);
+        assert!((1..=6).contains(&CURSOR_CHECKS.with(|n| n.get())));
         p.after = None;
         assert!(!p.due(1000 + EVERY - 1));
         assert!(p.due(1000 + EVERY));
