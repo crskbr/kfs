@@ -70,6 +70,7 @@ A change often works in one place and is missing in another. Check each of these
     python3 tests/stress.py store_removed burst       # lost disks, dead servers, fast overwrites
     python3 tests/scale.py --files 10000              # CPU, memory and disk after cargo build --release
     macos/build.sh                                    # dist/Puddle.app and dist/Puddle.dmg
+    ios/release.sh                                    # signed iOS build; see docs/releases.md
     scripts/check-apple.sh                            # type-check for macOS and iOS, also on Linux
 
 - For a longer local run use `python3 tests/random_pool.py --minutes 20`. Run it separately
