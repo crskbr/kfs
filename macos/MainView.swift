@@ -465,9 +465,18 @@ struct PoolRow: View {
     /// Nil when there is nothing to say, or when puddle is too old to report it.
     private var safety: (text: String, symbol: String, color: Color)? {
         guard let status = pool.status else { return nil }
+        return Self.safety(status)
+    }
+
+    static func safety(_ status: PoolStatus) -> (text: String, symbol: String, color: Color)? {
+        guard status.role != nil else { return nil }
+        func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
         let unindexed = status.unindexed ?? 0
         if let copies = status.copies, status.mode != nil {
             let item = status.role == "storage" ? "blob" : "file"
+            if copies.short && copies.shortItems == 0 {
+                return ("Pool data awaiting replication", "exclamationmark.circle", .orange)
+            }
             if copies.shortItems > 0 {
                 return ("\(count(copies.shortItems, item)) awaiting \(copies.target == 1 ? "stable storage" : "replication")", "exclamationmark.circle", .orange)
             }
@@ -477,6 +486,7 @@ struct PoolRow: View {
                 ? ("Extend · One stable copy required", "externaldrive", .secondary)
                 : ("Replicate ×\(copies.target) · Copy target met", "checkmark.circle", .secondary)
         }
+        if status.mode != nil { return nil }
         let needsBackup = status.inventory?.needsBackup ?? status.onlyHere ?? 0
         if needsBackup > 0 {
             let item = status.role == "storage" ? "blob" : "file"

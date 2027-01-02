@@ -19,7 +19,7 @@ pub enum Problem {
     Unavailable, NotMember, NoSpace, Cancelled, Damaged,
     /// From `Light`: the file's chunk list is larger than the light client reads at once.
     TooLarge,
-    UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize },
+    UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize, recovery: bool },
 }
 
 impl std::fmt::Display for Problem {
@@ -210,6 +210,12 @@ pub fn free_space(dir: &Path) -> Result<u64> {
     Ok(v.f_bavail.saturating_mul(v.f_frsize))
 }
 
+/// The catalog has already been removed when leave retires the active config.
+pub fn retired(base: &Path, name: &str) -> Result<bool> {
+    let dir = home(base, name)?;
+    Ok(leave::is_leaving(&dir) && !dir.join("config.json").try_exists()?)
+}
+
 /// The ID of a pool, without its keys.
 pub fn pool_id(base: &Path, name: &str) -> Result<String> {
     Ok(data_encoding::HEXLOWER.encode(config::metadata(&home(base, name)?)?.pool.as_bytes()))
@@ -336,9 +342,10 @@ impl Session {
         if !force {
             let mut status = self.core.fresh_status();
             status.unindexed = self.core.unshared().await?;
-            if let Some(risk) = leave::risks(&status) {
+            let recovery = self.core.set.home.join("recovery.key").try_exists()?;
+            if recovery || leave::risks(&status).is_some() {
                 return Err(Problem::UnsafeLeave {
-                    only_here: risk.only_here, last_copies: risk.last_copies, unindexed: risk.unindexed,
+                    only_here: status.only_here, last_copies: status.last_copies, unindexed: status.unindexed, recovery,
                 }.into());
             }
         }
@@ -427,7 +434,7 @@ fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_
         leave::finish(dir, name, dest, Some(store), give_up, lose_unsaved).map_err(|e| match e.downcast_ref::<leave::Unsaved>() {
             Some(unsaved) => {
                 tracing::warn!("some files could not be saved: {unsaved}");
-                Problem::UnsafeLeave { only_here: unsaved.0.len(), last_copies: 0, unindexed: 0 }.into()
+                Problem::UnsafeLeave { only_here: unsaved.0.len(), last_copies: 0, unindexed: 0, recovery: false }.into()
             }
             None => e,
         })?.0.filter(|d| d.exists())

@@ -308,9 +308,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Show which devices hold a file, whether a storage device has it, and its versions
+    /// Show which devices hold a file, whether it meets the copy target, and its versions
     ///
-    /// For a folder, counts the files in it that are on a storage device and lists the rest.
+    /// For a folder, counts the files that meet the copy target and lists the rest.
     Info {
         /// A path inside the pool, or the full path of something in a mounted pool
         path: String,

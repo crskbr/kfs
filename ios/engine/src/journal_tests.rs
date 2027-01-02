@@ -389,6 +389,19 @@ fn a_new_folder_deleted_with_an_old_file_in_it() {
 }
 
 #[test]
+fn leave_propagates_a_missing_journal_key() {
+    let (app, c) = ready(&[]);
+    app.create_in(&c, "root", "edit", Some(b"only copy")).unwrap();
+    let (id, key) = app.memory.all().into_iter().find(|(id, _)| id.starts_with("journal-")).unwrap();
+    app.memory.delete(id.clone()).unwrap();
+    for force in [false, true] {
+        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), force), Err(EngineError::KeysMissing));
+    }
+    app.memory.save(id, key).unwrap();
+    assert_eq!(app.waiting(), 1);
+}
+
+#[test]
 fn waiting_changes_can_be_saved_or_dropped() {
     let (app, c) = ready(&[("a.txt", b"one")]);
     let a = c.item(shown(&c)["a.txt"].0.clone()).unwrap();
@@ -396,7 +409,10 @@ fn waiting_changes_can_be_saved_or_dropped() {
     let d = app.create_in(&c, "root", "d", None).unwrap();
     app.create_in(&c, &d.id, "a.txt", Some(b"new")).unwrap();
     assert_eq!(app.waiting(), 3);
-    assert!(matches!(app.engine.leave("test".into(), text(app.dir.path()), false), Err(EngineError::UnsafeLeave { unindexed: 3, .. })));
+    for force in [false, true] {
+        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), force), Err(EngineError::Waiting));
+        assert_eq!(app.waiting(), 3);
+    }
     let out = app.dir.path().join("out");
     fs::create_dir(&out).unwrap();
     assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(), 2);

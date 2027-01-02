@@ -105,7 +105,7 @@ impl Journal {
     /// Without the key nothing can be read, or added in a way that can be read later.
     pub fn open(base: &Path, pool: &str, keys: &dyn KeyStore) -> Result<Option<Self>> {
         let Some(key) = keys.load(key_id(pool))? else {
-            return if Self::at(base, pool).exists() { Err(EngineError::KeysMissing) } else { Ok(None) };
+            return if Self::at(base, pool).try_exists().map_err(disk)? { Err(EngineError::KeysMissing) } else { Ok(None) };
         };
         Ok(Some(Self { dir: folder(base, pool), key: key.try_into().map_err(|_| EngineError::KeysMissing)? }))
     }
@@ -192,7 +192,7 @@ impl Journal {
 
     fn connect(&self) -> Result<Option<Connection>> {
         let path = self.dir.join("journal.sqlite");
-        if !path.exists() { return Ok(None) }
+        if !path.try_exists().map_err(disk)? { return Ok(None) }
         let db = db::open(&path, false).map_err(sql)?;
         Self::durable(&db)?;
         match Self::version(&db)? {

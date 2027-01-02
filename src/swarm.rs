@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use bao_tree::ChunkNum;
 use iroh::{Endpoint, EndpointId, endpoint::{Connection, ConnectionError}};
 use iroh_blobs::{
     Hash,
@@ -598,6 +599,22 @@ impl Swarm {
             Ok(_) => Ok(()),
             Err(_) => Err(conn.close_reason()),
         }
+    }
+
+    /// Have a peer show that it has a blob, by a random piece of it that is checked against the
+    /// hash. Nothing is stored. Unlike `ask` this says something about all of the blob.
+    pub(crate) async fn prove(&self, peer: EndpointId, hash: Hash, size: u64) -> Result<()> {
+        let chunk = ChunkNum(rand::random_range(0..size.div_ceil(1024).max(1)));
+        let attempt = async {
+            let conn = self.connect(peer).await?;
+            iroh_blobs::get::request::get_chunk_probe(&conn, &hash, chunk).await?;
+            anyhow::Ok(())
+        };
+        let shown = timeout(STALL, attempt).await.context("no answer").and_then(|r| r);
+        if shown.is_err() {
+            self.disconnect(peer);
+        }
+        shown
     }
 
     /// Ask a peer which parts of a blob it has, cached briefly.
