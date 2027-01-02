@@ -841,7 +841,8 @@ def mount_fails(t):
     (a.work / "file.bin").write_bytes(os.urandom(MB))
     until("the server stores the file", lambda: server.status()["cached"] >= sealed(MB))
     until("and says why there is no folder", lambda: "has no folder here" in server.log.read_text())
-    assert server.status()["mount"] is None and "is not empty" in server.status()["mount_error"]
+    until("its status says so too", lambda: "is not empty" in (server.status().get("mount_error") or ""))
+    assert server.status()["mount"] is None
     assert (server.mnt / "in-the-way").exists()
     t.ok("a server that cannot mount still stores copies")
 
@@ -2765,8 +2766,9 @@ def every_pool(t):
         b.cli("create", "second", "--name", "bob")
         until("second pool mounts", lambda: os.path.ismount(mnt / "second"))
         until("failure is reported", lambda: "is not empty" in log.read_text())
-        info = {p["name"]: p for p in json.loads(b.cli("pools", "--json"))}
-        assert "is not empty" in info["blocked"]["error"]
+        infos = lambda: {p["name"]: p for p in json.loads(b.cli("pools", "--json"))}
+        until("the pool says why", lambda: "is not empty" in (infos()["blocked"]["error"] or ""))
+        info = infos()
         if sys.platform == "darwin":
             assert info["blocked"]["status"] is None
         else:

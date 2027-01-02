@@ -401,9 +401,9 @@ async fn run(
                     if !wanted && mounted.is_none() && let Some(dir) = &mount {
                         std::fs::remove_dir(dir).ok();
                     }
-                    // Switched on again, it is tried at once and its failure told again.
+                    // Nothing to show now. Later it is tried at once, and a failure told again.
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
-                    if !wanted && mount_error.take().is_some() {
+                    if (!wanted || !core.readable()) && mount_error.take().is_some() {
                         next_try = std::time::Instant::now();
                     }
                     // Only once there is something to show: a device that is still joining
