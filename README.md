@@ -7,17 +7,61 @@ people you invite share. On a Mac it is a volume in Finder; on Linux it is `~/pu
 Devices talk to each other directly, with no central server. Files are encrypted
 before they leave the device that made them.
 
+- **Mac:** download the [Mac app](#mac-app).
+- **Linux:** run the [install script](#linux).
+- **Docker:** use the [compose file](#docker), for a server that is always on.
+
+To build it from source instead:
+
     git clone https://github.com/puddlefs/puddle.git puddle-src && cd puddle-src
     cargo build --release
     alias puddle=$PWD/target/release/puddle
 
 Do not clone into `~/puddle`: that is where Puddle mounts your pools on Linux.
 
-macOS 27 needs one setting turned on, once, described under Mac app. Linux mounts through FUSE and needs `fusermount3`, from the
-fuse3 package (`sudo apt install fuse3`, or the same package on your distro). Puddle runs
-as your normal user, not root.
+## Linux
+
+    curl -fsSL https://puddlefs.com/install.sh | sh
+
+This puts the newest numbered alpha in `~/.local/bin/puddle`, or in `/usr/local/bin` if you run it as
+root. It works on any distribution, on x86-64 and 64-bit ARM. Puddle itself runs as your normal
+user, not root. Showing pools as folders goes through FUSE and needs `fusermount3`, from the
+fuse3 package (`sudo apt install fuse3`, or the same package on your distro). Then sign in to
+[the console](#the-console) and start it:
+
+    puddle up
+    puddle start
+
+Puddle does not update itself on Linux. Run the install command again, then restart `puddle start`.
+To install a particular [release](https://github.com/puddlefs/puddle/releases), name its address:
+
+    curl -fsSL https://puddlefs.com/install.sh | PUDDLE_DOWNLOAD=https://github.com/puddlefs/puddle/releases/download/vVERSION sh
+
+To uninstall, stop Puddle and delete that one file. Your pools stay in `~/.puddle`.
+
+## Docker
+
+For an x86-64 server. In an empty folder, which should not be `~/puddle`:
+
+    curl -fsSLO https://puddlefs.com/compose.yaml
+    docker compose up -d
+    docker compose exec puddle puddle up
+
+Approve the link that the last command prints, and add the device to a pool in
+[the console](#the-console) as a **Storage box**. The console also sets how much space it may use.
+Without a limit, Puddle leaves 5% of the disk free (at least 2 GB, at most 20 GB).
+
+The container keeps its keys and its encrypted copies in the volume `data`. To keep them on another
+disk, put its path in place of `data` in `compose.yaml`. `docker compose down --volumes` deletes
+that volume, and with it any file that no other device holds.
+
+To update, run `docker compose pull` and then `docker compose up -d`. To show the pools as
+folders, see [Give another Docker container access to a pool](#give-another-docker-container-access-to-a-pool).
+To join with an invite instead of the console, see [Storage devices](#storage-devices).
 
 ## Mac app
+
+macOS 27 needs one setting turned on, once, described below.
 
 Download [Puddle.dmg](https://github.com/puddlefs/puddle/releases/download/latest/Puddle.dmg), the
 newest numbered alpha for Apple silicon Macs, or build `dist/Puddle.dmg` yourself:
@@ -829,12 +873,15 @@ A full device can retain extra copies until enough other holders confirm them.
 Check `puddle status` for files that still need space.
 
 On an admin device, `puddle invite --role storage`. On the storage device,
-`puddle join <ticket> --name server`. The repository's `compose.yaml` runs one in Docker
-(`puddle start --no-mount --cache 100G`, up to 100 GB for each pool). Put the invite in a
-file named `.env` next to it, then run `docker compose up -d`:
+`puddle join <ticket> --name server`, or run it in [Docker](#docker). There, put the invite in a
+file named `.env` next to `compose.yaml`, then run `docker compose up -d`:
 
     PUDDLE_JOIN=<ticket>
     PUDDLE_NAME=server
+    PUDDLE_CACHE=100G
+
+`PUDDLE_CACHE` is the space it may use for each pool. Without it, a device that joined with an invite
+keeps up to 5 GB.
 
 `PUDDLE_JOIN` takes several invites separated by spaces, and also works for `puddle start`
 outside Docker. Pools the device is already in are skipped, so it can stay set after the
@@ -874,8 +921,8 @@ A device joined with a storage invite cannot mount the folder.
 
 1. Create an empty directory such as `/srv/puddle` owned by the Puddle container's
    `PUID` and `PGID`. Its host mount must support shared propagation.
-2. In `compose.yaml`, set `command: start` so the console controls mounting and
-   space limits. Uncomment the `rshared` bind mount and FUSE settings. Keep the
+2. In `compose.yaml`, remove `--no-mount` so the console controls mounting, and
+   uncomment the `rshared` bind mount and FUSE settings. Keep the
    existing `/data` volume private to Puddle.
 3. Run the app as the same user and group. Add this bind mount under the app's
    `volumes` so it sees the pools even after Puddle restarts.
