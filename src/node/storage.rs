@@ -369,12 +369,12 @@ pub struct Staged {
     /// The index generation that includes it.
     #[serde(skip)]
     generation: u64,
-    /// Since this start, the file list has had the version that the file was last equal to.
-    /// If it is not there any more, the pool has replaced it.
-    #[serde(skip)]
+    /// The file list has had the version that the file was last equal to. If it is not there
+    /// any more, the pool has replaced it. Says nothing of a list that came from its copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) known: bool,
     /// What `clean` was before a restored list turned out not to have the version.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) lost: Option<Meta>,
 }
 
@@ -393,6 +393,7 @@ impl Staged {
     /// Have the file count as changed, so that it is shared again.
     pub(super) fn forget_clean(&mut self) {
         self.lost = self.clean.take();
+        self.known = false;
     }
 
     /// The list has the version after all: another device had it.
@@ -404,12 +405,13 @@ impl Staged {
     fn recover(&mut self, record: Option<&Record>) {
         let Some(pending) = self.pending.take() else { return };
         // A crash may have occurred on either side of the index rename.
-        let committed = record.is_some_and(|r| r.heads.iter().any(|h| {
-            matches!(&h.body, Body::File(f) if Some(f.plain) == self.base && f.exec == pending.exec)
-        }));
+        let committed = record.is_some_and(|r| {
+            r.files().chain(r.past.iter().map(|p| &p.body)).any(|f| Some(f.plain) == self.base && f.exec == pending.exec)
+        });
         if !committed {
             self.base = pending.previous;
             self.clean = None;
+            self.known = false;
         }
     }
 }
@@ -2518,7 +2520,7 @@ impl Core {
             match self.copy_kept(&path, &mut elsewhere) {
                 Some(true) => {}
                 Some(false) => continue,
-                // The file list has not had this version since the start: it came from an older
+                // The file list never had this version, as far as is known: it came from an older
                 // copy of itself. This is then all there is of the version, and it is shared
                 // again like a file that changed.
                 None => {

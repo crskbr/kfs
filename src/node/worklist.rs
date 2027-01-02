@@ -82,7 +82,8 @@ impl Core {
     /// Any other list can lack a version too, if a crash undid its last change. Then a version
     /// counts that is there under another name, as after the renaming of a folder.
     ///
-    /// What the list has now is marked as known. Changes from others can take it out later.
+    /// What the list has now is marked as known, also for later starts. Changes from others can
+    /// take it out. What a list from its copy lacks was never known to it, whatever the mark says.
     pub(super) fn recover_staged(&self) {
         let restored = super::list_copy::unfinished(&self.set.home);
         let clean: Vec<(String, Key)> = {
@@ -93,15 +94,19 @@ impl Core {
         let (known, unknown): (Vec<_>, Vec<_>) = clean.into_iter().partition(|(path, base)| {
             if restored { self.list_has(path, *base) } else { self.copy_kept(path, &mut elsewhere).is_some() }
         });
+        let mut marked = false;
         {
             let mut st = self.state.write().unwrap();
             for (path, _) in &known {
                 if let Some(file) = st.staged.get_mut(path) {
-                    file.known = true;
+                    marked |= !std::mem::replace(&mut file.known, true);
                 }
             }
         }
         if unknown.is_empty() {
+            if marked {
+                self.save_staged();
+            }
             return;
         }
         tracing::warn!(files = unknown.len(), "the file list does not know some files in the work folder; sharing them again");
@@ -139,10 +144,13 @@ impl Core {
         if lost.is_empty() {
             return;
         }
-        let wait = self.copied.recovering() && self.started.elapsed() < LOST_WAIT;
+        // A device on its own has nobody to wait for.
+        let others = self.members.read().unwrap().view.members.keys().any(|id| *id != self.ep.id() && *id != self.pool);
+        let wait = others && self.copied.recovering() && self.started.elapsed() < LOST_WAIT;
         for (path, base) in lost {
             let found = self.list_has(&path, base);
-            if let Some(file) = self.state.write().unwrap().staged.get_mut(&path) {
+            // It may have been replaced by now.
+            if let Some(file) = self.state.write().unwrap().staged.get_mut(&path).filter(|s| s.lost.is_some() && s.base == Some(base)) {
                 if found { file.found() } else if !wait { file.lost = None }
             }
         }
@@ -520,22 +528,28 @@ mod tests {
     async fn a_version_that_the_pool_replaced_does_not_come_back() {
         use crate::index::Body;
         // Others changed the file more often than the list says at first, or so long ago that
-        // the history has ended. Both before the copy here went, and both also after a crash.
-        for (crashed, deleted) in [(false, false), (false, true), (true, false), (true, true)] {
+        // the history has ended. All before the copy here went, and also with a crash before the
+        // change came, or after it.
+        for (crashed, deleted) in [("no", false), ("no", true), ("before", false), ("before", true), ("after", false), ("after", true)] {
             let (home, work, mut core, stop) = pool(&[("f", "old"), ("other", "newer")]).await;
             let mut again = None;
-            if crashed {
-                crash(core, &work).await;
-                core = {
-                    let (core, stop) = open(&home, &work).await;
-                    again = Some(stop);
-                    core
-                };
+            for now in ["before", "after"] {
+                if crashed == now {
+                    crash(core, &work).await;
+                    core = {
+                        let (core, stop) = open(&home, &work).await;
+                        again = Some(stop);
+                        core
+                    };
+                }
+                if now == "before" {
+                    assert!(work.join("f").exists());
+                    let other = core.state.read().unwrap().index.records["other"].heads[0].body.clone();
+                    forget(&core, if deleted { Body::Deleted } else { other });
+                    assert!(core.saved().await);
+                }
             }
-            assert!(work.join("f").exists());
-            let other = core.state.read().unwrap().index.records["other"].heads[0].body.clone();
-            forget(&core, if deleted { Body::Deleted } else { other });
-            assert!(core.saved().await);
+            core.import_now().await;
             core.settle_on_stop().await;
             assert!(!work.join("f").exists(), "crashed {crashed}, deleted {deleted}");
             core.import_now().await;
@@ -605,7 +619,14 @@ mod tests {
         };
         core.rebuild();
         core.copied.recover();
+        {
+            let mut m = core.members.write().unwrap();
+            let me = m.view.members[&core.ep.id()].clone();
+            m.view.members.insert(crate::node::testing::stranger(), me);
+        }
         core.import_now().await;
+        core.save_staged();
+        assert!(core.load_staged()["f"].lost.is_some(), "after another start it would not wait");
         assert!(core.state.read().unwrap().index.records.get("f").is_none(), "shared before the others were asked");
         // Another device has the list with f, and deleted it since.
         let mut gone = f;

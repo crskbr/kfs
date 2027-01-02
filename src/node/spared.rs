@@ -681,10 +681,12 @@ mod tests {
         // pool there is always one, and the copy would never be written again.
         core.state.write().unwrap().generation += 1;
         assert!(attempt(false).await);
+        // Only the note that they are saved is missing. Had they changed, the device could save
+        // them before the next line.
         {
             let mut st = core.state.write().unwrap();
             st.generation += 1;
-            st.spared.revision += 1;
+            st.spared.saved = u64::MAX;
         }
         assert!(!attempt(false).await);
         assert!(attempt(true).await, "there is no later time when it stops");
