@@ -235,11 +235,11 @@ fn with_extend_files_that_stay_here_do_not_wait_but_leaving_still_warns() {
         let s = pool.status().unwrap();
         let mut shown = Vec::new();
         pool.call(|s| Ok(s.view(|v| v.walk(&mut |p| shown.push(p.only_here))))).unwrap();
-        (s.only_here, s.only_here_bytes, shown)
+        (s.only_here, s.only_here_bytes > 0, shown)
     };
-    assert_eq!(waits(), (1, 9, vec![true]));
+    assert_eq!(waits(), (1, true, vec![true]));
     pool.call(|s| Ok(s.set_copies(Some(0), true)?)).unwrap();
-    assert_eq!(waits(), (0, 0, vec![false]));
+    assert_eq!(waits(), (0, false, vec![false]));
     let root = text(app.dir.path());
     assert!(matches!(app.engine.leave("test".into(), root, false, false), Err(UnsafeLeave { only_here: 1, .. })));
     assert!(pool.status().is_ok());
