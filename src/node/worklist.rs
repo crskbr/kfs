@@ -564,6 +564,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_contents_saved_again_before_a_crash_stay() {
+        for deleted in [false, true] {
+            let (home, work, core, stop) = pool(&[("f", "old")]).await;
+            if deleted {
+                let _gate = core.mount_gate.write().await;
+                std::fs::remove_file(work.join("f")).unwrap();
+                core.unstage("f");
+                core.delete("f");
+            } else {
+                std::fs::write(work.join("f"), "newer").unwrap();
+                shared(&core, 1).await;
+            }
+            assert!(core.saved().await);
+            let index = std::fs::read(home.join("index.json")).unwrap();
+            std::fs::write(work.join("f"), "old").unwrap();
+            shared(&core, 1).await;
+            // As when it dies right after the import: work.json is ahead of the list.
+            let list = {
+                let mut st = core.state.write().unwrap();
+                st.staged.get_mut("f").unwrap().unpublish((!deleted).then(|| *blake3::hash(b"newer").as_bytes()));
+                serde_json::to_vec(&st.staged).unwrap()
+            };
+            crash(core, &work).await;
+            drop(stop);
+            std::fs::write(home.join("index.json"), index).unwrap();
+            std::fs::write(home.join("work.json"), list).unwrap();
+            std::fs::remove_file(home.join("work.log")).ok();
+
+            let (core, _stop) = open(&home, &work).await;
+            shared(&core, 1).await;
+            core.settle_on_stop().await;
+            assert_eq!(versions(&core, "f").await, (1, vec!["old".to_string()]), "deleted {deleted}");
+            end(home, core).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_version_dropped_by_others_and_kept_here_lets_its_copy_go() {
         use crate::{index::Body, node::testing::{Solo, stranger}};
         let solo = Solo::new("spared-staged").await;
