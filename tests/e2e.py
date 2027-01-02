@@ -3240,18 +3240,21 @@ def replicating_many(t):
     a.create().start()
     # An index entry can precede the completed-blob inventory used for replication.
     # Use one status sample and require all the encrypted bytes before inviting peers.
+    # The chunk list of the big file may still be missing, since its size is not known here.
     def complete_inventory():
         s = a.status()
-        if s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total:
-            return s["only_here_bytes"]
-    expected = until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
+        return s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total
+    until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
     a.cli("set", "--mode", "replicate", "--replicas", "3")
     c = t.node("carol", flags=[])
     small = t.node("small", flags=["--cache", "5M"])
     start = time.time()
     for n in (c, small):
         n.join(a.invite()).start().wait_role()
-    until("carol holds everything", lambda: (c.status() or {}).get("cached") == expected, 90)
+    def same():
+        held = c.status()["cached"]
+        return held > total and held == a.status()["cached"] and held
+    expected = until("carol holds everything", same, 90)
     t.ok(f"carol copied 313 files ({sum(sizes) / MB:.1f} MB, {expected / MB:.1f} MB encrypted) in {time.time() - start:.1f}s")
     until("small fills its cache", lambda: small.status()["cached"] > 4 * MB, 60)
     for _ in range(10):
