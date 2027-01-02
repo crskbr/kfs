@@ -273,6 +273,8 @@ struct State {
     wanted_empty: bool,
     /// The index version used for wanted and mine.
     wanted_generation: u64,
+    /// Counts the changes of `wanted` and `past`.
+    wanted_revision: u64,
     /// Blobs of files this device added or changed last.
     mine: HashSet<Hash>,
     /// File blobs stored here, whole or in part.

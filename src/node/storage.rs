@@ -586,8 +586,9 @@ struct Candidate {
 #[derive(Default)]
 struct Queue {
     items: std::collections::VecDeque<Candidate>,
-    /// The index generation and the marks that it was worked out for, and when.
-    made_for: (u64, Option<Instant>),
+    /// The index generation, the wanted blobs and the marks that it was worked out for, and
+    /// when. A storage device has no index, and learns what is wanted from the editors.
+    made_for: (u64, u64, Option<Instant>),
     filled: Option<Instant>,
 }
 
@@ -1268,6 +1269,9 @@ impl Core {
             }
             wanted.keys().filter(|h| !current.contains(*h)).copied().collect()
         };
+        if st.past != past || st.wanted != wanted {
+            st.wanted_revision += 1;
+        }
         st.past = past;
         let me = self.ep.id();
         let mut mine = HashSet::new();
@@ -2681,7 +2685,10 @@ impl Core {
 
     /// Work out the copies to make if none are left, or if the files or marks changed.
     fn refill(&self, queue: &mut Queue, now: Instant) {
-        let made_for = (self.state.read().unwrap().generation, self.marks.read().unwrap().refreshed);
+        let made_for = {
+            let st = self.state.read().unwrap();
+            (st.generation, st.wanted_revision, self.marks.read().unwrap().refreshed)
+        };
         if queue.items.is_empty()
             || queue.made_for != made_for && queue.filled.is_none_or(|t| now.saturating_duration_since(t) >= REFILL)
         {
@@ -3945,10 +3952,19 @@ mod tests {
         assert!(!has(&queue));
         core.refill(&mut queue, now + REFILL);
         assert!(has(&queue));
-        // The same after a change of the marks.
+        // The same when only what is wanted changed, as on a storage device.
+        core.state.write().unwrap().wanted.remove(&hashes[5]);
+        core.state.write().unwrap().wanted_revision += 1;
+        core.refill(&mut queue, now + REFILL * 2);
+        assert!(!has(&queue));
+        core.state.write().unwrap().wanted.insert(hashes[5], 100);
+        core.state.write().unwrap().wanted_revision += 1;
+        core.refill(&mut queue, now + REFILL * 3);
+        assert!(has(&queue));
+        // And after a change of the marks.
         core.state.write().unwrap().wanted.remove(&hashes[5]);
         core.marks.write().unwrap().refreshed = Some(now);
-        core.refill(&mut queue, now + REFILL * 2);
+        core.refill(&mut queue, now + REFILL * 4);
         assert!(!has(&queue) && !queue.items.is_empty());
 
         // A batch is limited in bytes too.

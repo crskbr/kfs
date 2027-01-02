@@ -499,7 +499,7 @@ impl Core {
             path = link.path.clone();
             Ok(())
         })?;
-        self.publish.notify_one();
+        self.publish_soon();
         Ok(json!(format!(
             "Cancelled the link to {path:?}. Devices that are offline learn of it when they are back. \
              Copies already downloaded stay where they are"
