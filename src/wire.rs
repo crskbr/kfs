@@ -4,7 +4,8 @@
 //! readers ignore trailing bytes, so fields can be added at the end.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    time::{Duration, Instant},
+    sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Result, ensure};
@@ -19,6 +20,8 @@ const MIN_VERSION: u8 = 2;
 /// Announcement version sent by builds that understand chunked files.
 pub const CHUNKS_VERSION: u8 = 3;
 pub const OFFLINE_AFTER: Duration = Duration::from_secs(35);
+/// A sleep this long is noticed, and no peer counts as online until it is heard again.
+const SLEPT: Duration = Duration::from_secs(10);
 /// Members silent for longer than this no longer count as holding copies.
 const KNOWN_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const MAX_ROOT: u64 = 1 << 20;
@@ -245,6 +248,46 @@ pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(postcard::take_from_bytes(bytes)?.0)
 }
 
+/// `Instant` stands still while the machine sleeps, so what was heard before a sleep would
+/// still look fresh after it. The wall clock goes on, which shows that there was one.
+struct Clocks {
+    mono: Instant,
+    wall: SystemTime,
+    woke: Option<Instant>,
+}
+
+impl Clocks {
+    /// When the machine was last seen to wake up, if it did.
+    fn woke(&mut self, mono: Instant, wall: SystemTime) -> Option<Instant> {
+        let passed = wall.duration_since(self.wall).unwrap_or_default();
+        // A clock that is set forward looks the same, which only makes peers wait for a heartbeat.
+        if passed.saturating_sub(mono.duration_since(self.mono)) >= SLEPT {
+            self.woke = Some(mono);
+        }
+        (self.mono, self.wall) = (mono, wall);
+        self.woke
+    }
+}
+
+static CLOCKS: LazyLock<Mutex<Clocks>> =
+    LazyLock::new(|| Mutex::new(Clocks { mono: Instant::now(), wall: SystemTime::now(), woke: None }));
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// When the machine last woke up, in nanoseconds after `STARTED`, or 0 if it did not. Kept
+/// apart so that `Peer::online`, which is asked about every blob, only reads a number.
+static WOKE: AtomicU64 = AtomicU64::new(0);
+
+/// Compare the clocks. Called every second, and before anything is dropped because of what
+/// an online peer lists, since a sleep may have ended just now.
+pub fn tick() {
+    let started = *STARTED;
+    // Read under the lock, so that the times stay in order.
+    let mut clocks = CLOCKS.lock().unwrap();
+    if let Some(woke) = clocks.woke(Instant::now(), SystemTime::now()) {
+        let after = woke.saturating_duration_since(started).as_nanos();
+        WOKE.store(u64::try_from(after).unwrap_or(u64::MAX).max(1), Ordering::SeqCst);
+    }
+}
+
 /// Another member, as last heard.
 pub struct Peer {
     pub ann: Announcement,
@@ -265,7 +308,10 @@ impl Peer {
     }
 
     pub fn online(&self) -> bool {
-        self.last_seen.is_some_and(|t| t.elapsed() < OFFLINE_AFTER)
+        let woke = WOKE.load(Ordering::SeqCst);
+        self.last_seen.is_some_and(|t| {
+            t.elapsed() < OFFLINE_AFTER && (woke == 0 || t >= *STARTED + Duration::from_nanos(woke))
+        })
     }
 
     /// Online now, or heard from within `KNOWN_FOR`: its copies count.
@@ -277,6 +323,21 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sleep_is_noticed() {
+        let (mono, wall) = (Instant::now(), SystemTime::now());
+        let mut clocks = Clocks { mono, wall, woke: None };
+        let after = |m: u64, w: u64| (mono + Duration::from_secs(m), wall + Duration::from_secs(w));
+        let (m, w) = after(100, 100);
+        assert_eq!(clocks.woke(m, w), None, "a long time awake");
+        // Twenty seconds awake, and a minute asleep.
+        let (m, w) = after(120, 180);
+        assert_eq!(clocks.woke(m, w), Some(m));
+        let (later, w) = after(121, 181);
+        assert_eq!(clocks.woke(later, w), Some(m), "what was heard before stays old");
+        assert!(clocks.woke(later, wall).is_some(), "a clock set back changes nothing");
+    }
 
     #[test]
     fn a_wanted_listing_says_which_blobs_are_old() {

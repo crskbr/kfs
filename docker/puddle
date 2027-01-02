@@ -8,6 +8,10 @@ if [ "$(id -u)" = 0 ] && [ "$PUID" != 0 ]; then
     # fusermount3 refuses to work for a user without a name.
     getent passwd "$PUID" > /dev/null || echo "puddle:x:$PUID:$PGID::/data:/bin/sh" >> /etc/passwd
     [ "$(stat -c %u /data)" = "$PUID" ] || chown "$PUID:$PGID" /data
+    # Data from a run with another PUID. chown does a folder after what is in it, so one that
+    # was cut short runs again.
+    data=$(stat -c %u /data/.puddle 2> /dev/null) || data=$PUID
+    [ "$data" = "$PUID" ] || chown -R "$PUID:$PGID" /data/.puddle
     exec setpriv --reuid "$PUID" --regid "$PGID" --clear-groups /usr/local/libexec/puddle "$@"
 fi
 exec /usr/local/libexec/puddle "$@"

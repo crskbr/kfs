@@ -63,6 +63,7 @@ A change often works in one place and is missing in another. Check each of these
 ## Build and test
 
     cargo test --workspace                            # unit tests, seconds
+    PUDDLE_MODEL_SEEDS=2000 cargo test index::model   # more random pools, on the index alone
     cargo build && python3 tests/e2e.py sharing       # only the scenarios you name
     python3 tests/random_pool.py --seed 1 --steps 10  # one random pool after cargo build
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
@@ -73,6 +74,9 @@ A change often works in one place and is missing in another. Check each of these
 
 - For a longer local run use `python3 tests/random_pool.py --minutes 20`. Run it separately
   from the full suite. The seed repeats the operations, but crash timing can change.
+- The unit tests include some random pools on the index alone (`src/index/model.rs`). For a change
+  to merging, versions or history run some thousands with `PUDDLE_MODEL_SEEDS`, about 50 s for
+  2000. A failure names its seed; `PUDDLE_MODEL_SEEDS=41..42` repeats that one.
 - `tests/stress.py` takes about ten minutes in full and CI runs all of it. Run what fits your
   change: anything that stores, drops, repairs or publishes copies needs it.
 - While editing, run the unit tests and the scenarios your change affects. Run the full

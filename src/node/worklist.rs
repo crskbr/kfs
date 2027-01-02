@@ -36,7 +36,11 @@ impl Core {
     pub(super) fn load_staged(&self) -> HashMap<String, Staged> {
         let (list, log) = (self.set.home.join("work.json"), self.set.home.join("work.log"));
         let bytes = std::fs::read(list).unwrap_or_default();
-        let mut staged: HashMap<String, Staged> = serde_json::from_slice(&bytes).unwrap_or_default();
+        let mut staged: HashMap<String, Staged> = serde_json::from_slice(&bytes)
+            .inspect_err(|e| if !bytes.is_empty() {
+                tracing::warn!("work.json is damaged; checking the files in the work folder again: {e}")
+            })
+            .unwrap_or_default();
         let changes = std::fs::read_to_string(&log).unwrap_or_default();
         let mut whole = changes.starts_with(&header(&bytes));
         if whole {

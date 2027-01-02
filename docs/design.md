@@ -40,12 +40,24 @@ modified time, an author, and a file, a folder or a deletion. When records merge
 Clocks never decide which edit survives. They only choose which conflicting version keeps the
 plain name: the newest, except that a version some online device can serve goes before one
 that none can. A conflict name that would be too long, or that a file already has, is changed
-until the version can be shown.
+until the version can be shown. Restoring an old version replaces the one that is shown, and
+other conflicting ones stay. The restored one keeps the plain name, so it may get a later time than it had.
 
 A device counts its own edits in version vectors under a random name. The name belongs to one
 copy of the pool's data: a copy restored from a backup gets a new one, or it would reuse old
 numbers and others would take its edits for ones they have already replaced. It is recognised
-by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed.
+by the inode of `life.json`. A number says that its author had seen all lower ones. So a change
+that leaves a version of the same name alone, such as deleting one of two conflict copies, is
+counted under a second name, which that device uses for that file only. Puddle up to 0.4.1 did
+not do that. Where its numbers claim too much, a version may come back as a conflict copy after
+it was replaced, which is better than losing one.
+
+**Rolling back a whole disk or virtual machine is not noticed, and can lose edits without a trace.** The
+device reuses its old numbers, so others take what is written there for versions they have
+already replaced, and it is not in the history either. That lasts until the device has heard
+from a member that has its latest numbers. After a rollback, let it connect before anything writes to
+the pool. Files that other devices have are not affected. A copy of the pool's folder put back from a backup is safe. It must not
+sign member operations before it has heard from another member, see [Members](#members).
 
 Replaced and deleted versions are kept for 90 days, without a limit on their number: with one,
 a program that saves every few seconds pushed out the last good version within minutes. The
@@ -53,8 +65,13 @@ number of days is an operation in the member log, so that every device applies t
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
-the time that other members' announcements show. A device drops old versions only while
-members that are online agree on the time, unless it is the only member. The newest
+the time that other members' announcements show. A clock that is before the time this Puddle was
+built is plainly wrong, as on a board without a battery. The device then goes on from its own
+last change. This does not help a device without a change of its own here that hears from nobody,
+if its build is older than the keep time: what is replaced there is dated to the build, and expires
+once the time is right. A device drops old versions only while
+members that are online agree on the time, unless it is the only member. Until then it also
+shows and restores all of them. The newest
 announcement of a device wins, so one whose clock was ahead continues from its own last
 announcement, which other members send back to it.
 
@@ -390,6 +407,12 @@ one before it by the same author.
   The member that accepts a device checks these limits. The list itself cannot: it has no
   clock, and cannot tell which of two joins came first. So a dishonest member can still add
   a device to the list. The others then do not hand it the pool key.
+- **An invite that stops counting** because its maker was removed by somebody who had not heard
+  of it takes the device off the list, without a removal. A device that reaches nobody asks up to eight
+  members where it stands. If those that answer do not list it, it shows a notice. It only tells, and
+  changes nothing: an admin that was away may simply not have heard of it yet. One member
+  that does list it is enough, so a single dishonest one cannot cause this while another answers.
+  Once its own list drops it as well, it has no role left and waits with the same text.
 - **Having the key is what makes an admin count.** Such an extra device could hold an admin
   invite. So a new pool key, history setting or copy target only counts from a device given the
   key by the recovery code, or by a device that was itself given it that way. A device let in
@@ -404,6 +427,35 @@ one before it by the same author.
   remaining devices. The removal stands even if the key cannot be changed at that moment; that
   is tried again until it is done. A member that has not heard of the removal keeps serving the
   device until it does.
+- **What a removal takes from others.** The cut also voids a key that the removed device handed to
+  somebody the remover had not heard of. That device gets nothing new, as its invite predates the
+  new key. To read the file list that it saved itself, at the start and when it leaves, a device
+  therefore tries every key that was ever sealed to it, also by operations that do not count.
+  Otherwise the only copy of a file could not be opened any more. What is encrypted now never
+  depends on those keys. A storage device opens none, also if its own invite stopped counting: a
+  device off the list needs an invite or admission in the log with a role that gets keys.
+- **A number used twice.** Two operations by one author with the same number are both void, or a
+  removed device could rewrite its past. An honest author can do that too: an admin restored from
+  a backup does not know what it signed since, and the recovery code can be used on two devices
+  that are out of contact. If one of the two was a removal, the device is a member again. Counting
+  both instead is not possible, because older versions would work out another member list and another
+  current key. So replay stays as it is, and the members do this:
+  - A copy restored from a backup signs no operation, and does not help with the recovery code,
+    until it has merged the log of a member that it hears from live. `restored.json` records that
+    across restarts. The only member of a pool has nobody to wait for, and `puddle members --alone` says
+    that no other device is left. This cannot help if that member is behind as well, nor if the
+    backup is from when the device was the only member: it then finds nobody else in its list, and signs.
+  - Every device finds the same void removals in the log. While somebody who signed one may still
+    remove that device, nobody hands it a key or seals a new one to it. Void removals by others are
+    not looked at: a removed admin could otherwise keep the key from everybody.
+  - A device that finds its own removal void signs it again under a new number and then changes
+    the key. The key always changes, because an older version may have handed it over meanwhile.
+  - Any removal of such a device, also by hand or by another admin, cuts it where the void one
+    did. So nothing counts that it did while it was back, such as its invites and removals.
+  - Nobody can do that for the recovery code. `puddle status`, `puddle members`, their `--json` output
+    (`removal_undone`), the Mac app and the log name the devices until somebody removes them again. They
+    still have the key from before. Changing it at once was rejected: an older version would
+    hand over each new key, and each time the key would change again.
 - **A new key** is sealed to at most 256 devices at once, and the others are granted it
   afterwards. At most 256 older keys travel with it, taking turns between the members that made
   them. Every key opens the older ones that came with it, so the rest are still found.
@@ -438,7 +490,11 @@ one before it by the same author.
   also keeps the issue time for each action and target, so an earlier signed
   setting cannot overwrite a newer one when a server reorders delivery. A crash
   after the record but before the action loses that order: the admin must sign a
-  new one. A torn journal fails closed. No local clock participates in member-log
+  new one. A record is written at once, and taken back if the disk is full. One that was cut
+  off is filled up with zeros: its order did not run, and any order that its ID could name stays
+  refused, while others go on. An order that is delivered again after it was used up is
+  reported as done while the value it asked for is in force, and otherwise refused, since it would
+  undo what was decided later. No local clock participates in member-log
   merge. WebAuthn signature counters are not used as replay protection: synced
   passkeys commonly report zero, and the durable order IDs provide it instead.
   In a pool that was not made in the console, an order can only change the
@@ -641,7 +697,16 @@ blob of its own.
 - **Departed editors.** A storage device keeps a departed editor's `wanted` list for 30 days.
   After that it keeps it while a remaining editor does not know chunks or has not published
   `wanted`. The list is in `departed.bin`, with the time of the last departure and a checksum.
-  Editors need that time to merge the departed editor's last index and fetch its chunk lists.
+  Editors that already merged the departed editor's last index need that time to publish what
+  they need of it.
+- **What a departed editor had not passed on is lost.** Only devices with the pool key can merge
+  its index, and none accepts the list of a device that is no longer a member: it could have
+  changed it after it was removed, and nothing signed before the removal says which list was
+  its last. Every device lets go of the listings it kept for a removed member. So `puddle leave`
+  refuses until other editors' published lists hold every current version and conflict in this
+  device's list. History is not compared, since each device prunes it by its own clock. An older
+  build's list is read the same way. `puddle remove` can only warn, when the removed device was
+  not online or its last list was not read. A removal in the console does not warn.
   If `departed.bin` is damaged, the device keeps every copy. It saves the time it found the
   damage, and the same rule clears the flag and removes the file. Nothing is evicted until then.
 - **After a restart.** A storage device drops nothing as unneeded until it has the `wanted` list
@@ -712,7 +777,10 @@ An unstable device can supply a download, even the only copy, but never counts t
 the target. It offers no free space and makes no automatic replicas. It can still cache
 what it reads and download explicitly kept paths. Replication and eviction use online
 members. The checks before leaving also remember offline copies for 30 days on ordinary
-devices.
+devices. A device that slept takes every peer for offline until it hears from it again: the
+clock that times heartbeats stands still during sleep, so the wall clock is compared with it. Like eviction, leaving does not trust the list of what the pool needs while it is
+incomplete or older than the latest change to the index: every blob without another counted
+copy then stands in the way.
 
 Status reports current files for a readable pool, and wanted encrypted blobs on a storage
 device. The online protection check needs the configured number of stable holders of every
@@ -931,6 +999,11 @@ generated on this device carry that name in the existing ticket field.
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
 - A device that does not know `accept_pool` could not read a list of orders with one in it.
   Devices therefore report `can_accept_pools`, and the console refuses the order for others.
+- Member operations keep their rules about numbers used twice, so all versions work out the same
+  members and the same key. Up to 0.4.1 a device still hands the current key to a device whose
+  removal is void, does not make its own removal again, and signs at once after it was restored from a backup.
+  It accepts a removal made again like any other, and the key change that comes with it ends
+  what it handed over.
 - `Founding` and `Ordered` operations are kept but ignored by an older build. It cannot join a
   pool made in the console, and a device that goes back to one stops there: it sees only the root as
   a member, so it refuses to connect to the others and changes nothing.

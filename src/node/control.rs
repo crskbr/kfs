@@ -23,6 +23,8 @@ use crate::{
 };
 
 const DAY: u64 = 24 * 3600 * 1000;
+#[cfg(feature = "service")]
+const DONE_BEFORE: &str = "This was done before";
 /// Lines of history printed for a folder.
 const MAX_LISTED: usize = 1000;
 
@@ -51,6 +53,8 @@ pub enum Request {
     RevokeEnrollment { user: EndpointId },
     SetEnrollment { user: EndpointId, role: Option<Role> },
     Members,
+    /// The user says that no other device is left that a restored copy could hear from.
+    Alone,
     Remove { device: String, recovery: Option<String> },
     #[cfg(feature = "service")]
     RunOrder { order: crate::orders::Order, assertion: crate::orders::Assertion },
@@ -220,6 +224,7 @@ impl Core {
             let mut status = self.fresh_status();
             if self.edits() {
                 status.unindexed = self.unshared().await?;
+                status.unmerged = self.unmerged().await;
             }
             return Ok(serde_json::to_value(status)?);
         }
@@ -322,9 +327,14 @@ impl Core {
             Request::Address => return Ok(json!(self.ticket(None).encode())),
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
             Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),
+            Request::Alone => {
+                return Ok(json!(if self.go_on_alone()? { "This device can change the members, invites and settings of the pool again" }
+                    else { "Nothing to do: this device can change the member list already" }));
+            }
             Request::Remove { device, recovery } => {
-                let name = self.remove_member(&device, recovery)?;
-                return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")));
+                let (name, unseen) = self.remove_member(&device, recovery)?;
+                let lost = if unseen { ". Changes it made that had not reached this or another device with the key are not in the pool" } else { "" };
+                return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has{lost}")));
             }
             #[cfg(feature = "service")]
             Request::RunOrder { order, assertion } => {
@@ -506,7 +516,7 @@ impl Core {
 
     /// The versions of one file, or what was deleted or replaced below a folder.
     pub(crate) fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
-        let now = now_ms();
+        let now = self.history_time();
         let m = self.members.read().unwrap();
         let keep = m.view.keep();
         let st = self.state.read().unwrap();
@@ -532,7 +542,7 @@ impl Core {
     /// Bring back a version of a file, or every deleted file below a folder.
     pub(crate) async fn restore(&self, path: &str, version: Option<String>) -> Result<Vec<String>> {
         self.must_edit()?;
-        let (keep, now) = (self.keep_history(), now_ms());
+        let (keep, now) = (self.keep_history(), self.history_time());
         // No change may be made through the mount meanwhile.
         let _gate = self.mount_gate.write().await;
         let chosen: Vec<(String, FileBody, u64)> = {
@@ -565,10 +575,11 @@ impl Core {
         for (p, ..) in chosen {
             self.drop_staged(p)?;
         }
+        let shown: Vec<_> = chosen.iter().map(|(p, ..)| self.shown(p)).collect();
         self.edit(|index, me, now| {
-            for (p, f, mtime) in chosen {
+            for ((p, f, mtime), (record, plain)) in chosen.iter().zip(&shown) {
                 Self::put_dirs(index, p, me, now);
-                index.write(p, me, Body::File(f.clone()), *mtime, now);
+                index.restore(p, plain.filter(|_| record == p), me, f.clone(), *mtime, now);
             }
         });
         self.rebuild();
@@ -619,12 +630,14 @@ impl Core {
         if self.members.read().unwrap().view.governed.is_some() {
             return self.carry_out(order, assertion);
         }
-        order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        order.validate()?;
         // Only what a person added here with its check code. The passkeys that the service named
         // decide over the pools made with them, not over this one.
         let registry = Registry::load(&self.set.home)?;
         let passkey = crate::orders::authorized_key(&registry, assertion)?;
         crate::orders::verify(order, assertion, passkey)?;
+        if self.still_holds(order)? { return Ok(DONE_BEFORE.into()) }
+        order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
 
         // Refuse unsupported operations before consuming the ID. No server text
         // participates in deciding or describing an action.
@@ -659,6 +672,7 @@ impl Core {
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        if let Action::RemoveDevice { .. } | Action::RemovePerson { .. } = &order.action { self.may_sign()?; }
         crate::orders::consume_order(&self.set.home, order)?;
         match &order.action {
             Action::SetStorageLimit { bytes, .. } => {
@@ -681,11 +695,49 @@ impl Core {
         Ok(description)
     }
 
+    /// Whether this order was carried out here, and what it asked for is still so. Delivered
+    /// again, also after it expired, it then changes nothing and can be reported as done. Any
+    /// other order that was used up stays refused, or it would undo what was decided since.
+    #[cfg(feature = "service")]
+    fn still_holds(&self, order: &crate::orders::Order) -> Result<bool> {
+        use crate::orders::{Action, OffloadMode, keep_of};
+        if order.executor != self.ep.id() || order.pool_id != crate::orders::service_pool_id(&self.pool)
+            || !crate::orders::was_used(&self.set.home, order)? { return Ok(false) }
+        let m = self.members.read().unwrap();
+        let mine = |device: &EndpointId| *device == self.ep.id();
+        let saved = || crate::settings::load(&self.set.home);
+        Ok(match &order.action {
+            Action::SetCopies { copies, .. } => m.view.replicas() == *copies,
+            Action::SetHistory { days, .. } => m.view.keep() == keep_of(*days),
+            Action::SetCacheDays { device, days } => mine(device) && saved()?.cache_days == Some(*days),
+            Action::SetStorageLimit { device, bytes } => mine(device) && saved()?.cache == Some(*bytes),
+            Action::SetOffload { device, mode } => {
+                let want = match mode {
+                    OffloadMode::Off => crate::settings::Offload::Off,
+                    OffloadMode::On => crate::settings::Offload::On,
+                    OffloadMode::Recent => crate::settings::Offload::Recent,
+                }.saved();
+                let now = saved()?;
+                mine(device) && (now.offload, now.recent) == (want.offload, want.recent)
+            }
+            Action::RemoveDevice { device } => m.view.removed.contains(device),
+            Action::RemovePerson { person } => !m.view.issuer_counts().contains_key(person)
+                && !m.view.enrolled.values().any(|(user, _)| user == person),
+            // These are in the member log, which says so.
+            Action::AddDevices { .. } | Action::SetDevice { .. } | Action::CreatePool { .. } | Action::AcceptPool { .. } => false,
+        })
+    }
+
     /// In a pool made in the console every member checks the order for itself, since it goes into
     /// the member log. It is used up last: stopped halfway, it can be carried out again.
     #[cfg(feature = "service")]
     fn carry_out(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
         use crate::orders::{Action, SignedOrder};
+        if self.still_holds(order)? {
+            let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
+            self.members.read().unwrap().view.governed.as_ref().context("not a console pool")?.founding.approves(&signed)?;
+            return Ok(DONE_BEFORE.into());
+        }
         // Only the executor needs the new order. Peers receive the same SetCopies
         // operation as a local admin change, including on 0.4.
         if let Action::SetCopies { previous, copies } = order.action {
@@ -742,7 +794,7 @@ impl Core {
         if let Err(e) = crate::orders::check_unused(&self.set.home, order) {
             ensure!(written, e);
             // The service did not hear that this was done.
-            return Ok("This was done before".into());
+            return Ok(DONE_BEFORE.into());
         }
         if let Action::AddDevices { .. } = &order.action {
             crate::service::pools::mark_due(&self.set.home, &order.id)?;
@@ -763,7 +815,79 @@ impl Core {
         })
     }
 
-    pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<String> {
+    /// Returns whether that changes anything.
+    pub(super) fn go_on_alone(&self) -> Result<bool> {
+        let held = self.held_back(&self.members.read().unwrap().view);
+        self.caught_up()?;
+        Ok(held)
+    }
+
+    /// How many files have a change here, or a version, that no other member with the key has
+    /// listed. Once this device has left, nothing leads anyone to its own list, so such a change
+    /// would be lost to the pool, even with its contents on a storage device.
+    pub(crate) async fn unmerged(&self) -> usize {
+        if !self.edits() {
+            return 0;
+        }
+        let now = now_ms();
+        // Without history, which every device lets go of by its own clock.
+        let mut left: std::collections::BTreeMap<String, Record> = self.state.read().unwrap().index.records.iter()
+            .map(|(path, r)| (path.clone(), Record { heads: r.heads.clone(), ..Default::default() }))
+            .collect();
+        let lists: Vec<_> = {
+            let m = self.members.read().unwrap();
+            let st = self.state.read().unwrap();
+            // Only members who edit publish a list, once their own copy of it is saved.
+            st.peers.iter()
+                .filter(|(id, p)| **id != self.ep.id() && m.view.role(id).is_some_and(Role::edits) && p.remembered(now))
+                .filter_map(|(_, p)| p.ann.index.and_then(|(key, root)| Some((listing_key(m.ring.get(&key)?), root))))
+                .collect()
+        };
+        for (key, root) in lists {
+            let read = async {
+                anyhow::Ok(wire::read::<Root>(&self.store.blobs().get_bytes(root).await?)?)
+            };
+            let root = match read.await {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!("reading another device's list of files: {e:#}");
+                    continue;
+                }
+            };
+            let mut theirs = Index::default();
+            // A bucket that cannot be read leaves only the files in it unaccounted for.
+            let mut unread = HashSet::new();
+            for (n, hash) in root.buckets.iter().enumerate() {
+                let Some(hash) = *hash else { continue };
+                let records = async {
+                    let bytes = self.store.blobs().get_bytes(hash).await?;
+                    Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)
+                };
+                match records.await {
+                    Ok(records) => for (path, record) in records {
+                        if left.contains_key(&path) {
+                            theirs.merge(&path, &record);
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!("reading part of another device's list of files: {e:#}");
+                        unread.insert(n);
+                    }
+                }
+            }
+            // They have it if adding ours changes nothing.
+            left.retain(|path, mine| match theirs.records.contains_key(path) {
+                true => theirs.merge(path, mine),
+                // Nothing to delete on a device that never had the file.
+                false => unread.contains(&crate::index::bucket(path, root.buckets.len()))
+                    || mine.heads.iter().any(|h| h.body != Body::Deleted),
+            });
+        }
+        left.len()
+    }
+
+    /// Returns the device's name, and whether it may have made changes that this device never got.
+    pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<(String, bool)> {
         let (id, name) = {
             let m = self.members.read().unwrap();
             let others = || m.view.members.iter().filter(|(id, _)| **id != self.pool);
@@ -780,6 +904,14 @@ impl Core {
         };
         ensure!(id != self.ep.id(), "to remove this device itself, use `puddle leave`");
         let may = self.members.read().unwrap().view.may_remove(&self.ep.id(), &id);
+        // Asked before the removal, which forgets what was heard from it.
+        let unseen = {
+            let m = self.members.read().unwrap();
+            let st = self.state.read().unwrap();
+            m.view.role(&id).is_some_and(Role::edits)
+                && (!m.role.is_some_and(Role::trusted) || st.pending.contains_key(&id) || st.tried.contains_key(&id)
+                    || !st.peers.get(&id).is_some_and(Peer::online))
+        };
         if let Some(code) = recovery {
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&code)?);
             ensure!(root.public() == self.pool, "that recovery code belongs to another pool");
@@ -792,7 +924,7 @@ impl Core {
             ensure!(may, "this device may not remove {name:?}; an admin who was there before it can, or use --recovery");
             self.change_members(|log, ring| log.remove(&self.key, id, ring, now_ms()))?;
         }
-        Ok(name)
+        Ok((name, unseen))
     }
 }
 
@@ -934,7 +1066,7 @@ mod tests {
         assert_eq!(json["pools"][0]["settings"]["cache_days"], 7);
         assert_eq!(serde_json::from_value::<crate::service::ReportRequest>(json).unwrap(), report);
         assert!(!core.members.read().unwrap().log.has_order(&timed.order));
-        assert!(core.run_order(&timed.order, &timed.assertion).is_err());
+        assert_eq!(core.run_order(&timed.order, &timed.assertion).unwrap(), "This was done before");
         assert!(pools::due(&home).is_empty());
         core.run_order(&add.order, &add.assertion).unwrap();
         assert_eq!(pools::due(&home), [add.order.id]);
@@ -949,6 +1081,81 @@ mod tests {
         // Marked, but stopped before it was written down: nobody has to be told.
         let list = core.command(Request::Welcomes { order: late.order.id }).await.unwrap();
         assert_eq!(list, json!([]));
+        end(core).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// The service delivers an order again if the answer to the first time was lost.
+    #[tokio::test]
+    async fn an_order_delivered_again_is_done_while_it_holds_and_refused_once_it_would_change_something() {
+        let home = scratch();
+        let root = SecretKey::generate();
+        let a = Config::new(root.public(), "p".into(), "a".into());
+        let me = a.key().public();
+        let member = OrderMember { device: me, seal_key: Hex32(a.seal().public()),
+            settings: DeviceSettings { keep: KeepMode::Used, limit: None, mount: false } };
+        let create = sign(None, me, Action::CreatePool { name: "p".into(), copies: None, members: vec![member] }, now_ms());
+        let (log, _) = Log::found(&root, &a.as_device(), Founding { passkeys: vec![passkey(7).0], create }, now_ms()).unwrap();
+        a.init(&home, &log).unwrap();
+        let core = running(&home).await;
+        let state = |core: &Core| {
+            let m = core.members.read().unwrap();
+            (m.view.replicas(), m.view.keep(), core.status().cache_days, m.log.ops().len())
+        };
+        let now = now_ms();
+        let orders = |n: u64, copies: [u8; 2], history: [u32; 2], days: u32| [
+            sign(Some(root.public()), me, Action::SetCopies { previous: copies[0], copies: copies[1] }, now + n),
+            sign(Some(root.public()), me, Action::SetHistory { previous: history[0], days: history[1] }, now + n),
+            sign(Some(root.public()), me, Action::SetCacheDays { device: me, days }, now + n),
+        ];
+        let (first, second) = (orders(0, [2, 3], [90, 30], 7), orders(1, [3, 4], [30, 365], 1));
+        for s in &first { core.run_order(&s.order, &s.assertion).unwrap(); }
+        let before = state(&core);
+        for s in &first {
+            assert_eq!(core.run_order(&s.order, &s.assertion).unwrap(), "This was done before");
+            // Another order under the same ID, or one that nobody approved, is not that order.
+            let mut forged = s.order.clone();
+            forged.expires_ms += 1;
+            assert!(core.run_order(&forged, &s.assertion).is_err());
+        }
+        assert!(state(&core) == before);
+        for s in &second { core.run_order(&s.order, &s.assertion).unwrap(); }
+        let after = state(&core);
+        for s in &first { assert!(core.run_order(&s.order, &s.assertion).is_err(), "{:?}", s.order.action); }
+        assert!(state(&core) == after && after != before);
+        // Delivered again only after it expired.
+        let late = sign(Some(root.public()), me, Action::SetCopies { previous: 2, copies: 4 }, now - 3_600_000);
+        assert!(core.run_order(&late.order, &late.assertion).is_err());
+        std::fs::remove_file(home.join("orders-used.bin")).unwrap();
+        consume_order(&home, &late.order).unwrap();
+        assert_eq!(core.run_order(&late.order, &late.assertion).unwrap(), "This was done before");
+        end(core).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_admins_own_orders_delivered_again_are_done_while_they_hold() {
+        let home = scratch();
+        let root = SecretKey::generate();
+        let (a, b) = (Config::new(root.public(), "p".into(), "a".into()), Config::new(root.public(), "p".into(), "b".into()));
+        let (mut log, _) = Log::create(&root, a.as_device(), now_ms()).unwrap();
+        log.add(&a.key(), b.as_device(), Role::Editor, now_ms()).unwrap();
+        a.init(&home, &log).unwrap();
+        crate::orders::Registry::add(&home, passkey(7).0).unwrap();
+        let core = running(&home).await;
+        let (me, now) = (a.key().public(), now_ms());
+        let order = |action, n| sign(Some(root.public()), me, action, now + n);
+        let limit = order(Action::SetStorageLimit { device: me, bytes: 1 << 30 }, 0);
+        let mode = order(Action::SetOffload { device: me, mode: crate::orders::OffloadMode::Recent }, 0);
+        let remove = order(Action::RemoveDevice { device: b.key().public() }, 0);
+        for _ in 0..2 {
+            for s in [&limit, &mode, &remove] { core.run_order(&s.order, &s.assertion).unwrap(); }
+        }
+        assert!(core.members.read().unwrap().view.removed.contains(&b.key().public()));
+        crate::settings::save(&home, crate::settings::Saved { cache: Some(5 << 30), offload: Some(false), ..Default::default() }).unwrap();
+        for s in [&limit, &mode] { assert!(core.run_order(&s.order, &s.assertion).is_err()); }
+        assert_eq!(crate::settings::load(&home).unwrap().cache, Some(5 << 30));
+        core.run_order(&remove.order, &remove.assertion).unwrap();
         end(core).await;
         std::fs::remove_dir_all(home).unwrap();
     }

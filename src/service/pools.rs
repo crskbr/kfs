@@ -210,7 +210,7 @@ pub(super) fn join_with(base: &Path, link: &StoredLink, order_id: &Hex32, sealed
     let mut cfg = Config::with_keys(view.pool, name, crate::device_name(link.name.clone())?, &join.device(), &join.seal());
     cfg.peers = peers;
     log.name_self(&cfg.key(), cfg.as_device(), now_ms())?;
-    let home = publish(base, cfg, &log, settings, store, |_| Ok(()))?;
+    let home = publish(base, link, cfg, &log, settings, store, |_| Ok(()))?;
     tracing::info!(target: "puddle", "joined the pool in {}", home.display());
     Ok(())
 }
@@ -246,7 +246,7 @@ pub(super) fn make_with(base: &Path, link: &StoredLink, create: SignedOrder, sto
     let cfg = Config::with_keys(root.public(), name, crate::device_name(link.name.clone())?, &join.device(), &join.seal());
     let (mut log, _) = Log::found(&root, &cfg.as_device(), founding, now_ms())?;
     log.name_self(&cfg.key(), cfg.as_device(), now_ms())?;
-    publish(base, cfg, &log, &settings, store, |dir| {
+    publish(base, link, cfg, &log, &settings, store, |dir| {
         write_durable(&dir.join(RECOVERY), Zeroizing::new(crypto::recovery_encode(&root.to_bytes())).as_bytes())?;
         mark_due(dir, &order_id)
     })
@@ -277,8 +277,9 @@ pub fn is_here(base: &Path, pool_id: &str) -> Result<bool> {
 }
 
 /// Fills a folder nobody looks at, and moves it into place. Cut off before that, the next
-/// attempt starts over: nothing in it was used.
-fn publish(base: &Path, mut cfg: Config, log: &Log, settings: &DeviceSettings, store: Option<Arc<dyn KeyStore>>, more: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+/// attempt starts over: nothing in it was used. The pool does not appear if this device was
+/// signed out meanwhile.
+fn publish(base: &Path, link: &StoredLink, mut cfg: Config, log: &Log, settings: &DeviceSettings, store: Option<Arc<dyn KeyStore>>, more: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
     let pools = base.join("pools");
     create_home(&std::path::absolute(&pools)?)?;
     let staged = base.join("making-pool");
@@ -303,6 +304,16 @@ fn publish(base: &Path, mut cfg: Config, log: &Log, settings: &DeviceSettings, s
     more(&staged)?;
     cfg.init_locked(&staged, log)?;
     let home = pools.join(&cfg.name);
+    // `puddle down` checks for pools and removes the link under this lock. Holding it from
+    // here until the pool is in place means one of the two sees what the other did. A phone
+    // keeps its link in the Keychain.
+    let _signed_in = if phone { None } else {
+        let dir = super::lock_home(base)?;
+        let now = super::load_unlocked(base)?;
+        ensure!(now.is_some_and(|now| now.is_active() && now.url == link.url && now.machine_id == link.machine_id),
+            "this device was signed out meanwhile");
+        Some(dir)
+    };
     fs::rename(&staged, &home)?;
     File::open(&pools)?.sync_all()?;
     File::open(base)?.sync_all()?;
