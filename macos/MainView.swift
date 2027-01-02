@@ -365,6 +365,15 @@ struct PoolRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            if let notice = pool.status?.notice {
+                Label(notice, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange)
+            }
+            if let back = pool.status?.peers.filter({ $0.removalUndone != nil }), !back.isEmpty {
+                Label("Removing \(back.map(\.name).formatted(.list(type: .and))) did not count. Remove \(back.count == 1 ? "it" : "them") again under Devices.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.red)
+            }
             if let files = pool.status?.deletesPaused {
                 HStack {
                     Label("Deleting is paused after \(count(files, "file"))", systemImage: "exclamationmark.triangle")
@@ -599,14 +608,14 @@ struct DevicesSheet: View {
             deviceLine(status.device, thisDevice: true, availability: status.availability, puddle: status.puddle, role: status.role, online: true, files: nil, remove: nil)
             ForEach(status.peers) { peer in
                 Divider().padding(.leading, 26)
-                deviceLine(peer.name, withheld: peer.withheld == true, availability: peer.stable.map { $0 ? .stable : .unstable }, puddle: peer.puddle, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
+                deviceLine(peer.name, withheld: peer.withheld == true, undone: peer.removalUndone != nil, availability: peer.stable.map { $0 ? .stable : .unstable }, puddle: peer.puddle, role: peer.role, online: peer.online, connection: peer.connection, files: peer.files,
                            remove: peer.removable ? { removing = peer } : nil)
             }
         }
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, availability: Availability?, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
+    private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, undone: Bool = false, availability: Availability?, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
         // Devices are equals in a pool made in the console.
         var facts = pool.status?.governed == true && role != nil ? [] : [roleTitle(role)]
         if let availability, pool.status?.governed != true { facts.append(availability.rawValue.capitalized) }
@@ -625,7 +634,9 @@ struct DevicesSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("\(Text(name).fontWeight(.medium))\(Text(thisDevice ? " (this device)" : "").foregroundStyle(.secondary))")
                     Text(facts.joined(separator: " · ")).foregroundStyle(.secondary)
-                    if withheld {
+                    if undone {
+                        Text("Was removed, but that did not count: remove it again").foregroundStyle(.red)
+                    } else if withheld {
                         Text("No access: remove it and invite it again").foregroundStyle(.orange)
                     }
                     if let puddle {

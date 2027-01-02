@@ -1911,6 +1911,13 @@ def recovery(t):
                 input=other.recovery + "\n", contains="another pool")
     t.ok("a recovery code from another pool is refused")
 
+    members = len(b.status()["peers"])
+    other.refusal("--pool", "e2e", "recover", "--from", address, "--name", "taken", "--relay", "none",
+                  "--no-discovery", input=code + "\n", contains="already have a pool")
+    time.sleep(3)  # long enough for bob to show a member it was told of
+    assert len(b.status()["peers"]) == members, b.status()["peers"]
+    t.ok("recovering into a home that has a pool adds no member")
+
     carol = t.node("carol", flags=[], mount=True)
     carol.cli("recover", "--from", address, "--name", "carol", "--relay", "none", "--no-discovery", input=code + "\n")
     carol.start().wait_role("admin").wait_mounted()
@@ -1927,6 +1934,128 @@ def recovery(t):
     print("  " + carol.cli("remove", "alice", "--recovery", input=code + "\n"))
     until("carol lists alice as removed", lambda: not any(p["name"] == "alice" for p in carol.status()["peers"]), 30)
     t.ok("the recovered admin removes the lost creator with the code")
+
+
+def names(n):
+    return {p["name"] for p in (n.status() or {}).get("peers", [])}
+
+
+def paused(*nodes):
+    """Out of contact. Stopped for good they would forget nobody, and take longer to be heard again."""
+    class Paused:
+        def __enter__(self):
+            for n in nodes:
+                n.proc.send_signal(signal.SIGSTOP)
+
+        def __exit__(self, *_):
+            for n in nodes:
+                n.proc.send_signal(signal.SIGCONT)
+    return Paused()
+
+
+def recovery_twice(t):
+    """The code used on two devices out of contact undoes both removals: that is said, and made good."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"), "admin")
+    thieves = [t.admit(a, t.node(n)) for n in ("thief-one", "thief-two")]
+    until("bob knows both", lambda: names(b) == {"alice", "thief-one", "thief-two"})
+    for n in thieves:
+        n.stop()
+    for node, other, name in [(a, b, "thief-one"), (b, a, "thief-two")]:
+        with paused(other):
+            node.cli("remove", name, "--recovery", input=a.recovery + "\n")
+            until(f"{node.name} removed it", lambda: name not in names(node))
+            # Nobody has it from here yet.
+            node.proc.send_signal(signal.SIGSTOP)
+    for n in (a, b):
+        n.proc.send_signal(signal.SIGCONT)
+    for n in (a, b):
+        until(f"{n.name} says that both are back", lambda: {p["name"] for p in n.status()["peers"] if p.get("removal_undone")}
+              == {"thief-one", "thief-two"}, 60)
+        text = n.cli("status")
+        assert text.count("STILL A MEMBER") == 2 and "thief-one" in text and "thief-two" in text, text
+        assert "remove it again" in n.cli("members")
+        until(f"{n.name} logs it", lambda: n.log.read_text().count("STILL A MEMBER") == 2)
+    t.ok("both devices name the two removals that were undone, in the status and the log")
+    for name in ("thief-one", "thief-two"):
+        a.cli("remove", name)
+    until("both are gone everywhere", lambda: names(a) == {"bob"} and names(b) == {"alice"}, 60)
+    assert "STILL A MEMBER" not in b.cli("status")
+    t.ok("removed again, they stay out and the warning goes")
+
+
+def restored_admin(t):
+    """An admin back from a backup does not undo what it did since, and makes good what it did undo."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"), "admin")
+    thief = t.admit(a, t.node("thief"))
+    until("bob knows the thief", lambda: "thief" in names(b))
+    thief.stop()
+    a.stop()
+    backup = a.dir / "backup"
+    shutil.copytree(a.home, backup, symlinks=True, copy_function=shutil.copy2, ignore=shutil.ignore_patterns("*.sock"))
+
+    def restore():
+        a.stop()
+        shutil.rmtree(a.home)
+        shutil.copytree(backup, a.home, symlinks=True, copy_function=shutil.copy2)
+
+    a.start().hears("bob")
+    a.cli("remove", "thief")
+    until("bob hears of the removal", lambda: "thief" not in names(b))
+    with paused(b):
+        restore()
+        a.start()
+        assert "thief" in names(a)
+        a.refusal("invite", contains="restored from a backup")
+        assert "restored from a backup" in a.status()["notice"] and "restored from a backup" in a.cli("status")
+        carol = t.node("carol")
+        carol.refusal("recover", "--from", a.cli("address"), "--name", "carol", "--relay", "none", "--no-discovery",
+                      input=a.recovery + "\n", contains="restored from a backup")
+        t.ok("a restored admin signs nothing while it has heard from nobody")
+    until("alice hears of her own removal", lambda: "thief" not in names(a) and "notice" not in a.status(), 60)
+    a.invite()
+    time.sleep(3)
+    assert "thief" not in names(a) | names(b)
+    t.ok("it does once it has heard from another member, and the removal stands")
+
+    with paused(b):
+        restore()
+        a.start()
+        a.cli("members", "--alone")  # which is not true, so the next number was used before
+        a.invite()
+    until("alice removes the thief again", lambda: "removal made on this device did not count" in a.log.read_text(), 60)
+    until("both agree", lambda: names(a) == {"bob"} and names(b) == {"alice"})
+    (a.work / "after.txt").write_text("after")
+    until("bob has the new key", lambda: b.status()["files"] == 1)
+    t.ok("a removal that it undid all the same is made again by itself")
+
+
+def unlisted(t):
+    """Let in by a device that is removed before the admin heard of it: the new device is told."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"))
+    a.hears("bob")
+    ticket = a.invite()
+    until("bob knows the invite", lambda: (a.home / "members.bin").read_bytes() == (b.home / "members.bin").read_bytes())
+    # Paused keeps the address that carol gets with the invite.
+    with paused(a):
+        c = t.node("carol").join(ticket).start().wait_role("editor")
+        until("carol has the key", lambda: not c.status().get("waiting"))
+        (c.work / "mine.txt").write_text("mine")
+        c.settled()
+        c.stop()
+        b.stop(signal.SIGKILL)
+    a.cli("remove", "bob")
+    c.start()
+    until("carol is told", lambda: "do not have it in their member list" in c.status().get("notice", ""), 60)
+    assert "do not have it in their member list" in c.cli("status")
+    assert c.status()["role"] == "editor" and not c.status()["waiting"], "it goes on, as bob might still come back"
+    t.ok("a device that the others do not know is told that its changes are not shared")
+    # Waits for nothing when told to, and nothing is lost.
+    c.cli("leave", "--force")
+    assert [p.read_text() for p in c.dir.rglob("mine.txt")] == ["mine"]
+    t.ok("leaving saves its files")
 
 
 def storage_full(t):
@@ -2092,6 +2221,34 @@ def leaving(t):
         t.ok("a failed move leaves the pool running; --force keeps files that existed only here")
     finally:
         b.stop()
+
+
+def leaving_unmerged(t):
+    """A storage device holds the contents but cannot name them: `puddle leave` waits for a device with the key."""
+    a = t.node("alice").create().start()
+    box = t.admit(a, t.node("box"), "storage")
+    b = t.admit(a, t.node("bob", flags=[]))
+    b.stop()
+    (a.work / "note.txt").write_text("written while bob is away")
+    until("the box holds a copy", lambda: a.status()["only_here"] == 0 and a.status()["unindexed"] == 0, 60)
+
+    def leave():
+        return subprocess.run([BIN, "--home", str(a.home), "leave", "--files-to", str(a.dir)],
+                              env=a.env(), capture_output=True, text=True, timeout=120)
+
+    r = leave()
+    assert r.returncode and "have not reached another device that can edit" in r.stderr and "--force" in r.stderr, r.stderr
+    assert not (a.home / "leaving").exists()
+    t.ok("leave refuses while only a storage device has copies of a new file")
+
+    b.start()
+    left = []
+    until("bob has the list, and alice can leave", lambda: left.append(leave()) or left[-1].returncode == 0, 90)
+    assert (a.dir / "e2e (left puddle)/note.txt").read_text() == "written while bob is away"
+    a.proc.wait(30)
+    a.proc = None
+    until("bob still knows the file", lambda: b.status()["files"] == 1 and len(b.status()["peers"]) == 1)
+    t.ok("once another editor has them, leave goes ahead and the pool keeps the file")
 
 
 def leaving_interrupted(t):
@@ -2647,6 +2804,27 @@ def join_at_start(t):
         assert b.status()["id"] == me and "oining" not in b.log.read_text(), b.log.read_text()
     assert not (b.home / "pools").exists()
     t.ok("later starts with the same or a used invite change nothing")
+
+
+def docker_entrypoint(t):
+    """The container takes over the data of a run with another PUID. Runs the script with stand-ins for root's tools."""
+    stubs = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+    ran = stubs / "ran"
+    for name, body in {"id": "echo 0", "getent": "exit 0", "setpriv": "exit 0", "chown": f'echo "$@" >> "{ran}"',
+                       "stat": 'case "$3" in /data) echo "$TOP";; *) [ -n "$DATA" ] && echo "$DATA";; esac'}.items():
+        (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+        (stubs / name).chmod(0o755)
+    for puid, top, data, expect in [
+        ("1000", "1000", "1000", []),
+        ("1000", "1000", "", []),  # no data yet
+        ("1001", "1001", "999", ["-R 1001:1000 /data/.puddle"]),
+        ("1001", "999", "999", ["1001:1000 /data", "-R 1001:1000 /data/.puddle"]),
+    ]:
+        ran.write_text("")
+        env = dict(os.environ, PATH=f"{stubs}:{os.environ['PATH']}", PUID=puid, PGID="1000", TOP=top, DATA=data)
+        subprocess.run(["sh", str(ROOT / "docker/puddle"), "start"], env=env, check=True, timeout=30)
+        assert ran.read_text().splitlines() == expect, (puid, top, data, ran.read_text())
+    t.ok("data owned by another PUID is taken over, and left alone otherwise")
 
 
 def linux_files(t):
@@ -3697,8 +3875,8 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
-             every_pool, sign_in_key, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, recovery_twice, restored_admin, unlisted, leaving, leaving_unmerged, leaving_interrupted,
+             every_pool, sign_in_key, join_at_start, docker_entrypoint, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)

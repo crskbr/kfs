@@ -131,7 +131,7 @@ impl Core {
     /// deleted or renamed after that. What they hold now goes into the history.
     pub(crate) async fn undo_overwrites(&self) -> Result<Undone> {
         self.must_edit()?;
-        let (keep, now) = (self.keep_history(), now_ms());
+        let (keep, now) = (self.keep_history(), self.history_time());
         // Changes are noted under the same gate, so none can be missed.
         let _gate = self.mount_gate.write().await;
         let files: Vec<(String, String, Key)> = {

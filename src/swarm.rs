@@ -254,6 +254,11 @@ impl Swarm {
         })
     }
 
+    /// Read a listing that is stored here.
+    pub async fn read_small(&self, hash: Hash, max: u64) -> Result<Vec<u8>> {
+        self.fetch_small(hash, &[], max).await
+    }
+
     /// Fetch a small blob (an index listing) in full, refusing oversized ones
     /// before downloading them.
     pub async fn fetch_small(&self, hash: Hash, from: &[EndpointId], max: u64) -> Result<Vec<u8>> {

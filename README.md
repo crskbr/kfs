@@ -548,7 +548,8 @@ file is large. A large file shares its unchanged parts with the versions before 
 takes only the space of what changed. If large files change often, a shorter time saves space.
 
 Any leading part of a version id works. `puddle history --json` prints the same data as JSON.
-A restore is a change like any other, so it shows in the history too.
+A restore is a change like any other, so it shows in the history too. Conflict copies of the file
+stay.
 
 If a member replaces or deletes a file without recording the old version, as a faulty or hostile
 device could, each device that had that version keeps it just as long. You see and restore it the
@@ -656,6 +657,29 @@ A removed device gets no further changes and keeps every file it already had. It
 it was removed when it next tries to reach the pool. It can save its files with
 `puddle leave`.
 
+Changes that a removed device made and no device with the pool key had received are lost to
+the pool, even if a storage device has their contents. Let a computer that still works sync
+before you remove it.
+
+If `puddle status` or the Mac app says that a device was removed but **is still a member**, remove
+it again. This can happen after you use the recovery code on two devices that cannot reach each
+other, or restore an admin device from a backup. Use the recovery code on one device at a time.
+
+A device can also show that the others do not have it in their member list. Start every device of
+the pool once, so that they can catch up. If it still says so, its invite stopped counting because
+the device that made the invite, or the one that accepted it, was removed. Run `puddle leave`, which
+saves the files, and join again with a new invite.
+
+### After restoring a device from a backup
+
+Let the device reach another device of the pool first. Until then it cannot invite, remove or
+change settings of the pool, because it does not know what changed since the backup. Your files
+are available meanwhile. If no other device is left, run:
+
+    puddle members --alone
+
+Never use this while another device still exists, even if it is switched off. It can undo removals.
+
 ## Recover a pool
 
 Use the recovery code when every admin device is lost, or a new device needs to become
@@ -758,6 +782,12 @@ files. It refuses, and says how many are affected, while any of these is true:
 - Some of your files have no other copy that counts towards replication.
 - Some data kept on behalf of the pool has no other counted copy.
 - Some files are still being indexed.
+- Your latest changes have not reached another device that can edit the pool. Bring one online
+  and wait. A reader or a storage device cannot pass them on, so if there is no other editor,
+  only `--force` leaves.
+- Puddle does not yet know what the pool still needs, and some data here is on no other device
+  it has seen. This passes by itself shortly after a start or a change. It lasts while a list
+  from another device is missing: keep Puddle running and bring the other devices online.
 
 `--force` skips the check. Leaving while Puddle is not running also needs it.
 
@@ -824,6 +854,7 @@ approval requests, print its public address with:
 Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.puddle`.
+After a change of `PUID`, the next start hands that folder to the new user.
 
 Published images are `ghcr.io/puddlefs/puddle:latest`, the last numbered release, and `:edge`,
 which follows `main`. To sign a container in to the console on first start, put

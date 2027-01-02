@@ -249,20 +249,33 @@ impl Config {
 
     /// Write a new pool home. The member list goes first: a config marks a usable home.
     pub fn init(&self, home: &Path, log: &Log) -> Result<()> {
+        let _lock = self.lock_unused(home)?;
+        self.init_locked(home, log)
+    }
+
+    /// Lock `home` for a new pool, if nothing is in the way of creating one there. Whoever
+    /// tells other devices about this one first calls this before that.
+    pub(crate) fn lock_unused(&self, home: &Path) -> Result<File> {
         create_home(&std::path::absolute(home)?)?;
-        let Some(_lock) = crate::leave::try_lock(home)? else {
+        let Some(lock) = crate::leave::try_lock(home)? else {
             bail!("this pool home is already in use");
         };
         anyhow::ensure!(!home.join("pending-enrollment.json").try_exists()?
             && !home.join("enrolling/config.json").try_exists()?,
             "a device enrollment is pending here, retry it or see puddle enrollment pending");
-        self.init_locked(home, log)
+        self.check_unused(home)?;
+        Ok(lock)
     }
 
-    pub(crate) fn init_locked(&self, home: &Path, log: &Log) -> Result<()> {
+    fn check_unused(&self, home: &Path) -> Result<()> {
         if path(home).try_exists()? || crate::leave::is_leaving(home) {
             bail!("you already have a pool named {:?}", self.name);
         }
+        Ok(())
+    }
+
+    pub(crate) fn init_locked(&self, home: &Path, log: &Log) -> Result<()> {
+        self.check_unused(home)?;
         write_durable(&home.join("members.bin"), &log.encode())?;
         self.save(home)
     }

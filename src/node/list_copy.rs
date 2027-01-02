@@ -184,14 +184,23 @@ pub(super) fn unfinished(home: &std::path::Path) -> bool {
 }
 
 /// Until when blobs here that the list does not name may belong to changes that it is missing.
-pub(super) fn keep_unknown(home: &std::path::Path) -> Option<u64> {
+/// `built` is when this puddle was. A clock that is behind it was not set yet.
+pub(super) fn keep_unknown(home: &std::path::Path, now: u64, built: u64) -> Option<u64> {
     let at = match std::fs::read(restored_path(home)) {
-        Ok(bytes) => serde_json::from_slice::<u64>(&bytes).unwrap_or_else(|_| now_ms()),
+        Ok(bytes) => serde_json::from_slice::<u64>(&bytes).unwrap_or(now),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => now_ms(),
+        Err(_) => now,
     };
+    if at < built {
+        // The time starts once it is known. Until the next start, nothing tells when that is.
+        if now < built { return Some(u64::MAX) }
+        if let Err(e) = write_durable(&restored_path(home), &serde_json::to_vec(&now).expect("a number")) {
+            tracing::warn!("saving when the file list was restored: {e:#}");
+        }
+        return Some(now + KEEP_UNKNOWN);
+    }
     // Not for longer because of a clock that was ahead.
-    Some(at.min(now_ms()) + KEEP_UNKNOWN)
+    Some(at.min(now) + KEEP_UNKNOWN)
 }
 
 fn database(home: &std::path::Path) -> Option<u64> {
@@ -546,13 +555,20 @@ mod tests {
     fn a_restored_list_counts_writes_under_a_new_name_and_keeps_unknown_files() {
         let home = temp();
         let slot = write_slot(&home).unwrap();
-        assert!(keep_unknown(&home).is_none());
+        let now = now_ms();
+        assert!(keep_unknown(&home, now, 0).is_none());
         assert_ne!(mark_restored(&home).unwrap(), slot);
-        assert!(keep_unknown(&home).unwrap() > now_ms() + KEEP_UNKNOWN / 2);
-        for (at, kept) in [(now_ms() - KEEP_UNKNOWN - 1, false), (u64::MAX, true)] {
+        assert!(keep_unknown(&home, now, 0).unwrap() > now + KEEP_UNKNOWN / 2);
+        for (at, kept) in [(now - KEEP_UNKNOWN - 1, false), (u64::MAX, true)] {
             std::fs::write(restored_path(&home), serde_json::to_vec(&at).unwrap()).unwrap();
-            assert_eq!(keep_unknown(&home).unwrap() > now_ms(), kept);
+            assert_eq!(keep_unknown(&home, now, 0).unwrap() > now, kept);
         }
+        // Restored with a clock that was not set: the time starts when that is right.
+        let built = now - 2 * KEEP_UNKNOWN;
+        std::fs::write(restored_path(&home), b"1000").unwrap();
+        assert!(keep_unknown(&home, 2000, built).unwrap() > now);
+        assert_eq!(keep_unknown(&home, now, built).unwrap(), now + KEEP_UNKNOWN);
+        assert_eq!(keep_unknown(&home, now + 5, built).unwrap(), now + KEEP_UNKNOWN, "and only once");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
