@@ -104,6 +104,7 @@ pub async fn run(
     report: fn(Event<'_>),
 ) -> Result<()> {
     std::fs::create_dir_all(&base)?;
+    crate::config::exclude_from_backup(&base);
     // Do not truncate the running supervisor's mode when a second start fails.
     let lock = File::options().write(true).create(true).truncate(false).open(lock_path(&base))?;
     match lock.try_lock() {

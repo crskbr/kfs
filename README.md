@@ -100,10 +100,13 @@ Open **Advanced Settings** from the menu bar to start Puddle at login or turn on
 **Pool notifications**. Allow notifications when macOS asks.
 Puddle warns you about conflicting edits and less than 512 MiB free on the pool disk.
 It waits an hour before warning that some files have fewer stable copies than the pool asks
-for, and a day before warning that a stable device is offline. Open the Puddle window
+for, and a day before warning that a stable device is offline. It also tells you when a
+device is added to a pool, with the names of both, so you can remove one you did not add.
+Devices added while notifications are off are not reported. Open the Puddle window
 to see which pool needs attention and choose **Devices** from the pool's ⋯ menu to check connections.
-Alerts leave out pool, file and device names. Each warning appears once until the
-problem clears. Turn the same switch off to stop notifications and forget the timers.
+The other alerts leave out pool, file and device names. Each warning appears once until the
+problem clears. Turn the same switch off to stop notifications and forget the timers and
+the devices seen.
 
 The app stays in the menu bar with the window closed. Quitting it stops every pool. It
 uses the same pools as the command line. Snapshots are only on the command line.
@@ -730,7 +733,12 @@ saves the files, and join again with a new invite.
 
 ### After restoring a device from a backup
 
-Let the device reach another device of the pool first. Until then it cannot invite, remove or
+Time Machine leaves Puddle's folder out, so a Mac restored from it has no pools. Sign in to the
+console again and add the Mac to each pool there, or join with a new invite or the recovery code.
+The files come from the other devices of the pool: a file that only the lost Mac had is gone.
+Restore your personal identity from its own backup if you use one.
+
+With a backup that does hold Puddle's folder, such as a disk image, let the device reach another device of the pool first. Until then it cannot invite, remove or
 change settings of the pool, because it does not know what changed since the backup. Your files
 are available meanwhile. If no other device is left, run:
 
@@ -1167,6 +1175,9 @@ closes its open connections.
   ChaCha20-Poly1305, XChaCha20-Poly1305, BLAKE3, HPKE with X25519, and Ed25519. How Puddle
   combines them is Puddle's own code. Keep another copy of anything important.
 - **Keys are in `config.json`,** readable only by your user. They are not in the Keychain.
+- **Time Machine does not copy your pools.** On a Mac, Puddle leaves its folder, with the keys,
+  the encrypted files and the file names, and the app's log out of Time Machine. Other backup
+  tools and disk images copy everything, keys included.
 - **Files being edited are on disk in plain form,** in the pool's `work` folder, until
   about a minute after the last change.
 - **Members, including storage devices, can see** how many blobs there are, their sizes

@@ -453,10 +453,43 @@ pub(crate) fn create_home(dir: &Path) -> Result<()> {
         let parent = dir.parent().context("no parent for the pool home")?;
         create_home(parent)?;
         fs::DirBuilder::new().mode(0o700).create(dir)?;
+        exclude_from_backup(dir);
         File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
+
+/// Leave a folder, with all that is in it, out of Time Machine: what `tmutil addexclusion` does.
+/// The puddle home holds keys beside the encrypted files, and file names, so a backup of it
+/// would open its pools. Nothing to do if the folder is missing or on anything but a Mac, and
+/// failing only warns: a pool must still start on a disk without extended attributes.
+pub fn exclude_from_backup(_dir: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::{fs::{XattrFlags, getxattr, setxattr}, io::Errno};
+        let mut value = [0; 64];
+        if getxattr(_dir, NO_BACKUP, &mut value[..]).is_ok_and(|n| &value[..n] == NO_BACKUP_VALUE) {
+            return;
+        }
+        match setxattr(_dir, NO_BACKUP, NO_BACKUP_VALUE, XattrFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => {
+                static TOLD: std::sync::Once = std::sync::Once::new();
+                TOLD.call_once(|| tracing::warn!("could not leave {} out of Time Machine: {e}", _dir.display()));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const NO_BACKUP: &str = "com.apple.metadata:com_apple_backup_excludeItem";
+/// A binary property list of the string "com.apple.backupd".
+#[cfg(target_os = "macos")]
+const NO_BACKUP_VALUE: &[u8] = b"bplist00\x5f\x10\x11com.apple.backupd\x08\
+    \0\0\0\0\0\0\x01\x01\
+    \0\0\0\0\0\0\0\x01\
+    \0\0\0\0\0\0\0\0\
+    \0\0\0\0\0\0\0\x1c";
 
 /// Atomic replacement for scratch files and caches, including work.json. A missing
 /// work list just makes the scanner check the files again.
@@ -1131,6 +1164,37 @@ mod tests {
     fn inject(path: &Path, error: io::ErrorKind) -> Result<()> {
         let write = |file: &mut File| Fault { file, error, calls: 0 }.write_all(b"complete payload");
         write_private_with(path, write, Some(File::sync_all))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_puddle_home_is_left_out_of_time_machine() {
+        // As `tmutil addexclusion` left it on a test folder.
+        let expected = data_encoding::HEXLOWER.decode(b"62706c69737430305f1011636f6d2e6170706c652e6261636b757064\
+            08000000000000010100000000000000010000000000000000000000000000001c").unwrap();
+        let excluded = |path: &Path| {
+            let mut value = [0; 128];
+            match rustix::fs::getxattr(path, NO_BACKUP, &mut value[..]) {
+                Ok(n) => { assert_eq!(value[..n], expected[..]); true }
+                Err(rustix::io::Errno::NOATTR) => false,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let outer = std::env::temp_dir().join(format!("puddle-backup-{:032x}", rand::random::<u128>()));
+        fs::create_dir(&outer).unwrap();
+        // A home that an older version made is marked when puddle next runs, once or twice.
+        let old = outer.join("old");
+        fs::create_dir(&old).unwrap();
+        assert!(!excluded(&old));
+        exclude_from_backup(&old);
+        exclude_from_backup(&old);
+        assert!(excluded(&old));
+        // A new one as it is made, and not the folder it is in.
+        let new = outer.join("new/pools/photos");
+        create_home(&new).unwrap();
+        assert!(excluded(&outer.join("new")) && !excluded(&outer));
+        exclude_from_backup(&outer.join("missing"));
+        fs::remove_dir_all(outer).unwrap();
     }
 
     #[test]

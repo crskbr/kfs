@@ -44,6 +44,7 @@ pub use swarm::TransferSample;
 pub mod cli {
     pub use crate::report::{ago, human};
     pub use crate::enroll::join_all;
+    pub use crate::config::exclude_from_backup;
     pub mod leave { pub use crate::leave::{try_lock, OWN_FILES, OWN_DIRS}; }
     pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
     /// A pool that a leave was cut off on after it deleted `config.json`, so that it no longer
