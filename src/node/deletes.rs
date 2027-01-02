@@ -180,7 +180,7 @@ impl Core {
     /// Brings back what was deleted here lately, except where there is a file again.
     pub(crate) async fn undo_recent(&self) -> Result<(usize, usize)> {
         self.must_edit()?;
-        let (keep, now) = (self.keep_history(), now_ms());
+        let (keep, now) = (self.keep_history(), self.history_time());
         let _gate = self.mount_gate.write().await;
         let files: BTreeMap<String, Key> = {
             let mut deletes = self.deletes.lock().unwrap();

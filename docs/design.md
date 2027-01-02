@@ -53,8 +53,11 @@ number of days is an operation in the member log, so that every device applies t
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
-the time that other members' announcements show. A device drops old versions only while
-members that are online agree on the time, unless it is the only member. The newest
+the time that other members' announcements show. A clock that is before the time this Puddle was
+built is plainly wrong, as on a board without a battery. The device then goes on from its own
+last change. A device drops old versions only while
+members that are online agree on the time, unless it is the only member. Until then it also
+shows and restores all of them. The newest
 announcement of a device wins, so one whose clock was ahead continues from its own last
 announcement, which other members send back to it.
 

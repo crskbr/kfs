@@ -606,6 +606,15 @@ fn at_least(now: u64, mut heard: Vec<u64>) -> u64 {
     now.max(heard.get(1).or(heard.first()).copied().unwrap_or(0))
 }
 
+/// Where to go on from with a clock that is before the time this puddle was built, as on a
+/// board without a battery: the newest change made here, and never before `built`. Otherwise
+/// what is replaced now could be dated so far back that it expires at once.
+fn resume_at(index: &Index, me: EndpointId, now: u64, built: u64) -> Option<u64> {
+    let mine = index.records.values().flat_map(|r| &r.heads).filter(|h| h.author == me).map(|h| h.time);
+    // Others can write that name into a record, with any time.
+    (now < built).then(|| mine.filter(|t| *t < built + 10 * 365 * crate::share::DAY).fold(built, u64::max))
+}
+
 /// The time by which old versions expire, or None while nobody can confirm it. `online`
 /// holds the time in the announcements of members that are online now.
 fn agreed(now: u64, mut online: Vec<u64>, alone: bool) -> Option<u64> {
@@ -1158,6 +1167,12 @@ impl Core {
         };
         let st = self.state.read().unwrap();
         agreed(now_ms(), st.peers.values().filter(|p| p.online()).map(|p| p.ann.seq).collect(), alone)
+    }
+
+    /// The time by which old versions can be shown and restored: all that are here while
+    /// nobody can confirm the time, since none of them are dropped then either.
+    pub(crate) fn history_time(&self) -> u64 {
+        self.expiry_time().unwrap_or(0)
     }
 
     // ---- members ----
@@ -2985,6 +3000,19 @@ mod tests {
         assert!(agreed(now, vec![now + year, now], false).unwrap() <= now);
         assert_eq!(agreed(now, vec![], false), None);
         assert_eq!(agreed(now, vec![], true), Some(now));
+    }
+
+    #[test]
+    fn a_clock_far_behind_goes_on_from_the_last_change() {
+        let (me, other) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let (day, built) = (crate::share::DAY, 1_790_000_000_000);
+        let mut index = Index::default();
+        index.write("a", me, Body::Dir, 1, built + 30 * day);
+        index.write("b", other, Body::Dir, 1, built + 40 * day);
+        index.write("c", me, Body::Dir, 1, u64::MAX - 5);
+        assert_eq!(resume_at(&index, me, 5_000, built), Some(built + 30 * day));
+        assert_eq!(resume_at(&Index::default(), me, 5_000, built), Some(built));
+        assert_eq!(resume_at(&index, me, built + day, built), None, "it may be right");
     }
 
     #[test]

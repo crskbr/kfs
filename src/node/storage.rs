@@ -630,6 +630,9 @@ impl Core {
         let ring = self.members.read().unwrap().ring.clone();
         // Without it this device would forget its own latest changes, so do not go on.
         let (index, merged) = load_index(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
+        if let Some(time) = resume_at(&index, self.ep.id(), now_ms(), wire::Puddle::local().build * 1000) {
+            self.clock.fetch_max(time, Ordering::Relaxed);
+        }
         let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
