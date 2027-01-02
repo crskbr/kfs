@@ -2585,6 +2585,7 @@ impl Core {
             offload: self.set.offload(),
             recent: self.set.recent(),
             cache_days: self.set.cache_days(),
+            settings_damaged: self.set.bad.load(Ordering::Relaxed),
             history_days: m.view.keep().days(),
             deletes_paused,
             overwrites_paused,
@@ -2835,6 +2836,10 @@ pub struct Status {
     /// Whether `cache_limit` applies. In recent mode without a limit it does not.
     #[serde(default)]
     pub cache_limited: bool,
+    /// `settings.json` cannot be read. The pool goes on with the settings it had, or with the
+    /// defaults if it was damaged already when it started.
+    #[serde(default)]
+    pub settings_damaged: bool,
     /// Days the pool keeps old versions. None means forever.
     pub history_days: Option<u32>,
     /// How many files were deleted here before puddle stopped to ask. None if it did not.
@@ -3256,6 +3261,28 @@ mod tests {
         core.state.write().unwrap().peers.clear();
         core.save_changed_peers();
         assert!(saved_peers(&home).unwrap().is_empty(), "a removed device stays in the list");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn status_reports_damaged_settings() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-bad-settings-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let alice = Config::new(root.public(), "test".into(), "alice".into());
+        alice.init(&home, &Log::create(&root, alice.as_device(), now_ms())?.0)?;
+        // As a power cut can leave it.
+        std::fs::write(home.join("settings.json"), b"")?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")?;
+        assert!(core.fresh_status().settings_damaged);
+        std::fs::remove_file(home.join("settings.json"))?;
+        core.set.reload();
+        assert!(!core.fresh_status().settings_damaged);
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home).ok();
         Ok(())

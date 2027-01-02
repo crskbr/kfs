@@ -1842,6 +1842,9 @@ fn print_status(s: &node::Status) {
     if let Some(w) = &s.waiting {
         println!("Note: {w}");
     }
+    if s.settings_damaged {
+        println!("settings.json is damaged, so this pool may not be using your settings. Delete it in the pool's folder and set them again with `puddle set`");
+    }
     if let Some(n) = s.deletes_paused {
         println!("Deleting is paused after {n} files. Run `puddle deletes undo` to bring them back or `puddle deletes allow` to go on");
     }

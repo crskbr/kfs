@@ -632,7 +632,9 @@ impl Core {
         let (index, merged) = load_index(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
         let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice(&b)
+                .inspect_err(|e| tracing::warn!("work.json is damaged; checking the files in the work folder again: {e}"))
+                .ok())
             .unwrap_or_default();
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
