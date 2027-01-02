@@ -331,10 +331,9 @@ impl Engine {
         })
     }
 
-    /// Start before leaving. After interruption call leave again without starting. That also
-    /// goes for `UnsafeLeave` after the pool stopped, which counts the files that could not be
-    /// saved. `force` then deletes them with the rest.
-    pub fn leave(&self, name: String, destination: String, force: bool) -> Result<Option<String>> {
+    /// Start before leaving. After interruption call leave again without starting, also after
+    /// `Unsaved`. `lose_unsaved` then deletes the files that it is about with the rest.
+    pub fn leave(&self, name: String, destination: String, force: bool, lose_unsaved: bool) -> Result<Option<String>> {
         let name = embedded::nfc(&name);
         let pool = self.sessions.lock().unwrap().get(&name).cloned();
         // Nothing can be added from here on, unless the pool stays.
@@ -342,7 +341,6 @@ impl Engine {
         if let Some(journal) = &journal && !journal.close()? {
             return Err(EngineError::Waiting);
         }
-        let lose_unsaved = force && pool.is_none();
         if let Some(pool) = pool {
             pool.guard(|| {
                 let slot = pool.session.write().unwrap();

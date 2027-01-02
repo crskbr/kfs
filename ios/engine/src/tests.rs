@@ -200,7 +200,7 @@ fn leave_order_and_resume() {
     let pool = app.start();
     app.import(&pool, b"only copy");
     let root = app.dir.path().to_owned();
-    let leave = |force| app.engine.leave("test".into(), text(&root), force);
+    let leave = |force| app.engine.leave("test".into(), text(&root), force, false);
     assert!(matches!(leave(false), Err(UnsafeLeave { only_here: 1, .. })));
     assert!(pool.status().is_ok());
     let home = app.home();
@@ -221,6 +221,30 @@ fn leave_order_and_resume() {
     assert_eq!(fs::read(Path::new(&folder).join("photo")).unwrap(), b"only copy");
     assert!(app.memory.records.lock().unwrap().is_empty());
     assert!(app.engine.pools().unwrap().is_empty());
+    assert!(!app.home().exists());
+}
+
+#[test]
+fn leaving_names_the_files_whose_copies_are_damaged() {
+    let app = App::new();
+    app.create();
+    let pool = app.start();
+    let data: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8).collect();
+    app.import(&pool, &data);
+    until(|| pool.status().unwrap().unindexed == 0);
+    let leave = |lose| app.engine.leave("test".into(), text(app.dir.path()), true, lose);
+    app.stop();
+    let blob = fs::read_dir(app.home().join("blobs/data")).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "data")).max_by_key(|p| fs::metadata(p).unwrap().len()).unwrap();
+    app.start();
+    let mut raw = fs::read(&blob).unwrap();
+    raw[5000] ^= 1;
+    fs::write(&blob, raw).unwrap();
+    for _ in 0..2 {
+        assert_eq!(leave(false), Err(Unsaved { files: 1, names: vec!["photo".into()] }), "force alone gives nothing up");
+        assert!(blob.exists() && app.home().join("config.json").exists());
+    }
+    leave(true).unwrap();
     assert!(!app.home().exists());
 }
 
@@ -454,7 +478,7 @@ fn leave_warns_about_unsaved_recovery_code() {
     app.start();
     let code = app.home().join("recovery.key");
     fs::write(&code, b"test").unwrap();
-    let leave = |force| app.engine.leave("test".into(), text(app.dir.path()), force);
+    let leave = |force| app.engine.leave("test".into(), text(app.dir.path()), force, false);
     assert!(matches!(leave(false), Err(UnsafeLeave { recovery: true, .. })));
     assert!(code.exists());
     leave(true).unwrap();
@@ -466,7 +490,7 @@ fn leave_empty_pool_without_force() {
     let app = App::new();
     app.create();
     let p = app.start();
-    assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), false).unwrap(), None);
+    assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), false, false).unwrap(), None);
     assert!(matches!(p.status(), Err(NotRunning)));
     assert!(app.engine.pools().unwrap().is_empty());
 }
@@ -514,7 +538,7 @@ fn leaving_continues_after_the_folders_moved() {
             fs::create_dir(&dest).unwrap();
             fs::write(dest.join("moved before"), b"kept").unwrap();
         }
-        let folder = app.engine.leave("test".into(), text(&now), true).unwrap().unwrap();
+        let folder = app.engine.leave("test".into(), text(&now), true, false).unwrap().unwrap();
         assert_eq!(Path::new(&folder), dest.canonicalize().unwrap());
         assert_eq!(fs::read(dest.join("photo")).unwrap(), b"only copy");
         assert_eq!(dest.join("moved before").exists(), made);
@@ -750,7 +774,7 @@ fn files_app_lists_and_fetches_while_the_engine_is_stopped() {
     assert_eq!(phone.memory.records.lock().unwrap().len(), 1);
     phone.engine.set_files_enabled("test".into(), true).unwrap();
     until(|| open().is_ok_and(|c| c.about().is_ok()));
-    phone.engine.leave("test".into(), base.clone(), true).unwrap();
+    phone.engine.leave("test".into(), base.clone(), true, false).unwrap();
     assert!(phone.memory.records.lock().unwrap().is_empty());
     assert!(!phone.dir.path().join("files").join(&pool.id).exists());
 }

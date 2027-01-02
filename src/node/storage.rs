@@ -507,7 +507,8 @@ impl State {
         lists.sort_by_key(|(list, _)| !current.contains(list));
         let mut refused = Vec::new();
         for (list, chunks) in lists {
-            if current.contains(&list) && !self.chunks.contains_key(&list) {
+            let over = self.chunk_entries + chunks.len() > CHUNK_ENTRIES;
+            if over && current.contains(&list) && !self.chunks.contains_key(&list) {
                 let mut others: Vec<_> = self.chunks.iter().filter(|(h, _)| !current.contains(*h)).map(|(h, c)| (c.len(), *h)).collect();
                 others.sort_unstable();
                 while self.chunk_entries + chunks.len() > CHUNK_ENTRIES && let Some((n, h)) = others.pop() {
@@ -894,14 +895,6 @@ impl Core {
                 }
                 files().flat_map(|rec| &rec.past).for_each(|p| consider(&p.body));
                 st.spared.files().for_each(&mut consider);
-                for (h, snap) in &st.snapshots {
-                    if !live_manifests.contains(h) {
-                        continue;
-                    }
-                    for f in &snap.chunked {
-                        consider(f);
-                    }
-                }
                 (local, remote)
             };
 
@@ -2697,8 +2690,10 @@ pub struct Exported {
     /// How many files got another name because the disk takes theirs for the name of a
     /// different file, as macOS does when names differ only in capitals.
     pub renamed: usize,
-    /// Files and folders that could not be saved, and why.
-    pub failed: Vec<(String, String)>,
+    /// Files that nobody can read from what is stored here, and why.
+    pub damaged: Vec<(String, String)>,
+    /// Files and folders that could not be saved for another reason, as when the disk is full.
+    pub failed: Vec<(String, anyhow::Error)>,
 }
 
 /// Decrypt every file stored in full on this device into `dest`, except those already
@@ -2714,7 +2709,7 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<Exported> 
         let mut out = Exported::default();
         for dir in tree.dirs_under("") {
             if let Err(e) = real_folder(dest, &dir) {
-                out.failed.push((dir, format!("{e:#}")));
+                out.failed.push((dir, e));
             }
         }
         std::fs::create_dir_all(home.join("tmp"))?;
@@ -2725,7 +2720,14 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<Exported> 
         for (path, f, mtime) in tree.files_under("") {
             match export_one(&store, home, dest, &part, &path, f, mtime).await {
                 Ok(renamed) => out.renamed += usize::from(renamed),
-                Err(e) => out.failed.push((path, format!("{e:#}"))),
+                Err(e) => {
+                    let full = e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull));
+                    if !full && unreadable(&store, home, f).await.unwrap_or(false) {
+                        out.damaged.push((path, format!("{e:#}")));
+                    } else {
+                        out.failed.push((path, e));
+                    }
+                }
             }
         }
         std::fs::remove_file(&part).ok();
@@ -2792,6 +2794,38 @@ async fn export_one(store: &Store, home: &Path, dest: &Path, part: &Path, path: 
     }
     written?;
     Ok(target != dest.join(path))
+}
+
+/// Whether the copy of `f` here is certainly of no use: a blob is damaged or gone, or does not
+/// decrypt to the file. Writes nothing. An error says nothing about the copy.
+async fn unreadable(store: &Store, home: &Path, f: &FileBody) -> Result<bool> {
+    let fits = async |hash: Hash, size: u64| {
+        let whole = matches!(store.blobs().status(hash).await?, BlobStatus::Complete { size: real } if real == crypto::sealed_size(size));
+        anyhow::Ok(whole && verify::intact(store, home, hash).await?)
+    };
+    let mut parts = vec![(f.hash, f.key, f.blob_size())];
+    if !fits(f.hash, f.blob_size()).await? { return Ok(true) }
+    if f.is_chunked() {
+        let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
+        let list = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw).and_then(|plain| chunks::decode(&plain, f.len()));
+        let Ok(list) = list else { return Ok(true) };
+        parts = list.chunks().iter().map(|c| (c.hash, c.key, c.size)).collect();
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (hash, key, size) in parts {
+        if f.is_chunked() && !fits(hash, size).await? { return Ok(true) }
+        let mut off = 0;
+        while off < size {
+            let end = (off + DECRYPT_SLICE).min(size);
+            let range = crypto::sealed_range(off..end, size);
+            let raw = store.blobs().export_ranges(hash, range.clone()).concatenate().await?;
+            ensure!(raw.len() as u64 == range.end - range.start, "short read");
+            let Ok(plain) = crypto::open_range(&key, size, off..end, &raw) else { return Ok(true) };
+            hasher.update(&plain);
+            off = end;
+        }
+    }
+    Ok(f.is_chunked() && hasher.finalize().as_bytes() != &f.plain)
 }
 
 /// Whether a link saved as `target` leads to something in `dest`. A file whose name is taken can
@@ -2945,6 +2979,55 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn only_damaged_files_can_be_given_up_when_leaving() {
+        use std::os::unix::fs::PermissionsExt;
+        let solo = Solo::new("export-full").await;
+        let good = solo.share("good", b"good").await;
+        solo.published().await;
+        let home = solo.stop().await;
+        let user = home.with_extension("user");
+        std::fs::create_dir(&user).unwrap();
+        // Any way to keep this from writing will do.
+        let writable = |yes| std::fs::set_permissions(home.join("tmp"), std::fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 })).unwrap();
+        std::fs::remove_dir_all(home.join("work")).unwrap();
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        let leave = || crate::leave(&home, &home, &user, true, true, None, None);
+        writable(false);
+        if std::fs::write(home.join("tmp/probe"), b"").is_err() {
+            let e = format!("{:#}", leave().unwrap_err());
+            assert!(e.contains("\"good\" (") && e.contains("nothing was deleted") && !e.contains("--lose-unsaved"), "{e}");
+            assert!(home.join("config.json").exists() && home.join("blobs").exists());
+        }
+        writable(true);
+        let store = open_store(&home, true).await.unwrap();
+        assert!(!unreadable(&store, &home, &good).await.unwrap());
+        let other = FileBody::new(good.hash, good.blob_size(), [3; 32], good.plain, false);
+        let sized = FileBody::new(good.hash, good.blob_size() + 1, good.key, good.plain, false);
+        let gone = FileBody::new(Hash::new("gone"), 4, good.key, good.plain, false);
+        for f in [other, sized, gone] { assert!(unreadable(&store, &home, &f).await.unwrap()) }
+        store.shutdown().await.unwrap();
+        leave().unwrap();
+        assert_eq!(std::fs::read(user.join("test (left puddle)/good")).unwrap(), b"good");
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_names_what_was_deleted_also_if_nothing_was_saved() {
+        let solo = Solo::new("export-none").await;
+        let f = solo.share("photo", b"photo").await;
+        solo.core.drop_staged("photo").unwrap();
+        solo.receive("photo", foreign(Body::File(FileBody::new(f.hash, f.blob_size(), [3; 32], [4; 32], false))));
+        solo.core.edit(|i, me, now| i.records.get_mut("photo").unwrap().heads.retain(|h| h.author != me || h.time > now));
+        solo.published().await;
+        let home = solo.stop().await;
+        let user = home.with_extension("user");
+        std::fs::create_dir(&user).unwrap();
+        let done = crate::leave(&home, &home, &user, true, true, None, None).unwrap();
+        assert!(done.contains("Deleted without saving: \"photo\" (") && !done.contains("No files"), "{done}");
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn the_size_of_a_needed_blob_comes_from_the_copy_here_or_else_the_smallest_claim() {
         let solo = Solo::new("sizes").await;
         let f = solo.share("photo", &[1; 5000]).await;
@@ -2979,6 +3062,22 @@ mod tests {
         st.add_chunks(Hash::new("short"), || unreachable!()).unwrap();
         assert!(st.add_chunks(Hash::new("next"), || vec![chunk("c")]).is_err());
         assert_eq!(st.chunks.len(), 1);
+    }
+
+    #[test]
+    fn old_versions_leave_room_for_the_chunks_of_current_files() {
+        let [old, older, new, next] = ["old", "older", "new", "next"].map(Hash::new);
+        let chunks = |h: Hash, n| (h, vec![(h, 1); n]);
+        let (current, rest) = (HashSet::from([new, next]), CHUNK_ENTRIES - 4);
+        let mut st = State { chunk_entries: rest, ..Default::default() };
+        // Loaded with the old versions first.
+        assert!(st.add_all_chunks(vec![chunks(older, 1), chunks(old, 3)], &current).is_empty());
+        assert!(st.add_all_chunks(vec![chunks(new, 2)], &current).is_empty());
+        assert!(!st.chunks.contains_key(&old) && st.chunks.contains_key(&older) && st.chunks.contains_key(&new));
+        let refused = st.add_all_chunks(vec![chunks(old, 2), chunks(next, 2)], &current);
+        assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<_>>(), [old]);
+        assert_eq!(st.chunks.keys().copied().collect::<HashSet<_>>(), current);
+        assert_eq!(st.chunk_entries, CHUNK_ENTRIES);
     }
 
     #[test]
@@ -3063,22 +3162,6 @@ mod tests {
         st.peers.insert(offline, offline_peer);
         assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave);
         st.peers.get_mut(&offline).unwrap().last_seen = Some(Instant::now() - offline_wait() - Duration::from_secs(1));
-    #[test]
-    fn old_versions_leave_room_for_the_chunks_of_current_files() {
-        let [old, older, new, next] = ["old", "older", "new", "next"].map(Hash::new);
-        let chunks = |h: Hash, n| (h, vec![(h, 1); n]);
-        let (current, rest) = (HashSet::from([new, next]), CHUNK_ENTRIES - 4);
-        let mut st = State { chunk_entries: rest, ..Default::default() };
-        // Loaded with the old versions first.
-        assert!(st.add_all_chunks(vec![chunks(older, 1), chunks(old, 3)], &current).is_empty());
-        assert!(st.add_all_chunks(vec![chunks(new, 2)], &current).is_empty());
-        assert!(!st.chunks.contains_key(&old) && st.chunks.contains_key(&older) && st.chunks.contains_key(&new));
-        let refused = st.add_all_chunks(vec![chunks(old, 2), chunks(next, 2)], &current);
-        assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<_>>(), [old]);
-        assert_eq!(st.chunks.keys().copied().collect::<HashSet<_>>(), current);
-        assert_eq!(st.chunk_entries, CHUNK_ENTRIES);
-    }
-
         assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take);
         st.peers.get_mut(&live).unwrap().last_seen = None;
         assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave, "no online source");

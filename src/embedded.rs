@@ -12,13 +12,15 @@ pub use crate::index::FileBody;
 pub use crate::crypto::{open_bytes, open_file, seal_bytes, seal_file};
 use crate::index::{Kind, ROOT, Tree};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Problem {
     AlreadyRunning, BadInvite, ExpiredInvite, StorageInvite, Exists, BadName, NotRunning,
     /// From `Light`: nobody online has the file; the pool no longer has this device.
     Unavailable, NotMember, NoSpace, Cancelled, Damaged,
     /// From `Light`: the file's chunk list is larger than the light client reads at once.
     TooLarge,
+    /// The copies here of some files are damaged, so leaving cannot save them. Has some names.
+    Unsaved { files: usize, names: Vec<String> },
     UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize, recovery: bool },
 }
 
@@ -387,8 +389,8 @@ fn outside(home: &Path, parent: &Path) -> Result<PathBuf> {
     Ok(parent)
 }
 
-/// Resume from the durable marker, even if the keys have already gone. Fails with `UnsafeLeave`
-/// and deletes nothing if some files cannot be saved, unless `lose_unsaved` is set.
+/// Resume from the durable marker, even if the keys have already gone. Fails with `Unsaved` and
+/// deletes nothing if the copies of some files are damaged, unless `lose_unsaved` is set.
 pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, lose_unsaved: bool) -> Result<Option<PathBuf>> {
     let dir = home(base, name)?;
     ensure!(leave::is_leaving(&dir), Problem::NotRunning);
@@ -434,7 +436,7 @@ fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_
         leave::finish(dir, name, dest, Some(store), give_up, lose_unsaved).map_err(|e| match e.downcast_ref::<leave::Unsaved>() {
             Some(unsaved) => {
                 tracing::warn!("some files could not be saved: {unsaved}");
-                Problem::UnsafeLeave { only_here: unsaved.0.len(), last_copies: 0, unindexed: 0, recovery: false }.into()
+                Problem::Unsaved { files: unsaved.0.len(), names: unsaved.0.iter().take(3).map(|f| f.0.clone()).collect() }.into()
             }
             None => e,
         })?.0.filter(|d| d.exists())

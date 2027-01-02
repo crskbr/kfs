@@ -103,7 +103,7 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
 
 /// Leave the pool in `home`. `base` is the puddle home, which may itself be this pool;
 /// `user` is the user's home folder, where the files go unless `files_to` says otherwise.
-/// With `lose_unsaved`, files that cannot be saved are deleted with the rest.
+/// With `lose_unsaved`, files whose copy here is damaged are deleted with the rest.
 /// Returns the one line to print. Call from a multithreaded Tokio runtime.
 #[cfg(feature = "cli")]
 pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, lose_unsaved: bool, files_to: Option<&Path>, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<String> {
@@ -178,6 +178,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, lose_unsaved: b
         let _ = std::fs::remove_dir(home);
     }
     drop(lock);
+    let lost = if saved.damaged.is_empty() { String::new() } else { format!(". Deleted without saving: {}", Unsaved(saved.damaged)) };
     Ok(match dest {
         Some(dest) => {
             let note = match saved.renamed {
@@ -185,10 +186,10 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, lose_unsaved: b
                 1 => ". This disk cannot tell the name of 1 file from another's, so it has \"(conflict …)\" in its name".into(),
                 n => format!(". This disk cannot tell the names of {n} files from others', so they have \"(conflict …)\" in their names"),
             };
-            let lost = if saved.failed.is_empty() { String::new() } else { format!(". Deleted without saving: {}", Unsaved(saved.failed)) };
             format!("Left {name:?}. The files stored on this device are in {}{note}{lost}", dest.display())
         }
-        None => format!("Left {name:?}. No files were stored on this device"),
+        None if lost.is_empty() => format!("Left {name:?}. No files were stored on this device"),
+        None => format!("Left {name:?}{lost}"),
     })
 }
 
@@ -226,8 +227,9 @@ pub(crate) fn prepare(home: &Path, name: &str, parent: &Path) -> Result<(PathBuf
 /// Caller owns pool.lock and the engine has stopped. Retiring config.json
 /// commits the export. From there on, retries need no keys. With `give_up`, a pool whose
 /// keys are gone is removed too: what it stores can never be decrypted again, so only the
-/// files still being edited are saved. Fails with `Unsaved` and deletes nothing if a file cannot
-/// be saved, unless the user chose to lose those.
+/// files still being edited are saved. Fails and deletes nothing if a file cannot be saved. Only
+/// if the copies here are all that is wrong it fails with `Unsaved`, and the user may choose to
+/// lose those files.
 pub(crate) fn finish(
     home: &Path, name: &str, dest: PathBuf, store: Option<std::sync::Arc<dyn KeyStore>>, give_up: bool, lose_unsaved: bool,
 ) -> Result<(Option<PathBuf>, Exported)> {
@@ -245,9 +247,17 @@ pub(crate) fn finish(
             })?,
         }
     };
-    if !lose_unsaved && !saved.failed.is_empty() {
-        return Err(anyhow::Error::new(Unsaved(saved.failed)).context(format!(
-            "nothing was deleted, and all other files are in {}. Run `puddle --pool {name:?} leave --force` to try again, or add --lose-unsaved to delete these as well",
+    let mut saved = saved;
+    if !saved.failed.is_empty() {
+        let list = Unsaved(saved.failed.iter().map(|(path, e)| (path.clone(), format!("{e:#}"))).collect());
+        return Err(saved.failed.remove(0).1.context(format!(
+            "nothing was deleted, but not all files could be saved in {}: {list}. Run `puddle --pool {name:?} leave --force` to try again",
+            dest.display()
+        )));
+    }
+    if !lose_unsaved && !saved.damaged.is_empty() {
+        return Err(anyhow::Error::new(Unsaved(saved.damaged)).context(format!(
+            "nothing was deleted. The copies here of some files are damaged, and all other files are in {}. Run `puddle --pool {name:?} leave --force` to try again, or add --lose-unsaved to delete these as well",
             dest.display()
         )));
     }
@@ -262,7 +272,7 @@ pub(crate) fn finish(
     Ok((dest, saved))
 }
 
-/// Files that could not be saved, and why.
+/// Files that cannot be saved because the copies here are damaged, and why.
 #[derive(Debug)]
 pub(crate) struct Unsaved(pub Vec<(String, String)>);
 
