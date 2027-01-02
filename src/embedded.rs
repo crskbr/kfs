@@ -404,20 +404,30 @@ pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeySt
 }
 
 /// Remove a pool whose keys are gone, as after restoring a phone from a backup. It cannot
-/// be started or left, and is in the way of joining again. Refuses while there are keys.
-pub fn forget(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
+/// be started or left, and is in the way of joining again. Refuses while there are keys, and
+/// changes nothing until `finish`.
+pub fn forget(base: &Path, name: &str, store: Arc<dyn KeyStore>) -> Result<Forget> {
     let dir = home(base, name)?;
     ensure!(leave::is_leaving(&dir) || dir.join("config.json").try_exists()?, Problem::NotRunning);
-    let _lock = lock(&dir)?;
+    let lock = lock(&dir)?;
     if !leave::is_leaving(&dir) {
         match Config::load_with(&dir, Some(store.clone())) {
             Ok(_) => return Err(Problem::NotRunning.into()),
             Err(e) if e.is::<crate::MissingKeys>() => {}
             Err(e) => return Err(e),
         }
-        leave::prepare(&dir, name, &outside(&dir, parent)?)?;
     }
-    finish(&dir, name, parent, store, true, false)
+    Ok(Forget { dir, name: name.into(), store, _lock: lock })
+}
+
+/// A pool without keys that is about to be removed. Nobody else can open it meanwhile.
+pub struct Forget { dir: PathBuf, name: String, store: Arc<dyn KeyStore>, _lock: File }
+
+impl Forget {
+    pub fn finish(self, parent: &Path) -> Result<Option<PathBuf>> {
+        if !leave::is_leaving(&self.dir) { leave::prepare(&self.dir, &self.name, &outside(&self.dir, parent)?)?; }
+        finish(&self.dir, &self.name, parent, self.store.clone(), true, false)
+    }
 }
 
 /// The caller holds the lock, and the pool is marked as leaving.

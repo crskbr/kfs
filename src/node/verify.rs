@@ -122,10 +122,6 @@ impl Progress {
 impl Core {
     /// Check the copies here from time to time, and replace damaged ones.
     pub(super) async fn check_loop(&self) {
-        // A phone runs for minutes, on a battery, and nobody counts on its copies.
-        if self.set.transient {
-            return;
-        }
         #[cfg(debug_assertions)]
         let soon = std::env::var_os("PUDDLE_TEST_CHECK_SOON").is_some();
         #[cfg(not(debug_assertions))]
@@ -147,7 +143,8 @@ impl Core {
                 let mended = self.look_after_all(damaged).await;
                 again = if mended > 0 { MEND_AGAIN } else { (again * 2).min(pause) };
             }
-            if !progress.due(now_ms()) {
+            // A phone runs for minutes, on a battery, and nobody counts on its copies.
+            if self.set.transient || !progress.due(now_ms()) {
                 continue;
             }
             let copies = self.state.read().unwrap().blobs.iter().filter(|(_, b)| b.complete).map(|(h, b)| (*h, b.bytes)).collect();
@@ -333,6 +330,26 @@ impl Core {
         }
     }
 
+    /// Replace the copies behind a file that could not be read, while somebody waits for it on a
+    /// phone. False if none was replaced, and then trying again is of no use.
+    pub(crate) async fn mended(&self, f: &FileBody) -> bool {
+        if !self.set.transient {
+            return false;
+        }
+        let damaged = |hash: &Hash| self.state.read().unwrap().damaged.contains(hash);
+        let mut hashes = vec![f.hash];
+        if f.is_chunked() && !damaged(&f.hash) && let Ok(list) = self.chunk_list(f).await {
+            hashes.extend(list.compact().into_iter().map(|(h, _)| h));
+        }
+        hashes.retain(damaged);
+        if hashes.is_empty() {
+            return false;
+        }
+        // `check_loop` may be replacing them as well. The second to come finds them good.
+        self.look_after_all(hashes.clone()).await;
+        hashes.iter().any(|h| !damaged(h))
+    }
+
     /// Have a copy checked soon that could not be read.
     pub(super) fn suspect(&self, hash: Hash) {
         let mut st = self.state.write().unwrap();
@@ -370,14 +387,7 @@ impl Core {
     async fn mend_from(&self, spare: &Spare, hash: Hash) -> Result<()> {
         let size = self.state.read().unwrap().blobs.get(&hash).context("it is not stored here any more")?.bytes;
         ensure!(storage::disk_budget(self.disk_available()) / 2 > size, "not enough disk space");
-        self.swarm.fetch_into(&spare.store, hash, size).await?;
-        let file = spare.dir.join(format!("good-{}", hash.to_hex()));
-        spare.store.blobs().export(hash, &file).finish().await?;
-        // The store hashes it, and then puts it in the place of the damaged file in one step.
-        let opts = AddPathOptions { path: file.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
-        let tag = self.store.blobs().add_path_with_opts(opts).temp_tag().await?;
-        std::fs::remove_file(&file).ok();
-        ensure!(tag.hash() == hash, "the good copy changed on this disk");
+        spare.replace(&self.swarm, &self.store, hash, size).await?;
         ensure!(matches!(self.examine(hash).await, Some(Ok(Check::Verified))), "it is still damaged");
         Ok(())
     }
@@ -407,13 +417,13 @@ impl Core {
 }
 
 /// A store of its own for good copies, until they are checked and take the place of damaged ones.
-struct Spare {
+pub(super) struct Spare {
     dir: PathBuf,
     store: Store,
 }
 
 impl Spare {
-    async fn open(dir: PathBuf) -> Result<Self> {
+    pub async fn open(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         match FsStore::load(&dir).await {
             Ok(store) => Ok(Self { dir, store: store.into() }),
@@ -424,7 +434,20 @@ impl Spare {
         }
     }
 
-    async fn close(self) {
+    /// Fetch a good copy, and put it in the place of the one in `store`.
+    pub async fn replace(&self, swarm: &Swarm, store: &Store, hash: Hash, size: u64) -> Result<()> {
+        swarm.fetch_into(&self.store, hash, size).await?;
+        let file = self.dir.join(format!("good-{}", hash.to_hex()));
+        self.store.blobs().export(hash, &file).finish().await?;
+        // The store hashes it, and then puts it in the place of the damaged file in one step.
+        let opts = AddPathOptions { path: file.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
+        let tag = store.blobs().add_path_with_opts(opts).temp_tag().await?;
+        std::fs::remove_file(&file).ok();
+        ensure!(tag.hash() == hash, "the good copy changed on this disk");
+        Ok(())
+    }
+
+    pub async fn close(self) {
         self.store.shutdown().await.ok();
         std::fs::remove_dir_all(&self.dir).ok();
     }
@@ -476,13 +499,13 @@ pub(super) fn without_file(dir: &std::path::Path, copies: Vec<(Hash, u64)>, size
 }
 
 #[derive(Debug, PartialEq)]
-enum Check {
+pub(super) enum Check {
     Verified,
     Missing,
     Corrupt,
 }
 
-async fn check(store: &Store, hash: Hash) -> Result<Check> {
+pub(super) async fn check(store: &Store, hash: Hash) -> Result<Check> {
     let BlobStatus::Complete { .. } = store.blobs().status(hash).await? else {
         return Ok(Check::Missing);
     };

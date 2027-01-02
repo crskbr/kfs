@@ -760,7 +760,8 @@ most of it may still be readable.
 Puddle also does this by itself: it checks every copy about once a month, and one that could not
 be read right away. If somebody deletes Puddle's encrypted files, it notices within about a minute
 and fetches them again from the other devices. This works only while another device has them. `puddle status` and the Mac app show damaged copies that still wait for a good
-one. Other devices do not count on them meanwhile. Phones check only when asked.
+one. Other devices do not count on them meanwhile. Phones skip the
+monthly check, and replace only copies that are missing or could not be read.
 
 Uncached files and partial downloads are normal and are counted separately. A copy evicted
 during the scan is skipped. The counts reflect what this device knows when the scan starts.

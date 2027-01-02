@@ -47,8 +47,14 @@ calls off the main thread. The engine owns the runtime and the running pools.
 - `start` throws `KeysMissing` when the key store has no record for a pool, as on a phone
   restored from a backup. What the pool stores on the phone can then never be read again.
   After warning the user, `forget` removes it, so that they can join again with a new
-  invite. It saves files that were not yet encrypted, and throws `NotRunning` if the keys
-  are there after all.
+  invite. It saves files that were not yet encrypted and, in a folder of their own, those that
+  wait from the Files app, and returns one of the two folders. It throws `NotRunning`, and
+  changes nothing, if the keys are there after all.
+- `filesWaiting` has a problem when changes from the Files app cannot be made. `saveFilesWaiting`
+  goes on after a file that cannot be read, and says how many it saved and how many not.
+- `filesPools` throws if a pool that is turned on cannot be read. Remove no place from the Files
+  app then, as iOS may hold edits for it. `readableFilesPools` has the others.
+- When `change` throws `NotFound` and there are contents, pass them to `saveEdit` before telling iOS.
 
 ## Files
 

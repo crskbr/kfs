@@ -45,9 +45,12 @@ final class EngineOwner: @unchecked Sendable {
     private var handles: [String: Pool] = [:]
     private var observer: Observer?
     private var shutdownFailed = false
+    private let handOver: @Sendable (String, String) async -> Bool
     private let prepare: @Sendable () throws -> (Storage, any KeyStore, String)
 
-    init(prepare: @escaping @Sendable () throws -> (Storage, any KeyStore, String)) {
+    init(handOver: @escaping @Sendable (String, String) async -> Bool = { await FilesApp.shared.handOver($0, $1) },
+         prepare: @escaping @Sendable () throws -> (Storage, any KeyStore, String)) {
+        self.handOver = handOver
         self.prepare = prepare
     }
 
@@ -114,8 +117,8 @@ final class EngineOwner: @unchecked Sendable {
     func refresh() async throws -> [Summary] {
         try await run { [self] engine, storage in
             // A damaged request must not hide the pools. Leaving still refuses.
-            let pending = (try? imports.pending(storage)) ?? []
-            return try engine.pools().map { info in
+            let pending = (try? imports.readable(storage)) ?? []
+            var rows = try engine.pools().map { info in
                 try check()
                 var row = Summary(id: info.name)
                 if info.state == .leaving {
@@ -140,6 +143,13 @@ final class EngineOwner: @unchecked Sendable {
                 }
                 return row
             }
+            // Without its keys a pool cannot say which device it is, but the request can say
+            // which pool. Older ones do not, and are shown if no open pool has them.
+            let open = Set(rows.compactMap { $0.status?.importID })
+            for i in rows.indices where rows[i].missingKeys {
+                rows[i].pending = pending.filter { !open.contains($0.device) && ($0.pool ?? rows[i].id) == rows[i].id }
+            }
+            return rows
         }
     }
 
@@ -161,7 +171,7 @@ final class EngineOwner: @unchecked Sendable {
 
     func setFiles(_ name: String, _ on: Bool) async throws {
         // iOS drops what it has not handed over yet when a place is removed.
-        if !on, let base = try await filesBase() { _ = await FilesApp.shared.handOver(base, name) }
+        if !on, let base = try await filesBase(), !(await handOver(base, name)) { throw EngineError.Waiting }
         try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
         if let base = try await filesBase() { try await FilesApp.shared.match(base) }
     }
@@ -173,7 +183,7 @@ final class EngineOwner: @unchecked Sendable {
         for row in rows {
             guard let wanted = row.status?.consoleMount, let shown = row.inFiles, wanted != shown else { continue }
             try Task.checkCancellation()
-            if !wanted, !(await FilesApp.shared.handOver(base, row.id)) { continue }
+            if !wanted, !(await handOver(base, row.id)) { continue }
             let applied = try await run { [self] engine, _ in
                 guard let pool = handles[row.id], try pool.status().consoleMount == wanted else { return false }
                 guard try engine.filesEnabled(name: row.id) != wanted else { return false }
@@ -187,14 +197,14 @@ final class EngineOwner: @unchecked Sendable {
     }
 
     /// In a folder of their own, next to files saved from other pools.
-    func saveFilesWaiting(_ name: String) async throws -> UInt64 {
+    func saveFilesWaiting(_ name: String) async throws -> FilesSaved {
         try await run { engine, _ in
             let time = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: false).timeSeparator(.omitted))
             let folder = URL.documentsDirectory.appending(component: "\(name) from Files \(time)")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let saved = try engine.saveFilesWaiting(name: name, destination: folder.path)
-            if saved == 0 { try? FileManager.default.removeItem(at: folder) }
-            return saved
+            let result = try engine.saveFilesWaiting(name: name, destination: folder.path)
+            if result.saved == 0 { try? FileManager.default.removeItem(at: folder) }
+            return result
         }
     }
 
@@ -277,8 +287,8 @@ final class EngineOwner: @unchecked Sendable {
     }
 
     func leave(_ name: String, force: Bool, loseUnsaved: Bool = false) async throws -> Bool {
-        if let base = try await filesBase(), try filesPools(base: base).contains(where: { $0.name == name }),
-           !(await FilesApp.shared.handOver(base, name)) { throw EngineError.Waiting }
+        if let base = try await filesBase(), try readableFilesPools(base: base).contains(where: { $0.name == name }),
+           !(await handOver(base, name)) { throw EngineError.Waiting }
         return try await run { [self] engine, storage in
             var uploads: Uploads?
             if let pool = handles[name], let status = try? pool.status() {
@@ -293,12 +303,18 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
-    /// Only for a pool whose keys are gone. The engine refuses otherwise.
-    func forget(_ name: String) async throws -> Bool {
-        try await run { [self] engine, _ in
+    /// Only for a pool whose keys are gone. The engine refuses otherwise. `pending` are files that
+    /// were still to be added. They are saved with what the engine saves, or nothing is removed.
+    func forget(_ name: String, pending: [Pending] = []) async throws -> Bool {
+        // It may have edits that only need the journal's own key. Without that it cannot answer.
+        if let base = try await filesBase(), try readableFilesPools(base: base).contains(where: { $0.name == name }) {
+            _ = await handOver(base, name)
+        }
+        return try await run { [self] engine, storage in
+            let moved = try imports.save(pending, storage, to: URL.documentsDirectory, folder: "\(name) not added")
             let saved = try engine.forget(name: name, destination: URL.documentsDirectory.path)
             handles[name] = nil
-            return saved != nil
+            return moved || saved != nil
         }
     }
 

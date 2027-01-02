@@ -187,9 +187,7 @@ struct FilesWaitingView: View {
                 Text(message(problem)).foregroundStyle(.red)
                 Button("Save copies of these files") {
                     act {
-                        let saved = try await model.owner.saveFilesWaiting(pool)
-                        model.notice = saved == 0 ? "There are no new contents to save."
-                            : "Saved \(fileCount(saved)). Find \(saved == 1 ? "it" : "them") in Files under On My \(deviceKind) → Puddle."
+                        model.notice = message(try await model.owner.saveFilesWaiting(pool), on: deviceKind)
                     }
                 }
                 Button("Discard these changes", role: .destructive) { confirm = true }
@@ -303,6 +301,7 @@ struct LeaveButton: View {
 struct ForgetButton: View {
     @Environment(Model.self) private var model
     let pool: String
+    let pending: [Pending]
     @State private var confirm = false
 
     var body: some View {
@@ -311,10 +310,10 @@ struct ForgetButton: View {
         Button("Remove this pool", role: .destructive) { confirm = true }
             .disabled(!model.ready)
             .alert("Remove this pool from this \(deviceKind)?", isPresented: $confirm) {
-                Button("Remove", role: .destructive) {
+                Button(pending.isEmpty ? "Remove" : "Save files and remove", role: .destructive) {
                     Task {
                         do {
-                            let saved = try await model.owner.forget(pool)
+                            let saved = try await model.owner.forget(pool, pending: pending)
                             await model.refresh()
                             await model.matchFiles()
                             if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
@@ -326,7 +325,8 @@ struct ForgetButton: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Files other devices have stay in the pool. Any that were only on this \(deviceKind) can’t be recovered.")
+                let lost = "Files other devices have stay in the pool. Any that were only on this \(deviceKind) can’t be recovered."
+                Text(pending.isEmpty ? lost : lost + " Files that were waiting to be added are saved first, in Files under On My \(deviceKind) → Puddle.")
             }
     }
 }

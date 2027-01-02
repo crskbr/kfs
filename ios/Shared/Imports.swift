@@ -37,6 +37,8 @@ struct Pending: Codable, Identifiable, Equatable, Sendable {
     let device: String
     let folder: String
     let name: String
+    /// The name of the pool. Nil in requests of v0.4.1 and older, which ignore it.
+    var pool: String?
     var destination: String?
     var problem: String?
 
@@ -53,23 +55,29 @@ struct Pending: Codable, Identifiable, Equatable, Sendable {
                                             options: [.atomic, .completeFileProtection])
     }
 
-    static func all(_ storage: Storage) throws -> [Pending] {
-        let dirs = try FileManager.default.contentsOfDirectory(at: storage.inbox, includingPropertiesForKeys: nil)
-        return try dirs.map { dir in
-            let request = dir.appending(path: "request")
-            let item = try JSONDecoder().decode(Self.self, from: Data(contentsOf: request))
-            guard item.id.uuidString == dir.lastPathComponent else { throw StorageError.pending }
-            return item
-        }
+    static func all(_ storage: Storage) throws -> [Pending] { try directories(storage).map(read) }
+
+    /// Without those that are damaged.
+    static func readable(_ storage: Storage) throws -> [Pending] { try directories(storage).compactMap { try? read($0) } }
+
+    private static func directories(_ storage: Storage) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: storage.inbox, includingPropertiesForKeys: nil)
     }
 
-    static func stage(_ url: URL, device: String, folder: String, storage: Storage,
+    private static func read(_ dir: URL) throws -> Pending {
+        let request = dir.appending(path: "request")
+        let item = try JSONDecoder().decode(Self.self, from: Data(contentsOf: request))
+        guard item.id.uuidString == dir.lastPathComponent else { throw StorageError.pending }
+        return item
+    }
+
+    static func stage(_ url: URL, device: String, pool: String? = nil, folder: String, storage: Storage,
                       pickedPhoto: Bool = false) throws -> Self {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
         _ = try childPath(folder, name)
-        let item = Self(id: UUID(), device: device, folder: folder, name: name)
+        let item = Self(id: UUID(), device: device, folder: folder, name: name, pool: pool)
         // Only expose complete requests to readers. A crash during a provider
         // copy leaves an incomplete file in staging, never in the retry list.
         let dir = storage.staging.appending(component: item.id.uuidString)
@@ -184,12 +192,46 @@ final class ImportQueue: Sendable {
         try metadata.withLock { try Pending.all(storage) }
     }
 
+    func readable(_ storage: Storage) throws -> [Pending] {
+        try metadata.withLock { try Pending.readable(storage) }
+    }
+
     func discard(_ item: Pending, _ storage: Storage) throws {
-        try metadata.withLock {
-            // Rename first, so that a crash leaves nothing half there in the list.
-            let gone = storage.staging.appending(component: item.id.uuidString)
-            try FileManager.default.moveItem(at: item.directory(storage), to: gone)
-            try FileManager.default.removeItem(at: gone)
+        try metadata.withLock { try drop(item, storage) }
+    }
+
+    private func drop(_ item: Pending, _ storage: Storage) throws {
+        // Rename first, so that a crash leaves nothing half there in the list.
+        let gone = storage.staging.appending(component: item.id.uuidString)
+        try FileManager.default.moveItem(at: item.directory(storage), to: gone)
+        try FileManager.default.removeItem(at: gone)
+    }
+
+    /// Put the files of requests in a new folder in `parent`, for the user, and drop the requests.
+    /// False if there are none.
+    func save(_ items: [Pending], _ storage: Storage, to parent: URL, folder: String) throws -> Bool {
+        guard !items.isEmpty else { return false }
+        let files = FileManager.default
+        return try metadata.withLock {
+            var (dir, n) = (parent.appending(component: folder), 1)
+            while files.fileExists(atPath: dir.path) {
+                n += 1
+                dir = parent.appending(component: try copyName(folder, number: n))
+            }
+            try files.createDirectory(at: dir, withIntermediateDirectories: true)
+            for item in items {
+                // Added or discarded since it was listed.
+                guard files.fileExists(atPath: item.directory(storage).path) else { continue }
+                var (to, n) = (dir.appending(component: try childPath("", item.name)), 1)
+                while files.fileExists(atPath: to.path) {
+                    n += 1
+                    to = dir.appending(component: try copyName(item.name, number: n))
+                }
+                // A copy, so that there is a whole file at any moment. It shares the space.
+                try files.copyItem(at: item.directory(storage).appending(path: "source"), to: to)
+                try drop(item, storage)
+            }
+            return true
         }
     }
 

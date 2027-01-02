@@ -10,6 +10,8 @@ pub enum EngineError {
     NotMember, Damaged,
     /// Changes from the Files app are not in the pool yet.
     Waiting,
+    /// A change from the Files app cannot be read, and the others wait behind it.
+    ChangeDamaged,
     /// The copies on this device of some files are damaged, so they cannot be saved. Has some of
     /// their names.
     Unsaved { files: u64, names: Vec<String> },

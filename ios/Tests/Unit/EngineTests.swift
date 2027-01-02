@@ -297,6 +297,30 @@ private final class MemoryKeys: KeyStore, Sendable {
         try await owner.stop()
     }
 
+    func testStaysInFilesWhileEditsAreNotHandedOver() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let asked = Mutex(0)
+        let owner = EngineOwner(handOver: { _, _ in asked.withLock { $0 += 1 }; return false }) {
+            (try Storage(root: root, temporary: root, inFiles: true), MemoryKeys(), "none")
+        }
+        owner.allow(true)
+        try await owner.open(observer: Observer {})
+        _ = try await owner.create("test", device: "Simulator")
+        // Without telling iOS, which is not part of this.
+        try await owner.performEnrollment { try $0.setFilesEnabled(name: "test", on: true) }
+        do { try await owner.setFiles("test", false); XCTFail("turned off with edits left in iOS") }
+        catch let error as EngineError { XCTAssertEqual(error, .Waiting) }
+        XCTAssertEqual(asked.withLock { $0 }, 1)
+        let rows = try await owner.refresh()
+        XCTAssertEqual(rows.first?.inFiles, true)
+        XCTAssertEqual(try filesPools(base: root.appending(component: "Pools").path).map(\.name), ["test"])
+        do { _ = try await owner.leave("test", force: true); XCTFail("left with edits in iOS") }
+        catch let error as EngineError { XCTAssertEqual(error, .Waiting) }
+        owner.allow(false)
+        try await owner.stop()
+    }
+
     func testDiscardForgetAndDamagedRequest() async throws {
         let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -334,9 +358,26 @@ private final class MemoryKeys: KeyStore, Sendable {
         keys.data.withLock { $0 = [:] }
         owner.allow(true)
         try await owner.open(observer: observer)
+        // One that names its pool, one of an older version, and one of another pool.
+        let storage = try Storage(root: root, temporary: root)
+        for (i, pool) in ["test", nil, "other"].enumerated() {
+            let file = root.appending(component: "sample")
+            try Data("waiting \(i)".utf8).write(to: file)
+            _ = try Pending.stage(file, device: i == 2 ? "other" : device, pool: pool, folder: "", storage: storage)
+        }
         let missing = try await owner.refresh()
         XCTAssertEqual(missing.first?.missingKeys, true)
-        _ = try await owner.forget("test")
+        let unsaved = try XCTUnwrap(missing.first?.pending)
+        XCTAssertEqual(unsaved.count, 2)
+        let before = try Set(FileManager.default.contentsOfDirectory(atPath: URL.documentsDirectory.path))
+        let saved = try await owner.forget("test", pending: unsaved)
+        XCTAssertTrue(saved)
+        let new = try Set(FileManager.default.contentsOfDirectory(atPath: URL.documentsDirectory.path)).subtracting(before)
+        let folder = URL.documentsDirectory.appending(component: try XCTUnwrap(new.first))
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let contents = try ["sample", "sample (2)"].map { try String(contentsOf: folder.appending(component: $0), encoding: .utf8) }
+        XCTAssertEqual(Set(contents), ["waiting 0", "waiting 1"])
+        XCTAssertEqual(try Pending.readable(storage).map(\.pool), ["other"])
         let left = try await owner.refresh()
         XCTAssertTrue(left.isEmpty)
         owner.allow(false)

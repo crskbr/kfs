@@ -325,16 +325,21 @@ iPhone or iPad the app and the extension share the work:
   The app makes the changes in the pool in the same order when it runs, so other devices get
   them the next time Puddle is opened or syncs in the background. Each change is marked before it is made, and
   again once the pool has saved it: after a crash the app checks what is in the pool instead of
-  making it twice.
+  making it twice. Each change also holds where its items were, as a list that is made again gives
+  them other IDs. A change that cannot be read holds up the later ones until the user discards
+  the changes, and the others can be saved as files first.
 - **An edit from the Files app never replaces what it did not start from.** If a file has
   changed in the pool meanwhile, both versions stay. If the name of a new file is taken it
-  gets a number, and if its folder is gone it goes to the top folder. A deletion does nothing
-  if the file has changed since.
+  gets a number, and if its folder is gone it goes to the top folder. An edit of a file that
+  another device deleted, renamed or moved becomes a new file, since iOS deletes its own copy when
+  it hears that the file is gone. A deletion does nothing if the file has changed since.
 
 iOS keeps readable copies of files it opens. For a manually joined pool, the user
 chooses **Show in Files app**. For a console pool, the signed device setting
-(`mount`) decides. When the console turns it off, the app first asks iOS to hand
-over its edits and waits until the pool has saved any journal entries.
+(`mount`) decides. Before either turns it off, the app asks iOS to hand over its edits, and the
+pool stays in the Files app until iOS has done so and the pool has saved the journal. iOS has no way to
+remove a place and keep what it still holds. For the same reason no place is removed while
+a pool that is turned on cannot be read.
 
 iOS also wakes the app now and then to sync: for about half a minute, and for some minutes while
 the device is idle. The app opens its pools, makes the changes waiting in the journals, and
@@ -690,7 +695,8 @@ admin device to lose or to steal.
   The daemon's inventory determines which copies to expect. A rename or restore can
   make this device the latest author without it ever having read the file.
 - **Every copy is checked about once a month,** at 20 MB/s at most, and at once when reading it
-  fails. `checked.json` holds how far the check got. Phones check only when asked. A damaged
+  fails. `checked.json` holds how far the check got. Phones skip the monthly check, but
+  replace a copy that could not be read while the user waits for it. The Files extension does too. A damaged
   copy is announced as a partial one, so nobody drops a good copy because of it. The
   replacement is fetched into a separate store and checked there, then takes the place of the
   damaged copy in one rename. Until there is one, the damaged copy stays: most of it may still

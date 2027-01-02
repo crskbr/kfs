@@ -152,7 +152,7 @@ extension Model {
                             if file.isPhoto { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
                         }
                         let (pending, large) = try await EngineOwner.files.perform {
-                            let item = try Pending.stage(url, device: device, folder: folder, storage: storage,
+                            let item = try Pending.stage(url, device: device, pool: pool, folder: folder, storage: storage,
                                                          pickedPhoto: file.isPhoto)
                             return (item, item.isLarge(storage))
                         }

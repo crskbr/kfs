@@ -42,13 +42,13 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    fn parent(&self) -> Option<&Id> {
+    pub(crate) fn parent(&self) -> Option<&Id> {
         match self {
             Self::Create { parent, .. } | Self::Write { parent, .. } | Self::Move { parent, .. } => Some(parent),
             Self::Delete { .. } => None,
         }
     }
-    fn contents(&self) -> Option<&Contents> {
+    pub(crate) fn contents(&self) -> Option<&Contents> {
         match self {
             Self::Create { contents, .. } => contents.as_ref(),
             Self::Write { contents, .. } => Some(contents),
@@ -68,7 +68,20 @@ enum State {
     Dropped,
 }
 
-struct Op { seq: i64, id: Id, state: State, change: Change }
+struct Op { seq: i64, id: Id, state: State, change: Change, before: Before }
+
+/// Where an item was in the list. `version` is for a file.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+pub(crate) struct Spot { pub id: Id, pub parent: Id, pub name: String, pub version: Option<Key> }
+
+/// Where the items of a change were, with the folders around them. A list that is made again
+/// gives them other IDs. Follows the change in its row, where v0.4.1 and older neither write
+/// nor look.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Debug, Default)]
+pub(crate) struct Before { pub list: Id, pub spots: Vec<Spot> }
+
+/// A change as it is added.
+pub(crate) type New = (Id, Change, Before);
 
 /// An item as the changes leave it. What is None is as in the catalog.
 #[derive(Clone, Default, Debug)]
@@ -89,7 +102,11 @@ pub(crate) type Overlay = HashMap<Id, Over>;
 pub(crate) struct Journal { dir: PathBuf, key: Key }
 
 fn key_id(pool: &str) -> String { format!("journal-{pool}") }
-fn sql(_: rusqlite::Error) -> EngineError { EngineError::other("Changes from the Files app are not available") }
+fn sql(e: rusqlite::Error) -> EngineError {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)) { return EngineError::ChangeDamaged }
+    EngineError::other("Changes from the Files app are not available")
+}
 fn disk(e: std::io::Error) -> EngineError {
     if e.kind() == std::io::ErrorKind::StorageFull { EngineError::NoSpace } else { EngineError::other("Cannot save changes from the Files app") }
 }
@@ -98,6 +115,21 @@ fn context(seq: i64, id: &Id) -> Vec<u8> { [b"journal".as_slice(), &seq.to_le_by
 /// Changes that wait for the engine, and why, if something is in the way.
 #[derive(uniffi::Record, Debug, PartialEq)]
 pub struct FilesWaiting { pub changes: u64, pub problem: Option<EngineError> }
+
+/// Copies made of files that wait, and how many could not be made, with one reason.
+#[derive(uniffi::Record, Debug, PartialEq, Default)]
+pub struct FilesSaved { pub saved: u64, pub failed: u64, pub problem: Option<EngineError> }
+
+/// Whether trying again cannot help.
+fn lost(e: &EngineError) -> bool { matches!(e, EngineError::Damaged | EngineError::ChangeDamaged) }
+
+impl FilesSaved {
+    /// A reason that may pass is the one to hear about.
+    fn fail(&mut self, e: EngineError) {
+        self.failed += 1;
+        if self.problem.as_ref().is_none_or(|p| lost(p) && !lost(&e)) { self.problem = Some(e) }
+    }
+}
 
 impl Journal {
     fn at(base: &Path, pool: &str) -> PathBuf { folder(base, pool).join("journal.sqlite") }
@@ -210,19 +242,28 @@ impl Journal {
     /// Only the app makes one. Otherwise a change could end up in one that was just erased.
     fn connected(&self) -> Result<Connection> { self.connect()?.ok_or(EngineError::Unavailable) }
 
-    fn read(&self, db: &Connection) -> Result<Vec<Op>> {
+    fn unseal(&self, seq: i64, id: &Id, sealed: &[u8]) -> Result<(Change, Before)> {
+        let bytes = open_bytes(&self.key, &context(seq, id), sealed).map_err(|_| EngineError::ChangeDamaged)?;
+        let (change, rest) = postcard::take_from_bytes(&bytes).map_err(|_| EngineError::ChangeDamaged)?;
+        Ok((change, postcard::from_bytes(rest).unwrap_or_default()))
+    }
+
+    /// Every row with its number, also those that cannot be read.
+    fn rows(&self, db: &Connection) -> Result<Vec<(i64, Result<Op>)>> {
         let mut query = db.prepare("SELECT seq, id, state, sealed FROM ops ORDER BY seq").map_err(sql)?;
         let rows = query.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Id>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Id>(1), r.get::<_, i64>(2), r.get::<_, Vec<u8>>(3)))
         }).map_err(sql)?;
         rows.map(|r| {
             let (seq, id, state, sealed) = r.map_err(sql)?;
-            let change = open_bytes(&self.key, &context(seq, &id), &sealed).ok()
-                .and_then(|b| postcard::from_bytes(&b).ok()).ok_or(EngineError::Damaged)?;
-            let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped, _ => return Err(EngineError::Damaged) };
-            Ok(Op { seq, id, state, change })
+            let (Ok(id), Ok(state), Ok(sealed)) = (id, state, sealed) else { return Ok((seq, Err(EngineError::ChangeDamaged))) };
+            let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped,
+                _ => return Ok((seq, Err(EngineError::ChangeDamaged))) };
+            Ok((seq, self.unseal(seq, &id, &sealed).map(|(change, before)| Op { seq, id, state, change, before })))
         }).collect()
     }
+
+    fn read(&self, db: &Connection) -> Result<Vec<Op>> { self.rows(db)?.into_iter().map(|(_, op)| op).collect() }
 
     fn ops(&self) -> Result<Vec<Op>> {
         self.connect()?.map_or(Ok(vec![]), |db| self.read(&db))
@@ -240,22 +281,18 @@ impl Journal {
 
     pub fn overlay(&self) -> Result<Overlay> { Ok(fold(&self.ops()?)) }
 
-    fn insert(&self, tx: &Connection, id: &Id, change: &Change) -> Result<()> {
+    fn insert(&self, tx: &Connection, id: &Id, change: &Change, before: &Before) -> Result<()> {
         tx.execute("INSERT INTO ops(id, state, sealed) VALUES(?, 0, x'')", [id]).map_err(sql)?;
-        self.put(tx, tx.last_insert_rowid(), id, change)
+        self.put(tx, tx.last_insert_rowid(), id, change, before)
     }
 
-    fn put(&self, tx: &Connection, seq: i64, id: &Id, change: &Change) -> Result<()> {
-        let sealed = seal_bytes(&self.key, &context(seq, id), &postcard::to_stdvec(change).expect("serializes"));
+    fn put(&self, tx: &Connection, seq: i64, id: &Id, change: &Change, before: &Before) -> Result<()> {
+        let sealed = seal_bytes(&self.key, &context(seq, id), &postcard::to_stdvec(&(change, before)).expect("serializes"));
         tx.execute("UPDATE ops SET sealed=? WHERE seq=?", params![sealed, seq]).map(drop).map_err(sql)
     }
 
     /// Add a change, or alter the one it follows on. On the disk when this returns.
-    pub fn add(&self, id: Id, change: Change) -> Result<()> {
-        self.add_all(vec![(id, change)])
-    }
-
-    pub fn add_all(&self, changes: Vec<(Id, Change)>) -> Result<()> {
+    pub fn add_all(&self, changes: Vec<New>) -> Result<()> {
         let mut db = self.connected()?;
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         // It may have been closed since it was opened.
@@ -265,7 +302,7 @@ impl Journal {
         if count + changes.len() as i64 > MOST { return Err(EngineError::Unavailable) }
         let (mut unused, mut dropped) = (Vec::new(), HashSet::new());
         let ops = self.read(&tx)?;
-        for (id, change) in changes {
+        for (id, change, before) in changes {
             let own = || ops.iter().filter(|op| op.id == id);
             match &change {
                 // Saving a file again and again is one change.
@@ -279,7 +316,9 @@ impl Journal {
                             _ => unreachable!("has contents"),
                         }
                         unused.extend(op.change.contents().map(|c| c.file));
-                        self.put(&tx, op.seq, &id, &new)?;
+                        // A new list may not have the item, and then the older place is the better one.
+                        let known = before.spots.iter().any(|s| s.id == id);
+                        self.put(&tx, op.seq, &id, &new, if known { &before } else { &op.before })?;
                         continue;
                     }
                 }
@@ -296,7 +335,7 @@ impl Journal {
                 }
                 _ => {}
             }
-            self.insert(&tx, &id, &change)?;
+            self.insert(&tx, &id, &change, &before)?;
         }
         tx.commit().map_err(sql)?;
         for file in unused { let _ = fs::remove_file(self.file(&file)); }
@@ -334,7 +373,7 @@ impl Journal {
         step()?;
         let mut db = self.connected()?;
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
-        self.put(&tx, op.seq, &op.id, &op.change)?;
+        self.put(&tx, op.seq, &op.id, &op.change, &op.before)?;
         tx.execute("UPDATE ops SET state=? WHERE seq=?", params![state as i64, op.seq]).map_err(sql)?;
         tx.commit().map_err(sql)
     }
@@ -355,18 +394,23 @@ impl Journal {
         let known: Option<(Id, i64, Vec<u8>)> = tx.query_row("SELECT id, state, sealed FROM ops WHERE seq=?", [seq],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(sql)?;
         let Some((id, state, sealed)) = known else { return Ok(None) };
-        let change = open_bytes(&self.key, &context(seq, &id), &sealed).ok()
-            .and_then(|b| postcard::from_bytes(&b).ok()).ok_or(EngineError::Damaged)?;
+        let (change, before) = self.unseal(seq, &id, &sealed)?;
         tx.execute("UPDATE ops SET state=1 WHERE seq=?", [seq]).map_err(sql)?;
         tx.commit().map_err(sql)?;
         step()?;
-        Ok(Some(Op { seq, id, state: if state == 0 { State::Waiting } else { State::Begun }, change }))
+        Ok(Some(Op { seq, id, state: if state == 0 { State::Waiting } else { State::Begun }, change, before }))
     }
 
-    fn remove(&self, ops: &[Op]) -> Result<()> {
+    /// What is in the list now. The places kept with later changes follow in the same step: they
+    /// have to be right on their own once these are gone.
+    fn remove(&self, ops: &[Op], place: impl Fn(&Op) -> Before) -> Result<()> {
         let Some(mut db) = self.connect()? else { return Ok(()) };
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         for op in ops { tx.execute("DELETE FROM ops WHERE seq=?", [op.seq]).map_err(sql)?; }
+        for op in self.read(&tx)?.iter().filter(|op| matches!(op.state, State::Waiting | State::Begun)) {
+            let now = place(op);
+            if now != op.before { self.put(&tx, op.seq, &op.id, &op.change, &now)?; }
+        }
         tx.commit().map_err(sql)?;
         for op in ops { if let Some(c) = op.change.contents() { self.drop_contents(c) } }
         Ok(())
@@ -375,8 +419,21 @@ impl Journal {
     /// Give up on what is not in the pool yet. The records go once iOS has heard that the
     /// items are as they were.
     pub fn give_up(&self) -> Result<()> {
-        let Some(db) = self.connect()? else { return Ok(()) };
-        db.execute("UPDATE ops SET state=3 WHERE state<>2", []).map(drop).map_err(sql)
+        let Some(mut db) = self.connect()? else { return Ok(()) };
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        for (seq, op) in self.rows(&tx)? {
+            if op.is_ok() { continue }
+            // One that cannot be read would hold up all later ones. iOS hears of its item as well.
+            match tx.query_row("SELECT id FROM ops WHERE seq=?", [seq], |r| r.get::<_, Id>(0)) {
+                Ok(id) => {
+                    self.put(&tx, seq, &id, &Change::Delete { base: None }, &Before::default())?;
+                    tx.execute("UPDATE ops SET state=3 WHERE seq=?", [seq]).map_err(sql)?;
+                }
+                Err(_) => { tx.execute("DELETE FROM ops WHERE seq=?", [seq]).map_err(sql)?; }
+            }
+        }
+        tx.execute("UPDATE ops SET state=3 WHERE state<>2", []).map_err(sql)?;
+        tx.commit().map_err(sql)
     }
 
     /// Left by a process that was killed. The extension may be about to add a recent one.
@@ -391,26 +448,47 @@ impl Journal {
         }
     }
 
-    /// Readable copies of new contents, for when they cannot go into the pool.
-    pub fn save(&self, destination: &Path) -> Result<u64> {
-        let mut saved = 0;
-        let overlay = self.overlay()?;
-        for op in self.ops()?.into_iter().filter(|op| op.state != State::Dropped) {
+    /// Readable copies of new contents, for when they cannot go into the pool. Goes on after
+    /// one that cannot be read.
+    pub fn save(&self, destination: &Path) -> Result<FilesSaved> {
+        self.connect()?.map_or(Ok(FilesSaved::default()), |db| self.save_from(&db, destination))
+    }
+
+    /// The same, and then takes no more changes. Nothing can be added in between. Fails, and
+    /// stays open, if something was not saved that may be saved later.
+    pub fn save_and_close(&self, destination: &Path) -> Result<FilesSaved> {
+        let Some(mut db) = self.connect()? else { return Ok(FilesSaved::default()) };
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        let out = self.save_from(&tx, destination)?;
+        if let Some(e) = out.problem.clone().filter(|e| !lost(e)) { return Err(e) }
+        tx.pragma_update(None, "user_version", CLOSED).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        Ok(out)
+    }
+
+    fn save_from(&self, db: &Connection, destination: &Path) -> Result<FilesSaved> {
+        let (mut out, mut ops) = (FilesSaved::default(), Vec::new());
+        for (_, op) in self.rows(db)? { match op { Ok(op) => ops.push(op), Err(e) => out.fail(e) } }
+        let overlay = fold(&ops);
+        for op in ops.into_iter().filter(|op| op.state != State::Dropped) {
             let Some(contents) = op.change.contents() else { continue };
             let name = match &op.change {
                 Change::Create { name, .. } | Change::Write { name, .. } => overlay[&op.id].place.as_ref().map_or(name, |p| &p.1),
                 _ => continue,
             };
             let free = (1..).map(|n| destination.join(numbered(name, n))).find(|p| p.symlink_metadata().is_err()).unwrap();
-            self.export(contents, &free, || false)?;
-            saved += 1;
+            match self.export(contents, &free, || false) {
+                Ok(()) => out.saved += 1,
+                Err(_) if matches!(self.file(&contents.file).try_exists(), Ok(false)) => out.fail(EngineError::Damaged),
+                Err(e) => out.fail(e),
+            }
         }
-        Ok(saved)
+        Ok(out)
     }
 }
 
 /// `photo.jpg`, `photo 2.jpg` and so on.
-fn numbered(name: &str, n: usize) -> String {
+pub(crate) fn numbered(name: &str, n: usize) -> String {
     if n == 1 { return name.into() }
     let (stem, end) = match name.rfind('.') { Some(at) if at > 0 => name.split_at(at), _ => (name, "") };
     let end = if end.len() > 32 { "" } else { end };
@@ -449,7 +527,11 @@ type Attempt = std::result::Result<(), EngineError>;
 pub(crate) struct Applier { journal: Journal, problem: Arc<Mutex<Option<EngineError>>> }
 
 /// The pool, as far as this needs it. Paths are relative to its top folder.
-struct Target<'a> { pool: &'a Pool, session: &'a Session, journal: &'a Journal, writer: &'a Writer, moved: Placed }
+struct Target<'a> {
+    pool: &'a Pool, session: &'a Session, journal: &'a Journal, writer: &'a Writer, moved: Placed,
+    /// Items that only an earlier list knew, which was lost.
+    old: HashMap<Id, Spot>,
+}
 
 impl Applier {
     pub fn new(journal: Journal, problem: Arc<Mutex<Option<EngineError>>>) -> Self {
@@ -462,6 +544,14 @@ impl Applier {
     /// Bring the pool in line with the changes, and the catalog in line with the pool. True
     /// if the catalog changed. The second value is true if there is more to do right away.
     pub fn run(&self, pool: &Pool, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<(bool, bool)> {
+        let result = self.work(pool, session, writer, stop);
+        if let Err(e) = &result && !stop() && !matches!(e, EngineError::NotRunning | EngineError::Cancelled) {
+            *self.problem.lock().unwrap() = Some(e.clone());
+        }
+        result
+    }
+
+    fn work(&self, pool: &Pool, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<(bool, bool)> {
         writer.load()?;
         self.recover(pool, session, writer)?;
         let mut changed = self.settle(session, writer, stop)?;
@@ -476,7 +566,7 @@ impl Applier {
         let ops = self.journal.ops()?;
         if !ops.iter().any(|op| op.state == State::Begun) { return Ok(()) }
         saved(pool, session)?;
-        let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new() };
+        let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new(), old: old(&ops, writer) };
         let mut contents: HashMap<Id, Key> = HashMap::new();
         for op in ops.iter().filter(|op| matches!(op.state, State::Begun | State::Done)) {
             let place = match &op.change {
@@ -488,7 +578,8 @@ impl Applier {
             let there = match &to { Some(to) if op.state == State::Begun => target.stat(to)?, _ => None };
             let made = op.state == State::Done || there.is_some_and(|there| match &op.change {
                 Change::Move { .. } => {
-                    let known = contents.get(&op.id).copied().or_else(|| writer.contents_of(&op.id));
+                    let known = contents.get(&op.id).copied().or_else(|| writer.contents_of(&op.id))
+                        .or_else(|| target.old.get(&op.id)?.version);
                     let from = target.path(&op.id);
                     from != to && from.is_some_and(|f| matches!(target.stat(&f), Ok(None))) && there.version == known
                 }
@@ -515,28 +606,30 @@ impl Applier {
     /// Everything that is done is in the pool. Once the catalog has it as well, the
     /// journal no longer needs it. iOS is told again about each item, whatever it became.
     pub fn settle(&self, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<bool> {
-        let done: Vec<Op> = self.journal.ops()?.into_iter().filter(|op| matches!(op.state, State::Done | State::Dropped)).collect();
-        let placed = fold(&done).into_iter().filter(|(_, o)| !o.gone).filter_map(|(id, o)| {
+        let (done, later): (Vec<Op>, Vec<Op>) = self.journal.ops()?.into_iter().partition(|op| matches!(op.state, State::Done | State::Dropped));
+        let made = fold(&done);
+        let placed = made.clone().into_iter().filter(|(_, o)| !o.gone).filter_map(|(id, o)| {
             // An edit has a place of its own only if the file was gone.
-            Some((id, o.place.or(o.last.filter(|_| writer.place_of(&id, &Placed::new()).is_none()))?))
+            Some((id, o.place.or(o.last.filter(|_| writer.place_of(&id, &Placed::new(), &HashMap::new()).is_none()))?))
         }).collect();
         let touched: Vec<_> = done.iter().map(|op| (op.id, matches!(op.change, Change::Delete { .. }))).collect();
         let changed = writer.update_with(session, &placed, &touched, stop)?;
         if stop() { return Ok(changed) }
         step()?;
-        if !done.is_empty() { self.journal.remove(&done)? }
+        if !done.is_empty() || !later.is_empty() { self.journal.remove(&done, |op| follow(op, writer, &made))? }
         step()?;
         Ok(changed)
     }
 
     fn apply(&self, pool: &Pool, session: &Session, writer: &Writer, stop: &dyn Fn() -> bool) -> Result<usize> {
-        let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new() };
+        let ops = self.journal.ops()?;
+        let mut target = Target { pool, session, journal: &self.journal, writer, moved: HashMap::new(), old: old(&ops, writer) };
         let mut made = 0;
         // Later changes to an item, or below it, have to wait for a change that cannot be made.
         let (mut held, mut problem) = (HashSet::new(), None);
         let mut open = Open::default();
         let mut held_paths: Vec<String> = Vec::new();
-        for op in self.journal.ops()? {
+        for op in ops {
             if stop() || made >= BATCH { break }
             if matches!(op.state, State::Done | State::Dropped) { continue }
             let above = op.change.parent().copied();
@@ -593,6 +686,34 @@ impl Applier {
     }
 }
 
+/// Where the items of changes were in a list that is gone. What the present list lacks has
+/// left the pool, and is not looked for.
+fn old(ops: &[Op], writer: &Writer) -> HashMap<Id, Spot> {
+    ops.iter().filter(|op| writer.generation() != Some(op.before.list))
+        .flat_map(|op| &op.before.spots).map(|s| (s.id, s.clone())).collect()
+}
+
+/// Where the items of a change are once the changes in `made` are in the list.
+fn follow(op: &Op, writer: &Writer, made: &Overlay) -> Before {
+    let now = writer.generation().unwrap_or_default();
+    let (mut spots, mut all): (Vec<Spot>, bool) = (Vec::new(), true);
+    for mut at in [Some(op.id), op.change.parent().copied()].into_iter().flatten() {
+        while at != ROOT && !spots.iter().any(|s| s.id == at) {
+            let spot = writer.spot(&at).or_else(|| {
+                // The present list knows best what has gone.
+                let was = op.before.spots.iter().find(|s| s.id == at).filter(|_| op.before.list != now)?;
+                all = false;
+                let place = made.get(&at).and_then(|o| o.place.clone());
+                Some(match place { Some((parent, name)) => Spot { parent, name, ..was.clone() }, None => was.clone() })
+            });
+            let Some(spot) = spot else { break };
+            at = spot.parent;
+            spots.push(spot);
+        }
+    }
+    Before { list: if all { now } else { op.before.list }, spots }
+}
+
 /// Changes that were made, and that the pool may not have saved yet.
 #[derive(Default)]
 struct Open { ops: Vec<Op>, paths: Vec<String> }
@@ -624,7 +745,7 @@ fn saved(pool: &Pool, session: &Session) -> Result<()> {
 
 impl Target<'_> {
     /// Where an item is now. None if it is gone.
-    fn path(&self, id: &Id) -> Option<String> { self.writer.path_of(id, &self.moved) }
+    fn path(&self, id: &Id) -> Option<String> { self.writer.path_of(id, &self.moved, &self.old) }
 
     fn at(&self, parent: &Id, name: &str) -> Option<String> {
         let above = self.path(parent)?;
@@ -668,6 +789,9 @@ impl Target<'_> {
             Change::Move { parent, name } => {
                 // Deleted by another device. The deletion stands, as nothing in it changed here.
                 let Some(from) = self.path(&op.id) else { return Ok(()) };
+                // Something else has the name now. The list would have given that another ID.
+                if let Some(was) = self.old.get(&op.id).filter(|_| !self.moved.contains_key(&op.id))
+                    && self.stat(&from)?.is_some_and(|now| now.is_dir != was.version.is_none()) { return Ok(()) }
                 for n in 1.. {
                     let name = numbered(&name, n);
                     // The folder it should go to is gone. Then it stays where it is.
@@ -707,7 +831,7 @@ impl Target<'_> {
     }
 
     fn stay(&self, op: &mut Op) -> Attempt {
-        match self.writer.place_of(&op.id, &self.moved) {
+        match self.writer.place_of(&op.id, &self.moved, &self.old) {
             Some((parent, name)) => self.moved_to(op, parent, name),
             None => Ok(()),
         }
