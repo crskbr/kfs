@@ -479,7 +479,7 @@ impl Core {
         st.generation += 1;
         drop(st);
         self.dirty.notify_one();
-        self.publish.notify_one();
+        self.publish_soon();
         true
     }
 

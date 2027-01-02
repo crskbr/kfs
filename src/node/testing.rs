@@ -57,6 +57,17 @@ impl Solo {
         self.core.state.read().unwrap().index.records[path].heads[0].vv.clone()
     }
 
+    /// Waits until this device has worked out everything that followed from the last change.
+    pub async fn quiet(&self) {
+        let count = || self.core.refreshes.load(Ordering::Relaxed);
+        let (mut last, mut since, end) = (count(), Instant::now(), Instant::now() + Duration::from_secs(60));
+        while since.elapsed() < Duration::from_secs(4) {
+            assert!(Instant::now() < end, "it never ends");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if count() != last { (last, since) = (count(), Instant::now()) }
+        }
+    }
+
     pub async fn published(&self) {
         assert!(self.core.saved().await, "not published");
     }

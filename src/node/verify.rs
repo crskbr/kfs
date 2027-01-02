@@ -214,7 +214,7 @@ impl Core {
             }
             if !lost.is_empty() {
                 tracing::warn!(copies = lost.len(), "the files of some copies here are gone; fetching them again from other devices");
-                self.publish.notify_one();
+                self.publish_soon();
                 self.suspect.notify_one();
             }
         }
@@ -362,7 +362,7 @@ impl Core {
         }
         let good = matches!(result, Ok(Check::Verified));
         if if good { st.damaged.remove(&hash) } else { st.damaged.insert(hash) } {
-            self.publish.notify_one();
+            self.publish_soon();
         }
         Some(result)
     }

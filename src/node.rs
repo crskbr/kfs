@@ -93,6 +93,8 @@ const RESTORED: &str = "this copy of the pool was restored from a backup, so it 
 /// Exists while the above holds.
 const RESTORED_FILE: &str = "restored.json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How long a bulk import may put off the next announcement.
+const GATHER_MAX: Duration = Duration::from_secs(10);
 /// How old the times in `peers.bin` may get. After a crash, a device whose clock is wrong
 /// goes by them until it hears from someone.
 const PEERS_SAVED_AFTER: Duration = Duration::from_secs(3600);
@@ -586,6 +588,16 @@ pub struct Core {
     published: watch::Sender<u64>,
     /// Counts changes to what the mount shows, for a mount that has to tell the system.
     pub changes: watch::Sender<u64>,
+    /// How often `publish_loop` announced something.
+    #[cfg(test)]
+    announced: AtomicUsize,
+    /// How often what the pool needs was worked out.
+    #[cfg(test)]
+    refreshes: AtomicUsize,
+    /// Something other than a new or changed file waits to be announced, see `gather`.
+    prompt: AtomicBool,
+    /// Ends the wait in `gather` at once.
+    urgent: Notify,
     /// Files on disk that are not published yet, as of the last scan.
     unindexed: AtomicUsize,
     /// Paths in the work folder that the last scan passed over, for being too long.
@@ -1091,6 +1103,12 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         publish: Notify::new(),
         published: Default::default(),
         changes: Default::default(),
+        #[cfg(test)]
+        announced: AtomicUsize::new(0),
+        #[cfg(test)]
+        refreshes: AtomicUsize::new(0),
+        prompt: AtomicBool::new(false),
+        urgent: Notify::new(),
         unindexed: AtomicUsize::new(0),
         passed: AtomicUsize::new(0),
         suspect: Notify::new(),
@@ -1416,7 +1434,7 @@ impl Core {
             }.into());
         }
         self.dirty.notify_one();
-        self.publish.notify_one();
+        self.publish_now();
         self.changed();
     }
 
@@ -1982,10 +2000,50 @@ impl Core {
         }
     }
 
-    // Sample at the usual half-second cadence. A quiet interval ends a
-    // burst promptly, and a continuous import still publishes every ten seconds.
-    fn batching_import(ticks: usize, unindexed: usize, previous: u64, generation: u64) -> bool {
-        ticks < 20 && unindexed >= 128 && generation != previous
+    /// Announce a change that only this device knows of and could not find again after a
+    /// crash, or that others act on, without waiting for a bulk import. Call it after the change.
+    fn publish_soon(&self) {
+        self.prompt.store(true, Ordering::Release);
+        self.publish.notify_one();
+    }
+
+    /// The same for what ends the longer wait at once: a change of the members, and leaving.
+    fn publish_now(&self) {
+        self.urgent.notify_one();
+        self.publish.notify_one();
+    }
+
+    /// Whether to go on waiting for more new files before announcing them. A quiet interval
+    /// ends a burst, and a continuous import is announced every ten seconds.
+    fn batching_import(waited: Duration, unindexed: usize, previous: u64, generation: u64) -> bool {
+        waited < GATHER_MAX && unindexed >= 128 && generation != previous
+    }
+
+    /// Waits a moment, so that changes made together are announced together, and longer while
+    /// many files are being added. Those are still in the work folder after a crash. A rename
+    /// or a deletion is nowhere else, so it ends the longer wait.
+    async fn gather(&self) {
+        const TICK: Duration = Duration::from_millis(500);
+        let (begun, mut previous) = (Instant::now(), self.state.read().unwrap().generation);
+        // Never shorter than this: a member list just fetched from another device would be
+        // stored a second time before the store is done with the first.
+        self.tasks.until_stop(tokio::time::sleep(TICK)).await;
+        loop {
+            let generation = self.state.read().unwrap().generation;
+            if self.tasks.stopping() || self.leaving.load(Ordering::Relaxed) || self.prompt.load(Ordering::Acquire)
+                || !Self::batching_import(begun.elapsed(), self.unindexed.load(Ordering::Relaxed), previous, generation)
+            {
+                break;
+            }
+            previous = generation;
+            let tick = TICK.min(GATHER_MAX.saturating_sub(begun.elapsed()));
+            tokio::select! {
+                _ = self.urgent.notified() => break,
+                _ = self.tasks.until_stop(tokio::time::sleep(tick)) => {}
+            }
+        }
+        // Before the list is read. What is set from here on may be in it, or is announced next.
+        self.prompt.store(false, Ordering::Release);
     }
 
     async fn publish_loop(&self) {
@@ -2001,19 +2059,11 @@ impl Core {
             } else if let Err(e) = self.copy_list(false).await {
                 tracing::warn!("saving the copy of the file list: {e:#}");
             }
+            #[cfg(test)]
+            self.announced.fetch_add(1, Ordering::Relaxed);
             tokio::select! {
                 _ = self.tasks.cancelled() => break,
-                _ = self.publish.notified() => {
-                    let mut previous = self.state.read().unwrap().generation;
-                    for ticks in 1..=20 {
-                        self.tasks.until_stop(tokio::time::sleep(Duration::from_millis(500))).await;
-                        let generation = self.state.read().unwrap().generation;
-                        if self.tasks.stopping() || !Self::batching_import(ticks, self.unindexed.load(Ordering::Relaxed), previous, generation) {
-                            break;
-                        }
-                        previous = generation;
-                    }
-                }
+                _ = self.publish.notified() => self.gather().await,
                 _ = tokio::time::sleep(HEARTBEAT) => {}
             }
         }
@@ -2290,6 +2340,7 @@ impl Core {
     /// here for weeks.
     pub async fn farewell(&self) {
         self.leaving.store(true, Ordering::Relaxed);
+        self.publish_now();
         if let Err(e) = self.change_members(|log, ring| log.remove(&self.key, self.ep.id(), ring, now_ms())) {
             tracing::warn!("leaving the member list: {e:#}");
         }
@@ -2331,15 +2382,21 @@ impl Core {
         self.edit_if(|index, me, now| { f(index, me, now); true });
     }
 
+    /// The same for one that may turn out to change nothing, which `f` tells.
     fn edit_if(&self, f: impl FnOnce(&mut Index, EndpointId, u64) -> bool) {
+        if self.change(f) { self.publish_soon(); }
+    }
+
+    /// The same without announcing it. Returns whether there is something to announce.
+    fn change(&self, f: impl FnOnce(&mut Index, EndpointId, u64) -> bool) -> bool {
         let now = self.edit_time();
         let mut st = self.state.write().unwrap();
         st.index.slot = Some(self.slot.load(Ordering::Relaxed));
-        if !f(&mut st.index, self.ep.id(), now) { return }
+        if !f(&mut st.index, self.ep.id(), now) { return false }
         st.generation += 1;
         drop(st);
         self.dirty.notify_one();
-        self.publish.notify_one();
+        true
     }
 
     async fn tree_loop(&self) {
@@ -3306,21 +3363,122 @@ fn holder(hash: Hash, transient: bool) -> Peer {
 mod tests {
     use super::*;
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_new_files_wait_during_a_bulk_import() {
+        let solo = testing::Solo::new("gather").await;
+        let core = solo.core.clone();
+        let until = async |what: &str, secs, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        // As while many files are being shared: others wait, and the list goes on changing. Said
+        // again and again, because each scan of the work folder finds that there are none. In a
+        // thread of its own, which goes on when the machine is busy.
+        let (c, (done, ended)) = (core.clone(), std::sync::mpsc::channel::<()>());
+        let adding = std::thread::spawn(move || {
+            while ended.recv_timeout(Duration::from_millis(5)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                c.unindexed.store(1000, Ordering::Relaxed);
+                c.change(|index, me, now| { index.write("new", me, Body::Dir, now, now); true });
+                c.publish.notify_one();
+            }
+        });
+        let (now, published) = (|| core.state.read().unwrap().generation, || core.state.read().unwrap().published);
+        let announced = || core.announced.load(Ordering::Relaxed);
+        // The next wait begins right after an announcement. On a busy machine the list may not
+        // change for a moment, which ends one early.
+        let begin = async || {
+            for _ in 0..5 {
+                let before = announced();
+                until("a long import is announced too", 30, &|| announced() != before).await;
+                let at = announced();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if announced() == at { return }
+            }
+            panic!("new files do not wait");
+        };
+        // Otherwise it would take another eight seconds.
+        begin().await;
+        core.edit(|index, me, now| index.write("gone", me, Body::Deleted, now, now));
+        let deleted = now();
+        until("a deletion does not wait", 5, &|| published() >= deleted).await;
+        begin().await;
+        let log = core.members.read().unwrap().log.clone();
+        core.merge_members(&log).unwrap();
+        let changed = now();
+        until("a change of the members does not wait", 5, &|| published() >= changed).await;
+        begin().await;
+        let before = announced();
+        core.farewell().await;
+        until("leaving does not wait", 5, &|| announced() != before).await;
+        drop(done);
+        adding.join().unwrap();
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn more_holders_alone_do_not_make_this_device_work_everything_out_again() {
+        let solo = testing::Solo::new("holders").await;
+        let core = solo.core.clone();
+        solo.share("f", b"contents").await;
+        let bob = Config::new(core.pool, "test".into(), "bob".into());
+        core.change_members(|log, _| log.add(&core.key, bob.as_device(), Role::Storage, now_ms())).unwrap();
+        let id = bob.key().public();
+        // His listings are in the store already, so nothing has to be fetched.
+        let log = core.members.read().unwrap().log.encode();
+        let hear = async |names: &[&str]| {
+            let mut own = HashSet::new();
+            let complete: BTreeMap<Hash, ()> = names.iter().map(|n| (Hash::new(n), ())).collect();
+            let root = core.store_root(wire::split(&complete), &mut own).await.unwrap().0;
+            let holds = core.store_own(postcard::to_stdvec(&Holds { complete: root, partial: vec![] }).unwrap(), &mut own).await.unwrap();
+            let log = core.store_own(log.clone(), &mut own).await.unwrap();
+            let mut ann = Announcement::new(EndpointAddr::new(id), core.tick(), log, holds);
+            (ann.stable, ann.capacity, ann.cancelled) = (true, Some(1 << 30), Some(vec![]));
+            let seq = ann.seq;
+            core.accept(Signed::new(&ann, &bob.key(), &core.pool), true, vec![]);
+            let end = Instant::now() + Duration::from_secs(20);
+            while core.state.read().unwrap().peers.get(&id).is_none_or(|p| p.ann.seq != seq || p.complete.len() != names.len()) {
+                assert!(Instant::now() < end, "the listing was not loaded");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let refreshes = || core.refreshes.load(Ordering::Relaxed);
+        hear(&["a"]).await;
+        solo.quiet().await;
+        let before = refreshes();
+        hear(&["a", "b"]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(refreshes(), before);
+        // A copy that went away can make a file unavailable.
+        hear(&["b"]).await;
+        let end = Instant::now() + Duration::from_secs(20);
+        while refreshes() == before {
+            assert!(Instant::now() < end, "a lost copy was not noticed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        solo.end().await;
+    }
+
     #[test]
     fn bulk_publications_are_bounded_and_flush_the_last_generation() {
         let mut published = Vec::new();
-        let mut ticks = 0;
-        let mut previous = 0;
+        let (mut waited, mut previous) = (Duration::ZERO, 0);
         for generation in (1..=43).chain([43]) {
-            ticks += 1;
-            if !Core::batching_import(ticks, 1000, previous, generation) {
+            waited += Duration::from_millis(500);
+            if !Core::batching_import(waited, 1000, previous, generation) {
                 published.push(generation);
-                ticks = 0;
+                waited = Duration::ZERO;
             }
             previous = generation;
         }
         assert_eq!(published, [20, 40, 43]);
-        assert!(!Core::batching_import(1, 1, 0, 1));
+        let short = Duration::from_millis(500);
+        assert!(Core::batching_import(short, 1000, 0, 1));
+        assert!(!Core::batching_import(short, 1, 0, 1));
+        // On a busy machine one interval can take much longer than it should.
+        assert!(!Core::batching_import(GATHER_MAX, 1000, 0, 1));
     }
 
     #[test]
