@@ -1013,7 +1013,7 @@ how each is set up, which you also choose in the console:
   [storage device](#storage-devices).
 - **Always-on server** stores copies and shows the folder, so apps can open and change files there.
 - **Home computer** works the same way. The console only shows it under another name. If it is
-  off for 15 minutes, other devices start making new copies, so choose Portable for a computer
+  off for over 15 minutes, other devices may start making new copies, so choose Portable for a computer
   that is often off.
 - **Portable** shows the folder and keeps recently used files until it needs space and enough other
   devices report copies. Its own copies do not count. Phones are always Portable.
