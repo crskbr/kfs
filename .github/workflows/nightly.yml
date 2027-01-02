@@ -1,0 +1,76 @@
+# Longer runs of the randomised tests than a push can wait for. Nothing is published, and no
+# merge depends on it. GitHub mails whoever changed the schedule last when a run fails.
+name: Nightly
+
+on:
+  schedule:
+    - cron: "17 14 * * *"
+  workflow_dispatch:
+
+concurrency: nightly
+
+permissions:
+  contents: read
+
+env:
+  TMPDIR: /var/tmp
+
+jobs:
+  # Whole pools with real processes and mounts. The seed of a failed one is in the log.
+  pools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - &fuse
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked
+      - run: python3 tests/random_pool.py --minutes 60 --seed "$((1000000 + GITHUB_RUN_NUMBER * 3000 + PART * 1000))"
+        env:
+          PART: ${{ matrix.part }}
+      - &logs
+        name: Upload failed test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-logs-${{ github.job }}-${{ matrix.part }}
+          # Only process logs, never the adjacent home and mount directories.
+          path: /var/tmp/puddle-e2e-*/*/*/log
+          retention-days: 7
+
+  # Merging, versions and history alone, with many more pools than the unit tests take.
+  index:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *cache
+      - run: |
+          first=$((GITHUB_RUN_NUMBER * 100000))
+          PUDDLE_MODEL_SEEDS="$first..$((first + 100000))" cargo test --release --locked -p puddle --lib index::model
+
+  # A push is compared with main. People update at different times, so the last release counts too.
+  last-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *fuse
+      - *cache
+      - run: cargo build --locked && cp target/debug/puddle "$RUNNER_TEMP/candidate"
+      - run: |
+          tag=$(git tag --list 'v*' --sort=-v:refname | head -1)
+          echo "last release: ${tag:?there is none}"
+          git worktree add --detach "$RUNNER_TEMP/release" "$tag"
+          cargo build --locked --manifest-path "$RUNNER_TEMP/release/Cargo.toml" --target-dir "$RUNNER_TEMP/release-target"
+      - run: PUDDLE_BIN="$RUNNER_TEMP/candidate" PUDDLE_PREVIOUS="$RUNNER_TEMP/release-target/debug/puddle" python3 tests/e2e.py mixed_versions
+      - *logs
