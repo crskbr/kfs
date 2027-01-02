@@ -35,7 +35,9 @@ calls off the main thread. The engine owns the runtime and the running pools.
   On `Failed`, stop before restarting. If shutdown itself fails, retain the
   engine and report the failure instead of opening another writer.
 - Leave a running pool with an existing destination folder outside the pool.
-  A refusal reports counts in `UnsafeLeave`. Force only with informed consent.
+  `UnsafeLeave` reports file counts and whether leaving will lose the recovery code.
+  Force only with informed consent. Even force refuses unapplied Files edits with
+  `Waiting`. Let them finish or save them before explicitly discarding them.
   The result names the folder of saved files, or nil when empty. If `pools`
   reports `leaving`, repeat `leave` without starting. The original destination
   is recorded in the marker. Keep it intact until leave finishes. If iOS has moved the

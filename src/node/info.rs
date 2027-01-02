@@ -17,6 +17,7 @@ const MAX_PENDING: usize = 1000;
 #[derive(Debug, PartialEq, Eq)]
 enum Safety {
     Stored,
+    Short,
     Copying,
     Saving,
     Missing,
@@ -26,6 +27,7 @@ impl Safety {
     fn name(&self) -> &'static str {
         match self {
             Self::Stored => "stored",
+            Self::Short => "short",
             Self::Copying => "copying",
             Self::Saving => "saving",
             Self::Missing => "missing",
@@ -35,6 +37,7 @@ impl Safety {
     fn summary(&self, keeper: &str) -> String {
         match self {
             Self::Stored => format!("On a {keeper}"),
+            Self::Short => "Below the copy target".into(),
             Self::Copying => format!("Copying to a {keeper}"),
             Self::Saving => "Saving your changes".into(),
             Self::Missing => format!("Not on a {keeper}"),
@@ -198,17 +201,31 @@ impl Core {
         // In a pool made in the console any device can be set to keep everything, also this one.
         let keeper = if m.view.is_governed() { "device that keeps everything" } else { "stable device" };
         let keeps = m.view.keeps_copies(&self.ep.id());
+        let target = m.view.replicas() as usize;
+        let stable = !self.set.uncounted() && (keeps || !m.view.is_governed()) && m.role.is_some();
         let mine = |h: &Hash| st.blobs.get(h).is_some_and(|b| b.complete) && !st.damaged.contains(h);
         let check = |f: &FileBody| match file_blobs(&st, f) {
-            Some(blobs) if keeps && blobs.iter().all(|(h, _)| mine(h)) => {
-                (Safety::Stored, "This device keeps every file and has this exact version.".into())
-            }
             None if keeps => (Safety::Missing, "This device keeps every file, and is still getting this one.".into()),
             Some(blobs) => {
                 let here = blobs.iter().all(|(h, _)| {
                     mine(h) || st.peers.values().any(|p| p.online() && p.complete.contains(h))
                 });
-                judge_blobs(&st, &blobs, &boxes, here, keeper, now)
+                let peers = boxes.iter().filter_map(|b| b.peer)
+                    .filter(|p| p.remembered(now) && !st.pending.contains_key(&p.ann.addr.id));
+                let least = blobs.iter().map(|(h, _)| {
+                    usize::from(stable && mine(h)) + st.copies(peers.clone(), h).count()
+                }).min().unwrap_or(0);
+                let (state, detail) = if stable && blobs.iter().all(|(h, _)| mine(h)) {
+                    (Safety::Stored, "This device has this exact version.".into())
+                } else {
+                    judge_blobs(&st, &blobs, &boxes, here, keeper, now)
+                };
+                if least >= target {
+                    if state == Safety::Stored { (state, detail) }
+                    else { (Safety::Stored, format!("Every part has at least {target} stable copies.")) }
+                } else if state == Safety::Stored {
+                    (Safety::Short, format!("{detail} Only {least} of {target} required stable copies confirmed for every part."))
+                } else { (state, detail) }
             }
             None if boxes.is_empty() => (Safety::Missing, format!("This pool has no {keeper}.")),
             None => (
@@ -229,12 +246,11 @@ impl Core {
             let stored = total - pending.len();
             let summary = match total {
                 0 => "No files in this folder".to_string(),
-                1 if stored == 1 => format!("The 1 file here is on a {keeper}"),
-                1 => format!("The 1 file here is not on a {keeper} yet"),
-                _ if stored == total => format!("All {total} files are on a {keeper}"),
-                _ => format!("{stored} of {total} files are on a {keeper}"),
+                1 if stored == 1 => "The file meets the copy target".into(),
+                1 => "The file is below the copy target".into(),
+                _ => format!("{stored} of {total} files meet the copy target"),
             };
-            let detail = match (boxes.is_empty() && !keeps, stored == total) {
+            let detail = match (boxes.is_empty() && !stable, stored == total) {
                 (true, _) => format!("This pool has no {keeper}."),
                 (_, true) => String::new(),
                 _ => "Not there yet:".into(),
@@ -456,22 +472,25 @@ mod tests {
             box_peer.last_seen = Some(Instant::now());
         }
         let reply = core.info("docs/movie.bin").await?;
-        assert_eq!(reply["state"], "copying", "{reply}");
+        assert_eq!(reply["state"], "short", "{reply}");
         assert_eq!(holds(&reply, "alice"), "full");
         assert_eq!(holds(&reply, "box"), "part");
         let folder = core.info("docs").await?;
         assert_eq!((folder["state"].as_str(), folder["stored"].as_u64()), (Some("missing"), Some(0)));
 
-        // 3. Alice drops c2 (so alice has part) and box gets c2 (so box has full): stored!
+        // One complete holder is still short when a chunk has no second copy.
         {
             let mut st = core.state.write().unwrap();
             st.blobs.remove(&c2);
             st.peers.get_mut(&box_cfg.key().public()).unwrap().complete.insert(c2);
         }
         let reply = core.info("docs/movie.bin").await?;
-        assert_eq!(reply["state"], "stored", "{reply}");
+        assert_eq!(reply["state"], "short", "{reply}");
+        assert_eq!(core.info("docs").await?["stored"], 0);
         assert_eq!(holds(&reply, "alice"), "part");
         assert_eq!(holds(&reply, "box"), "full");
+        core.state.write().unwrap().blobs.insert(c2, storage::Item { bytes: 6 << 20, complete: true, used: Instant::now() });
+        assert_eq!(core.info("docs/movie.bin").await?["state"], "stored");
         let folder = core.info("docs").await?;
         assert_eq!((folder["state"].as_str(), folder["stored"].as_u64(), folder["files"].as_u64()), (Some("stored"), Some(1), Some(1)));
         assert_eq!(folder["pending"], json!([]));

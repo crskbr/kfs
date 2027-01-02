@@ -67,6 +67,7 @@ A change often works in one place and is missing in another. Check each of these
     cargo build && python3 tests/e2e.py sharing       # only the scenarios you name
     python3 tests/random_pool.py --seed 1 --steps 10  # one random pool after cargo build
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
+    python3 tests/stress.py store_removed burst       # lost disks, dead servers, fast overwrites
     python3 tests/scale.py --files 10000              # CPU, memory and disk after cargo build --release
     macos/build.sh                                    # dist/Puddle.app and dist/Puddle.dmg
     scripts/check-apple.sh                            # type-check for macOS and iOS, also on Linux
@@ -76,6 +77,8 @@ A change often works in one place and is missing in another. Check each of these
 - The unit tests include some random pools on the index alone (`src/index/model.rs`). For a change
   to merging, versions or history run some thousands with `PUDDLE_MODEL_SEEDS`, about 50 s for
   2000. A failure names its seed; `PUDDLE_MODEL_SEEDS=41..42` repeats that one.
+- `tests/stress.py` takes about ten minutes in full and CI runs all of it. Run what fits your
+  change: anything that stores, drops, repairs or publishes copies needs it.
 - While editing, run the unit tests and the scenarios your change affects. Run the full
   suite once before pushing.
 - Run one full suite at a time on a machine. First check that no other session is
@@ -121,8 +124,9 @@ files in `/var/tmp`. Tests that have to run on the server puddle run alone, with
 ## CI
 
 Every push runs the Linux tests, then the Docker image. The `apple-check` job type-checks the
-Rust code for macOS and iOS on Linux. The `macos` job, with the Mac tests and both apps, runs
-only on `main` and for releases. On a branch it is skipped, or fails if `apple-check` failed.
+Rust code for macOS and iOS on Linux, and `stress` loses disks and devices on purpose. The
+`macos` job, with the Mac tests and both apps, runs only on `main` and for releases. On a
+branch it is skipped, or fails if `apple-check` or `stress` failed.
 Only a numbered release dispatched from `main` publishes the app and the `latest` image
 (see [docs/releases.md](docs/releases.md)). Each push to `main` publishes the `edge` image. A new push cancels the same branch's older run,
 except on `main`. A branch that changes only Markdown files skips the tests and builds, and
