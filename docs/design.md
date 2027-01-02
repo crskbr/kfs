@@ -690,7 +690,8 @@ admin device to lose or to steal.
   The daemon's inventory determines which copies to expect. A rename or restore can
   make this device the latest author without it ever having read the file.
 - **Every copy is checked about once a month,** at 20 MB/s at most, and at once when reading it
-  fails. `checked.json` holds how far the check got. Phones check only when asked. A damaged
+  fails. `checked.json` holds how far the check got. Phones skip the monthly check, but
+  replace a copy that could not be read while the user waits for it. The Files extension does too. A damaged
   copy is announced as a partial one, so nobody drops a good copy because of it. The
   replacement is fetched into a separate store and checked there, then takes the place of the
   damaged copy in one rename. Until there is one, the damaged copy stays: most of it may still

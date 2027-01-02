@@ -26,6 +26,8 @@ use rand::Rng;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use zeroize::Zeroize;
 
+use crate::embedded::Problem;
+
 pub type Key = [u8; 32];
 
 /// Plaintext bytes per segment: small enough that a range read is cheap.
@@ -222,11 +224,9 @@ pub fn open_file(key: &Key, plain_size: u64, src: &Path, dst: &Path, stop: impl 
     let found = fs::metadata(src)
         .with_context(|| format!("stat {}", src.display()))?
         .len();
-    ensure!(
-        found == expected,
-        "{} is {found} bytes, expected {expected}",
-        src.display()
-    );
+    if found != expected {
+        return Err(anyhow!(Problem::Damaged).context(format!("{} is {found} bytes, expected {expected}", src.display())));
+    }
     let mut input = Until(File::open(src).with_context(|| format!("open {}", src.display()))?, stop);
     let mut out = create_private(dst)?;
     let result = open_pass(&mut input, &mut out, key, plain_size);
@@ -302,7 +302,7 @@ fn open_pass(input: &mut impl Read, out: &mut impl Write, key: &Key, plain: u64)
         input.read_exact(&mut buf).map_err(read_err)?;
         let plain = cipher
             .open_in_place(chunk_nonce(i, i + 1 == n), Aad::empty(), &mut buf)
-            .map_err(|_| anyhow!("segment {i} failed to authenticate"))?;
+            .map_err(|_| anyhow!(Problem::Damaged).context(format!("segment {i} failed to authenticate")))?;
         out.write_all(plain)?;
     }
     Ok(())

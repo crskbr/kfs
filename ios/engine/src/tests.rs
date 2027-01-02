@@ -627,6 +627,52 @@ fn light_fetch_shares_the_store_with_the_engine() {
     assert_eq!(q.list("".into(), None, 10).unwrap().len(), 4);
 }
 
+/// Flips a byte in every file of the phone's store that holds more than a few segments.
+fn damage_store(phone: &App) {
+    let mut n = 0;
+    for e in fs::read_dir(phone.home().join("blobs/data")).unwrap().map(|e| e.unwrap().path()) {
+        if e.extension().is_none_or(|x| x != "data") { continue }
+        let mut bytes = fs::read(&e).unwrap();
+        bytes[5000] ^= 1;
+        fs::write(&e, bytes).unwrap();
+        n += 1;
+    }
+    assert!(n > 1, "nothing to damage");
+}
+
+#[test]
+fn a_damaged_copy_is_fetched_again_when_it_is_opened() {
+    let (whole, chunked) = (noise(900_000), noise((9 << 20) + 5));
+    let (mac, phone, bodies) = phone_and_files(&[("whole", &whole), ("chunked", &chunked)]);
+    let dir = tempfile::tempdir().unwrap();
+    let fetch = |name: &str| {
+        let light = phone.light().unwrap();
+        for (i, want) in [&whole, &chunked].into_iter().enumerate() {
+            let dest = dir.path().join(format!("{name}{i}"));
+            assert_eq!(light.fetch_body(&bodies[i], &dest, &transfer()), Ok(()), "{name}");
+            assert!(fs::read(&dest).unwrap() == *want, "{name}");
+        }
+        light.close().unwrap();
+    };
+    fetch("first");
+    damage_store(&phone);
+    fetch("repaired");
+
+    damage_store(&phone);
+    let p = phone.start();
+    until(|| p.status().unwrap().online_peers > 0);
+    for (path, want) in [("whole", &whole), ("chunked", &chunked)] {
+        let dest = dir.path().join(path);
+        // Also once the other device says what it has.
+        until(|| p.export_file(path.into(), text(&dest), transfer()).is_ok());
+        assert!(fs::read(&dest).unwrap() == *want);
+    }
+    phone.stop();
+    mac.stop();
+    // They were put right here, not read from the other device each time.
+    fetch("offline");
+}
+
 #[test]
 fn light_fetch_cancels_and_continues() {
     let data = noise(24 << 20);
@@ -687,6 +733,7 @@ fn light_fetch_is_refused_after_removal() {
 }
 
 /// Prints the peak memory of a process that only fetches. An iOS extension may use 20 MiB.
+/// With PUDDLE_LIGHT_DAMAGED=1 it has to replace damaged copies.
 /// PUDDLE_LIGHT_MB=2048 cargo test --release -p puddle-engine light_memory -- --ignored --nocapture
 #[test]
 #[ignore = "measures, on macOS"]
@@ -706,6 +753,10 @@ fn light_memory() {
     let mb: usize = std::env::var("PUDDLE_LIGHT_MB").map_or(64, |v| v.parse().unwrap());
     let data = noise(mb << 20);
     let (_mac, phone, bodies) = phone_and_files(&[("large", &data)]);
+    if std::env::var("PUDDLE_LIGHT_DAMAGED").is_ok() {
+        phone.light().unwrap().fetch_body(&bodies[0], &phone.dir.path().join("before"), &transfer()).unwrap();
+        damage_store(&phone);
+    }
     let child = (phone.memory.records.lock().unwrap().clone(), bodies[0].clone());
     fs::write(phone.dir.path().join("child"), postcard::to_stdvec(&child).unwrap()).unwrap();
     for idle in [true, false] {

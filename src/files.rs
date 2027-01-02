@@ -934,7 +934,15 @@ impl Files {
         if range.start >= end {
             return Ok(Vec::new());
         }
-        self.core.read(body, range.start..end).await.map_err(|_| Error::Unavailable)
+        // Each round replaces a damaged copy. A part can lie in several.
+        for _ in 0..8 {
+            match self.core.read(body, range.start..end).await {
+                Ok(data) => return Ok(data),
+                Err(_) if self.core.mended(body).await => {}
+                Err(_) => break,
+            }
+        }
+        Err(Error::Unavailable)
     }
 }
 

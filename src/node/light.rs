@@ -11,7 +11,7 @@ use std::{io::Write, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
 
 use iroh::endpoint::ConnectionError;
 
-use super::{storage::{MAX_FILE, blob_tag}, *};
+use super::{storage::{MAX_FILE, blob_tag}, verify::{self, Check, Spare}, *};
 use crate::{chunks::{self, ChunkList}, embedded::Problem, files::Temp, gate::NOT_A_MEMBER, index::FileBody, swarm::PIECE};
 
 /// Plaintext waited for at once.
@@ -213,7 +213,7 @@ impl Light {
         if let Some((hash, sealed)) = next {
             self.ahead(hash, sealed).await?;
         }
-        let (mut offset, mut tries) = (0, 0);
+        let (mut offset, mut tries, mut mended) = (0, 0, false);
         while offset < b.plain {
             let end = (offset + STEP).min(b.plain);
             let range = crypto::sealed_range(offset..end, b.plain);
@@ -233,8 +233,16 @@ impl Light {
             // In small parts: the system keeps large buffers around after they are freed.
             while offset < end {
                 let part = offset..(offset + PART).min(end);
-                let data = self.swarm.stored(b.hash, crypto::sealed_range(part.clone(), b.plain)).await?;
-                let data = crypto::open_range(b.key, b.plain, part.clone(), &data).map_err(|_| Problem::Damaged)?;
+                let data = self.swarm.stored(b.hash, crypto::sealed_range(part.clone(), b.plain)).await;
+                let data = match data.and_then(|data| crypto::open_range(b.key, b.plain, part.clone(), &data)) {
+                    Ok(data) => data,
+                    Err(_) if !mended => {
+                        self.mend(b).await?;
+                        mended = true;
+                        continue;
+                    }
+                    Err(_) => return Err(Problem::Damaged.into()),
+                };
                 sink(&data)?;
                 offset = part.end;
             }
@@ -242,6 +250,26 @@ impl Light {
         }
         self.providers.lock().unwrap().remove(&b.hash);
         Ok(())
+    }
+
+    /// Replaces a copy here that cannot be read with one from another device. It stays until the
+    /// other is here in full, as in the engine.
+    async fn mend(&self, b: &Blob<'_>) -> Result<()> {
+        if !self.swarm.have(b.hash).await?.is_complete() {
+            self.swarm.ensure(b.hash, b.sealed, 0..b.sealed).await.map_err(|_| Problem::Unavailable)?;
+        }
+        // Then it is not the copy that is wrong.
+        ensure!(!matches!(verify::check(&self.store, b.hash).await, Ok(Check::Verified)), Problem::Damaged);
+        self.find(b.hash).await?;
+        // The good copy, and the same once more while it is put in place.
+        ensure!(room(&self.home, b.sealed.saturating_mul(2))?, Problem::NoSpace);
+        let spare = Spare::open(self.home.join("tmp").join(format!("repair-{:016x}", rand::random::<u64>()))).await?;
+        let result = spare.replace(&self.swarm, &self.store, b.hash, b.sealed).await;
+        spare.close().await;
+        result.map_err(|e| {
+            tracing::debug!("replacing a damaged copy: {e:#}");
+            Problem::Unavailable.into()
+        })
     }
 
     /// Starts the first part of the next blob, so that the border between two blobs is not slow.
@@ -433,7 +461,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn damaged_chunk_is_refused_and_leaves_no_file() -> Result<()> {
+    async fn damaged_chunk_is_replaced_or_refused() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("puddle-light-bad-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
         let data = noise(12 << 20);
@@ -446,9 +474,19 @@ mod tests {
         bytes[128] ^= 1;
         std::fs::write(&path, &bytes)?;
         let out = dir.join("out");
+        light.fetch(&body, &out, |_, _| {}).await?;
+        assert!(std::fs::read(&out)? == data);
+        bytes[128] ^= 1;
+        assert!(std::fs::read(&path)? == bytes, "the damaged copy is still there");
+        assert_eq!(std::fs::read_dir(dir.join("light/tmp"))?.count(), 0);
+        // With nobody to get a good one from, it says so. iOS then tries again later.
+        bytes[128] ^= 1;
+        std::fs::write(&path, &bytes)?;
+        alice.stop(Instant::now() + Duration::from_secs(2)).await;
+        let out = dir.join("again");
         let err = light.fetch(&body, &out, |_, _| {}).await.unwrap_err();
-        assert!(matches!(err.downcast_ref::<Problem>(), Some(Problem::Damaged)), "{err:#}");
-        assert!(!out.exists());
+        assert!(matches!(err.downcast_ref::<Problem>(), Some(Problem::Unavailable)), "{err:#}");
+        assert!(!out.exists() && std::fs::read(&path)? == bytes);
         assert_eq!(leftovers(&dir), 0);
         finish(&dir, alice, light).await;
         Ok(())
