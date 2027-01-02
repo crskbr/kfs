@@ -49,7 +49,7 @@ For an x86-64 server. In an empty folder, which should not be `~/puddle`:
 
 Approve the link that the last command prints, and add the device to a pool in
 [the console](#the-console). Choose **Backup server** if it should not be able to read the files, or
-**Storage server** if you trust it with them. The console also sets how much space it may use.
+**Always-on server** if you trust it with them. The console also sets how much space it may use.
 Without a limit, Puddle leaves 5% of the disk free (at least 2 GB, at most 20 GB).
 
 The container keeps its keys and its encrypted copies in the volume `data`. To keep them on another
@@ -179,7 +179,8 @@ this device. A pool in use is unmounted once no program has a file or folder in 
 
 Leave it running. Pools you create or join later are mounted within a few seconds.
 Stop everything with Ctrl-C. Only one `puddle start` can run for each Puddle home. If one pool
-cannot start, the others keep running, and Puddle retries it every 30 seconds. `puddle pools`
+cannot start, the others keep running, and Puddle retries it every 30 seconds. On Linux, a pool
+whose folder cannot be mounted runs all the same, and Puddle tries the folder again. `puddle pools`
 shows why. Puddle keeps its data in `~/.puddle`. Use `--home DIR` for another place.
 
 Only copy files into a running mount. Puddle will not mount over a folder that has files in
@@ -868,8 +869,8 @@ deletes a file that could still be saved.
 ## Storage devices
 
 This is about devices that join with a storage invite. In a pool made in
-[the console](#make-a-pool-in-the-console) a **Backup server** is the same and needs no invite. A
-**Storage server** there holds the pool key and can read the files.
+[the console](#make-a-pool-in-the-console) a **Backup server** is the same and needs no invite. An
+**Always-on server** there holds the pool key and can read the files.
 
 A storage device keeps encrypted copies of files for the other members. It cannot read
 file names, folder names or contents, and it never gets the pool key. It can see how large
@@ -953,7 +954,10 @@ A backup server, or a device joined with a storage invite, cannot mount the fold
 Run `docker compose up -d` and check that the pool is mounted before starting a
 download. The parent directory is read-only so the app cannot write there while
 Puddle is down. The app can change files in **every mounted pool** under it.
-To stop showing a pool, close open files and choose **Storage server** for that pool.
+To stop showing one pool, close its open files and run
+`docker compose exec puddle puddle --pool NAME set --mount off`; the console then shows the server
+as **Always-on server, no folder**. To show no folders at all, put `--no-mount` back. To take the
+pool's key from a server, remove it from the pool and add it again as a **Backup server**.
 
 ## The console
 
@@ -1024,9 +1028,10 @@ file. What differs is how each is set up, which you also choose in the console:
 - **Backup server** stores encrypted copies for the pool and never gets its key, so it cannot read
   the files or their names. Use it for a server at a friend's house or a rented one.
   [SECURITY.md](SECURITY.md#what-a-storage-device-learns) says what it can still see.
-- **Storage server** stores copies for the pool without showing the folder. It has the pool key and
-  can read the files, so only use a server you trust.
 - **Always-on server** stores copies and shows the folder, so apps can open and change files there.
+  It has the pool key and can read the files, so only use a server you trust. In Docker the folder
+  [needs the mount setup](#give-another-docker-container-access-to-a-pool). Without it, and on a
+  Linux server that cannot mount, it still stores copies.
 - **Computer** shows the folder too, and stores copies for the pool only when there aren't enough
   servers that hold them or have room. It is for a computer that stays in one place and is usually
   on. Files move from it to the servers: a server with room makes its own copy, and the computer
@@ -1047,7 +1052,8 @@ file. What differs is how each is set up, which you also choose in the console:
 All but Portable follow the pool's Extend or Replicate setting. Each device can have a space limit.
 Without one, a device that stores copies leaves 5% of the disk free (at least 2 GB, at most 20 GB),
 and a phone uses up to 5 GB. A device set up in the console before as **Computer** keeps its settings
-and shows as **Custom** until you choose another.
+and shows as **Custom** until you choose another. A device with the pool key set up to show no
+folder shows as **Always-on server, no folder**, and saving its settings turns the folder on.
 
 Add a backup server once the pool exists, with **Add devices** on its page, and approve it
 separately from other devices. It must run a version of Puddle that knows backup servers, and so must a
