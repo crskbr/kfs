@@ -404,11 +404,21 @@ impl Staged {
         self.known = true;
     }
 
+    /// As before the list with the last import was saved.
+    #[cfg(test)]
+    pub(super) fn unpublish(&mut self, previous: Option<Key>) {
+        self.pending = Some(Pending { previous, exec: false });
+    }
+
     fn recover(&mut self, record: Option<&Record>) {
         let Some(pending) = self.pending.take() else { return };
         // A crash may have occurred on either side of the index rename.
         let committed = record.is_some_and(|r| {
-            r.files().chain(r.past.iter().map(|p| &p.body)).any(|f| Some(f.plain) == self.base && f.exec == pending.exec)
+            let is = |f: &FileBody| Some(f.plain) == self.base && f.exec == pending.exec;
+            // Others may have replaced it since. If what it replaced is still current, it is an
+            // older version with the same contents that is in the history.
+            let replaced = pending.previous.is_some_and(|p| !r.files().any(|f| f.plain == p));
+            r.files().any(is) || replaced && r.past.iter().any(|p| is(&p.body))
         });
         if !committed {
             self.base = pending.previous;
