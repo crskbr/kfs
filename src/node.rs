@@ -2358,9 +2358,17 @@ impl Core {
         self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > after)
     }
 
+    /// The hash of the member list, as this device announces it.
+    fn log_hash(&self) -> Hash {
+        Hash::new(self.members.read().unwrap().log.encode())
+    }
+
     /// Whether every member has had time to hear which tier this device is in. Deletions go by
     /// that order, so until then none of the copies the pool needs may be dropped here.
-    fn tier_settled(&self) -> bool {
+    fn tier_settled(&self, fallback: bool, keepers: &HashSet<EndpointId>) -> bool {
+        let log = self.log_hash();
+        let guard = self.state.read().unwrap().guard(self.ep.id(), fallback, keepers, log);
+        self.told.lock().unwrap().goes_by(guard, Instant::now());
         let pending = self.set.fallback_pending();
         let settled = self.told.lock().unwrap().settled(self.set.fallback(), pending, Instant::now(), not_counted_after());
         if settled && pending {

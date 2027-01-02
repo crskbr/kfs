@@ -1387,7 +1387,7 @@ mod tests {
         a.init(&home, &log).unwrap();
         let core = running(&home).await;
         assert_eq!(core.service_snapshot().settings.unwrap().fallback, Some(false));
-        assert!(core.tier_settled(), "a device that never was a computer has nothing to tell");
+        assert!(core.tier_settled(core.set.fallback(), &core.storage_ids()), "a device that never was a computer has nothing to tell");
         let now = now_ms();
         let order = |on, n| sign(Some(root.public()), me, Action::SetFallback { device: me, on }, now + n);
         let on = order(true, 0);
@@ -1401,29 +1401,29 @@ mod tests {
         assert!(core.run_order(&wrong.order, &wrong.assertion).is_err());
         core.run_order(&on.order, &on.assertion).unwrap();
         assert_eq!(core.service_snapshot().settings.unwrap().fallback, Some(true));
-        assert!(core.status().fallback && !core.tier_settled());
+        assert!(core.status().fallback && !core.tier_settled(core.set.fallback(), &core.storage_ids()));
         assert_eq!(core.run_order(&on.order, &on.assertion).unwrap(), "This was done before");
         // Stopped before anyone heard of it: the new run waits again.
         end(core).await;
         let core = running(&home).await;
-        assert!(core.set.fallback() && !core.tier_settled());
+        assert!(core.set.fallback() && !core.tier_settled(core.set.fallback(), &core.storage_ids()));
         let heard_long_ago = |core: &Core, tier| {
             let mut told = core.told.lock().unwrap();
             *told = Default::default();
             told.announced(Some(tier), Instant::now().checked_sub(3 * crate::node::NOT_COUNTED_AFTER).unwrap());
         };
         heard_long_ago(&core, true);
-        assert!(core.tier_settled());
+        assert!(core.tier_settled(core.set.fallback(), &core.storage_ids()));
         assert_eq!(crate::settings::load(&home).unwrap().fallback_pending, Some(false));
         let off = order(false, 2);
         core.run_order(&off.order, &off.assertion).unwrap();
-        assert!(!core.tier_settled(), "a change back takes as long");
+        assert!(!core.tier_settled(core.set.fallback(), &core.storage_ids()), "a change back takes as long");
         assert!(core.run_order(&on.order, &on.assertion).is_err(), "an old order must not bring it back");
         end(core).await;
         let core = running(&home).await;
-        assert!(!core.set.fallback() && !core.tier_settled());
+        assert!(!core.set.fallback() && !core.tier_settled(core.set.fallback(), &core.storage_ids()));
         heard_long_ago(&core, false);
-        assert!(core.tier_settled());
+        assert!(core.tier_settled(core.set.fallback(), &core.storage_ids()));
         end(core).await;
         std::fs::remove_dir_all(home).unwrap();
     }

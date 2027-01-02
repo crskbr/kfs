@@ -996,6 +996,11 @@ of the tier order, which mixes safely with devices that have heard from everyone
 heard from has not announced a tier. A device goes by the tier its peers announced and by its
 own setting, never by the member log or the console.
 
+A device may also not know yet of a member that runs an older build. The others that are online
+must therefore have announced the same member list as the one here, or both orders count. A device
+that stops going by the tier order alone, because it heard of such a member, drops nothing the pool
+needs for 80 seconds either. By then those that relied on it by tier alone have heard its new list.
+
 A change of tier changes the order, which delayed announcements could turn into two devices each
 relying on the other. A device whose tier changed therefore drops nothing the pool needs until
 it has announced the new one for 80 seconds, the same wait as when a device stops counting. The
