@@ -307,19 +307,31 @@ mod tests {
         }
     }
 
-    async fn find(files: &Files, name: &str) -> Res<u64> {
-        let name = filename3::from(name.as_bytes().to_vec());
-        Ok(files.fs.lookup(&files.fs.root_dir(), &name).await?.as_u64())
+    fn name(name: &str) -> filename3<'static> {
+        filename3::from(name.as_bytes().to_vec())
+    }
+
+    async fn find(files: &Files, path: &str) -> Res<u64> {
+        let mut found = files.fs.root_dir();
+        for part in path.split('/') {
+            found = files.fs.lookup(&found, &name(part)).await?;
+        }
+        Ok(found.as_u64())
+    }
+
+    async fn create(files: &Files, path: &str) -> Res<u64> {
+        let (dir, new) = match path.rsplit_once('/') {
+            Some((dir, new)) => (id(find(files, dir).await?), new),
+            None => (files.fs.root_dir(), path),
+        };
+        Ok(files.fs.create(&dir, &name(new), sattr3::default()).await?.0.as_u64())
     }
 
     /// As a program does that opens a file, empties it and writes.
     async fn save(files: &Files, name: &str, text: &str) -> Res<()> {
         let ino = match find(files, name).await {
             Ok(ino) => ino,
-            Err(_) => {
-                let new = filename3::from(name.as_bytes().to_vec());
-                files.fs.create(&files.fs.root_dir(), &new, sattr3::default()).await?.0.as_u64()
-            }
+            Err(_) => create(files, name).await?,
         };
         files.open(ino).await?;
         let result = async {
@@ -446,6 +458,69 @@ mod tests {
         both.sort();
         assert_eq!(both, ["One two", "Theirs in both"]);
         assert_eq!(found.len(), 9, "{found:?}");
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A pool as Linux can make it, on a disk that takes the names of each pair for one.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_that_the_disk_takes_for_one_stay_apart() {
+        let (nfc, nfd) = ("caf\u{e9}", "cafe\u{301}");
+        let (home, core, files, _stop) = shared("spelling", &[("README.md", "upper"), (nfc, "composed")]).await;
+        let quiet = async || core.unshared().await.unwrap() == 0 && core.saved().await;
+        // Written in the other way, a name means the file that is there.
+        let composed = find(&files, nfc).await.unwrap();
+        assert_eq!(find(&files, nfd).await, Ok(composed));
+        assert!(matches!(create(&files, nfd).await, Err(NFS3ERR_EXIST)));
+        core.arrive("Readme.md", None, b"lower").await;
+        core.arrive(nfd, None, b"decomposed").await;
+        core.arrive("Docs/f", None, b"in Docs").await;
+        // Left in the work folder by a folder of another spelling.
+        std::fs::create_dir(home.join("work/docs")).unwrap();
+        std::fs::write(home.join("work/docs/.DS_Store"), "").unwrap();
+        let read = async |want: &[(&str, &str)]| {
+            for (name, want) in want {
+                assert_eq!(text(&files, name).await.as_deref(), Some(*want), "{name}");
+            }
+        };
+        read(&[("README.md", "upper"), ("Readme.md", "lower"), (nfc, "composed"), (nfd, "decomposed"), ("Docs/f", "in Docs")]).await;
+        assert_ne!(find(&files, nfd).await, Ok(composed));
+
+        // One is being changed. Saving the other must not go through its file.
+        let upper = find(&files, "README.md").await.unwrap();
+        files.open(upper).await.unwrap();
+        files.write(upper, 0, b"UPPER").await.unwrap();
+        save(&files, "new", "LOWER").await.unwrap();
+        {
+            let _gate = core.mount_gate.write().await;
+            assert!(matches!(files.fs.files.move_item("new", "Readme.md"), Err(crate::files::Error::Unavailable)));
+            assert!(matches!(files.fs.files.add("readme.md", false, false), Err(crate::files::Error::Unavailable)));
+        }
+        read(&[("README.md", "UPPER"), ("Readme.md", "lower"), ("new", "LOWER")]).await;
+        files.release(upper);
+        eventually("the change is shared", quiet).await;
+        rename(&files, "new", "Readme.md").await.unwrap();
+        read(&[("README.md", "UPPER"), ("Readme.md", "LOWER")]).await;
+        // And one that is changed in place.
+        eventually("the change is shared", quiet).await;
+        save(&files, "README.md", "upper again").await.unwrap();
+        eventually("the change is shared", quiet).await;
+        save(&files, nfd, "decomposed again").await.unwrap();
+        eventually("the change is shared", quiet).await;
+        save(&files, nfc, "composed again").await.unwrap();
+        // In a folder whose other spelling is in the work folder.
+        save(&files, "Docs/f", "in Docs again").await.unwrap();
+        save(&files, "Docs/new", "new in Docs").await.unwrap();
+        for _ in 0..2 {
+            read(&[
+                ("README.md", "upper again"), ("Readme.md", "LOWER"), (nfc, "composed again"), (nfd, "decomposed again"),
+                ("Docs/f", "in Docs again"), ("Docs/new", "new in Docs"),
+            ]).await;
+            assert!(find(&files, "docs/f").await.is_err() && find(&files, "docs/new").await.is_err());
+            eventually("the changes are shared", quiet).await;
+        }
+        assert_eq!(core.with_tree(|t| t.file_count()), 6);
         core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }

@@ -409,10 +409,10 @@ impl NfsReadFileSystem for Puddle {
             ".." => return Ok(FileHandleU64::new(self.parent_id(&folder))),
             _ => {}
         }
-        let path = join(&folder, name);
-        if name.contains('/') || !crate::index::path_ok(&path) {
+        if name.contains('/') || !crate::index::path_ok(&join(&folder, name)) {
             return Err(NFS3ERR_NOENT);
         }
+        let path = self.named(&folder, name)?;
         let item = self.look(&path)?.ok_or(NFS3ERR_NOENT)?;
         Ok(FileHandleU64::new(self.id_of(&path, &item)))
     }

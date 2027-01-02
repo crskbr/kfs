@@ -269,8 +269,14 @@ impl Files {
         }
     }
 
-    /// Create the folders in the work folder that lead to a path.
-    fn make_way(&self, path: &str) -> Result<PathBuf> {
+    /// Create the folders in the work folder that lead to a path, which `moving` is about to
+    /// be renamed to. What is there under another spelling has to give way first, and if
+    /// it is being changed the caller is to try again.
+    fn make_way(&self, path: &str, moving: Option<&str>) -> Result<PathBuf> {
+        self.core.make_room(path, moving).map_err(|e| match e.kind() {
+            io::ErrorKind::ResourceBusy => Error::Unavailable,
+            _ => e.into(),
+        })?;
         let full = self.work(path);
         fs::create_dir_all(full.parent().ok_or(Error::BadName)?)?;
         Ok(full)
@@ -283,9 +289,9 @@ impl Files {
         if folder && !hidden(path) {
             self.core.make_dir(path);
         } else if folder {
-            fs::create_dir(self.make_way(path)?)?;
+            fs::create_dir(self.make_way(path, None)?)?;
         } else {
-            let file = fs::File::create_new(self.make_way(path)?)?;
+            let file = fs::File::create_new(self.make_way(path, None)?)?;
             if exec {
                 file.set_permissions(fs::Permissions::from_mode(0o755))?;
             }
@@ -326,7 +332,7 @@ impl Files {
         }
         match body {
             Some(body) => self.core.put_link(path, body),
-            None => std::os::unix::fs::symlink(target, self.make_way(path)?)?,
+            None => std::os::unix::fs::symlink(target, self.make_way(path, None)?)?,
         }
         Ok(())
     }
@@ -396,8 +402,9 @@ impl Files {
                 self.core.unstage(to);
             }
             Item::Local { path, .. } => {
+                let target = self.make_way(to, Some(from))?;
                 let base = self.core.seen(to).1;
-                fs::rename(&path, self.make_way(to)?)?;
+                fs::rename(&path, target)?;
                 self.core.overwriting(to);
                 if !hidden(from) {
                     self.core.delete(from);
@@ -425,7 +432,7 @@ impl Files {
         // leave the shared tree and the previous destination intact.
         let local = self.local(from)?;
         if let Some((src, _)) = &local {
-            fs::rename(src, self.make_way(to)?)?;
+            fs::rename(src, self.make_way(to, Some(from))?)?;
             self.core.prune_work(src);
         }
         if !hidden(from) {
@@ -629,7 +636,7 @@ impl Files {
                 Err(e) => return Err(e.into()),
             };
             self.check_work_parents(&path)?;
-            self.make_way(&path)?;
+            self.make_way(&path, None)?;
             self.core.admit_import(&path, &tmp.0, base, body).map_err(Error::from_engine)?
         };
         accepted(version);

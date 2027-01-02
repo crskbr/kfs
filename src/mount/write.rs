@@ -43,11 +43,42 @@ impl Puddle {
         if name.contains('/') || !crate::index::path_ok(name) {
             return Err(NFS3ERR_INVAL);
         }
-        let path = join(&self.folder(dir.as_u64())?, name);
-        if !crate::index::path_ok(&path) {
+        let folder = self.folder(dir.as_u64())?;
+        if !crate::index::path_ok(&join(&folder, name)) {
             return Err(NFS3ERR_NAMETOOLONG);
         }
+        self.named(&folder, name)
+    }
+
+    /// The path that a name in a folder stands for. Programs on a Mac write an accented
+    /// letter as they like, so a name that is not there means the one that differs only
+    /// in that. A pool can hold both, and then each means itself.
+    pub(super) fn named(&self, folder: &str, name: &str) -> Res<String> {
+        let path = join(folder, name);
+        if cfg!(target_os = "macos") && !name.is_ascii() && !crate::node::storage::hidden(&path) && self.look(&path)?.is_none() {
+            let nfc = crate::layout::nfc(name);
+            let mut same = self.children(folder)?.into_keys().filter(|n| crate::layout::nfc(n) == nfc);
+            if let (Some(one), None) = (same.next(), same.next()) {
+                return Ok(join(folder, &one));
+            }
+        }
         Ok(path)
+    }
+
+    /// Change names under the mount gate. A file that is still being shared can be in the
+    /// way in the work folder, whose disk takes names that differ only in case for one.
+    /// That is waited for a little.
+    async fn naming<T>(&self, mut change: impl FnMut() -> Res<T>) -> Res<T> {
+        for _ in 0..25 {
+            let guard = self.namespace_change().await?;
+            match change() {
+                Err(NFS3ERR_JUKEBOX) => {}
+                r => return r,
+            }
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Err(NFS3ERR_EXIST)
     }
 
     /// Have a file ready in the work folder, fetching it first if needed. With `empty`
@@ -208,18 +239,15 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn create(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        let _guard = self.namespace_change().await?;
-        self.add(dir, name, false, &attr)
+        self.naming(|| self.add(dir, name, false, &attr)).await
     }
 
     async fn create_exclusive(&self, dir: &Handle, name: &filename3<'_>, _: createverf3) -> Res<Handle> {
-        let _guard = self.namespace_change().await?;
-        self.add(dir, name, false, &sattr3::default()).map(|v| v.0)
+        self.naming(|| self.add(dir, name, false, &sattr3::default()).map(|v| v.0)).await
     }
 
     async fn mkdir(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        let _guard = self.namespace_change().await?;
-        self.add(dir, name, true, &attr)
+        self.naming(|| self.add(dir, name, true, &attr)).await
     }
 
     async fn remove(&self, dir: &Handle, name: &filename3<'_>) -> Res<()> {
@@ -228,10 +256,22 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn rename<'a>(&self, from: &Handle, name: &filename3<'a>, to: &Handle, new: &filename3<'a>) -> Res<()> {
+        let mut tries = 0;
         loop {
             let guard = self.namespace_change().await?;
             let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
-            if let Some((body, mtime)) = self.files.move_item(&src, &dst)? {
+            let staged = match self.files.move_item(&src, &dst) {
+                // See `naming`.
+                Err(FileError::Unavailable) if tries < 25 => {
+                    tries += 1;
+                    drop(guard);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+                Err(FileError::Unavailable) => return Err(NFS3ERR_EXIST),
+                r => r?,
+            };
+            if let Some((body, mtime)) = staged {
                 // It leaves the pool, so its contents have to be here first.
                 drop(guard);
                 self.files.stage(&src, body, mtime, false, false, WAIT).await?;
@@ -265,14 +305,15 @@ impl NfsFileSystem for Puddle {
         };
         // Encrypting takes a moment, and must not hold up everything else.
         let (body, _keep) = self.files.seal_link(&path, target).await?.unzip();
-        let _guard = self.namespace_change().await?;
-        if place()? != path {
-            return Err(NFS3ERR_STALE);
-        }
-        self.files.add_link(&path, target, body)?;
-        self.ids.lock().unwrap().remove(&path);
-        let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
-        let id = self.id_of(&path, &item);
-        Ok((Handle::new(id), self.attr(id, &item)))
+        self.naming(|| {
+            if place()? != path {
+                return Err(NFS3ERR_STALE);
+            }
+            self.files.add_link(&path, target, body.clone())?;
+            self.ids.lock().unwrap().remove(&path);
+            let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
+            let id = self.id_of(&path, &item);
+            Ok((Handle::new(id), self.attr(id, &item)))
+        }).await
     }
 }

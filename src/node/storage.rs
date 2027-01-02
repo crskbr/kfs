@@ -1136,7 +1136,8 @@ impl Core {
         let target = self.set.work.join(path);
         let tmp = self.temp("edit");
         let result = async {
-            if target.try_exists()? {
+            // Not one that the disk takes for the same name: that is another file.
+            if self.in_work(path)? {
                 return Ok(());
             }
             if !empty {
@@ -1155,7 +1156,18 @@ impl Core {
 
             // Fetching can outlive the request. Recheck before creating even the
             // parent folders, so a concurrent rename or deletion stays in effect.
-            let _gate = self.mount_gate.write().await;
+            let mut tries = 0;
+            let _gate = loop {
+                let gate = self.mount_gate.write().await;
+                match self.make_room(path, None) {
+                    Ok(()) => break gate,
+                    // Being shared under another spelling. The caller waits less long than this.
+                    Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy && tries < 25 => tries += 1,
+                    Err(e) => return Err(e).with_context(|| format!("{path:?} is in the work folder under another spelling")),
+                }
+                drop(gate);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
             let base = Some(f.plain);
             if target.try_exists()? || !self.edits() || self.checkout().is_some()
                 || (!hidden(path) && !apart && self.shown(path).1 != base)

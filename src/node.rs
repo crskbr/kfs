@@ -11,6 +11,7 @@ pub(crate) mod light;
 mod offline;
 pub mod overwrites;
 mod share;
+mod spelling;
 mod stop;
 #[cfg(test)]
 mod stop_tests;
