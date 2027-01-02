@@ -4,7 +4,7 @@
 //! and its encrypted copy has been published.
 use std::{ops::Range, path::Path};
 
-use iroh_blobs::api::blobs::{AddPathOptions, ImportMode};
+use iroh_blobs::api::blobs::{AddPathOptions, BlobStatus, ImportMode};
 use tokio::task::JoinSet;
 
 use super::*;
@@ -122,6 +122,13 @@ const STALLED_AFTER: Duration = Duration::from_secs(15 * 60);
 /// One blob owed for this long is copied by the next device, even if the others keep busy with
 /// different ones. Long, because a device may be working through a large backlog.
 const OVERDUE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Blobs about which other devices are asked at once before they are dropped here.
+const PROVE_AT_ONCE: usize = 32;
+/// How long a device that could not show a copy is not asked for it again.
+const DOUBT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Which devices showed that they have a blob.
+pub(super) type Proven = HashMap<Hash, HashSet<EndpointId>>;
 
 fn offline_wait() -> Duration {
     #[cfg(debug_assertions)]
@@ -482,16 +489,19 @@ impl Pressure {
 }
 
 impl State {
-    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
-        self.copies(self.peers.values().filter(|p| p.online()
-            && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
-            && !self.pending.contains_key(&p.ann.addr.id)), hash).count()
-    }
-
-    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
+    /// The devices whose copy counts now.
+    fn holders<'a>(&'a self, hash: &'a Hash, storage: &'a HashSet<EndpointId>) -> impl Iterator<Item = &'a Peer> {
         self.copies(self.peers.values().filter(|p| p.online()
             && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
             && !self.pending.contains_key(&p.ann.addr.id)), hash)
+    }
+
+    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
+        self.holders(hash, storage).count()
+    }
+
+    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
+        self.holders(hash, storage)
             .filter(|p| fixed_ahead(hash, p.ann.addr.id, me))
             .take(target).count() >= target
     }
@@ -564,10 +574,7 @@ impl State {
     }
 
     fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
-        self.copies(self.peers.values().filter(|p| {
-            p.online() && p.ann.stable && p.ann.capacity.is_some() && !self.pending.contains_key(&p.ann.addr.id)
-                && keepers.contains(&p.ann.addr.id)
-        }), hash).take(target).count() >= target
+        self.holders(hash, keepers).take(target).count() >= target
     }
 }
 
@@ -612,8 +619,19 @@ impl Core {
     pub(super) async fn load_storage(&self) -> Result<()> {
         let mut blobs = HashMap::new();
         for hash in self.tagged("blob/").await {
-            let b = self.store.blobs().observe(hash).await?;
-            blobs.insert(hash, Item { bytes: b.total_bytes(), complete: b.is_complete(), used: Instant::now() });
+            // What the database says. Opening each blob instead would fail on the first whose
+            // file is gone, and one lost file must not keep the pool from starting.
+            let (bytes, complete) = match self.store.blobs().status(hash).await? {
+                BlobStatus::Complete { size } => (size, true),
+                _ => (self.store.blobs().observe(hash).await.map_or(0, |b| b.total_bytes()), false),
+            };
+            blobs.insert(hash, Item { bytes, complete, used: Instant::now() });
+        }
+        // Others count on what is listed as complete, so look before the first announcement.
+        let lost = self.without_file(blobs.iter().filter(|(_, b)| b.complete).map(|(h, b)| (*h, b.bytes)).collect(), true).await;
+        if !lost.is_empty() {
+            tracing::warn!(copies = lost.len(), "the files of some copies here are gone; fetching them again from other devices");
+            self.suspect.notify_one();
         }
         let mut kept: HashMap<EndpointId, HashSet<Hash>> = HashMap::new();
         {
@@ -629,7 +647,15 @@ impl Core {
         }
         let ring = self.members.read().unwrap().ring.clone();
         // Without it this device would forget its own latest changes, so do not go on.
-        let (index, merged) = load_index(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
+        let list_copy::Loaded { index, merged, restored } =
+            list_copy::load_list(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
+        if restored {
+            self.slot.store(list_copy::mark_restored(&self.set.home)?, Ordering::Relaxed);
+        }
+        if list_copy::unfinished(&self.set.home) {
+            self.copied.recover();
+        }
+        let keep_unknown = list_copy::keep_unknown(&self.set.home);
         let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -658,8 +684,10 @@ impl Core {
         {
             let mut st = self.state.write().unwrap();
             st.blobs = blobs;
+            st.damaged.extend(lost);
             st.kept = kept;
             st.index = index;
+            st.keep_unknown = keep_unknown;
             st.merged = merged;
             st.staged = staged;
             st.departed_wanted = departed_wanted;
@@ -1999,6 +2027,24 @@ impl Core {
         if done.is_empty() {
             return;
         }
+        // What is listed as complete may have lost its file, and this is the only other copy.
+        let copies = {
+            let st = self.state.read().unwrap();
+            let mut copies = HashMap::new();
+            for (path, _) in &done {
+                let heads = st.index.records.get(path).into_iter().flat_map(|r| &r.heads);
+                for f in heads.filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None }) {
+                    st.all_blobs(f, |h| {
+                        copies.extend(st.blobs.get(h).filter(|b| b.complete).map(|b| (*h, b.bytes)));
+                        true
+                    });
+                }
+            }
+            copies
+        };
+        for hash in self.without_file(copies.into_iter().collect(), true).await {
+            self.suspect(hash);
+        }
         // No change can be made through the mount while this is held.
         let _gate = self.mount_gate.write().await;
         let mut removed = false;
@@ -2203,19 +2249,26 @@ impl Core {
     /// release idle duplicates after redistribution. An upload stays until the
     /// stable group has enough copies, even on a phone with no cache budget.
     pub(super) async fn evict(&self) -> Result<()> {
-        self.evict_with(&|| self.storage_ids(), self.volume()).await
+        self.evict_proven(&|| self.storage_ids(), self.volume(), Instant::now(), true).await
     }
 
     /// `storage` lists the storage devices. It is asked again before each deletion, since the
     /// members may change while a pass runs. `volume` is the free and total bytes of the disk.
     /// Tests pass their own.
+    #[cfg(test)]
     async fn evict_with(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64)) -> Result<()> {
         self.evict_at(storage, volume, Instant::now()).await
     }
 
+    /// Without asking the holders, which do not exist in tests of the rules.
+    #[cfg(test)]
     async fn evict_at(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64), now: Instant) -> Result<()> {
+        self.evict_proven(storage, volume, now, false).await
+    }
+
+    async fn evict_proven(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64), now: Instant, ask: bool) -> Result<()> {
+        let _one = self.evicting.lock().await;
         self.refresh_blobs().await?;
-        let _gate = self.cache_gate.lock().await;
         let limit = self.set.cache_limit();
         let limited = self.set.cache_limited();
         let me = self.ep.id();
@@ -2324,12 +2377,15 @@ impl Core {
                 })
                 .collect();
             idle.sort_by_key(|(h, b)| leave_order(recent, heads.contains(*h), b.used));
+            let keep_unknown = st.keep_unknown.is_some_and(|until| now_ms() < until);
             let mut freed = 0u64;
             let mut room = self.room.lock().unwrap();
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
                     let expired = days != 0 && uncounted && !relied_on
                         && now.saturating_duration_since(b.used) >= Duration::from_secs(u64::from(days) * 86400);
+                    let unknown = !st.wanted.contains_key(*h);
+                    if unknown && keep_unknown { return false }
                     let obsolete = st.wanted_known && !st.wanted.contains_key(*h) && !st.mine.contains(*h);
                     // Extend converges to one durable copy even without disk pressure.
                     let redistribute = storage_member && copies_target == 1 && b.complete && !relied_on;
@@ -2349,16 +2405,30 @@ impl Core {
             }
             drop
         };
-        for (h, used) in drop {
+        let mut proven = Proven::default();
+        for (i, &(h, used)) in drop.iter().enumerate() {
+            // A listing is a claim. Files can be deleted or go bad on a device that does not
+            // know it yet, so whoever this device relies on shows a piece of the copy first.
+            if ask && i % PROVE_AT_ONCE == 0 {
+                let batch: Vec<Hash> = drop[i..].iter().take(PROVE_AT_ONCE).map(|(h, _)| *h).collect();
+                proven = self.prove(&batch, storage_member, &storage(), copies_target as usize).await;
+            }
+            // Not held while asking, since reading anything new waits for it.
+            let _gate = self.cache_gate.lock().await;
             // Membership, placement and availability can all change between deletions.
             let latest_target = self.copies_target();
-            let latest_storage = storage();
+            let mut latest_storage = storage();
+            if ask && self.state.read().unwrap().blobs.get(&h).is_some_and(|b| b.complete) {
+                let shown = proven.get(&h);
+                latest_storage.retain(|id| shown.is_some_and(|s| s.contains(id)));
+            }
             if self.keeps_copies() != storage_member { break }
             {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
                 // A new version or rename can bring a candidate under a mark.
-                if st.generation != generation { break }
+                if st.generation != generation || !self.marks.read().unwrap().current(generation) { break }
+                if self.marks.read().unwrap().blobs.contains(&h) { continue }
                 if st.blobs.get(&h).is_none_or(|b| b.used != used) { continue }
                 if self.inflight.lock().unwrap().contains_key(&h) {
                     continue;
@@ -2384,6 +2454,43 @@ impl Core {
             self.dirty.notify_one();
         }
         Ok(())
+    }
+
+    /// Ask the devices that would let this one drop its copies for a random piece of each. The
+    /// piece is checked against the blob's hash, so only a device that has it can answer. Any
+    /// version can: it is an ordinary download. Returns who answered for which blob.
+    pub(super) async fn prove(&self, blobs: &[Hash], stable: bool, storage: &HashSet<EndpointId>, target: usize) -> Proven {
+        let asked: Vec<(EndpointId, Hash, u64)> = {
+            let st = self.state.read().unwrap();
+            let mut doubted = self.doubted.lock().unwrap();
+            doubted.retain(|_, at| at.elapsed() < DOUBT_FOR);
+            let mut asked = Vec::new();
+            for h in blobs {
+                let Some(b) = st.blobs.get(h).filter(|_| st.counts_as_copy(h)) else { continue };
+                let mut holders: Vec<_> = st.holders(h, storage)
+                    .map(|p| p.ann.addr.id)
+                    .filter(|id| !doubted.contains_key(&(*id, *h)) && (!stable || fixed_ahead(h, *id, self.ep.id())))
+                    .collect();
+                holders.sort_by(|a, b| if fixed_ahead(h, *a, *b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
+                // One more than needed, so that one bad holder does not hold things up.
+                asked.extend(holders.into_iter().take(target + 1).map(|id| (id, *h, b.bytes)));
+            }
+            asked
+        };
+        let mut proven = Proven::default();
+        let mut answers = n0_future::stream::iter(asked)
+            .map(|(id, h, size)| async move { (id, h, self.swarm.prove(id, h, size).await) })
+            .buffered_unordered(PROVE_AT_ONCE);
+        while let Some((id, h, answer)) = answers.next().await {
+            match answer {
+                Ok(()) => { proven.entry(h).or_default().insert(id); }
+                Err(e) => {
+                    tracing::warn!(device = %id.fmt_short(), hash = %h.fmt_short(), "kept a copy here, since a device that lists one did not show it: {e:#}");
+                    self.doubted.lock().unwrap().insert((id, h), Instant::now());
+                }
+            }
+        }
+        proven
     }
 
     /// Pick blobs with too few copies that this device should hold, up to `BATCH`.
@@ -2501,7 +2608,7 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
     let store = open_store(home, true).await?;
     let result = async {
-        let (index, _) = load_index(&store, home, &ring).await?;
+        let index = list_copy::load_list(&store, home, &ring).await?.index;
         let records = index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
         let tree = Tree::build(records, &HashSet::new(), &Tree::empty(), now_ms());
         for dir in tree.dirs_under("") {
