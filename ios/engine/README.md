@@ -48,10 +48,14 @@ calls off the main thread. The engine owns the runtime and the running pools.
   restored from a backup. What the pool stores on the phone can then never be read again.
   After warning the user, `forget` removes it, so that they can join again with a new
   invite. It saves files that were not yet encrypted and, in a folder of their own, those that
-  wait from the Files app, and returns one of the two folders. It throws `NotRunning`, and
-  changes nothing, if the keys are there after all.
+  wait from the Files app. It returns one of the two folders, and how many of the changes could not
+  be read and are lost. It throws `NotRunning`, and changes nothing, if the keys are there after
+  all. `checkForget` throws the same without removing anything. If `filesTakeEdits` is true, let iOS hand
+  over its edits before `forget`: the Files app has keys of its own.
 - `filesWaiting` has a problem when changes from the Files app cannot be made. `saveFilesWaiting`
-  goes on after a file that cannot be read, and says how many it saved and how many not.
+  goes on after a file that cannot be read, and says how many it saved and how many not. Both
+  include a journal that was damaged as a whole and set aside. `dropFilesWaiting` removes that,
+  and with `onlyDamaged` nothing else.
 - `filesPools` throws if a pool that is turned on cannot be read. Remove no place from the Files
   app then, as iOS may hold edits for it. `readableFilesPools` has the others.
 - When `change` throws `NotFound` and there are contents, pass them to `saveEdit` before telling iOS.

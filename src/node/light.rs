@@ -67,6 +67,9 @@ pub struct Light {
     providers: Arc<std::sync::Mutex<HashMap<Hash, Vec<EndpointId>>>>,
     /// Every member that has answered for a blob in this fetch. The next blob tries them first.
     known: std::sync::Mutex<Vec<EndpointId>>,
+    /// Reads from the store that fail from now on.
+    #[cfg(test)]
+    fail_reads: std::sync::atomic::AtomicU32,
 }
 
 impl Light {
@@ -113,7 +116,9 @@ impl Light {
         let providers: Arc<std::sync::Mutex<HashMap<Hash, Vec<EndpointId>>>> = Default::default();
         let table = providers.clone();
         swarm.set_providers(Arc::new(move |h| (table.lock().unwrap().get(h).cloned().unwrap_or_default(), vec![])));
-        Ok(Self { home, ep, store, swarm, gate, members, turn: Default::default(), providers, known: Default::default() })
+        Ok(Self { home, ep, store, swarm, gate, members, turn: Default::default(), providers, known: Default::default(),
+            #[cfg(test)]
+            fail_reads: Default::default() })
     }
 
     /// Ends running fetches, and returns once the store and network are closed.
@@ -234,6 +239,9 @@ impl Light {
             while offset < end {
                 let part = offset..(offset + PART).min(end);
                 let data = self.swarm.stored(b.hash, crypto::sealed_range(part.clone(), b.plain)).await;
+                #[cfg(test)]
+                let data = if self.fail_reads.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() { Err(anyhow::anyhow!("test")) } else { data };
+                let read = data.is_ok();
                 let data = match data.and_then(|data| crypto::open_range(b.key, b.plain, part.clone(), &data)) {
                     Ok(data) => data,
                     Err(_) if !mended => {
@@ -241,7 +249,8 @@ impl Light {
                         mended = true;
                         continue;
                     }
-                    Err(_) => return Err(Problem::Damaged.into()),
+                    // Only what was read can be damaged.
+                    Err(_) => return Err(if read { Problem::Damaged } else { Problem::Unavailable }.into()),
                 };
                 sink(&data)?;
                 offset = part.end;
@@ -253,13 +262,15 @@ impl Light {
     }
 
     /// Replaces a copy here that cannot be read with one from another device. It stays until the
-    /// other is here in full, as in the engine.
+    /// other is here in full, as in the engine. Does nothing if the copy is fine: then it is worth
+    /// one more try.
     async fn mend(&self, b: &Blob<'_>) -> Result<()> {
         if !self.swarm.have(b.hash).await?.is_complete() {
             self.swarm.ensure(b.hash, b.sealed, 0..b.sealed).await.map_err(|_| Problem::Unavailable)?;
         }
-        // Then it is not the copy that is wrong.
-        ensure!(!matches!(verify::check(&self.store, b.hash).await, Ok(Check::Verified)), Problem::Damaged);
+        if matches!(verify::check(&self.store, b.hash).await, Ok(Check::Verified)) {
+            return Ok(());
+        }
         self.find(b.hash).await?;
         // The good copy, and the same once more while it is put in place.
         ensure!(room(&self.home, b.sealed.saturating_mul(2))?, Problem::NoSpace);
@@ -488,6 +499,28 @@ mod tests {
         assert!(matches!(err.downcast_ref::<Problem>(), Some(Problem::Unavailable)), "{err:#}");
         assert!(!out.exists() && std::fs::read(&path)? == bytes);
         assert_eq!(leftovers(&dir), 0);
+        finish(&dir, alice, light).await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_read_is_not_called_damage() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("puddle-light-read-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir)?;
+        let data = noise(900_000);
+        let (alice, light, body) = pool(&dir, &data).await?;
+        light.fetch(&body, &dir.join("first"), |_, _| {}).await?;
+        light.fail_reads.store(1, SeqCst);
+        light.fetch(&body, &dir.join("second"), |_, _| {}).await?;
+        assert!(std::fs::read(dir.join("second"))? == data);
+        light.fail_reads.store(1000, SeqCst);
+        let err = light.fetch(&body, &dir.join("third"), |_, _| {}).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<Problem>(), Some(Problem::Unavailable)), "{err:#}");
+        light.fail_reads.store(0, SeqCst);
+        // Here the file itself is wrong.
+        let wrong = FileBody::new(body.hash, body.len(), [1; 32], body.plain, false);
+        let err = light.fetch(&wrong, &dir.join("fourth"), |_, _| {}).await.unwrap_err();
+        assert!(matches!(err.downcast_ref::<Problem>(), Some(Problem::Damaged)), "{err:#}");
         finish(&dir, alice, light).await;
         Ok(())
     }

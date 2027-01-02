@@ -11,7 +11,7 @@ mod types;
 mod operations;
 pub use types::*;
 pub use catalog::{Catalog, FilesPool, files_pools, readable_files_pools};
-pub use journal::{FilesSaved, FilesWaiting};
+pub use journal::{FilesSaved, FilesWaiting, Forgotten};
 pub use light::LightPool;
 pub use operations::Transfer;
 
@@ -281,9 +281,18 @@ impl Engine {
     pub fn files_waiting(&self, name: String) -> Result<FilesWaiting> {
         let name = embedded::nfc(&name);
         guarded(|| {
-            let changes = self.waiting(&name)?.map_or(Ok(0), |j| j.count())?;
-            let problem = self.sessions.lock().unwrap().get(&name).and_then(|p| p.held.lock().unwrap().clone());
-            Ok(FilesWaiting { changes, problem: problem.filter(|_| changes > 0) })
+            let id = embedded::pool_id(&self.base, &name)?;
+            let journal = match self.waiting(&name) {
+                // It is damaged, and cannot be set aside now, as when the disk is full.
+                Err(e) if e != EngineError::KeysMissing && journal::Journal::count_sealed(&self.base, &id) > 0 =>
+                    return Ok(FilesWaiting { changes: journal::Journal::count_sealed(&self.base, &id), problem: Some(e), only_damaged: false }),
+                journal => journal?,
+            };
+            let changes = journal.as_ref().map_or(Ok(0), |j| j.count())?;
+            let mut problem = self.sessions.lock().unwrap().get(&name).and_then(|p| p.held.lock().unwrap().clone());
+            let only_damaged = journal.is_some_and(|j| j.has_damaged()) && problem.is_none();
+            if only_damaged { problem = Some(EngineError::ChangeDamaged) }
+            Ok(FilesWaiting { changes, problem: problem.filter(|_| changes > 0), only_damaged })
         })
     }
 
@@ -301,7 +310,16 @@ impl Engine {
             let id = embedded::pool_id(&self.base, &name)?;
             let pool = self.sessions.lock().unwrap().get(&name).cloned();
             if let Some(pool) = &pool { pool.stop_files()? }
-            if let Some(journal) = journal::Journal::open(&self.base, &id, &*self.keys.0)? { journal.give_up()? }
+            if let Some(journal) = self.waiting(&name)? {
+                // Changes made since a journal was set aside are fine, unless they are stuck as well.
+                let held = pool.as_ref().is_some_and(|p| p.held.lock().unwrap().is_some());
+                if held || !journal.has_damaged() { journal.give_up()? }
+                if journal.has_damaged() {
+                    // Nobody knows all items that iOS has to hear about.
+                    catalog::drop_list(&self.base, &id)?;
+                    journal.drop_damaged()?;
+                }
+            }
             if let Some(pool) = pool && catalog::enabled(&self.base, &id) { pool.start_files(&self.base, &id, &self.keys)? }
             Ok(())
         })
@@ -320,17 +338,40 @@ impl Engine {
 
     /// Remove a pool whose keys are gone (`KeysMissing` from start). Everything it stores
     /// is lost to this device. Only files whose import had not finished are saved, and those that
-    /// wait from the Files app, in a folder of their own. Returns one of the two folders.
-    pub fn forget(&self, name: String, destination: String) -> Result<Option<String>> {
+    /// wait from the Files app, in a folder of their own.
+    pub fn forget(&self, name: String, destination: String) -> Result<Forgotten> {
         let name = embedded::nfc(&name);
         guarded(|| {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let _runtime = self.runtime.enter();
             // Refuses if the keys are there, and then nothing may be gone.
             let pool = embedded::forget(&self.base, &name, self.keys.clone())?;
-            let waiting = self.save_waiting(&name, Path::new(&destination))?;
+            let (waiting, lost) = self.save_waiting(&name, Path::new(&destination))?;
             self.drop_files(&name)?;
-            Ok(pool.finish(Path::new(&destination))?.or(waiting).map(|p| p.to_string_lossy().into_owned()))
+            let folder = pool.finish(Path::new(&destination))?.or(waiting).map(|p| p.to_string_lossy().into_owned());
+            Ok(Forgotten { folder, lost })
+        })
+    }
+
+    /// Throws what `forget` would if the pool may not be removed. Changes nothing.
+    pub fn check_forget(&self, name: String) -> Result<()> {
+        guarded(|| {
+            let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
+            let _runtime = self.runtime.enter();
+            Ok(embedded::forget(&self.base, &embedded::nfc(&name), self.keys.clone()).map(drop)?)
+        })
+    }
+
+    /// Whether the Files app can still hand over edits of a pool. It has keys of its own for that,
+    /// which may be there without the pool's.
+    pub fn files_take_edits(&self, name: String) -> Result<bool> {
+        guarded(|| {
+            let id = embedded::pool_id(&self.base, &embedded::nfc(&name))?;
+            if !catalog::enabled(&self.base, &id) || !catalog::has_key(&id, &self.keys)? { return Ok(false) }
+            match journal::Journal::open(&self.base, &id, &*self.keys.0) {
+                Err(EngineError::KeysMissing) => Ok(false),
+                journal => journal?.map_or(Ok(false), |j| j.is_open()),
+            }
         })
     }
 
@@ -367,16 +408,19 @@ impl Engine {
 
 impl Engine {
     fn waiting(&self, name: &str) -> Result<Option<journal::Journal>> {
-        journal::Journal::open(&self.base, &embedded::pool_id(&self.base, name)?, &*self.keys.0)
+        let journal = journal::Journal::open(&self.base, &embedded::pool_id(&self.base, name)?, &*self.keys.0)?;
+        if let Some(j) = &journal && matches!(j.count(), Err(EngineError::ChangeDamaged)) { j.renew()? }
+        Ok(journal)
     }
 
     /// Save what waits from the Files app and take no more. The journal has a key of its own, which
-    /// may be there without the pool's.
-    fn save_waiting(&self, name: &str, destination: &Path) -> Result<Option<PathBuf>> {
-        let Ok(id) = embedded::pool_id(&self.base, name) else { return Ok(None) };
-        let journal = match journal::Journal::open(&self.base, &id, &*self.keys.0) {
-            // Nobody can read them any more.
-            Ok(None) | Err(EngineError::KeysMissing) => return Ok(None),
+    /// may be there without the pool's. The number is of those that nobody can read any more.
+    fn save_waiting(&self, name: &str, destination: &Path) -> Result<(Option<PathBuf>, u64)> {
+        let Ok(id) = embedded::pool_id(&self.base, name) else { return Ok((None, 0)) };
+        let sealed = || journal::Journal::count_sealed(&self.base, &id);
+        let journal = match self.waiting(name) {
+            Ok(None) => return Ok((None, 0)),
+            Err(EngineError::KeysMissing) => return Ok((None, sealed())),
             journal => journal?.unwrap(),
         };
         let folder = (1..).map(|n| destination.join(journal::numbered(&format!("{name} from Files"), n)))
@@ -386,7 +430,8 @@ impl Engine {
         // Fails unless it is empty.
         let empty = std::fs::remove_dir(&folder).is_ok();
         match saved {
-            Ok(_) | Err(EngineError::KeysMissing | EngineError::ChangeDamaged | EngineError::Damaged) => Ok((!empty).then_some(folder)),
+            Ok(saved) => Ok(((!empty).then_some(folder), saved.failed)),
+            Err(EngineError::KeysMissing | EngineError::ChangeDamaged) => Ok(((!empty).then_some(folder), sealed())),
             Err(e) => Err(e),
         }
     }

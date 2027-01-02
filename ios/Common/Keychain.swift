@@ -2,7 +2,7 @@
 import Foundation
 import Security
 
-enum StorageError: Error { case container, keychain, pending }
+enum StorageError: Error { case container, keychain, pending, handOver }
 
 final class KeychainStore: KeyStore, Sendable {
     init(service: String) { self.service = service }

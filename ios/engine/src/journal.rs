@@ -5,7 +5,7 @@
 use super::*;
 use catalog::{Id, Placed, ROOT, folder, random, Writer};
 use puddle::embedded::{open_bytes, open_file, seal_bytes, seal_file};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior::Immediate, params};
 use std::{collections::HashSet, fs};
 
 type Key = [u8; 32];
@@ -15,6 +15,24 @@ type Key = [u8; 32];
 fn step() -> Result<()> { tests::step() }
 #[cfg(not(test))]
 fn step() -> Result<()> { Ok(()) }
+
+/// Where a full disk is tried.
+#[cfg(test)]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> { tests::link(from, to) }
+#[cfg(not(test))]
+fn link(from: &Path, to: &Path) -> std::io::Result<()> { fs::hard_link(from, to) }
+
+/// Gone is good.
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(disk(e)), _ => Ok(()) }
+}
+
+/// A database has files next to it, with these at the end of their names.
+fn with(path: &Path, end: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
+}
 
 const VERSION: i64 = 1;
 /// Takes no more changes, as it is about to be erased.
@@ -103,8 +121,9 @@ pub(crate) struct Journal { dir: PathBuf, key: Key }
 
 fn key_id(pool: &str) -> String { format!("journal-{pool}") }
 fn sql(e: rusqlite::Error) -> EngineError {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)) { return EngineError::ChangeDamaged }
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
+    // Unknown: a table that should be there is not.
+    if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase | Unknown)) { return EngineError::ChangeDamaged }
     EngineError::other("Changes from the Files app are not available")
 }
 fn disk(e: std::io::Error) -> EngineError {
@@ -112,13 +131,25 @@ fn disk(e: std::io::Error) -> EngineError {
 }
 fn context(seq: i64, id: &Id) -> Vec<u8> { [b"journal".as_slice(), &seq.to_le_bytes(), id].concat() }
 
-/// Changes that wait for the engine, and why, if something is in the way.
-#[derive(uniffi::Record, Debug, PartialEq)]
-pub struct FilesWaiting { pub changes: u64, pub problem: Option<EngineError> }
+/// Changes that wait for the engine, and why, if something is in the way. `only_damaged`: to give up
+/// drops what was damaged and set aside, and later changes still go into the pool.
+#[derive(uniffi::Record, Debug, PartialEq, Default)]
+pub struct FilesWaiting { pub changes: u64, pub problem: Option<EngineError>, pub only_damaged: bool }
 
 /// Copies made of files that wait, and how many could not be made, with one reason.
 #[derive(uniffi::Record, Debug, PartialEq, Default)]
 pub struct FilesSaved { pub saved: u64, pub failed: u64, pub problem: Option<EngineError> }
+
+/// A pool that was removed without its keys. `folder` has files that were saved, and `lost` counts
+/// changes from the Files app that could not be.
+#[derive(uniffi::Record, Debug, PartialEq, Default)]
+pub struct Forgotten { pub folder: Option<String>, pub lost: u64 }
+
+/// What can be read of journals that were set aside.
+struct Aside { ops: Vec<Vec<Op>>, lost: u64 }
+
+/// One replacement at a time. Only the app does this.
+static RENEW: Mutex<()> = Mutex::new(());
 
 /// Whether trying again cannot help.
 fn lost(e: &EngineError) -> bool { matches!(e, EngineError::Damaged | EngineError::ChangeDamaged) }
@@ -151,8 +182,209 @@ impl Journal {
                 Self::open(base, pool, &*keys.0)?.ok_or(EngineError::KeysMissing)?
             }
         };
-        journal.prepare()?;
+        journal.renew()?;
         Ok(journal)
+    }
+
+    /// Make sure that changes can be added. A journal that is damaged as a whole is set aside, as one
+    /// that cannot be read would hold up everything after it.
+    pub fn renew(&self) -> Result<()> {
+        let _turn = RENEW.lock().unwrap_or_else(|e| e.into_inner());
+        self.tidy()?;
+        if self.broken() { self.set_aside()? }
+        match self.prepare() {
+            Err(EngineError::ChangeDamaged) => { self.set_aside()?; self.prepare()? }
+            result => result?,
+        }
+        // It can wait, and is tried again at the next start.
+        let _ = self.take_back();
+        Ok(())
+    }
+
+    /// Not when single rows are damaged.
+    fn broken(&self) -> bool {
+        let read = || self.kept()?.map_or(Ok(()), |db| self.rows(&db).map(drop));
+        matches!(read(), Err(EngineError::ChangeDamaged))
+    }
+
+    /// Until the links are there and on the disk, the journal stays as it is and where it is. Only then is
+    /// it closed: a closed one that was not set aside would pass for one that holds nothing.
+    fn set_aside(&self) -> Result<()> {
+        let old = self.dir.join("journal.sqlite");
+        // Held until the end, so that nobody starts another log for it. If it cannot be opened,
+        // the extension cannot add to it either.
+        let db = db::open(&old, false).ok().filter(|db| Self::version(db).is_ok());
+        let taken = Self::asides(&self.dir);
+        let new = (1..).map(|n| self.dir.join(format!("damaged-{n}.sqlite"))).find(|p| !taken.contains(p)).unwrap();
+        let sync = || fs::File::open(&self.dir).and_then(|d| d.sync_all()).map_err(disk);
+        // The one that `damaged` goes by is the last.
+        let links = || {
+            for end in ["-shm", "-wal", ""] {
+                step()?;
+                match link(&with(&old, end), &with(&new, end)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+                    _ => {}
+                }
+            }
+            step()?;
+            sync()
+        };
+        if let Err(e) = links() {
+            step()?;
+            let _ = Self::erase_one(&new);
+            return Err(e);
+        }
+        // The extension may have it open, and sees this through either name.
+        if let Some(db) = &db && matches!(Self::version(db), Ok(VERSION)) { let _ = db.pragma_update(None, "user_version", CLOSED); }
+        for end in ["", "-wal", "-shm"] {
+            step()?;
+            remove(&with(&old, end))?;
+        }
+        step()?;
+        sync()
+    }
+
+    /// Undo what a kill left of setting a journal aside. While the journal is there under its own
+    /// name as well, that one counts.
+    fn tidy(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let file = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(m) => Ok(Some((m.dev(), m.ino()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(disk(e)),
+        };
+        let now = file(&self.dir.join("journal.sqlite"))?;
+        for path in Self::asides(&self.dir) {
+            let there = file(&path)?;
+            if there.is_none() || there == now { Self::erase_one(&path)? }
+        }
+        Ok(())
+    }
+
+    /// A journal that turns out to be whole goes on, if nothing was ever added to the new one:
+    /// its changes have to come before any that were made later.
+    fn take_back(&self) -> Result<()> {
+        let Some(mut db) = self.connect()? else { return Ok(()) };
+        // Set together with the changes. A kill may have come before the file was erased.
+        let done = |db: &Connection| -> Result<()> {
+            let n: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0)).map_err(sql)?;
+            if n == 0 { return Ok(()) }
+            Self::erase_one(&self.dir.join(format!("damaged-{n}.sqlite")))?;
+            db.pragma_update(None, "application_id", 0).map_err(sql)
+        };
+        done(&db)?;
+        let all = Self::damaged(&self.dir);
+        let [path] = &all[..] else { return Ok(()) };
+        let Some(n) = path.file_stem().and_then(|n| n.to_str()?.strip_prefix("damaged-")?.parse::<i32>().ok()) else { return Ok(()) };
+        let used = |db: &Connection| db.query_row("SELECT count(*) FROM sqlite_sequence", [], |r| r.get::<_, i64>(0)).map(|n| n > 0).map_err(sql);
+        if used(&db)? { return Ok(()) }
+        {
+            let old = Self::look(path)?;
+            if !matches!(Self::version(&old)?, VERSION | CLOSED) { return Ok(()) }
+            let check: String = old.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).map_err(sql)?;
+            if check != "ok" { return Ok(()) }
+        }
+        let aside = self.aside()?;
+        // Contents without a change may be a sign that one is missing.
+        if aside.lost > 0 || self.loose(&aside)? > 0 { return Ok(()) }
+        let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
+        if used(&tx)? { return Ok(()) }
+        for op in aside.ops.iter().flatten() {
+            self.insert(&tx, &op.id, &op.change, &op.before)?;
+            tx.execute("UPDATE ops SET state=? WHERE seq=?", params![op.state as i64, tx.last_insert_rowid()]).map_err(sql)?;
+        }
+        tx.pragma_update(None, "application_id", n).map_err(sql)?;
+        tx.commit().map_err(sql)?;
+        step()?;
+        done(&db)
+    }
+
+    /// Journals that were set aside, also those of which only a part is there.
+    fn asides(dir: &Path) -> std::collections::BTreeSet<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let name = name.strip_suffix("-wal").or(name.strip_suffix("-shm")).unwrap_or(&name);
+            (name.starts_with("damaged-") && name.ends_with(".sqlite")).then(|| dir.join(name))
+        }).collect()
+    }
+
+    fn damaged(dir: &Path) -> Vec<PathBuf> { Self::asides(dir).into_iter().filter(|p| p.exists()).collect() }
+
+    pub fn has_damaged(&self) -> bool { !Self::damaged(&self.dir).is_empty() }
+
+    /// The user has given up on them. What they refer to goes with the next `sweep`.
+    pub fn drop_damaged(&self) -> Result<()> { Self::erase_damaged(&self.dir) }
+
+    fn erase_damaged(dir: &Path) -> Result<()> { Self::asides(dir).iter().try_for_each(|path| Self::erase_one(path)) }
+
+    /// The one that `damaged` goes by is the last.
+    fn erase_one(path: &Path) -> Result<()> { ["-shm", "-wal", ""].iter().try_for_each(|end| remove(&with(path, end))) }
+
+    /// Opens a journal that was set aside. Alters nothing.
+    fn look(path: &Path) -> Result<Connection> {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(sql)
+    }
+
+    /// Reads from both ends, as a damaged part hides what comes after it. Alters nothing.
+    fn aside(&self) -> Result<Aside> {
+        let (mut out, mut bad, mut whole) = (Aside { ops: vec![], lost: 0 }, 0, true);
+        for path in Self::damaged(&self.dir) {
+            let mut ops = std::collections::BTreeMap::new();
+            match Self::look(&path) {
+                Ok(db) => for order in ["ASC", "DESC"] {
+                    let problem = self.rows_until(&db, order, &mut |seq, op| { ops.insert(seq, op); });
+                    match problem { Ok(()) => break, Err(e) if lost(&e) => whole = false, Err(e) => return Err(e) }
+                },
+                Err(e) if lost(&e) => whole = false,
+                Err(e) => return Err(e),
+            }
+            let all = ops.len();
+            let ops: Vec<Op> = ops.into_values().flatten().collect();
+            bad += (all - ops.len()) as u64;
+            out.ops.push(ops);
+        }
+        if !whole || bad > 0 {
+            // There may have been others, without contents.
+            out.lost = bad.max(self.loose(&out)?).max(1);
+        }
+        Ok(out)
+    }
+
+    /// Contents that no change is known for.
+    fn loose(&self, aside: &Aside) -> Result<u64> {
+        let now = self.kept()?.map_or(Ok(vec![]), |db| self.rows(&db))?;
+        let used: HashSet<String> = now.iter().filter_map(|(_, op)| op.as_ref().ok()).chain(aside.ops.iter().flatten())
+            .filter_map(|op| op.change.contents()).map(|c| catalog::hex(&c.file)).collect();
+        Ok(Self::contents(&self.dir).iter().filter(|f| !used.contains(*f)).count() as u64)
+    }
+
+    /// Names of the files with encrypted contents.
+    fn contents(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir.join("changes")).into_iter().flatten().flatten().filter(|e| e.path().extension().is_none())
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// How many changes there are, as far as can be seen without the key.
+    pub fn count_sealed(base: &Path, pool: &str) -> u64 {
+        let dir = folder(base, pool);
+        let count = |path: &Path| db::open(path, false).ok()?.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).ok();
+        let path = Self::at(base, pool);
+        let known = if path.exists() { count(&path) } else { Some(0) };
+        let files = Self::contents(&dir).len() as u64;
+        match known {
+            Some(n) if Self::damaged(&dir).is_empty() => n as u64,
+            _ => files.max(1),
+        }
+    }
+
+    /// Whether the extension can add changes now.
+    pub fn is_open(&self) -> Result<bool> {
+        match self.connect() {
+            Err(EngineError::KeysMissing) => Ok(false),
+            // A new one takes its place as soon as the app uses it.
+            Err(EngineError::ChangeDamaged) => Ok(true),
+            db => Ok(db?.is_some()),
+        }
     }
 
     /// After all. Does nothing if it was erased.
@@ -162,22 +394,43 @@ impl Journal {
 
     fn prepare(&self) -> Result<()> {
         fs::create_dir_all(self.dir.join("changes")).map_err(disk)?;
-        let mut db = db::open(&self.dir.join("journal.sqlite"), true).map_err(sql)?;
+        let path = self.dir.join("journal.sqlite");
+        if !path.try_exists().map_err(disk)? {
+            // Under its own name it is there as a whole or not at all. An empty one means damage.
+            let new = self.dir.join("new.sqlite");
+            for end in ["", "-wal", "-shm"] { remove(&with(&new, end))?; }
+            self.fill(&new, true)?;
+            // iOS keeps the log after closing. It has to be empty, as it does not get the new name.
+            if fs::metadata(with(&new, "-wal")).is_ok_and(|m| m.len() > 0) { return Err(EngineError::other("Cannot make a journal")) }
+            // The log of another one would be taken for its own.
+            for end in ["-wal", "-shm"] { remove(&with(&path, end))?; }
+            fs::rename(&new, &path).map_err(disk)?;
+            for end in ["-wal", "-shm"] { remove(&with(&new, end))?; }
+        }
+        self.fill(&path, false)?;
+        for dir in [&self.dir.join("changes"), &self.dir] {
+            fs::File::open(dir).and_then(|d| d.sync_all()).map_err(disk)?;
+        }
+        Ok(())
+    }
+
+    fn fill(&self, path: &Path, new: bool) -> Result<()> {
+        let mut db = db::open(path, new).map_err(sql)?;
         Self::durable(&db)?;
+        if new { step()? }
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         // AUTOINCREMENT never uses a number again, so a sealed row fits one place only.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL,
             state INTEGER NOT NULL, sealed BLOB NOT NULL); CREATE TABLE IF NOT EXISTS head(sealed BLOB NOT NULL);").map_err(sql)?;
         if !self.fits(&tx)? {
-            self.read(&tx)?;
+            let rows = self.rows(&tx)?;
+            if !rows.is_empty() && rows.iter().all(|(_, op)| op.is_err()) { return Err(EngineError::ChangeDamaged) }
             tx.execute("DELETE FROM head", []).map_err(sql)?;
             tx.execute("INSERT INTO head(sealed) VALUES(?)", [seal_bytes(&self.key, b"head", b"")]).map_err(sql)?;
         }
         tx.pragma_update(None, "user_version", VERSION).map_err(sql)?;
         tx.commit().map_err(sql)?;
-        for dir in [&self.dir.join("changes"), &self.dir] {
-            fs::File::open(dir).and_then(|d| d.sync_all()).map_err(disk)?;
-        }
+        if new { db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).map_err(sql)? }
         Ok(())
     }
 
@@ -191,7 +444,8 @@ impl Journal {
 
     /// Take no more changes. False, and nothing happens, if some wait.
     pub fn close(&self) -> Result<bool> {
-        let Some(mut db) = self.connect()? else { return Ok(true) };
+        if self.has_damaged() { return Ok(false) }
+        let Some(mut db) = self.kept()? else { return Ok(true) };
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         if tx.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map_err(sql)? > 0 { return Ok(false) }
         tx.pragma_update(None, "user_version", CLOSED).map_err(sql)?;
@@ -206,12 +460,10 @@ impl Journal {
         if dir.join("journal.sqlite").exists() && let Ok(db) = db::open(&dir.join("journal.sqlite"), false) {
             let _ = db.pragma_update(None, "user_version", CLOSED);
         }
-        for name in ["journal.sqlite", "journal.sqlite-wal", "journal.sqlite-shm"] {
-            match fs::remove_file(dir.join(name)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
-                _ => {}
-            }
+        for name in ["journal.sqlite", "new.sqlite"] {
+            for end in ["", "-wal", "-shm"] { remove(&with(&dir.join(name), end))?; }
         }
+        Self::erase_damaged(&dir)?;
         match fs::remove_dir_all(dir.join("changes")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
             _ => {}
@@ -222,16 +474,25 @@ impl Journal {
 
     fn file(&self, id: &Id) -> PathBuf { self.dir.join("changes").join(catalog::hex(id)) }
 
+    /// To add or alter changes. None if it is closed.
     fn connect(&self) -> Result<Option<Connection>> {
+        Ok(self.kept()?.map(|db| Self::version(&db).map(|v| (v != CLOSED).then_some(db))).transpose()?.flatten())
+    }
+
+    /// Also one that is closed, which may still hold something: the app can be killed before it
+    /// erases it, or sets it aside.
+    fn kept(&self) -> Result<Option<Connection>> {
         let path = self.dir.join("journal.sqlite");
         if !path.try_exists().map_err(disk)? { return Ok(None) }
         let db = db::open(&path, false).map_err(sql)?;
         Self::durable(&db)?;
         match Self::version(&db)? {
-            VERSION => if self.fits(&db)? { Ok(Some(db)) } else { Err(EngineError::KeysMissing) },
-            // Killed while making it, or closed. It holds nothing.
-            0 | CLOSED => Ok(None),
-            _ => Err(EngineError::Damaged),
+            VERSION | CLOSED => if self.fits(&db)? { Ok(Some(db)) } else { Err(EngineError::KeysMissing) },
+            // Cut short: nothing is kept before there is a journal.
+            0 if !Self::contents(&self.dir).is_empty() && !self.has_damaged() => Err(EngineError::ChangeDamaged),
+            // Killed while making it, in v0.4.1 and older. It holds nothing.
+            0 => Ok(None),
+            _ => Err(EngineError::ChangeDamaged),
         }
     }
 
@@ -250,28 +511,43 @@ impl Journal {
 
     /// Every row with its number, also those that cannot be read.
     fn rows(&self, db: &Connection) -> Result<Vec<(i64, Result<Op>)>> {
-        let mut query = db.prepare("SELECT seq, id, state, sealed FROM ops ORDER BY seq").map_err(sql)?;
+        let mut out = Vec::new();
+        self.rows_until(db, "ASC", &mut |seq, op| out.push((seq, op)))?;
+        Ok(out)
+    }
+
+    fn rows_until(&self, db: &Connection, order: &str, visit: &mut dyn FnMut(i64, Result<Op>)) -> Result<()> {
+        let mut query = db.prepare(&format!("SELECT seq, id, state, sealed FROM ops ORDER BY seq {order}")).map_err(sql)?;
         let rows = query.query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Id>(1), r.get::<_, i64>(2), r.get::<_, Vec<u8>>(3)))
         }).map_err(sql)?;
-        rows.map(|r| {
+        for r in rows {
             let (seq, id, state, sealed) = r.map_err(sql)?;
-            let (Ok(id), Ok(state), Ok(sealed)) = (id, state, sealed) else { return Ok((seq, Err(EngineError::ChangeDamaged))) };
-            let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped,
-                _ => return Ok((seq, Err(EngineError::ChangeDamaged))) };
-            Ok((seq, self.unseal(seq, &id, &sealed).map(|(change, before)| Op { seq, id, state, change, before })))
-        }).collect()
+            visit(seq, (|| {
+                let (Ok(id), Ok(state), Ok(sealed)) = (id, state, sealed) else { return Err(EngineError::ChangeDamaged) };
+                let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped,
+                    _ => return Err(EngineError::ChangeDamaged) };
+                self.unseal(seq, &id, &sealed).map(|(change, before)| Op { seq, id, state, change, before })
+            })());
+        }
+        Ok(())
     }
 
     fn read(&self, db: &Connection) -> Result<Vec<Op>> { self.rows(db)?.into_iter().map(|(_, op)| op).collect() }
 
     fn ops(&self) -> Result<Vec<Op>> {
-        self.connect()?.map_or(Ok(vec![]), |db| self.read(&db))
+        self.kept()?.map_or(Ok(vec![]), |db| self.read(&db))
     }
 
+    /// With those in journals that were set aside.
     pub fn count(&self) -> Result<u64> {
-        let Some(db) = self.connect()? else { return Ok(0) };
-        db.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(sql)
+        let now = self.kept()?.map_or(Ok(0), |db| {
+            db.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(sql)
+        })?;
+        if !self.has_damaged() { return Ok(now) }
+        // What is in the way for a moment must not hide that there is something.
+        let aside = self.aside().map_or(1, |a| a.lost + a.ops.iter().flatten().filter(|op| op.state != State::Dropped).count() as u64);
+        Ok(now + aside.max(1))
     }
 
     #[cfg(test)]
@@ -419,7 +695,7 @@ impl Journal {
     /// Give up on what is not in the pool yet. The records go once iOS has heard that the
     /// items are as they were.
     pub fn give_up(&self) -> Result<()> {
-        let Some(mut db) = self.connect()? else { return Ok(()) };
+        let Some(mut db) = self.kept()? else { return Ok(()) };
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         for (seq, op) in self.rows(&tx)? {
             if op.is_ok() { continue }
@@ -444,23 +720,44 @@ impl Journal {
             let old = entry.metadata().and_then(|m| m.modified()).ok()
                 .and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
             let plain = entry.path().extension().is_some();
-            if plain || (old && !used.contains(&*entry.file_name().to_string_lossy())) { let _ = fs::remove_file(entry.path()); }
+            // A damaged journal may not say what belongs to it.
+            if plain || (old && !self.has_damaged() && !used.contains(&*entry.file_name().to_string_lossy())) { let _ = fs::remove_file(entry.path()); }
         }
     }
 
     /// Readable copies of new contents, for when they cannot go into the pool. Goes on after
     /// one that cannot be read.
     pub fn save(&self, destination: &Path) -> Result<FilesSaved> {
-        self.connect()?.map_or(Ok(FilesSaved::default()), |db| self.save_from(&db, destination))
+        if self.broken() { self.renew()? }
+        let mut out = self.kept()?.map_or(Ok(FilesSaved::default()), |db| self.save_from(&db, destination))?;
+        self.save_aside(destination, &mut out);
+        Ok(out)
+    }
+
+    fn save_aside(&self, destination: &Path, out: &mut FilesSaved) {
+        if !self.has_damaged() { return }
+        match self.aside() {
+            Ok(aside) => {
+                for ops in aside.ops { self.save_ops(ops, destination, out) }
+                for _ in 0..aside.lost { out.fail(EngineError::ChangeDamaged) }
+            }
+            Err(e) => out.fail(e),
+        }
     }
 
     /// The same, and then takes no more changes. Nothing can be added in between. Fails, and
     /// stays open, if something was not saved that may be saved later.
     pub fn save_and_close(&self, destination: &Path) -> Result<FilesSaved> {
-        let Some(mut db) = self.connect()? else { return Ok(FilesSaved::default()) };
+        if self.broken() { self.renew()? }
+        let mut out = FilesSaved::default();
+        self.save_aside(destination, &mut out);
+        let waits = |out: &FilesSaved| out.problem.clone().filter(|e| !lost(e)).map_or(Ok(()), Err);
+        waits(&out)?;
+        let Some(mut db) = self.kept()? else { return Ok(out) };
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
-        let out = self.save_from(&tx, destination)?;
-        if let Some(e) = out.problem.clone().filter(|e| !lost(e)) { return Err(e) }
+        let now = self.save_from(&tx, destination)?;
+        waits(&now)?;
+        (out.saved, out.failed, out.problem) = (out.saved + now.saved, out.failed + now.failed, out.problem.or(now.problem));
         tx.pragma_update(None, "user_version", CLOSED).map_err(sql)?;
         tx.commit().map_err(sql)?;
         Ok(out)
@@ -469,6 +766,11 @@ impl Journal {
     fn save_from(&self, db: &Connection, destination: &Path) -> Result<FilesSaved> {
         let (mut out, mut ops) = (FilesSaved::default(), Vec::new());
         for (_, op) in self.rows(db)? { match op { Ok(op) => ops.push(op), Err(e) => out.fail(e) } }
+        self.save_ops(ops, destination, &mut out);
+        Ok(out)
+    }
+
+    fn save_ops(&self, ops: Vec<Op>, destination: &Path, out: &mut FilesSaved) {
         let overlay = fold(&ops);
         for op in ops.into_iter().filter(|op| op.state != State::Dropped) {
             let Some(contents) = op.change.contents() else { continue };
@@ -483,7 +785,6 @@ impl Journal {
                 Err(e) => out.fail(e),
             }
         }
-        Ok(out)
     }
 }
 
@@ -546,7 +847,13 @@ impl Applier {
     pub fn run(&self, pool: &Pool, session: &Session, writer: &mut Writer, stop: &dyn Fn() -> bool) -> Result<(bool, bool)> {
         let result = self.work(pool, session, writer, stop);
         if let Err(e) = &result && !stop() && !matches!(e, EngineError::NotRunning | EngineError::Cancelled) {
-            *self.problem.lock().unwrap() = Some(e.clone());
+            let mut problem = Some(e.clone());
+            if *e == EngineError::ChangeDamaged {
+                if self.journal.broken() && let Err(e) = self.journal.renew() { problem = Some(e) }
+                // The next round goes on with a new one. Nothing in that is stuck.
+                if self.journal.ops().is_ok() { problem = None }
+            }
+            *self.problem.lock().unwrap() = problem;
         }
         result
     }

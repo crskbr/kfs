@@ -63,6 +63,8 @@ struct PoolDetails: View {
                 if let on = row.inFiles, !row.waiting {
                     if let wanted = row.status?.consoleMount {
                         LabeledContent("Show in Files app", value: wanted == on ? (on ? "On" : "Off") : "Updating")
+                        // Puddle goes on trying, but iOS may never hand over its changes.
+                        if on && !wanted { FilesOffButton(pool: row.id) }
                     } else {
                         FilesToggle(pool: row.id, on: on)
                     }
@@ -132,16 +134,52 @@ struct PoolDetails: View {
 }
 #endif
 
+/// For a pool whose setting comes from the console.
+struct FilesOffButton: View {
+    @Environment(Model.self) private var model
+    let pool: String
+    @State private var busy = false
+    @State private var unsure = false
+
+    var body: some View {
+        Button("Turn off now") { turnOff() }
+            .disabled(busy || !model.ready)
+            .asksAboutEdits($unsure, "turn this off", button: "Turn off anyway") { turnOff(dropEdits: true) }
+    }
+
+    private func turnOff(dropEdits: Bool = false) {
+        busy = true
+        Task {
+            defer { busy = false }
+            do { try await model.owner.setFiles(pool, false, dropEdits: dropEdits) }
+            catch StorageError.handOver { unsure = true }
+            catch { model.report(error) }
+            await model.refresh()
+        }
+    }
+}
+
+extension View {
+    func asksAboutEdits(_ shown: Binding<Bool>, _ action: String, button: String, goOn: @escaping () -> Void) -> some View {
+        alert("iOS may still have changes", isPresented: shown) {
+            Button(button, role: .destructive, action: goOn)
+            Button("Cancel", role: .cancel) {}
+        } message: { Text(editsQuestion(action)) }
+    }
+}
+
 struct FilesToggle: View {
     @Environment(Model.self) private var model
     let pool: String
     let on: Bool
     @State private var busy = false
+    @State private var unsure = false
 
     var body: some View {
         Section {
             Toggle("Show in Files app", isOn: Binding(get: { on }, set: { set($0) }))
                 .disabled(busy || !model.ready)
+                .asksAboutEdits($unsure, "turn this off", button: "Turn off anyway") { set(false, dropEdits: true) }
             #if DEBUG && targetEnvironment(simulator)
             if filesTesting && on {
                 Button("Edit as another app") {
@@ -162,11 +200,13 @@ struct FilesToggle: View {
         }
     }
 
-    private func set(_ value: Bool) {
+    private func set(_ value: Bool, dropEdits: Bool = false) {
         busy = true
         Task {
             defer { busy = false }
-            do { try await model.owner.setFiles(pool, value) } catch { model.report(error) }
+            do { try await model.owner.setFiles(pool, value, dropEdits: dropEdits) }
+            catch StorageError.handOver { unsure = true }
+            catch { model.report(error) }
             await model.refresh()
         }
     }
@@ -202,7 +242,7 @@ struct FilesWaitingView: View {
             Button("Discard", role: .destructive) { act { try await model.owner.dropFilesWaiting(pool) } }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Files you added or edited in the Files app since then are lost, unless you saved copies.")
+            Text(discardQuestion(waiting))
         }
     }
 
@@ -249,16 +289,19 @@ struct LeaveButton: View {
     @State private var confirm = false
     @State private var risks: String?
     @State private var unsaved: String?
+    @State private var unsure = false
+    /// What the user has agreed to so far.
+    @State private var agreed = (force: false, loseUnsaved: false, dropEdits: false)
     @State private var busy = false
     @State private var problem: String?
 
     var body: some View {
         Button(row.leaving ? "Finish leaving" : "Leave pool", role: .destructive) {
-            if row.leaving { leave(force: false) } else { confirm = true }
+            if row.leaving { start() } else { confirm = true }
         }
         .disabled(busy || !model.ready || model.transfer != nil || !row.pending.isEmpty)
         .alert("Leave this pool?", isPresented: $confirm) {
-            Button("Leave pool", role: .destructive) { leave(force: false) }
+            Button("Leave pool", role: .destructive) { start() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This device will stop sharing and remove its pool data. Files saved when you leave will be readable in Files under On My \(deviceKind) → Puddle. You’ll need a new invite to return.")
@@ -266,29 +309,38 @@ struct LeaveButton: View {
         .alert("Files are at risk", isPresented: Binding(
             get: { risks != nil }, set: { if !$0 { risks = nil } }
         )) {
-            Button("Leave anyway", role: .destructive) { leave(force: true) }
+            Button("Leave anyway", role: .destructive) { agreed.force = true; leave() }
             Button("Cancel", role: .cancel) {}
         } message: { Text(risks ?? "") }
         .alert("Some files can’t be saved", isPresented: Binding(
             get: { unsaved != nil }, set: { if !$0 { unsaved = nil } }
         )) {
-            Button("Leave without them", role: .destructive) { leave(force: true, loseUnsaved: true) }
+            Button("Leave without them", role: .destructive) { (agreed.force, agreed.loseUnsaved) = (true, true); leave() }
             Button("Cancel", role: .cancel) {}
         } message: { Text(unsaved ?? "") }
+        .asksAboutEdits($unsure, "leave", button: "Leave anyway") { agreed.dropEdits = true; leave() }
         if busy { ProgressView("Leaving…") }
         if !row.pending.isEmpty { Text(message(StorageError.pending)) }
         if let problem { Text(problem).foregroundStyle(.red) }
     }
 
-    private func leave(force: Bool, loseUnsaved: Bool = false) {
+    private func start() {
+        agreed = (false, false, false)
+        leave()
+    }
+
+    private func leave() {
         busy = true
+        let agreed = agreed
         Task {
             defer { busy = false }
             do {
-                let saved = try await model.owner.leave(row.id, force: force, loseUnsaved: loseUnsaved)
+                let saved = try await model.owner.leave(row.id, force: agreed.force, loseUnsaved: agreed.loseUnsaved, dropEdits: agreed.dropEdits)
                 await model.refresh()
                 await model.matchFiles()
                 if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
+            } catch StorageError.handOver {
+                unsure = true
             } catch let error as EngineError {
                 if case .UnsafeLeave = error { risks = message(error) }
                 else if case .Unsaved = error { unsaved = message(error); model.invalidate() }
@@ -303,6 +355,7 @@ struct ForgetButton: View {
     let pool: String
     let pending: [Pending]
     @State private var confirm = false
+    @State private var unsure = false
 
     var body: some View {
         Text("This can happen after restoring this \(deviceKind) from a backup. The pool can’t be opened here any more. Remove it, then join again with a new invite.")
@@ -310,24 +363,29 @@ struct ForgetButton: View {
         Button("Remove this pool", role: .destructive) { confirm = true }
             .disabled(!model.ready)
             .alert("Remove this pool from this \(deviceKind)?", isPresented: $confirm) {
-                Button(pending.isEmpty ? "Remove" : "Save files and remove", role: .destructive) {
-                    Task {
-                        do {
-                            let saved = try await model.owner.forget(pool, pending: pending)
-                            await model.refresh()
-                            await model.matchFiles()
-                            if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
-                        } catch EngineError.NotRunning {
-                            model.notice = "The keys are available again, so the pool wasn’t removed."
-                            model.invalidate()
-                        } catch { model.report(error) }
-                    }
-                }
+                Button(pending.isEmpty ? "Remove" : "Save files and remove", role: .destructive) { remove() }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 let lost = "Files other devices have stay in the pool. Any that were only on this \(deviceKind) can’t be recovered."
                 Text(pending.isEmpty ? lost : lost + " Files that were waiting to be added are saved first, in Files under On My \(deviceKind) → Puddle.")
             }
+            .asksAboutEdits($unsure, "remove the pool", button: "Remove anyway") { remove(dropEdits: true) }
+    }
+
+    private func remove(dropEdits: Bool = false) {
+        Task {
+            do {
+                let result = try await model.owner.forget(pool, pending: pending, dropEdits: dropEdits)
+                await model.refresh()
+                await model.matchFiles()
+                if let text = message(result, on: deviceKind) { model.notice = text }
+            } catch StorageError.handOver {
+                unsure = true
+            } catch EngineError.NotRunning {
+                model.notice = "The keys are available again, so the pool wasn’t removed."
+                model.invalidate()
+            } catch { model.report(error) }
+        }
     }
 }
 
