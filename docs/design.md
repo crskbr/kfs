@@ -642,7 +642,9 @@ An unstable device can supply a download, even the only copy, but never counts t
 the target. It offers no free space and makes no automatic replicas. It can still cache
 what it reads and download explicitly kept paths. Replication and eviction use online
 members. The checks before leaving also remember offline copies for 30 days on ordinary
-devices.
+devices. Like eviction, leaving does not trust the list of what the pool needs while it is
+incomplete or older than the latest change to the index: every blob without another counted
+copy then stands in the way.
 
 Status reports current files for a readable pool, and wanted encrypted blobs on a storage
 device. The online protection check needs the configured number of stable holders of every

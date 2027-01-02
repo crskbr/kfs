@@ -344,8 +344,9 @@ impl Session {
             status.unindexed = self.core.unshared().await?;
             let recovery = self.core.set.home.join("recovery.key").try_exists()?;
             if recovery || leave::risks(&status).is_some() {
+                // Blobs the pool may still need count as last copies.
                 return Err(Problem::UnsafeLeave {
-                    only_here: status.only_here, last_copies: status.last_copies, unindexed: status.unindexed, recovery,
+                    only_here: status.only_here, last_copies: status.last_copies.max(status.unsure), unindexed: status.unindexed, recovery,
                 }.into());
             }
         }

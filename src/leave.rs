@@ -250,11 +250,12 @@ pub(crate) struct Risks {
     pub only_here: usize,
     pub last_copies: usize,
     pub unindexed: usize,
+    pub unsure: usize,
 }
 
 pub(crate) fn risks(s: &Status) -> Option<Risks> {
-    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0).then_some(Risks {
-        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed,
+    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0 || s.unsure > 0).then_some(Risks {
+        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed, unsure: s.unsure,
     })
 }
 
@@ -275,6 +276,12 @@ impl Risks {
         }
         if self.unindexed > 0 {
             out.push(format!("{} still being indexed", plural(self.unindexed, "file")));
+        }
+        if self.unsure > 0 {
+            out.push(format!(
+                "it is not known yet what the pool still needs, and {} here {} on no other device seen (keep puddle running and the other devices online)",
+                plural(self.unsure, "blob"), if self.unsure == 1 { "is" } else { "are" }
+            ));
         }
         out
     }

@@ -751,6 +751,9 @@ files. It refuses, and says how many are affected, while any of these is true:
 - Some of your files have no other copy that counts towards replication.
 - Some data kept on behalf of the pool has no other counted copy.
 - Some files are still being indexed.
+- Puddle does not yet know what the pool still needs, and some data here is on no other device
+  it has seen. This passes by itself shortly after a start or a change. It lasts while a list
+  from another device is missing: keep Puddle running and bring the other devices online.
 
 `--force` skips the check. Leaving while Puddle is not running also needs it.
 

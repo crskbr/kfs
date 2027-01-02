@@ -439,6 +439,7 @@ struct StatusCounts {
     only_here: usize,
     only_here_bytes: u64,
     last_copies: usize,
+    unsure: usize,
     damaged: usize,
     cached: u64,
     peer_files: HashMap<EndpointId, usize>,
@@ -2424,6 +2425,12 @@ impl Core {
                         }
                         (shared, only_here, only_here_bytes, last_copies, peer_files)
                     };
+                    // Until what the pool needs is worked out, and again after a change to the
+                    // index, a blob that is left out above may still be needed. Eviction waits
+                    // for the same, and so does leaving.
+                    let unsure = if st.wanted_known && st.wanted_generation == st.generation { 0 } else {
+                        st.blobs.iter().filter(|(h, b)| b.complete && !elsewhere(h)).count()
+                    };
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
                     let used_bytes = st.blobs.values().fold(0u64, |n, b| n.saturating_add(b.bytes));
                     let at_target = |h: &Hash| {
@@ -2487,6 +2494,7 @@ impl Core {
                         only_here,
                         only_here_bytes,
                         last_copies,
+                        unsure,
                         damaged: st.damaged.iter().filter(|h| st.blobs.contains_key(*h)).count(),
                         cached: st.cache_used(),
                         peer_files,
@@ -2558,6 +2566,7 @@ impl Core {
             only_here: counts.only_here,
             only_here_bytes: counts.only_here_bytes,
             last_copies: counts.last_copies,
+            unsure: counts.unsure,
             unindexed: self.unindexed.load(Ordering::Relaxed),
             unavailable: tree.unavailable,
             damaged: counts.damaged,
@@ -2783,6 +2792,10 @@ pub struct Status {
     pub only_here_bytes: u64,
     /// Other members' files without another counted copy.
     pub last_copies: usize,
+    /// Blobs here that no other device is counted as holding, while it is not yet known which of
+    /// them the pool needs. `only_here` and `last_copies` may then miss some. Absent on older daemons.
+    #[serde(default)]
+    pub unsure: usize,
     /// Files on disk not yet published, or changed since they were published.
     pub unindexed: usize,
     /// Files in the folder that no online member can serve right now.
@@ -3271,6 +3284,7 @@ mod tests {
             let k = cfg.key();
             let mut ann = Announcement::new(EndpointAddr::new(k.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
             ann.wanted = Some(Hash::new("root"));
+            ann.stable = true;
             Peer {
                 signed: Signed::new(&ann, &k, &root.public()), ann, complete: HashSet::new(), partial: HashSet::new(),
                 wanted: HashMap::from([(wanted, 100)]), past: None, last_seen: Some(Instant::now()),
@@ -3287,6 +3301,7 @@ mod tests {
             anyhow::Ok(())
         };
         let has_bobs = |core: &Core| core.state.read().unwrap().blobs.contains_key(&b);
+        let may_leave = |core: &Core| crate::leave::risks(&core.fresh_status()).is_none();
 
         let core = open_box().await?;
         assert!(core.state.read().unwrap().awaited.is_empty(), "a new storage device waits for nobody");
@@ -3305,9 +3320,17 @@ mod tests {
                 let mut st = core.state.write().unwrap();
                 st.peers.insert(alice.key().public(), peer(&alice, a));
             }
+            // Alice holds her own blob, so only bob's, which no loaded list names, is at stake.
+            core.state.write().unwrap().peers.get_mut(&alice.key().public()).unwrap().complete.insert(a);
+            assert!(!may_leave(&core), "left a box that was just started");
             core.refresh_wanted().await;
             core.evict().await?;
             assert!(has_bobs(&core), "dropped a blob that only a list not loaded yet names");
+            assert!(!may_leave(&core), "left although a list is missing");
+            // Nothing is at stake once every blob here is on another device.
+            core.state.write().unwrap().peers.get_mut(&alice.key().public()).unwrap().complete.insert(b);
+            assert!(may_leave(&core));
+            core.state.write().unwrap().peers.get_mut(&alice.key().public()).unwrap().complete.remove(&b);
             core.save_peers();
             core.stop(Instant::now() + Duration::from_secs(2)).await;
         }
@@ -3329,6 +3352,12 @@ mod tests {
         assert!(has_bobs(&core) && core.state.read().unwrap().departed_damaged);
         // Then what nobody wants can go.
         core.state.write().unwrap().departed_damaged = false;
+        core.refresh_wanted().await;
+        // A count that is older than the newest change says nothing either.
+        core.state.write().unwrap().peers.get_mut(&alice.key().public()).unwrap().complete.insert(a);
+        assert!(may_leave(&core));
+        core.state.write().unwrap().generation += 1;
+        assert!(!may_leave(&core), "left although the newest change is not counted");
         core.refresh_wanted().await;
         core.evict().await?;
         assert!(!has_bobs(&core));
