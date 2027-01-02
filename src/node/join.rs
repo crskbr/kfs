@@ -472,6 +472,8 @@ async fn ask(ep: &Endpoint, pool: &EndpointId, to: EndpointAddr, request: &Reque
 pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, relay: RelayMode, discovery: Discovery) -> Result<()> {
     let pool = root.public();
     ensure!(pool == cfg.pool, "that recovery code belongs to another pool");
+    // Before any device hears of this one: an admin that could not be saved stays in the pool.
+    let _lock = cfg.lock_unused(home)?;
     let key = cfg.key();
     let ep = endpoint(&key, &MemoryLookup::new(), relay, discovery)?.bind().await.map_err(|e| anyhow::anyhow!("binding: {e}"))?;
     let result = async {
@@ -497,8 +499,10 @@ pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, rel
             ensure!(ops.len() == known + 2, "could not add this device");
             // The other side has the rest already; send only what is by the root.
             let mine = log.by(&pool);
+            // The larger file first, so that a full disk stops this before the others hear.
+            crate::config::write_durable(&home.join("members.bin"), &log.encode())?;
             ask(&ep, &pool, peer.clone(), &request(mine)).await?.map_err(anyhow::Error::msg)?;
-            return cfg.init(home, &log);
+            return cfg.init_locked(home, &log);
         }
         Err(last.context("no device of the pool answered; at least one must be online"))
     }

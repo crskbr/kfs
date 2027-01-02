@@ -1911,6 +1911,13 @@ def recovery(t):
                 input=other.recovery + "\n", contains="another pool")
     t.ok("a recovery code from another pool is refused")
 
+    members = len(b.status()["peers"])
+    other.refusal("--pool", "e2e", "recover", "--from", address, "--name", "taken", "--relay", "none",
+                  "--no-discovery", input=code + "\n", contains="already have a pool")
+    time.sleep(3)  # long enough for bob to show a member it was told of
+    assert len(b.status()["peers"]) == members, b.status()["peers"]
+    t.ok("recovering into a home that has a pool adds no member")
+
     carol = t.node("carol", flags=[], mount=True)
     carol.cli("recover", "--from", address, "--name", "carol", "--relay", "none", "--no-discovery", input=code + "\n")
     carol.start().wait_role("admin").wait_mounted()

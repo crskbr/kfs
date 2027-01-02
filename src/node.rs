@@ -3262,6 +3262,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recovery_that_cannot_be_saved_adds_no_admin() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("puddle-recover-{}", rand::random::<u64>()));
+        let (home, taken, fresh) = (dir.join("alice"), dir.join("taken"), dir.join("fresh"));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let alice = Config::new(root.public(), "test".into(), "alice".into());
+        alice.init(&home, &Log::create(&root, alice.as_device(), now_ms())?.0)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")?;
+        Config::new(SecretKey::generate().public(), "other".into(), "x".into()).save(&{
+            std::fs::create_dir_all(&taken)?;
+            taken.clone()
+        })?;
+        let recover = async |into: &std::path::Path| {
+            let mut cfg = Config::new(root.public(), "test".into(), "new".into());
+            cfg.peers = crate::config::Ticket::decode(&core.ticket(None).encode())?.peers;
+            join::recover(&cfg, into, &root, RelayMode::Disabled, Discovery::default()).await
+        };
+        let members = || core.members.read().unwrap().view.members.len();
+        let before = members();
+        let refused = recover(&taken).await.unwrap_err().to_string();
+        assert!(refused.contains("already have a pool"), "{refused}");
+        assert_eq!(members(), before, "the others heard of an admin that was never saved");
+        recover(&fresh).await?;
+        assert_eq!(members(), before + 1);
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn storage_waits_for_every_known_list_after_a_restart() -> Result<()> {
         let home = std::env::temp_dir().join(format!("puddle-awaited-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&home)?;
