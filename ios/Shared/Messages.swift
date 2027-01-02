@@ -34,6 +34,10 @@ func message(_ error: Error) -> String {
     case .Cancelled: return "Cancelled."
     case .Waiting: return "Changes made in the Files app are not in the pool yet. Keep Puddle open until they finish. If they’re stuck, save copies in the pool’s details before discarding changes."
     case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
+    case let .Unsaved(files, names):
+        let listed = names.map { "“\($0)”" }.joined(separator: ", ")
+        let more = files > names.count ? " and \(files - UInt64(names.count)) more" : ""
+        return "The copies of \(fileCount(files)) on this device are damaged and can’t be saved: \(listed)\(more). Your other files are saved, and nothing was deleted yet. If you leave now, the damaged copies are deleted."
     case let .UnsafeLeave(only, last, pending, recovery):
         var warnings: [String] = []
         if recovery { warnings.append("The only recovery code is on this device. Leaving will delete it. Save it in the console first.") }

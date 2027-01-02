@@ -2252,17 +2252,23 @@ def leaving_unmerged(t):
 
 
 def leaving_interrupted(t):
-    """A leave that is killed halfway loses nothing, nor do names a disk cannot tell apart."""
+    """A leave that is killed halfway loses nothing, nor do names a disk cannot tell apart, nor
+    does a damaged copy of one file cost the others."""
     a = t.node("alice").create().start()
     data = os.urandom(MB) * 300
     (a.work / "big.bin").write_bytes(data)
     (a.work / "Readme.txt").write_text("from alice")
+    (a.work / "damaged.bin").write_bytes(os.urandom(900_000))
     b = t.admit(a, t.node("bob", flags=[]))
-    until("bob copies both", lambda: b.status()["files"] == 2 and b.status()["cached"] > 0
-          and (a.peer("bob") or {}).get("files") == 2 and a.status()["only_here"] == 0, 90)
+    until("bob copies them", lambda: b.status()["files"] == 3 and b.status()["cached"] > 0
+          and (a.peer("bob") or {}).get("files") == 3 and a.status()["only_here"] == 0, 90)
     a.stop()
     (b.work / "README.txt").write_text("from bob")
-    until("bob's file is shared", lambda: b.status()["files"] == 3 and b.status()["unindexed"] == 0)
+    until("bob's file is shared", lambda: b.status()["files"] == 4 and b.status()["unindexed"] == 0)
+    blob, = (f for f in (b.home / "blobs/data").glob("*.data") if f.stat().st_size == sealed(900_000))
+    with open(blob, "r+b") as f:
+        f.seek(100_000)
+        f.write(b"damage")
     dest = b.dir / "e2e (left puddle)"
     args = [BIN, "--home", str(b.home), "--pool", "e2e", "leave", "--force", "--files-to", str(b.dir)]
     p = subprocess.Popen(args, env=b.env(), stdout=subprocess.DEVNULL)
@@ -2275,9 +2281,12 @@ def leaving_interrupted(t):
     assert written() < len(data), "too late to interrupt it"
     b.proc = None
     r = subprocess.run(args, env=b.env(), capture_output=True, text=True, timeout=120)
-    assert r.returncode == 0, r.stderr
+    assert r.returncode and "damaged.bin" in r.stderr and "--lose-unsaved" in r.stderr, r.stderr
+    assert blob.exists() and (b.home / "config.json").exists(), "deleted before all was saved"
     assert (dest / "big.bin").read_bytes() == data, "cut short"
-    t.ok("trying again after a kill saves the interrupted file in full")
+    t.ok("trying again after a kill saves the interrupted file in full, and a damaged one deletes nothing")
+    r = subprocess.run([*args, "--lose-unsaved"], env=b.env(), capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and "damaged.bin" in r.stdout and not blob.exists(), (r.stdout, r.stderr)
     found = sorted(p.read_text() for p in dest.iterdir() if p.name != "big.bin")
     assert found == ["from alice", "from bob"], (found, r.stdout)
     print("  " + r.stdout.strip())
@@ -3231,18 +3240,21 @@ def replicating_many(t):
     a.create().start()
     # An index entry can precede the completed-blob inventory used for replication.
     # Use one status sample and require all the encrypted bytes before inviting peers.
+    # The chunk list of the big file may still be missing, since its size is not known here.
     def complete_inventory():
         s = a.status()
-        if s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total:
-            return s["only_here_bytes"]
-    expected = until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
+        return s and s["files"] == 313 and s["unindexed"] == 0 and s["only_here_bytes"] >= total
+    until(f"alice indexed all 313 files and holds at least {total} bytes", complete_inventory, 90)
     a.cli("set", "--mode", "replicate", "--replicas", "3")
     c = t.node("carol", flags=[])
     small = t.node("small", flags=["--cache", "5M"])
     start = time.time()
     for n in (c, small):
         n.join(a.invite()).start().wait_role()
-    until("carol holds everything", lambda: (c.status() or {}).get("cached") == expected, 90)
+    def same():
+        held = c.status()["cached"]
+        return held > total and held == a.status()["cached"] and held
+    expected = until("carol holds everything", same, 90)
     t.ok(f"carol copied 313 files ({sum(sizes) / MB:.1f} MB, {expected / MB:.1f} MB encrypted) in {time.time() - start:.1f}s")
     until("small fills its cache", lambda: small.status()["cached"] > 4 * MB, 60)
     for _ in range(10):

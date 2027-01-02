@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 #[cfg(feature = "cli")]
 use std::time::{Duration, Instant};
-use crate::{config::{self, Config, KeyStore}, node::Status};
+use crate::{config::{self, Config, KeyStore}, node::{Exported, Status}};
 #[cfg(feature = "cli")]
 use crate::layout;
 
@@ -39,6 +39,7 @@ pub const OWN_FILES: &[&str] = &[
     "members.bin",
     "index.json",
     "history.json",
+    "spared.bin",
     "filelist.bin",
     "filelist-restored.json",
     "filelist-recovering",
@@ -104,9 +105,10 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
 
 /// Leave the pool in `home`. `base` is the puddle home, which may itself be this pool;
 /// `user` is the user's home folder, where the files go unless `files_to` says otherwise.
+/// With `lose_unsaved`, files whose copy here is damaged are deleted with the rest.
 /// Returns the one line to print. Call from a multithreaded Tokio runtime.
 #[cfg(feature = "cli")]
-pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<String> {
+pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, lose_unsaved: bool, files_to: Option<&Path>, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<String> {
     if store.is_none() && let Some(dest) = unfinished(home)? {
         return clean_up(base, home, user, dest);
     }
@@ -174,7 +176,7 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     // From here on the marker stays until everything is gone, so the pool cannot start
     // again: other members already count this device as gone. Trying again continues
     // with the folder it names.
-    let (dest, renamed) = finish(home, &name, dest, store, false)?;
+    let (dest, saved) = finish(home, &name, dest, store, false, lose_unsaved)?;
     let mount = mount.unwrap_or_else(|| layout::mount_root(user).join(&name));
     // Empty once unmounted. Anything else in it makes this fail, which is fine.
     let _ = std::fs::remove_dir(&mount);
@@ -182,16 +184,18 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
         let _ = std::fs::remove_dir(home);
     }
     drop(lock);
+    let lost = if saved.damaged.is_empty() { String::new() } else { format!(". Deleted without saving: {}", Unsaved(saved.damaged)) };
     Ok(match dest {
         Some(dest) => {
-            let note = match renamed {
+            let note = match saved.renamed {
                 0 => String::new(),
                 1 => ". This disk cannot tell the name of 1 file from another's, so it has \"(conflict …)\" in its name".into(),
                 n => format!(". This disk cannot tell the names of {n} files from others', so they have \"(conflict …)\" in their names"),
             };
-            format!("Left {name:?}. The files stored on this device are in {}{note}", dest.display())
+            format!("Left {name:?}. The files stored on this device are in {}{note}{lost}", dest.display())
         }
-        None => format!("Left {name:?}. No files were stored on this device"),
+        None if lost.is_empty() => format!("Left {name:?}. No files were stored on this device"),
+        None => format!("Left {name:?}{lost}"),
     })
 }
 
@@ -266,24 +270,42 @@ pub(crate) fn prepare(home: &Path, name: &str, parent: &Path) -> Result<(PathBuf
 /// Caller owns pool.lock and the engine has stopped. Retiring config.json
 /// commits the export. From there on, retries need no keys. With `give_up`, a pool whose
 /// keys are gone is removed too: what it stores can never be decrypted again, so only the
-/// files still being edited are saved.
-pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::sync::Arc<dyn KeyStore>>, give_up: bool) -> Result<(Option<PathBuf>, usize)> {
+/// files still being edited are saved. Fails and deletes nothing if a file cannot be saved. Only
+/// if the copies here are all that is wrong it fails with `Unsaved`, and the user may choose to
+/// lose those files.
+pub(crate) fn finish(
+    home: &Path, name: &str, dest: PathBuf, store: Option<std::sync::Arc<dyn KeyStore>>, give_up: bool, lose_unsaved: bool,
+) -> Result<(Option<PathBuf>, Exported)> {
     let retired = config::retired_path(home);
-    let renamed = if store.is_some() && retired.try_exists()? {
-        0 // The files were already saved before the config was retired.
+    let saved = if store.is_some() && retired.try_exists()? {
+        Exported::default() // The files were already saved before the config was retired.
     } else {
         // A leave that was cut off may have removed it already, as it was empty.
         std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
         match Config::load_with(home, store.clone()) {
             Err(e) if give_up && e.is::<config::MissingKeys>() => {
                 move_files(&home.join("work"), &dest)?;
-                0
+                Exported::default()
             }
             cfg => save_files(home, &dest, &cfg?).with_context(|| {
                 format!("nothing was deleted; run `puddle --pool {name:?} leave --force` to try again")
             })?,
         }
     };
+    let mut saved = saved;
+    if !saved.failed.is_empty() {
+        let list = Unsaved(saved.failed.iter().map(|(path, e)| (path.clone(), format!("{e:#}"))).collect());
+        return Err(saved.failed.remove(0).1.context(format!(
+            "nothing was deleted, but not all files could be saved in {}: {list}. Run `puddle --pool {name:?} leave --force` to try again",
+            dest.display()
+        )));
+    }
+    if !lose_unsaved && !saved.damaged.is_empty() {
+        return Err(anyhow::Error::new(Unsaved(saved.damaged)).context(format!(
+            "nothing was deleted. The copies here of some files are damaged, and all other files are in {}. Run `puddle --pool {name:?} leave --force` to try again, or add --lose-unsaved to delete these as well",
+            dest.display()
+        )));
+    }
     config::delete_external_config(home, store.as_deref())?;
     // Fails unless it is empty.
     let dest = std::fs::remove_dir(&dest).is_err().then_some(dest);
@@ -292,8 +314,24 @@ pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::
         std::fs::remove_file(retired)?;
     }
     std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
-    Ok((dest, renamed))
+    Ok((dest, saved))
 }
+
+/// Files that cannot be saved because the copies here are damaged, and why.
+#[derive(Debug)]
+pub(crate) struct Unsaved(pub Vec<(String, String)>);
+
+impl std::fmt::Display for Unsaved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const SHOWN: usize = 20;
+        let list: Vec<_> = self.0.iter().take(SHOWN).map(|(path, why)| format!("{path:?} ({why})")).collect();
+        f.write_str(&list.join(", "))?;
+        if self.0.len() > SHOWN { write!(f, " and {} more", self.0.len() - SHOWN)? }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Unsaved {}
 
 pub(crate) struct Risks {
     pub only_here: usize,
@@ -372,7 +410,7 @@ fn unmark(home: &Path) {
 
 /// Move the files being edited to `dest`, then decrypt everything stored here next to
 /// them. Can be repeated: files already there are left alone.
-fn save_files(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
+fn save_files(home: &Path, dest: &Path, cfg: &Config) -> Result<Exported> {
     let work = home.join("work");
     move_files(&work, dest)?;
     let export = crate::node::export(home, dest, cfg);
@@ -432,9 +470,11 @@ fn delete_own(home: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
         }
     }
-    // One for each order that other devices still had to be told of.
+    // One for each order that other devices still had to be told of, and lists that could not
+    // be read.
     for entry in std::fs::read_dir(home)?.flatten() {
-        if entry.file_name().to_str().is_some_and(|n| n.starts_with("welcome-") && n.len() == 72) {
+        let ours = |n: &str| n.starts_with("welcome-") && n.len() == 72 || crate::node::is_aside(n);
+        if entry.file_name().to_str().is_some_and(ours) {
             std::fs::remove_file(entry.path())?;
         }
     }
@@ -494,7 +534,7 @@ mod tests {
         std::fs::remove_file(marker(&base)).unwrap();
         assert_eq!(crate::cli::pool_to_leave(&base), None);
         std::fs::write(marker(&base), dest.as_os_str().as_bytes()).unwrap();
-        let said = leave(&base, &base, &parent, false, None, None).unwrap();
+        let said = leave(&base, &base, &parent, false, false, None, None).unwrap();
         assert!(said.starts_with("Left \"family\".") && said.contains(dest.to_str().unwrap()), "{said}");
         assert!(!base.join("blobs").exists() && !base.join("members.bin").exists() && !is_leaving(&base));
         assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"saved");

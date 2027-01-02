@@ -319,6 +319,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_from_another_device_never_leads_out() {
+        use crate::{index::{Body, Head, Record, Vv}, node::testing::{Solo, stranger}};
+        let solo = Solo::new("link").await;
+        let files = Files::new(Puddle::new(solo.core.clone(), 501, 20));
+        let tmp = solo.home.join("tmp/target");
+        for (target, names, allowed) in [
+            ("/etc/hosts", ["plain", ".directory", "._report.pdf"], false),
+            ("inside", ["good", ".nfs1", ".Trash"], true),
+        ] {
+            std::fs::write(&tmp, target).unwrap();
+            let (body, _keep) = solo.core.seal_link(&tmp).await.unwrap();
+            for name in names {
+                let head = Head { vv: Vv::from([(7, 1)]), mtime: 1, time: 1, author: stranger(), body: Body::File(body.clone()) };
+                solo.receive(name, Record { heads: vec![head], past: vec![] });
+                solo.core.rebuild();
+                let shown = files.readlink(find(&files, name).await.unwrap()).await;
+                assert_eq!(shown.is_ok(), allowed, "{name} to {target}");
+            }
+        }
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn changing_much_of_the_pool_pauses_and_can_be_undone() {
         let home = std::env::temp_dir().join(format!("puddle-overwrites-{}", rand::random::<u64>()));
         std::fs::create_dir_all(home.join("work")).unwrap();

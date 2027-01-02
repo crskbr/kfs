@@ -109,7 +109,7 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(message(EngineError.UnsafeLeave(onlyHere: 0, lastCopies: 0, unindexed: 0, recovery: true)).contains("recovery code"))
         let errors: [EngineError] = [.NotFound, .Exists, .IsFolder, .NotFolder, .NotEmpty, .ReadOnly,
             .DeletesPaused, .Unavailable, .NoSpace, .BadName, .AlreadyRunning, .NotRunning, .BadInvite,
-            .ExpiredInvite, .StorageInvite, .KeysMissing, .Cancelled, .Failed,
+            .ExpiredInvite, .StorageInvite, .KeysMissing, .Cancelled, .Failed, .Unsaved(files: 2, names: ["photo"]),
             .UnsafeLeave(onlyHere: 1, lastCopies: 2, unindexed: 3, recovery: true), .Other(message: "private")]
         for error in errors {
             let text = message(error)

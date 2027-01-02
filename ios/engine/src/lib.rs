@@ -331,8 +331,9 @@ impl Engine {
         })
     }
 
-    /// Start before leaving. After interruption call leave again without starting.
-    pub fn leave(&self, name: String, destination: String, force: bool) -> Result<Option<String>> {
+    /// Start before leaving. After interruption call leave again without starting, also after
+    /// `Unsaved`. `lose_unsaved` then deletes the files that it is about with the rest.
+    pub fn leave(&self, name: String, destination: String, force: bool, lose_unsaved: bool) -> Result<Option<String>> {
         let name = embedded::nfc(&name);
         let pool = self.sessions.lock().unwrap().get(&name).cloned();
         // Nothing can be added from here on, unless the pool stays.
@@ -355,7 +356,7 @@ impl Engine {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let _runtime = self.runtime.enter();
             self.drop_files(&name)?;
-            Ok(embedded::finish_leave(&self.base, &name, Path::new(&destination), self.keys.clone())?
+            Ok(embedded::finish_leave(&self.base, &name, Path::new(&destination), self.keys.clone(), lose_unsaved)?
                 .map(|p| p.to_string_lossy().into_owned()))
         })
     }
