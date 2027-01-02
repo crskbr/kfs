@@ -2647,6 +2647,27 @@ def join_at_start(t):
     t.ok("later starts with the same or a used invite change nothing")
 
 
+def docker_entrypoint(t):
+    """The container takes over the data of a run with another PUID. Runs the script with stand-ins for root's tools."""
+    stubs = pathlib.Path(tempfile.mkdtemp(dir=TMP))
+    ran = stubs / "ran"
+    for name, body in {"id": "echo 0", "getent": "exit 0", "setpriv": "exit 0", "chown": f'echo "$@" >> "{ran}"',
+                       "stat": 'case "$3" in /data) echo "$TOP";; *) [ -n "$DATA" ] && echo "$DATA";; esac'}.items():
+        (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+        (stubs / name).chmod(0o755)
+    for puid, top, data, expect in [
+        ("1000", "1000", "1000", []),
+        ("1000", "1000", "", []),  # no data yet
+        ("1001", "1001", "999", ["-R 1001:1000 /data/.puddle"]),
+        ("1001", "999", "999", ["1001:1000 /data", "-R 1001:1000 /data/.puddle"]),
+    ]:
+        ran.write_text("")
+        env = dict(os.environ, PATH=f"{stubs}:{os.environ['PATH']}", PUID=puid, PGID="1000", TOP=top, DATA=data)
+        subprocess.run(["sh", str(ROOT / "docker/puddle"), "start"], env=env, check=True, timeout=30)
+        assert ran.read_text().splitlines() == expect, (puid, top, data, ran.read_text())
+    t.ok("data owned by another PUID is taken over, and left alone otherwise")
+
+
 def linux_files(t):
     """What FUSE has to get right by itself, where macOS relies on its own file system client. Linux only."""
     a = t.node("alice")
@@ -3696,7 +3717,7 @@ def shared_root(t):
 
 
 SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
-             every_pool, sign_in_key, join_at_start, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
+             every_pool, sign_in_key, join_at_start, docker_entrypoint, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)

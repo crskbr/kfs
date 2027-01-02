@@ -814,6 +814,7 @@ approval requests, print its public address with:
 Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.puddle`.
+After a change of `PUID`, the next start hands that folder to the new user.
 
 Published images are `ghcr.io/puddlefs/puddle:latest`, the last numbered release, and `:edge`,
 which follows `main`. To sign a container in to the console on first start, put
