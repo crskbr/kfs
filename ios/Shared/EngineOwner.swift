@@ -277,7 +277,9 @@ final class EngineOwner: @unchecked Sendable {
     }
 
     func leave(_ name: String, force: Bool) async throws -> Bool {
-        try await run { [self] engine, storage in
+        if let base = try await filesBase(), try filesPools(base: base).contains(where: { $0.name == name }),
+           !(await FilesApp.shared.handOver(base, name)) { throw EngineError.Waiting }
+        return try await run { [self] engine, storage in
             var uploads: Uploads?
             if let pool = handles[name], let status = try? pool.status() {
                 guard try !imports.pending(storage).contains(where: { $0.device == status.importID })
