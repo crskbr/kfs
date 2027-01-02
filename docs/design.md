@@ -237,8 +237,10 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   editors that save often from encrypting and decrypting each time. When Puddle stops,
   it removes unused copies without waiting for that minute. An edit stays until
   its index is safely on disk. A copy goes only when the file list has its very version,
-  current or in the history, and the encrypted copy of that is whole on this device or on one
-  that stays. A copy of a version that the list does not have is all there is of it, and is
+  current or in the history, and the encrypted copy of that is whole on this device, with its
+  file there, or on one that stays. A version that the list had since the start and no longer
+  has was replaced: its copy goes too, or an old or deleted file would come back for everybody.
+  A copy of a version that the list has not had since the start is all there is of it, and is
   shared again like a changed file. Failed publications are retried. A file that cannot be
   encrypted, as when the disk is full, is tried again after ten seconds and then after twice
   as long each time, up to ten minutes, or at once when it changes.
@@ -252,7 +254,8 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   entry counts as new, and is kept beside the version it replaced. At a start, entries whose
   file is gone are dropped, and the scan checks the files again if the list was lost. After
   a start from `filelist.bin`, every file whose version that older file list does not have is
-  marked as changed, and the list is written before anything else. A copy
+  marked as changed, and the list is written before anything else. Such files wait up to two
+  minutes for the lists of other devices, which may have the version or a later deletion. A copy
   under a name that was never shared, as after a crash right after its folder was renamed, is
   removed once its version is in the pool under another name.
 
