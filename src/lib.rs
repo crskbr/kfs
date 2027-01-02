@@ -291,6 +291,7 @@ async fn run(
     let mut last_service_snapshot: Option<service::PoolSnapshot> = None;
     let result = async {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -353,7 +354,7 @@ async fn run(
                         mount: mount.clone().filter(|_| mounted.is_some()),
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         mount_on: (own && core.readable()).then_some(wanted),
-                        ..core.status()
+                        ..tokio::task::spawn_blocking({ let c = core.clone(); move || c.status() }).await?
                     };
                     reporter.update(&status);
                     #[cfg(feature = "service")]

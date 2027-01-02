@@ -453,10 +453,12 @@ struct StatusKey {
     transient: bool,
     uncounted: bool,
     counted: Vec<EndpointId>,
+    boxes: Vec<(EndpointId, u64)>,
 }
 
 #[derive(Clone)]
 struct StatusCounts {
+    copies: Option<CopiesStatus>,
     files: usize,
     shared: usize,
     only_here: usize,
@@ -1512,12 +1514,15 @@ impl Core {
         // Fetching the listings can take a while, so note the time now.
         let heard = live.then(Instant::now);
         {
-            let mut st = self.state.write().unwrap();
+            // Heartbeats change timestamps and sequence numbers. The status and
+            // publication keys track live holders separately from listing changes.
+            let mut guard = self.state.0.write().unwrap();
+            let (st, version) = &mut *guard;
             let newest = st.peers.get(&id).map_or(0, |p| p.ann.seq);
             if a.seq == 0 && via == [id]
                 && let Some(known) = st.peers.get(&id).map(|p| p.signed.clone())
             {
-                drop(st);
+                drop(guard);
                 if !self.copied.may_tell(id) { return }
                 // It lost its own list and asks for what it said last.
                 let c = self.clone();
@@ -1559,9 +1564,13 @@ impl Core {
                 if self.set.uncounted() && (changed || confirmed || live && !was_online) {
                     self.publish.notify_one();
                 }
+                if changed || confirmed || chunks_changed {
+                    *version = version.wrapping_add(1).max(1);
+                }
                 self.lookup.add_endpoint_info(a.addr);
                 return;
             }
+            *version = version.wrapping_add(1).max(1);
             // A new holds root may withdraw the very copy a phone relies on.
             // Invalidate before starting I/O, including when all load slots are busy.
             // Ordinary pools keep using the last loaded listing as before.
@@ -2488,17 +2497,17 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
-        let copies = (m.role != Some(Role::Storage) || st.wanted_known).then(|| {
+        let here = !self.set.uncounted();
+        let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
+            if m.view.is_governed() && !m.view.keeps_copies(&id) { return None }
+            if id == self.ep.id() && here {
+                return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
+            }
+            let peer = st.peers.get(&id)?;
+            (peer.online() && peer.ann.stable && !peer.ann.transient).then_some((id, peer.ann.capacity?))
+        }).collect();
+        let compute_copies = || (m.role != Some(Role::Storage) || st.wanted_known).then(|| {
             let target = m.view.replicas();
-            let here = !self.set.uncounted();
-            let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
-                if m.view.is_governed() && !m.view.keeps_copies(&id) { return None }
-                if id == self.ep.id() && here {
-                    return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
-                }
-                let peer = st.peers.get(&id)?;
-                (peer.online() && peer.ann.stable && !peer.ann.transient).then_some((id, peer.ann.capacity?))
-            }).collect();
             let total_capacity = boxes.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(*c));
             let usable_capacity = usable_capacity(boxes.iter().map(|(_, c)| *c).collect(), target as usize);
             let mut counts = HashMap::with_capacity(st.wanted.len());
@@ -2561,6 +2570,7 @@ impl Core {
             transient,
             uncounted,
             counted,
+            boxes: boxes.clone(),
         };
         let counts = {
             let mut cache = self.status_counts.lock().unwrap();
@@ -2737,6 +2747,7 @@ impl Core {
                             (0, holds_bytes, false)
                         }
                     };
+                    let copies = compute_copies();
                     let counts = Arc::new(StatusCounts {
                         files,
                         shared,
@@ -2753,6 +2764,7 @@ impl Core {
                         pool_size,
                         #[cfg(feature = "service")]
                         copy_progress: copies.as_ref().map(|c| (c.target, c.short_bytes)),
+                        copies,
                         #[cfg(feature = "service")]
                         holds_bytes,
                         used_bytes,
@@ -2833,7 +2845,7 @@ impl Core {
             replicas: m.view.replicas() as usize,
             mode: if m.view.replicas() == 1 { "extend" } else { "replicate" }.into(),
             availability: if uncounted { "unstable" } else { "stable" }.into(),
-            copies,
+            copies: counts.copies.clone(),
             no_room: self.room.lock().unwrap().blobs,
             offload: self.set.offload(),
             recent: self.set.recent(),
@@ -3118,7 +3130,7 @@ pub struct Inventory {
     pub needs_backup: usize,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CopiesStatus {
     pub target: u8,
     pub short_bytes: u64,
@@ -3437,12 +3449,17 @@ mod tests {
 
         let h1 = Hash::new("first");
         let h2 = Hash::new("second");
+        let signer = SecretKey::generate();
         let peer_id = {
             let mut st = core.state.write().unwrap();
             st.blobs.insert(h1, storage::Item { bytes: 100, complete: true, used: Instant::now() });
             st.wanted.insert(h1, 100);
             st.mine.insert(h1);
             let mut p = holder(h1, false);
+            p.ann.addr.id = signer.public();
+            p.ann.cancelled = Some(vec![]);
+            p.ann.capacity = Some(1 << 30);
+            p.signed = Signed::new(&p.ann, &signer, &core.pool);
             // Still online now, but crosses OFFLINE_AFTER soon without any write to State.
             p.last_seen = Some(Instant::now() - wire::OFFLINE_AFTER + Duration::from_secs(2));
             let id = p.ann.addr.id;
@@ -3455,7 +3472,17 @@ mod tests {
         assert_eq!((s1.only_here, s1.only_here_bytes, s1.cached), (0, 0, 100));
         let version = || TrackedRead::version(&core.state.read().unwrap());
         let (before, cached_at) = (version(), core.status_counts.lock().unwrap().as_ref().unwrap().at);
+        let cached = core.status_counts.lock().unwrap().as_ref().unwrap().counts.clone();
+        let echo = core.state.read().unwrap().peers[&peer_id].signed.clone();
+        core.accept(echo, false, vec![peer_id]);
+        let mut heartbeat = core.state.read().unwrap().peers[&peer_id].ann.clone();
+        heartbeat.seq += 1;
+        core.accept(Signed::new(&heartbeat, &signer, &core.pool), false, vec![peer_id]);
+        assert_eq!(core.state.read().unwrap().peers[&peer_id].ann.seq, heartbeat.seq);
+        assert_eq!(version(), before);
         let s2 = core.status();
+        assert!(Arc::ptr_eq(&cached, &core.status_counts.lock().unwrap().as_ref().unwrap().counts) || version() != before);
+        assert_eq!(s2.copies, cached.copies);
         assert_eq!(s2.only_here, 0);
         let still_at = core.status_counts.lock().unwrap().as_ref().unwrap().at;
         // The pool's own loops run too, and may have written in between.
@@ -3463,7 +3490,7 @@ mod tests {
 
         // Fresh status bypasses the cache.
         std::thread::sleep(Duration::from_millis(5));
-        let _ = core.fresh_status();
+        assert_eq!(core.fresh_status().copies, s2.copies);
         assert!(core.status_counts.lock().unwrap().as_ref().unwrap().at > cached_at);
 
         // Any write to State invalidates immediately.
