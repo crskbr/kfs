@@ -101,6 +101,9 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
 /// Returns the one line to print. Call from a multithreaded Tokio runtime.
 #[cfg(feature = "cli")]
 pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<String> {
+    if store.is_none() && let Some(dest) = unfinished(home)? {
+        return clean_up(base, home, user, dest);
+    }
     let name = if store.is_none() {
         Config::load(home)?.name
     } else {
@@ -185,6 +188,43 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     })
 }
 
+/// Where the files went, if a leave was cut off after it deleted `config.json`. That happens
+/// only once they are all saved there, so what is left needs no keys.
+pub(crate) fn unfinished(home: &Path) -> Result<Option<PathBuf>> {
+    if home.join("config.json").try_exists()? || config::retired_path(home).try_exists()? {
+        return Ok(None);
+    }
+    previous(home)
+}
+
+/// The name of the pool that such a leave was for, from the folder it saved the files in.
+pub(crate) fn unfinished_name(home: &Path) -> Option<String> {
+    let dest = unfinished(home).ok()??;
+    let folder = dest.file_name()?.to_str()?;
+    Some(folder.rsplit_once(" (left puddle)")?.0.to_owned())
+}
+
+/// Delete the rest of a pool whose files are saved.
+#[cfg(feature = "cli")]
+fn clean_up(base: &Path, home: &Path, user: &Path, dest: PathBuf) -> Result<String> {
+    let lock = acquire(home)?;
+    let name = unfinished_name(home);
+    delete_own(home)?;
+    std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
+    if let Some(name) = &name {
+        let _ = std::fs::remove_dir(layout::mount_root(user).join(name));
+    }
+    if home != base {
+        let _ = std::fs::remove_dir(home);
+    }
+    drop(lock);
+    let name = name.map_or_else(|| "the pool".into(), |n| format!("{n:?}"));
+    Ok(match dest.try_exists()? {
+        true => format!("Left {name}. The files stored on this device are in {}", dest.display()),
+        false => format!("Left {name}. No files were stored on this device"),
+    })
+}
+
 // A marker from an interrupted leave may already name where the files went.
 pub(crate) fn previous(home: &Path) -> Result<Option<PathBuf>> {
     match std::fs::read(marker(home)) {
@@ -225,6 +265,8 @@ pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::
     let renamed = if store.is_some() && retired.try_exists()? {
         0 // The files were already saved before the config was retired.
     } else {
+        // A leave that was cut off may have removed it already, as it was empty.
+        std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
         match Config::load_with(home, store.clone()) {
             Err(e) if give_up && e.is::<config::MissingKeys>() => {
                 move_files(&home.join("work"), &dest)?;
@@ -412,6 +454,27 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), OWN_FILES.len(), "duplicate names");
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_leave_cut_off_while_deleting_can_be_finished() {
+        let parent = scratch("leave-resume");
+        let (base, dest) = (parent.join("home"), parent.join("family (left puddle) 2"));
+        std::fs::create_dir_all(base.join("blobs")).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("note.txt"), b"saved").unwrap();
+        // config.json went first. The rest is still here.
+        std::fs::write(base.join("blobs/data"), b"sealed").unwrap();
+        std::fs::write(base.join("members.bin"), b"log").unwrap();
+        std::fs::write(marker(&base), dest.as_os_str().as_bytes()).unwrap();
+        assert_eq!(layout::private_home(&base, "family").unwrap(), base);
+        assert_eq!(layout::private_home(&base, "other").unwrap(), base.join("pools/other"));
+        let said = leave(&base, &base, &parent, false, None, None).unwrap();
+        assert!(said.starts_with("Left \"family\".") && said.contains(dest.to_str().unwrap()), "{said}");
+        assert!(!base.join("blobs").exists() && !base.join("members.bin").exists() && !is_leaving(&base));
+        assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"saved");
+        std::fs::remove_dir_all(&parent).ok();
     }
 
     #[test]

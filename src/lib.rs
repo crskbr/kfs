@@ -46,6 +46,18 @@ pub mod cli {
     pub use crate::enroll::join_all;
     pub mod leave { pub use crate::leave::{try_lock, OWN_FILES, OWN_DIRS}; }
     pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
+    /// A pool that a leave was cut off on after it deleted `config.json`, so that it no longer
+    /// counts as one of the pools.
+    pub fn pool_to_leave(base: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+        let mut homes = vec![base.to_owned()];
+        if let Ok(list) = std::fs::read_dir(base.join("pools")) {
+            homes.extend(list.flatten().map(|e| e.path()));
+        }
+        for home in homes {
+            if crate::leave::unfinished(&home)?.is_some() { return Ok(Some(home)) }
+        }
+        Ok(None)
+    }
     pub fn pool_metadata(home: &std::path::Path) -> anyhow::Result<(iroh::EndpointId, String)> {
         let meta = crate::config::metadata(home)?;
         Ok((meta.pool, meta.name))
