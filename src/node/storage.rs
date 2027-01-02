@@ -1580,6 +1580,8 @@ impl Core {
     }
 
     async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>) {
+        // Report newly discovered edits before hashing or encrypting any of them.
+        self.unindexed.store(self.count_unindexed(found), Ordering::Relaxed);
         let ready: Vec<(String, Meta)> = {
             let st = self.state.read().unwrap();
             found
@@ -2833,6 +2835,7 @@ mod tests {
         settings::save(&home, settings::Saved { cache: Some(1), ..Default::default() })?;
         core.set.reload();
         assert!(!core.state.read().unwrap().wanted_known);
+        assert!(core.status().copies.is_none());
         core.evict_with(&|| storage.clone(), HEALTHY_DISK).await?;
         assert!(core.state.read().unwrap().blobs.contains_key(&h), "deleted one of the two copies");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
@@ -3885,6 +3888,7 @@ mod tests {
         let data1 = test_noise((5 << 20) + 17, 11);
         std::fs::write(work.join("big.bin"), &data1)?;
         core.import_now().await;
+        assert_eq!(core.status().unindexed, 1);
         let gen1 = core.state.read().unwrap().generation;
         assert!(core.wait_for_import(gen1).await);
         core.refresh_wanted().await;

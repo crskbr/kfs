@@ -322,6 +322,15 @@ struct SettingsTests {
             return try decoder.decode(PoolStatus.self, from: Data(json.utf8))
         }
 
+        let history = try decodeStatus(#""mode":"replicate","copies":{"target":2,"short_items":0,"short_bytes":1,"usable_capacity":1},"#)
+        precondition(PoolRow.safety(history)?.symbol == "exclamationmark.circle")
+        let importing = try decodeStatus(#""mode":"replicate","unindexed":1,"copies":{"target":2,"short_items":0,"short_bytes":0,"usable_capacity":1},"#)
+        precondition(PoolRow.safety(importing)?.symbol == "clock")
+        let removed = try decoder.decode(PoolStatus.self, from: Data(#"{"id":"here","device":"Mac","uptime":10,"files":1,"shared":1,"peers":[],"mode":"replicate","copies":{"target":2,"short_items":0,"usable_capacity":1}}"#.utf8))
+        precondition(PoolRow.safety(removed) == nil)
+        let unknown = try decodeStatus(#""mode":"replicate","copies":null,"inventory":{"held":1,"needs_backup":0},"#)
+        precondition(PoolRow.safety(unknown) == nil)
+
         // Older puddle omits recent and cache_limited (and even older ones omit offload).
         let oldest = try decodeStatus("")
         precondition(oldest.deviceAvailability == .stable)

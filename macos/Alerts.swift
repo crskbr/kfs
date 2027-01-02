@@ -77,7 +77,7 @@ struct AlertHistory: Codable, Equatable {
                 continue
             }
             let needsBackup = s.inventory.map { $0.needsBackup > 0 } ?? ((s.onlyHere ?? 0) > 0 || (s.lastCopies ?? 0) > 0)
-            check(.single, s.copies.map { $0.shortItems > 0 } ?? needsBackup, s.id)
+            check(.single, s.copies?.short ?? (s.mode == nil ? needsBackup : nil), s.id)
             for peer in s.peers where (peer.stable ?? (peer.keeper == true || peer.role == "storage")) && peer.withheld != true {
                 check(.quiet, !peer.online, "\(s.id)/\(peer.id)")
             }

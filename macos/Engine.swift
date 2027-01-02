@@ -122,6 +122,8 @@ struct PoolStatus: Decodable {
     struct Copies: Decodable {
         let target: Int
         let shortItems: Int
+        let shortBytes: UInt64?
+        var short: Bool { shortItems > 0 || (shortBytes ?? 0) > 0 }
         let usableCapacity: UInt64
     }
     let usedBytes: UInt64?
