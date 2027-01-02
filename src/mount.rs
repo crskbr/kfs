@@ -47,6 +47,9 @@ use crate::{
 /// pieces keep downloading.
 const WAIT: Duration = Duration::from_secs(8);
 const MAX_TRANSFER: u32 = 1 << 20;
+/// How long after a file was synced the drive's own cache is emptied.
+#[cfg(target_os = "macos")]
+const FLUSH_AFTER: Duration = Duration::from_secs(1);
 
 type Res<T> = Result<T, nfsstat3>;
 
@@ -171,6 +174,11 @@ struct Puddle {
     files: Files,
     ids: Mutex<Ids>,
     frozen: Mutex<Frozen>,
+    /// The drive's cache is about to be emptied.
+    #[cfg(target_os = "macos")]
+    flushing: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(test, target_os = "macos"))]
+    flushes: Arc<std::sync::atomic::AtomicUsize>,
     uid: u32,
     gid: u32,
 }
@@ -212,7 +220,46 @@ fn join(dir: &str, name: &str) -> String {
 
 impl Puddle {
     fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
-        Self { files: Files::new(core.clone()), core, ids: Mutex::new(Ids::new()), frozen: Default::default(), uid, gid }
+        Self {
+            files: Files::new(core.clone()),
+            core,
+            ids: Mutex::new(Ids::new()),
+            frozen: Default::default(),
+            #[cfg(target_os = "macos")]
+            flushing: Default::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            flushes: Default::default(),
+            uid,
+            gid,
+        }
+    }
+
+    /// A sync leaves what was written in the drive's own cache on a Mac, where a power cut
+    /// can lose it. Emptying that cache for every file makes copying many small files several
+    /// times slower, and a program cannot ask for it either: the system passes no
+    /// `F_FULLFSYNC` on to this volume. So it is emptied once, a moment after files were
+    /// synced, which covers all that was written until then.
+    #[cfg(target_os = "macos")]
+    fn flush_soon(&self) {
+        use std::sync::atomic::Ordering;
+        if self.flushing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (core, flushing) = (self.core.clone(), self.flushing.clone());
+        #[cfg(test)]
+        let flushes = self.flushes.clone();
+        tokio::spawn(self.core.tasks.track(async move {
+            core.tasks.until_stop(tokio::time::sleep(FLUSH_AFTER)).await;
+            // What is synced from here on needs another.
+            flushing.store(false, Ordering::Release);
+            let work = core.set.work.clone();
+            match core.tasks.blocking(move || fs::File::open(work)?.sync_all()).await {
+                Ok(Err(e)) => tracing::warn!("emptying the drive's cache: {e}"),
+                #[cfg(test)]
+                Ok(Ok(())) => drop(flushes.fetch_add(1, Ordering::Relaxed)),
+                _ => {}
+            }
+        }));
     }
 
     fn freeze(&self, id: u64, plain: crate::crypto::Key) {

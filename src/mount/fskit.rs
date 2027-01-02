@@ -720,13 +720,15 @@ impl Conn {
                 match files.opened(item) {
                     // Not `sync_all`, which empties the drive's cache too: see `commit`.
                     Some(Opened::Local(file)) => rustix::fs::fsync(&*file)?,
-                    Some(Opened::Remote(..)) => {}
+                    // Shared already, so it is on disk.
+                    Some(Opened::Remote(..)) => return Ok(vec![]),
                     None => match fs.commit(&id(item), 0, 0).await {
                         // Deleted since it was written, so there is nothing left to save.
                         Err(NFS3ERR_STALE) => {}
                         r => r.map_err(errno)?,
                     },
                 }
+                fs.flush_soon();
                 vec![]
             }
             Request::List { dir, after } => {
@@ -1512,6 +1514,40 @@ mod tests {
         assert!(work.exists() && !work.join(".Trashes").exists());
         clear_trash(&work);
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_synced_is_on_the_drive_a_moment_later() {
+        use std::sync::atomic::Ordering;
+        let home = std::env::temp_dir().join(format!("puddle-fskit-{}", rand::random::<u64>()));
+        std::fs::create_dir(&home).unwrap();
+        let server = pool(&home).await;
+        let flushes = server.files.fs.flushes.clone();
+        let mut c = Client::new(&server);
+        c.call(HELLO, &VERSION.to_be_bytes()).await.ok().unwrap();
+        let mut items = vec![];
+        for name in ["a", "b", "c"] {
+            let create = [&n(1)[..], &string(name), &[0], &0o644u32.to_be_bytes()].concat();
+            let item = n(attr_from(&mut c.call(CREATE, &create).await.ok().unwrap()).id);
+            c.call(OPEN, &item).await.ok().unwrap();
+            c.call(WRITE, &[&item[..], &n(0), &string(name)].concat()).await.ok().unwrap();
+            items.push(item);
+        }
+        assert_eq!(flushes.load(Ordering::Relaxed), 0);
+        // Not once for each file, which is what makes a copy of many small files slow.
+        for _ in 0..20 {
+            for item in &items {
+                c.call(SYNC, item).await.ok().unwrap();
+            }
+        }
+        tokio::time::sleep(super::super::FLUSH_AFTER * 2).await;
+        assert_eq!(flushes.load(Ordering::Relaxed), 1);
+        // And again for what is synced after that.
+        c.call(SYNC, &items[0]).await.ok().unwrap();
+        tokio::time::sleep(super::super::FLUSH_AFTER * 2).await;
+        assert_eq!(flushes.load(Ordering::Relaxed), 2);
+        server.files.fs.core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
     }
 
     #[tokio::test(flavor = "multi_thread")]
