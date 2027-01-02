@@ -347,7 +347,8 @@ impl Core {
             #[cfg(feature = "service")]
             Request::RunOrder { order, assertion } => {
                 // The marks may not change while copies are being removed.
-                let _cache = if matches!(order.action, crate::orders::Action::SetOffline { .. }) {
+                // Nor may the tier while a deletion that goes by it is under way.
+                let _cache = if matches!(order.action, crate::orders::Action::SetOffline { .. } | crate::orders::Action::SetFallback { .. }) {
                     Some(self.cache_gate.lock().await)
                 } else { None };
                 return Ok(json!(self.run_order(&order, &assertion)?));
@@ -762,6 +763,7 @@ impl Core {
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("cache time orders require a pool made in the console"),
             Action::SetOffline { .. } => bail!("offline orders require a pool made in the console"),
+            Action::SetFallback { .. } => bail!("computer orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
             Action::AcceptPool { .. } => bail!("accept order is for the device, not a pool"),
             Action::SetCopies { .. } | Action::SetHistory { .. } | Action::AddDevices { .. } | Action::AddBackups { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
@@ -807,6 +809,7 @@ impl Core {
             Action::SetHistory { days, .. } => m.view.keep() == keep_of(*days),
             Action::SetCacheDays { device, days } => mine(device) && saved()?.cache_days == Some(*days),
             Action::SetOffline { device, on } => mine(device) && self.whole_pool_marked() == *on,
+            Action::SetFallback { device, on } => mine(device) && saved()?.fallback.unwrap_or(false) == *on,
             Action::SetStorageLimit { device, bytes } => mine(device) && saved()?.cache == Some(*bytes),
             Action::SetOffload { device, mode } => {
                 let want = match mode {
@@ -919,6 +922,22 @@ impl Core {
             self.mark_whole_pool(*on)?;
             crate::orders::consume_order(&self.set.home, order)?;
             return Ok(if *on { "Set to download every file to this device" } else { "No longer set to download every file to this device" }.into());
+        }
+        // A local setting too, which the announcements carry to the other members.
+        if let Action::SetFallback { on, .. } = &order.action {
+            ensure!(!self.set.transient, "a phone keeps no copies for the pool");
+            order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+            {
+                let members = self.members.read().unwrap();
+                let governed = members.view.governed.as_ref().context("not a console pool")?;
+                ensure!(members.view.role(&self.ep.id()) == Some(Role::Admin), "no longer a member");
+                governed.founding.approves(&SignedOrder { order: order.clone(), assertion: assertion.clone() })?;
+            }
+            // Used up last: stopped in between, it can be carried out again and changes nothing more.
+            crate::orders::check_unused(&self.set.home, order)?;
+            self.set_fallback(*on)?;
+            crate::orders::consume_order(&self.set.home, order)?;
+            return Ok(if *on { "Set to store copies for the pool only when servers cannot" } else { "Set to store copies for the pool as servers do" }.into());
         }
         ensure!(matches!(order.action, Action::AddDevices { .. } | Action::AddBackups { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
             "not for a pool made in the console");
@@ -1342,6 +1361,7 @@ mod tests {
         for action in [Action::SetDevice { device: me, settings: settings(KeepMode::All, None, true) },
             Action::SetDevice { device: me, settings: settings(KeepMode::Used, None, false) },
             Action::SetCacheDays { device: me, days: 1 }, Action::SetOffline { device: me, on: true },
+            Action::SetFallback { device: me, on: true },
             Action::SetCopies { previous: 2, copies: 1 }, Action::SetHistory { previous: 90, days: 1 }, Action::RemoveDevice { device: by },
             Action::AddDevices { members: vec![member(&config("x"), settings(KeepMode::Used, None, false))] }]
         {
@@ -1350,6 +1370,48 @@ mod tests {
         }
         assert_eq!(std::fs::read(home.join("settings.json")).unwrap(), saved);
         assert_eq!(core.members.read().unwrap().log.ops().len(), log.ops().len());
+        end(core).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_computer_order_is_kept_and_cannot_be_replayed() {
+        let home = scratch();
+        let root = SecretKey::generate();
+        let a = Config::new(root.public(), "p".into(), "a".into());
+        let me = a.key().public();
+        let member = OrderMember { device: me, seal_key: Hex32(a.seal().public()),
+            settings: DeviceSettings { keep: KeepMode::All, limit: None, mount: true } };
+        let create = sign(None, me, Action::CreatePool { name: "p".into(), copies: None, members: vec![member] }, now_ms());
+        let (log, _) = Log::found(&root, &a.as_device(), Founding { passkeys: vec![passkey(7).0], create }, now_ms()).unwrap();
+        a.init(&home, &log).unwrap();
+        let core = running(&home).await;
+        assert_eq!(core.service_snapshot().settings.unwrap().fallback, Some(false));
+        let now = now_ms();
+        let order = |on, n| sign(Some(root.public()), me, Action::SetFallback { device: me, on }, now + n);
+        let on = order(true, 0);
+        let mut altered = on.order.clone();
+        altered.action = Action::SetFallback { device: me, on: false };
+        assert!(core.run_order(&altered, &on.assertion).is_err());
+        // For another device, even if signed as such.
+        let other = SecretKey::generate().public();
+        let mut wrong = order(true, 1);
+        wrong.order.action = Action::SetFallback { device: other, on: true };
+        assert!(core.run_order(&wrong.order, &wrong.assertion).is_err());
+        core.run_order(&on.order, &on.assertion).unwrap();
+        assert_eq!(core.service_snapshot().settings.unwrap().fallback, Some(true));
+        assert!(core.status().fallback);
+        assert_eq!(core.run_order(&on.order, &on.assertion).unwrap(), "This was done before");
+        end(core).await;
+        let core = running(&home).await;
+        assert!(core.set.fallback());
+        let off = order(false, 2);
+        core.run_order(&off.order, &off.assertion).unwrap();
+        assert!(!core.status().fallback);
+        assert!(core.run_order(&on.order, &on.assertion).is_err(), "an old order must not bring it back");
+        end(core).await;
+        let core = running(&home).await;
+        assert!(!core.set.fallback());
         end(core).await;
         std::fs::remove_dir_all(home).unwrap();
     }

@@ -142,6 +142,7 @@ mod tests {
             files: 0,
             downloaded: 0,
             keeper: false,
+            fallback: false,
             transient: None,
             stable: None,
             held_files: None,

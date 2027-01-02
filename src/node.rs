@@ -103,6 +103,22 @@ const PEERS_SAVED_AFTER: Duration = Duration::from_secs(3600);
 /// for offline. A member that dropped a copy just before then has announced so by the end
 /// of the second, or is offline to this device.
 const NOT_COUNTED_AFTER: Duration = Duration::from_secs(2 * wire::OFFLINE_AFTER.as_secs() + HEARTBEAT.as_secs());
+/// How often the blob store collects the copies that nothing keeps any more.
+const GC_EVERY: Duration = Duration::from_secs(30);
+/// How long a computer keeps a copy after announcing that it no longer lists it. By the end of
+/// `OFFLINE_AFTER` every member has heard that, or takes the computer for offline. One that
+/// dropped its own copy just before, relying on the computer's, still answers a proof until its
+/// blob store collects it. Twice both, with heartbeats to spare.
+const WITHDRAWN_FOR: Duration = Duration::from_secs(2 * (wire::OFFLINE_AFTER.as_secs() + GC_EVERY.as_secs() + HEARTBEAT.as_secs()));
+
+fn withdrawn_for() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("PUDDLE_TEST_WITHDRAWN_SECS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_secs(secs);
+    }
+    WITHDRAWN_FOR
+}
+
 /// How much one member may make others fetch and keep, for its list of files and for each
 /// list of blobs. Enough for several million files.
 const MAX_INDEX: u64 = 4 << 30;
@@ -212,6 +228,12 @@ impl Settings {
         self.flags.cache_days.or(self.saved.read().unwrap().cache_days).filter(|&n| settings::valid_cache_days(n)).unwrap_or(0)
     }
 
+    /// Whether this device takes a copy only when servers cannot. Means nothing while its
+    /// copies do not count. A phone never does.
+    pub fn fallback(&self) -> bool {
+        !self.transient && self.saved.read().unwrap().fallback.unwrap_or(false)
+    }
+
     /// Whether to tell other members not to count on the copies here.
     pub fn uncounted(&self) -> bool {
         self.transient || self.governed_client.load(Ordering::Relaxed) || self.offload() || self.cache_days() != 0
@@ -297,6 +319,9 @@ struct State {
     keep_unknown: Option<u64>,
     /// True if `departed.bin` was damaged on disk, so storage must never evict.
     departed_damaged: bool,
+    /// On a computer: copies left out of the listing so that they can be dropped, with when the
+    /// first announcement without each went out. A restart lists them all again.
+    withdrawn: HashMap<Hash, Option<Instant>>,
     peers: HashMap<EndpointId, Peer>,
     /// A newer signed claim invalidated a listing we might otherwise rely on. Keep
     /// the sequence even if loading fails or an older fetch finishes out of order.
@@ -588,6 +613,8 @@ pub struct Core {
     uncounted_since: Mutex<Option<Instant>>,
     /// Until when others may still take this device for one that keeps everything.
     keeper_until: Mutex<Instant>,
+    /// When this run started, or last became a computer or a server.
+    tier_since: Mutex<Instant>,
     /// Pace of the rounds that free space when the disk runs low in recent mode.
     pressure: Mutex<storage::Pressure>,
     stalls: Mutex<storage::Stalls>,
@@ -747,7 +774,7 @@ pub async fn open_store(home: &std::path::Path, collect: bool) -> Result<Store> 
     std::fs::create_dir_all(&dir)?;
     let mut opts = Options::new(&dir);
     opts.crash_consistency = CrashConsistency::PowerLoss;
-    opts.gc = collect.then(|| collect_every(Duration::from_secs(30)));
+    opts.gc = collect.then(|| collect_every(GC_EVERY));
     let store = FsStore::load_with_opts(dir.join("blobs.db"), opts)
         .await
         .context("opening the blob store (is another puddle using this --home?)")?;
@@ -1113,6 +1140,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         uncounted_since: Default::default(),
         // It may have been told otherwise just before it stopped.
         keeper_until: Mutex::new(Instant::now() + NOT_COUNTED_AFTER),
+        tier_since: Mutex::new(Instant::now()),
         pressure: Default::default(),
         stalls: Default::default(),
         inflight: Default::default(),
@@ -1592,7 +1620,7 @@ impl Core {
                 // Its member list was merged when it was loaded.
                 if live && let Err(e) = self.caught_up() { tracing::warn!("{e:#}"); }
                 let was_online = p.online();
-                let changed = p.ann.transient != a.transient || p.ann.stable != a.stable;
+                let changed = p.ann.transient != a.transient || p.ann.stable != a.stable || p.ann.fallback != a.fallback;
                 let chunks_changed = p.ann.knows_chunks() != a.knows_chunks();
                 p.ann = a.clone();
                 p.signed = s;
@@ -2155,13 +2183,13 @@ impl Core {
             };
             let holds_key = HoldsKey { state: state_ver, leaving, uncounted, list_peers };
             let holds = (last.holds.is_none() || last.holds_key.as_ref() != Some(&holds_key)).then(|| {
-                let list = |h: &Hash| !leaving && (!uncounted || st.list_blob(h, deadline.is_some()));
+                let list = |h: &Hash| !leaving && !st.withdrawn.contains_key(h) && (!uncounted || st.list_blob(h, deadline.is_some()));
                 let complete: BTreeMap<Hash, ()> =
                     st.blobs.iter().filter(|(h, b)| b.complete && !st.damaged.contains(*h) && list(h)).map(|(h, _)| (*h, ())).collect();
                 let mut partial: Vec<Hash> =
                     st.blobs.iter().filter(|(h, b)| (!b.complete || st.damaged.contains(*h)) && list(h)).map(|(h, _)| *h).take(10_000).collect();
                 partial.sort_by_key(|h| *h.as_bytes());
-                (complete, partial, holds_key)
+                (complete, partial, holds_key, st.withdrawn.keys().copied().collect::<Vec<_>>())
             });
             // The index and what it needs, unless neither it nor the key has changed.
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
@@ -2173,7 +2201,7 @@ impl Core {
                 let versions = (TrackedRead::version(tree), state_ver);
                 if last.held_files.is_none_or(|(v, _)| v != versions) {
                     let n = tree.nodes.values().filter(|node| match &node.kind {
-                        crate::index::Kind::File(f) => st.all_blobs(f, |h| st.holds_blob(h)),
+                        crate::index::Kind::File(f) => st.all_blobs(f, |h| st.holds_blob(h) && !st.withdrawn.contains_key(h)),
                         _ => false,
                     }).count();
                     last.held_files = Some((versions, u32::try_from(n).unwrap_or(u32::MAX)));
@@ -2182,7 +2210,8 @@ impl Core {
             });
             (holds, index, spared, held_files)
         };
-        if let Some((complete, partial, holds_key)) = holds {
+        if let Some((complete, partial, holds_key, withheld)) = holds {
+            last.withheld = withheld;
             if last.holds.as_ref().is_none_or(|(c, p, _)| *c != complete || *p != partial) {
                 let (root, _) = self.store_root(wire::split(&complete), &mut used).await?;
                 let holds = Holds { complete: root, partial: partial.clone() };
@@ -2287,6 +2316,7 @@ impl Core {
         ann.free = self.free();
         if !uncounted {
             ann.stable = true;
+            ann.fallback = Some(self.set.fallback());
             ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
         }
         ann.cancelled = Some(self.cancelled());
@@ -2308,6 +2338,9 @@ impl Core {
 
         if uncounted {
             self.uncounted_since.lock().unwrap().get_or_insert_with(Instant::now);
+        }
+        if !self.state.read().unwrap().withdrawn.is_empty() {
+            self.state.write().unwrap().withdrawals_out(&last.withheld, Instant::now());
         }
 
         // Drop what this announcement no longer refers to, one announcement later, so
@@ -2334,6 +2367,24 @@ impl Core {
         #[cfg(not(debug_assertions))]
         let after = NOT_COUNTED_AFTER;
         self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > after)
+    }
+
+    /// Change the tier this device is in.
+    #[cfg(any(feature = "service", test))]
+    fn set_fallback(&self, on: bool) -> Result<()> {
+        settings::save(&self.set.home, settings::Saved { fallback: Some(on), ..Default::default() })?;
+        self.set.reload();
+        *self.tier_since.lock().unwrap() = Instant::now();
+        self.publish.notify_one();
+        Ok(())
+    }
+
+    /// Whether nobody can have taken this computer for a server since well before it withdrew
+    /// what it drops now. One that did may have dropped its own copy for the one here, and others
+    /// theirs for that one. Half of `WITHDRAWN_FOR` is time for an announcement to arrive, or for
+    /// this device to seem offline.
+    fn known_as_computer(&self) -> bool {
+        self.tier_since.lock().unwrap().elapsed() > withdrawn_for() * 3 / 2
     }
 
     /// Whether the console told this device to stop keeping everything so recently that others
@@ -2674,7 +2725,7 @@ impl Core {
             let mut least = usize::MAX;
             for (hash, &size) in &st.wanted {
                 let mut n = usize::from(here
-                    && st.blobs.get(hash).is_some_and(|b| b.complete) && !st.damaged.contains(hash));
+                    && st.blobs.get(hash).is_some_and(|b| b.complete) && !st.damaged.contains(hash) && !st.withdrawn.contains_key(hash));
                 for (id, _) in &boxes {
                     if *id != self.ep.id() && let Some(p) = st.peers.get(id)
                         && p.complete.contains(hash) && !st.unconfirmed.contains_key(id) && !st.pending.contains_key(id) {
@@ -2704,11 +2755,19 @@ impl Core {
         // evidence of backup. Desktops keep their usual 30-day window.
         let transient = self.set.transient;
         let uncounted = self.set.uncounted();
+        // With enough servers a computer drops copies, perhaps since it was last heard.
+        let few = {
+            let computer = self.set.fallback();
+            let keepers = m.view.members.keys().copied().filter(|&id| id != self.pool && !(computer && id == self.ep.id())
+                && (!m.view.is_governed() || m.view.keeps_copies(&id))).collect();
+            // Seen from the other computer, this device is a server too unless it says otherwise.
+            st.few_servers(self.pool, &keepers, m.view.replicas() as usize)
+        };
         let others: Vec<_> = st.peers.values()
             .filter(|p| {
                 p.ann.stable && !p.ann.transient
                     && !st.unconfirmed.contains_key(&p.ann.addr.id)
-                    && if transient { p.online() } else { p.remembered(now) }
+                    && if transient || !few && p.ann.fallback == Some(true) { p.online() } else { p.remembered(now) }
             })
             .collect();
         let mut counted: Vec<EndpointId> = others.iter().map(|p| p.ann.addr.id).collect();
@@ -2855,7 +2914,7 @@ impl Core {
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
                     let used_bytes = st.blobs.values().fold(0u64, |n, b| n.saturating_add(b.bytes));
                     let at_target = |h: &Hash| {
-                        let local = usize::from(!uncounted && st.holds_blob(h));
+                        let local = usize::from(!uncounted && st.holds_blob(h) && !st.withdrawn.contains_key(h));
                         key.online.iter().filter(|id| st.peers[*id].complete.contains(h))
                             .take(key.target - local).count() + local == key.target
                     };
@@ -2954,6 +3013,7 @@ impl Core {
                 files: counts.peer_files.get(id).copied().unwrap_or(0),
                 downloaded: down.get(id).copied().unwrap_or(0),
                 keeper: m.view.keeps_copies(id),
+                fallback: st.peers.get(id).is_some_and(|p| p.ann.fallback == Some(true)),
                 transient: st.peers.get(id).map(|p| p.ann.transient),
                 stable: st.peers.get(id).map(|p| p.ann.stable && !p.ann.transient),
                 held_files: st.peers.get(id).and_then(|p| {
@@ -3009,6 +3069,7 @@ impl Core {
             offload: self.set.offload(),
             recent: self.set.recent(),
             cache_days: self.set.cache_days(),
+            fallback: !uncounted && self.set.fallback(),
             settings_damaged: self.set.bad.load(Ordering::Relaxed),
             history_days: m.view.keep().days(),
             deletes_paused,
@@ -3065,13 +3126,14 @@ impl Core {
             // A backup server takes no order but one for its own limit, and has no such settings.
             if backup {
                 return Some(crate::service::ReportedSettings { settings, can_set_copies: false, history_days: None, short_bytes: None,
-                    cache_days: None, offline: None })
+                    cache_days: None, offline: None, fallback: None })
             }
             Some(crate::service::ReportedSettings { settings, can_set_copies: true,
                 history_days: Some(keep.days().unwrap_or(0)),
                 short_bytes: counts.copy_progress.filter(|c| c.0 == target).map(|c| c.1),
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()),
-                offline: (!self.set.transient).then(|| self.whole_pool_marked()) })
+                offline: (!self.set.transient).then(|| self.whole_pool_marked()),
+                fallback: (!self.set.transient).then(|| self.set.fallback()) })
         });
         let removals = {
             let m = self.members.read().unwrap();
@@ -3159,6 +3221,8 @@ struct Published {
     index_blobs: HashSet<Hash>,
     holds: Option<(BTreeMap<Hash, ()>, Vec<Hash>, Hash)>,
     holds_key: Option<HoldsKey>,
+    /// What the listing leaves out on purpose.
+    withheld: Vec<Hash>,
     holds_blobs: HashSet<Hash>,
     held_files: Option<((u64, u64), u32)>,
     wanted: Option<Wanted>,
@@ -3274,6 +3338,10 @@ pub struct Status {
     pub recent: bool,
     #[serde(default)]
     pub cache_days: u32,
+    /// This device holds copies for the pool only when servers cannot. False while its copies
+    /// do not count.
+    #[serde(default)]
+    pub fallback: bool,
     /// Whether `cache_limit` applies. In recent mode without a limit it does not.
     #[serde(default)]
     pub cache_limited: bool,
@@ -3348,6 +3416,9 @@ pub struct PeerStatus {
     pub downloaded: u64,
     #[serde(default)]
     pub keeper: bool,
+    /// As last announced: it holds copies only when servers cannot.
+    #[serde(default)]
+    pub fallback: bool,
     #[serde(default)]
     pub transient: Option<bool>,
     #[serde(default)]

@@ -795,6 +795,37 @@ def spread_storage(t):
         guest.cli("get", links[name], "--to", str(dest), "--relay", "none", "--no-discovery")
         assert dest.read_bytes() == contents, name
     t.ok("every file reads byte for byte from storage with the writer offline")
+    for n in boxes[1:] + [replacement]:
+        n.stop()
+    # A second pool with one copy. Only an order from the console makes a device a computer, so
+    # this writes what that order saves.
+    writer = t.node("writer")
+    for name, contents in data.items():
+        (writer.work / name).write_bytes(contents)
+    writer.create().start().wait_role("admin")
+    until("the second writer publishes", lambda: writer.status()["files"] == len(data))
+    writer.cli("set", "--availability", "unstable", "--mode", "extend", "--acknowledge-risk")
+    def holder(name, computer):
+        node = t.node(name, flags=["--cache", "20M"])
+        node.extra_env.update({"PUDDLE_TEST_RECENT_SECS": "2", "PUDDLE_TEST_WITHDRAWN_SECS": "5"})
+        t.admit(writer, node, "storage")
+        if computer:
+            node.stop()
+            (node.home / "settings.json").write_text(json.dumps({"fallback": True}))
+            node.start()
+        return node
+    computer = holder("computer", True)
+    total = len(data) * sealed(MB)
+    until("with no server, the computer holds every file", lambda: computer.status()["cached"] == total, 60)
+    assert computer.status()["fallback"]
+    server = holder("server", False)
+    # The computer has the one copy the pool wants, and the server still makes its own.
+    until("the server holds every file too", lambda: server.status()["cached"] == total, 60)
+    assert writer.peer("computer")["fallback"] and not writer.peer("server")["fallback"]
+    t.ok("a server takes its own copy of what a computer holds")
+    until("the computer lets the files go", lambda: computer.status()["cached"] == 0, 60)
+    assert server.status()["cached"] == total and writer.status()["copies"]["short_bytes"] == 0
+    t.ok("and the computer then gives up its own")
 
 def growing_storage(t):
     """Two boxes are nearly full. A third one makes room for new files with two copies each."""

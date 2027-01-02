@@ -136,6 +136,8 @@ const OVERDUE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const PROVE_AT_ONCE: usize = 32;
 /// How long a device that could not show a copy is not asked for it again.
 const DOUBT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Copies that one pass of a computer asks about before it stops listing them.
+const WITHDRAW_AT_ONCE: usize = 8 * PROVE_AT_ONCE;
 /// Which devices showed that they have a blob.
 pub(super) type Proven = HashMap<Hash, HashSet<EndpointId>>;
 
@@ -220,6 +222,11 @@ fn ahead(hash: &Hash, a: (EndpointId, u64), b: (EndpointId, u64)) -> bool {
 fn fixed_ahead(hash: &Hash, a: EndpointId, b: EndpointId) -> bool {
     let score = |id: EndpointId| blake3::hash(&[hash.as_bytes().as_slice(), id.as_bytes()].concat());
     score(a).as_bytes().cmp(score(b).as_bytes()).then_with(|| a.cmp(&b)).is_lt()
+}
+
+/// Whether a member only holds copies when servers cannot. One that does not say is a server.
+fn is_fallback(p: &Peer) -> bool {
+    p.ann.fallback == Some(true)
 }
 
 #[derive(Clone)]
@@ -589,6 +596,8 @@ struct Candidate {
     marked: bool,
     /// Taken over to spread the copies, although there are enough.
     moving: bool,
+    /// Makes no file safer from loss, so it only takes space that leaves as much again.
+    spare: bool,
 }
 
 /// The copies to make next. Worked out again when what the pool needs may have changed, and
@@ -794,14 +803,42 @@ impl State {
             && !self.pending.contains_key(&p.ann.addr.id)), hash)
     }
 
-    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
-        self.holders(hash, storage).count()
+    /// The copies that count for this device's placement. A server counts only those on servers,
+    /// so that files move to it from computers. A computer counts all.
+    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>, fallback: bool) -> usize {
+        self.holders(hash, storage).filter(|p| fallback || !is_fallback(p)).count()
     }
 
-    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
-        self.holders(hash, storage)
-            .filter(|p| fixed_ahead(hash, p.ann.addr.id, me))
-            .take(target).count() >= target
+    /// Whether the pool has too few servers for the copies it wants, so that computers hold some
+    /// for good. `keepers` are all members that hold copies. One not heard from is a server.
+    pub(super) fn few_servers(&self, me: EndpointId, keepers: &HashSet<EndpointId>, target: usize) -> bool {
+        keepers.iter().filter(|&&id| id != me && !self.peers.get(&id).is_some_and(is_fallback)).take(target).count() < target
+    }
+
+    /// Whether a deletion here may go by this holder's copy. A server goes by servers ahead of it
+    /// in the fixed order, as older builds do for every holder, so that no two devices can rely
+    /// on each other. A computer, which nobody relies on by the time it drops, see
+    /// `WITHDRAWN_FOR`, goes by any server. With too few servers it also goes by computers ahead
+    /// of it: in any order, two could stop listing a copy for each other, and neither would drop.
+    fn relies_on(hash: &Hash, holder: &Peer, me: EndpointId, fallback: bool, few: bool) -> bool {
+        let ahead = || fixed_ahead(hash, holder.ann.addr.id, me);
+        if is_fallback(holder) { fallback && few && ahead() } else { fallback || ahead() }
+    }
+
+    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, fallback: bool, few: bool, storage: &HashSet<EndpointId>, target: usize) -> bool {
+        self.holders(hash, storage).filter(|p| Self::relies_on(hash, p, me, fallback, few)).take(target).count() >= target
+    }
+
+    /// Whether the copy here, which this device stopped listing, may go.
+    fn withdrawn_long_enough(&self, hash: &Hash) -> bool {
+        self.withdrawn.get(hash).copied().flatten().is_some_and(|out| out.elapsed() > withdrawn_for())
+    }
+
+    /// Notes that an announcement without these has gone out.
+    pub(super) fn withdrawals_out(&mut self, hashes: &[Hash], now: Instant) {
+        for hash in hashes {
+            if let Some(out) = self.withdrawn.get_mut(hash) { out.get_or_insert(now); }
+        }
     }
 
     /// On a storage device: whether a blob here must keep the pool's number of copies. Until the
@@ -810,21 +847,28 @@ impl State {
         self.blobs[hash].complete && (!self.wanted_known || self.wanted.contains_key(hash) || self.mine.contains(hash))
     }
 
-    fn storage_place(&self, hash: &Hash, size: u64, me: EndpointId, capacity: u64,
+    /// Servers come first: a server ignores computers, and a computer lets every server that
+    /// holds the blob or has room for it go before itself.
+    fn storage_place(&self, hash: &Hash, size: u64, me: EndpointId, fallback: bool, capacity: u64,
                      storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>, target: usize, started: Instant, allow_move: bool) -> Place {
         if !self.peers.values().any(|p| p.online() && p.complete.contains(hash) && !self.unconfirmed.contains_key(&p.ann.addr.id)) {
             return Place::Leave;
         }
-        let live = self.storage_holders(hash, storage);
+        let live = self.storage_holders(hash, storage, fallback);
         if live >= target {
-            return if allow_move && live == target { self.move_place(hash, size, me, storage, stalled, target == 1) } else { Place::Leave };
+            // A computer drops nothing for a copy on another computer unless servers are few.
+            return if allow_move && live == target && (!fallback || self.few_servers(me, storage, target)) {
+                self.move_place(hash, size, me, fallback, storage, stalled, target == 1)
+            } else { Place::Leave };
         }
+        // Enough copies with those on computers: a server then takes its own only with room to spare.
+        let takeover = self.holders(hash, storage).count() >= target;
         // Wait for an offline box only while another online box holds the blob.
         // A restart starts its own monotonic grace period for previously known peers.
-        if live > 0 && live < target {
+        if self.holders(hash, storage).next().is_some() {
             let waiting = self.copies(self.peers.values().filter(|p| {
                 let id = p.ann.addr.id;
-                storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some() && !p.online()
+                storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some() && !p.online() && (fallback || !is_fallback(p))
                     && !self.pending.contains_key(&id)
                     && p.last_seen.map_or(started.elapsed() < offline_wait(), |t| t.elapsed() < offline_wait())
             }), hash).count();
@@ -835,8 +879,8 @@ impl State {
             let id = p.ann.addr.id;
             p.online() && !p.ann.transient && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some()
                 && !self.unconfirmed.contains_key(&id) && !self.pending.contains_key(&id)
-                && (p.complete.contains(hash) || p.ann.free >= size && !stalled.contains(&id))
-                && ahead(hash, (id, p.ann.capacity.unwrap()), mine)
+                && (p.complete.contains(hash) || !stalled.contains(&id) && if takeover { room_to_move(p.ann.free, size) } else { p.ann.free >= size })
+                && if is_fallback(p) == fallback { ahead(hash, (id, p.ann.capacity.unwrap()), mine) } else { fallback }
         }).count();
         if ahead < target { Place::Take } else if live < target { Place::Owed } else { Place::Leave }
     }
@@ -844,11 +888,13 @@ impl State {
     /// Spread uploads in Extend even if the writer has plenty of space. Otherwise only
     /// move to relieve a nearly full device. Only the last holder in the
     /// fixed order may drop one, so any other move would use up space here for nothing. Moves
-    /// only go to an earlier device in that order, so they come to an end.
-    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>, extend: bool) -> Place {
+    /// only go to an earlier device in that order, so they come to an end. Servers move blobs
+    /// between servers and computers between computers.
+    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, fallback: bool, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>, extend: bool) -> Place {
         let boxes = || self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
-            p.online() && !p.ann.transient && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some() && !self.pending.contains_key(&id)
+            p.online() && !p.ann.transient && is_fallback(p) == fallback && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some()
+                && !self.pending.contains_key(&id)
         });
         let last = self.copies(boxes(), hash).reduce(|a, b| {
             if fixed_ahead(hash, a.ann.addr.id, b.ann.addr.id) { b } else { a }
@@ -860,12 +906,12 @@ impl State {
         if first { Place::Owed } else { Place::Take }
     }
 
-    /// A stable holder may rely only on earlier holders in the fixed order. An
+    /// A stable holder may rely only on some, see `relies_on`. An
     /// unstable one never counts, so its handoff need not break a tie.
-    fn can_release(&self, hash: &Hash, me: EndpointId, stable: bool, storage: &HashSet<EndpointId>, target: usize) -> bool {
+    fn can_release(&self, hash: &Hash, me: EndpointId, fallback: bool, few: bool, stable: bool, storage: &HashSet<EndpointId>, target: usize) -> bool {
         if !self.counts_as_copy(hash) { return true }
         if stable {
-            self.safe_storage_surplus(hash, me, storage, target)
+            self.safe_storage_surplus(hash, me, fallback, few, storage, target)
         } else {
             self.backed_up_by_n(hash, storage, target)
         }
@@ -2819,7 +2865,7 @@ impl Core {
         }
     }
 
-    fn still_needed(&self, Candidate { hash, size, marked, moving }: Candidate) -> bool {
+    fn still_needed(&self, Candidate { hash, size, marked, moving, spare }: Candidate) -> bool {
         if !marked && !self.keeps_copies() { return false }
         let (storage, target) = (self.storage_ids(), self.copies_target() as usize);
         let st = self.state.read().unwrap();
@@ -2827,13 +2873,15 @@ impl Core {
         if marked {
             let marks = self.marks.read().unwrap();
             if !marks.known(st.generation) || !marks.blobs.contains(&hash) { return false }
-        } else if st.storage_holders(&hash, &storage) >= target + usize::from(moving) {
+        } else if st.storage_holders(&hash, &storage, self.set.fallback()) >= target + usize::from(moving) {
             return false;
         }
         let flight = self.inflight.lock().unwrap();
         let need = remaining(&st, &hash, size);
-        !flight.contains_key(&hash) && need <= self.disk_room(&st, &flight)
-            && (marked || need <= self.copy_room(&st).saturating_sub(owed(&st, &flight)))
+        if flight.contains_key(&hash) || need > self.disk_room(&st, &flight) { return false }
+        if marked { return true }
+        let free = self.copy_room(&st).saturating_sub(owed(&st, &flight));
+        if spare { room_to_move(free, need) } else { need <= free }
     }
 
     /// Copy one wanted blob and announce it.
@@ -2930,6 +2978,12 @@ impl Core {
         // Others may still be counting on the copies here, and dropping theirs.
         let was_keeper = self.was_keeper();
         let relied_on = was_keeper || uncounted && !self.may_rely_on_others();
+        // Read once for this pass, and again before each deletion.
+        let fallback = self.set.fallback();
+        // A copy that counts is first left out of the listing, and dropped in a later pass.
+        let computer = storage_member && fallback;
+        let mut withheld = HashSet::new();
+        let mut asked: Vec<Hash> = Vec::new();
         let trusted = self.role().is_some_and(Role::trusted);
         let quiet = quiet_for();
         let generation;
@@ -3025,10 +3079,19 @@ impl Core {
                         && !flight.contains_key(*h) && b.used.elapsed() > quiet
                 })
                 .collect();
-            order_for_space(&mut idle, need, |(h, b)| leave_order(recent, heads.contains(*h), b.used));
+            // What is being withdrawn goes first, or another pass would pick others and list it again.
+            order_for_space(&mut idle, need, |(h, b)| (!st.withdrawn.contains_key(*h), leave_order(recent, heads.contains(*h), b.used)));
             let keep_unknown = st.keep_unknown.is_some_and(|until| now_ms() < until);
             let mut freed = 0u64;
             let mut room = self.room.lock().unwrap();
+            let few = st.few_servers(me, &storage_set, copies_target as usize);
+            let told = self.known_as_computer();
+            let doubted = self.doubted.lock().unwrap();
+            // A computer keeps listing a copy if one that it would go by could not show its own.
+            let believed = |h: &Hash| !ask || st.holders(h, &storage_set)
+                .filter(|p| State::relies_on(h, p, me, fallback, few))
+                .filter(|p| doubted.get(&(p.ann.addr.id, *h)).is_none_or(|at| at.elapsed() >= DOUBT_FOR))
+                .take(copies_target as usize).count() >= copies_target as usize;
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
                     let expired = days != 0 && uncounted && !relied_on
@@ -3039,12 +3102,18 @@ impl Core {
                     // Extend converges to one durable copy even without disk pressure.
                     let redistribute = storage_member && copies_target == 1 && b.complete && !relied_on;
                     let go = (obsolete || freed < need || expired || redistribute)
-                        && st.can_release(h, me, storage_member, &storage_set, copies_target as usize)
+                        && st.can_release(h, me, fallback, few, storage_member, &storage_set, copies_target as usize)
                         && !trusted_lists.contains(*h);
-                    if go {
-                        freed = freed.saturating_add(b.bytes);
+                    if !go { return false }
+                    let withdraws = computer && st.counts_as_copy(h);
+                    if withdraws && !believed(h) { return false }
+                    freed = freed.saturating_add(b.bytes);
+                    if withdraws {
+                        if !st.withdrawn.contains_key(*h) { asked.push(**h) }
+                        withheld.insert(**h);
+                        return told && st.withdrawn_long_enough(h);
                     }
-                    go
+                    true
                 })
                 .map(|(h, b)| (*h, b.used))
                 .collect();
@@ -3054,13 +3123,25 @@ impl Core {
             }
             drop
         };
+        // While a copy is not listed nobody can fetch it here, so the others show theirs first.
+        // Whatever this pass would not drop is listed again before that, as asking can take a while.
+        if ask && !asked.is_empty() {
+            for h in &asked { withheld.remove(h); }
+            self.withhold(withheld.clone());
+            asked.truncate(WITHDRAW_AT_ONCE);
+            for batch in asked.chunks(PROVE_AT_ONCE) {
+                let shown = self.prove(batch, storage_member, fallback, &storage_set, copies_target as usize).await;
+                withheld.extend(shown.into_iter().filter(|(_, by)| by.len() >= copies_target as usize).map(|(h, _)| h));
+            }
+        }
+        self.withhold(withheld);
         let mut proven = Proven::default();
         for (i, &(h, used)) in drop.iter().enumerate() {
             // A listing is a claim. Files can be deleted or go bad on a device that does not
             // know it yet, so whoever this device relies on shows a piece of the copy first.
             if ask && i % PROVE_AT_ONCE == 0 {
                 let batch: Vec<Hash> = drop[i..].iter().take(PROVE_AT_ONCE).map(|(h, _)| *h).collect();
-                proven = self.prove(&batch, storage_member, &storage(), copies_target as usize).await;
+                proven = self.prove(&batch, storage_member, fallback, &storage(), copies_target as usize).await;
             }
             // Not held while asking, since reading anything new waits for it.
             let _gate = self.cache_gate.lock().await;
@@ -3068,11 +3149,13 @@ impl Core {
             wire::tick();
             let latest_target = self.copies_target();
             let mut latest_storage = storage();
+            // How many servers there are goes by all of them, not only those that showed a copy.
+            let keepers = latest_storage.clone();
             if ask && self.state.read().unwrap().blobs.get(&h).is_some_and(|b| b.complete) {
                 let shown = proven.get(&h);
                 latest_storage.retain(|id| shown.is_some_and(|s| s.contains(id)));
             }
-            if self.keeps_copies() != storage_member { break }
+            if self.keeps_copies() != storage_member || self.set.fallback() != fallback { break }
             {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
@@ -3088,8 +3171,10 @@ impl Core {
                 if latest_target != copies_target || self.set.cache_days() != days { break }
                 // Other candidates may have taken time to delete. The backup must still
                 // be there, even if the holder just changed its list.
+                let few = st.few_servers(me, &keepers, latest_target as usize);
                 if st.blobs[&h].used.elapsed() <= quiet
-                    || !st.can_release(&h, me, storage_member, &latest_storage, latest_target as usize)
+                    || computer && st.counts_as_copy(&h) && !(self.known_as_computer() && st.withdrawn_long_enough(&h))
+                    || !st.can_release(&h, me, fallback, few, storage_member, &latest_storage, latest_target as usize)
                     { continue }
                 let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
                 // Before the deletion, which can fail: a pass cut short must count as a round too,
@@ -3098,6 +3183,7 @@ impl Core {
                     self.pressure.lock().unwrap().dropped(Instant::now(), before, bytes);
                 }
                 st.damaged.remove(&h);
+                st.withdrawn.remove(&h);
             }
             self.store.tags().delete(blob_tag(&h)).await?;
             self.publish_soon();
@@ -3106,20 +3192,36 @@ impl Core {
         Ok(())
     }
 
+    /// Leaves these out of what this device says it holds, and lists all others again.
+    fn withhold(&self, hashes: HashSet<Hash>) {
+        {
+            let st = self.state.read().unwrap();
+            if st.withdrawn.len() == hashes.len() && hashes.iter().all(|h| st.withdrawn.contains_key(h)) { return }
+        }
+        {
+            let mut st = self.state.write().unwrap();
+            st.withdrawn.retain(|h, _| hashes.contains(h));
+            for h in hashes { st.withdrawn.entry(h).or_default(); }
+        }
+        self.publish_soon();
+    }
+
     /// Ask the devices that would let this one drop its copies for a random piece of each. The
     /// piece is checked against the blob's hash, so only a device that has it can answer. Any
     /// version can: it is an ordinary download. Returns who answered for which blob.
-    pub(super) async fn prove(&self, blobs: &[Hash], stable: bool, storage: &HashSet<EndpointId>, target: usize) -> Proven {
+    pub(super) async fn prove(&self, blobs: &[Hash], stable: bool, fallback: bool, storage: &HashSet<EndpointId>, target: usize) -> Proven {
         let asked: Vec<(EndpointId, Hash, u64)> = {
             let st = self.state.read().unwrap();
             let mut doubted = self.doubted.lock().unwrap();
             doubted.retain(|_, at| at.elapsed() < DOUBT_FOR);
             let mut asked = Vec::new();
+            let few = st.few_servers(self.ep.id(), storage, target);
             for h in blobs {
                 let Some(b) = st.blobs.get(h).filter(|_| st.counts_as_copy(h)) else { continue };
                 let mut holders: Vec<_> = st.holders(h, storage)
+                    .filter(|p| !stable || State::relies_on(h, p, self.ep.id(), fallback, few))
                     .map(|p| p.ann.addr.id)
-                    .filter(|id| !doubted.contains_key(&(*id, *h)) && (!stable || fixed_ahead(h, *id, self.ep.id())))
+                    .filter(|id| !doubted.contains_key(&(*id, *h)))
                     .collect();
                 holders.sort_by(|a, b| if fixed_ahead(h, *a, *b) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater });
                 // One more than needed, so that one bad holder does not hold things up.
@@ -3156,6 +3258,7 @@ impl Core {
         let capacity = self.set.cache_limit().min(self.volume().1).max(1);
         let automatic = keeper && now.duration_since(self.started) >= Duration::from_secs(8);
         let me = self.ep.id();
+        let fallback = self.set.fallback();
         let skip = {
             let mut skip = self.skip.lock().unwrap();
             // Kept for longer than it counts, to know how often it failed in a row.
@@ -3192,7 +3295,7 @@ impl Core {
             }
             disk -= needed;
             free = free.saturating_sub(needed);
-            batch.push(Candidate { hash: *hash, size, marked: true, moving: false });
+            batch.push(Candidate { hash: *hash, size, marked: true, moving: false, spare: false });
             taken = taken.saturating_add(needed);
             if batch.len() == BATCH || taken >= BATCH_BYTES { return batch }
         }
@@ -3217,11 +3320,13 @@ impl Core {
                 continue;
             }
             let passed_over = if stalls.overdue(now, hash) { &everyone } else { &stalled };
-            let place = st.storage_place(hash, size, me, capacity, &storage, passed_over, target, self.started,
+            let place = st.storage_place(hash, size, me, fallback, capacity, &storage, passed_over, target, self.started,
                 room_to_move(free, size));
             if place == Place::Owed { owed_blobs.insert(*hash); }
-            if place == Place::Take && st.storage_holders(hash, &storage) >= target {
-                if moves.len() < PLACEMENT_BATCH { moves.push((*hash, size)) }
+            // Enough copies already, so this is a move, or a server's takeover from a computer.
+            if place == Place::Take && st.holders(hash, &storage).count() >= target {
+                let moving = st.storage_holders(hash, &storage, fallback) >= target;
+                if moves.len() < PLACEMENT_BATCH { moves.push((*hash, size, moving)) }
                 continue;
             }
             let chosen = place == Place::Take;
@@ -3229,19 +3334,20 @@ impl Core {
                 (blocked, bytes) = (blocked + 1, bytes.saturating_add(size));
             } else if chosen {
                 free -= size;
-                batch.push(Candidate { hash: *hash, size, marked: false, moving: false });
+                batch.push(Candidate { hash: *hash, size, marked: false, moving: false, spare: false });
                 taken = taken.saturating_add(size);
                 if batch.len() >= BATCH || taken >= BATCH_BYTES { break }
             }
         }
         stalls.passed(now, &held, owed_blobs, batch.is_empty());
         drop(stalls);
-        // Only once nothing here repairs a shortage: a move must not take the space for one.
+        // Only once nothing here repairs a shortage: these must not take the space for one.
         if batch.is_empty() {
-            for (hash, size) in moves {
-                if room_to_move(free, size) {
+            for (hash, size, moving) in moves {
+                // A takeover frees nothing, so it waits for a repair that has no room yet.
+                if room_to_move(free, size) && (moving || blocked == 0) {
                     free -= size;
-                    batch.push(Candidate { hash, size, marked: false, moving: true });
+                    batch.push(Candidate { hash, size, marked: false, moving, spare: true });
                 }
             }
         }
@@ -3618,7 +3724,7 @@ mod tests {
             assert_eq!((st.wanted[&f.hash], st.wanted[&away.hash]), (f.sealed(), away.sealed()));
         }
         // A copy that turns out larger than claimed is made only if there is room.
-        let c = Candidate { hash: away.hash, size: 700, marked: true, moving: false };
+        let c = Candidate { hash: away.hash, size: 700, marked: true, moving: false, spare: false };
         let _flight = Flight::new(solo.core.clone(), c.hash, c.size);
         assert!(solo.core.reserve(c, 1 << 49).is_err());
         assert_eq!(solo.core.inflight.lock().unwrap()[&c.hash], 700);
@@ -3709,7 +3815,7 @@ mod tests {
                     p.ann.capacity = Some(1 + ((seed + round as u64 + i as u64) % 50));
                     st.peers.insert(id, p);
                 }
-                if st.safe_storage_surplus(&h, me, &storage, target) {
+                if st.safe_storage_surplus(&h, me, false, false, &storage, target) {
                     actual.remove(&me);
                 }
                 assert!(actual.len() >= target, "seed {seed}, round {round}");
@@ -3735,15 +3841,477 @@ mod tests {
         offline_peer.ann.capacity = Some(1);
         offline_peer.last_seen = Some(Instant::now() - wire::OFFLINE_AFTER - Duration::from_secs(1));
         st.peers.insert(offline, offline_peer);
-        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave);
+        assert_eq!(st.storage_place(&h, 10, me, false, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave);
         st.peers.get_mut(&offline).unwrap().last_seen = Some(Instant::now() - offline_wait() - Duration::from_secs(1));
-        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take);
+        assert_eq!(st.storage_place(&h, 10, me, false, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take);
         st.peers.get_mut(&live).unwrap().last_seen = None;
-        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave, "no online source");
+        assert_eq!(st.storage_place(&h, 10, me, false, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave, "no online source");
         let mut computer = holder(h, false);
         computer.ann.capacity = None;
         st.peers.insert(computer.ann.addr.id, computer);
-        assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take, "an online computer can supply the only surviving copy");
+        assert_eq!(st.storage_place(&h, 10, me, false, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take, "an online computer can supply the only surviving copy");
+    }
+
+    /// A member as last heard. `fallback` is None for an older build.
+    fn member(h: Hash, id: EndpointId, fallback: Option<bool>, has: bool, free: u64) -> Peer {
+        let mut p = holder(h, false);
+        p.ann.addr.id = id;
+        p.ann.capacity = Some(1000);
+        p.ann.free = free;
+        p.ann.fallback = fallback;
+        if !has { p.complete = Default::default() }
+        p
+    }
+
+    const SERVER: Option<bool> = Some(false);
+    const COMPUTER: Option<bool> = Some(true);
+
+    /// Where `me` puts a blob of 10 bytes, given what it heard from the others.
+    fn placed(h: Hash, me: (EndpointId, bool), target: usize, others: &[(EndpointId, Option<bool>, bool, u64)]) -> Place {
+        let mut st = State::default();
+        for &(id, tier, has, free) in others { st.peers.insert(id, member(h, id, tier, has, free)); }
+        let storage = others.iter().map(|o| o.0).chain([me.0]).collect();
+        st.storage_place(&h, 10, me.0, me.1, 1000, &storage, &HashSet::new(), target, Instant::now(), false)
+    }
+
+    #[test]
+    fn servers_take_copies_before_computers() {
+        let [source, server, other, me] = std::array::from_fn(|_| SecretKey::generate().public());
+        for n in 0..50u64 {
+            let h = Hash::new(n.to_le_bytes());
+            let writer = (source, COMPUTER, true, 100);
+            // Two servers with room come first, however the fixed order goes.
+            assert_eq!(placed(h, (me, true), 2, &[writer, (server, SERVER, false, 100), (other, SERVER, false, 100)]), Place::Owed);
+            assert_eq!(placed(h, (me, false), 2, &[writer, (other, COMPUTER, false, 100)]), Place::Take);
+            assert_eq!(placed(h, (me, false), 1, &[writer]), Place::Take);
+        }
+    }
+
+    #[test]
+    fn a_computer_fills_in_when_servers_are_too_few_or_full() {
+        let [source, server, me] = std::array::from_fn(|_| SecretKey::generate().public());
+        let h = Hash::new("blob");
+        let writer = (source, SERVER, true, 100);
+        assert_eq!(placed(h, (me, true), 2, &[writer]), Place::Take, "one server for two copies");
+        assert_eq!(placed(h, (me, true), 2, &[writer, (server, SERVER, false, 5)]), Place::Take, "the other is full");
+        assert_eq!(placed(h, (me, true), 2, &[writer, (server, SERVER, false, 100)]), Place::Owed, "the other has room");
+        assert_eq!(placed(h, (me, true), 2, &[writer, (server, SERVER, true, 5)]), Place::Leave, "both hold it");
+    }
+
+    #[test]
+    fn a_server_makes_its_own_copy_of_what_computers_hold() {
+        let [a, b, me] = std::array::from_fn(|_| SecretKey::generate().public());
+        let h = Hash::new("blob");
+        let computers = [(a, COMPUTER, true, 100), (b, COMPUTER, true, 100)];
+        assert_eq!(placed(h, (me, false), 2, &computers), Place::Take);
+        assert_eq!(placed(h, (me, true), 2, &computers), Place::Leave, "a computer counts them");
+        // An older build says no tier, and counts as a server for both.
+        let old = [(a, None, true, 100), (b, None, true, 100)];
+        assert_eq!(placed(h, (me, false), 2, &old), Place::Leave);
+        for n in 0..50u64 {
+            let h = Hash::new(n.to_le_bytes());
+            assert_ne!(placed(h, (me, true), 2, &[(a, SERVER, true, 100), (b, None, false, 100)]), Place::Take, "it goes first");
+        }
+    }
+
+    #[test]
+    fn a_briefly_offline_server_is_waited_for() {
+        let [writer, away, me] = std::array::from_fn(|_| SecretKey::generate().public());
+        let h = Hash::new("blob");
+        let storage = HashSet::from([writer, away, me]);
+        for (tier, fallback) in [(COMPUTER, false), (SERVER, false), (COMPUTER, true)] {
+            let mut st = State::default();
+            st.peers.insert(writer, member(h, writer, tier, true, 100));
+            st.peers.insert(away, member(h, away, SERVER, true, 100));
+            st.peers.get_mut(&away).unwrap().last_seen = Some(Instant::now() - wire::OFFLINE_AFTER - Duration::from_secs(1));
+            let place = |st: &State| st.storage_place(&h, 10, me, fallback, 1000, &storage, &HashSet::new(), if tier == COMPUTER && !fallback { 1 } else { 2 }, Instant::now(), false);
+            assert_eq!(place(&st), Place::Leave, "{tier:?} {fallback}");
+            st.peers.get_mut(&away).unwrap().last_seen = Some(Instant::now() - offline_wait() - Duration::from_secs(1));
+            assert_eq!(place(&st), Place::Take, "{tier:?} {fallback}");
+        }
+    }
+
+    #[test]
+    fn a_computer_never_takes_a_blob_off_a_server() {
+        let ids: [EndpointId; 3] = std::array::from_fn(|_| SecretKey::generate().public());
+        let storage: HashSet<_> = ids.into_iter().collect();
+        for n in 0..50u64 {
+            let h = Hash::new(n.to_le_bytes());
+            let mut st = State::default();
+            // Two full servers hold both copies.
+            for &id in &ids[..2] { st.peers.insert(id, member(h, id, SERVER, true, 0)); }
+            assert_eq!(st.storage_place(&h, 10, ids[2], true, 1000, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave);
+        }
+    }
+
+    #[test]
+    fn a_computer_releases_only_once_enough_servers_have_the_blob() {
+        let ids: [EndpointId; 4] = std::array::from_fn(|_| SecretKey::generate().public());
+        let storage: HashSet<_> = ids.into_iter().collect();
+        let me = ids[3];
+        let h = Hash::new("blob");
+        let mut st = State::default();
+        st.blobs.insert(h, Item { bytes: 10, complete: true, used: Instant::now() });
+        for (&id, has) in ids[..3].iter().zip([true, false, false]) { st.peers.insert(id, member(h, id, SERVER, has, 100)); }
+        let releases = |st: &State, computer| st.can_release(&h, me, computer, st.few_servers(me, &storage, 2), true, &storage, 2);
+        assert!(!releases(&st, true), "one server of two");
+        st.peers.get_mut(&ids[1]).unwrap().complete.insert(h);
+        assert!(releases(&st, true), "two servers, wherever they are in the fixed order");
+        let ahead = ids[..2].iter().all(|&id| fixed_ahead(&h, id, me));
+        assert_eq!(releases(&st, false), ahead, "a server also goes by the fixed order");
+        // One that says nothing about a tier is a server.
+        st.peers.get_mut(&ids[0]).unwrap().ann.fallback = None;
+        assert!(releases(&st, true) && releases(&st, false) == ahead);
+        // Nobody counts on computers.
+        st.peers.get_mut(&ids[0]).unwrap().ann.fallback = COMPUTER;
+        assert!(!releases(&st, true) && !releases(&st, false));
+    }
+
+    #[test]
+    fn with_too_few_servers_a_computer_goes_by_computers_ahead_of_it() {
+        let ids: Vec<_> = (0..4).map(|_| SecretKey::generate().public()).collect();
+        let h = Hash::new("blob");
+        let (first, second) = if fixed_ahead(&h, ids[0], ids[1]) { (ids[0], ids[1]) } else { (ids[1], ids[0]) };
+        let server = ids[2];
+        let storage = HashSet::from([first, second, server]);
+        let releases = |me, other, storage: &HashSet<EndpointId>| {
+            let mut st = State::default();
+            st.blobs.insert(h, Item { bytes: 10, complete: true, used: Instant::now() });
+            st.peers.insert(other, member(h, other, COMPUTER, true, 100));
+            st.peers.insert(server, member(h, server, SERVER, true, 100));
+            st.can_release(&h, me, true, st.few_servers(me, storage, 2), true, storage, 2)
+        };
+        assert!(releases(second, first, &storage), "one server and one computer ahead");
+        assert!(!releases(first, second, &storage), "never for one behind");
+        // A second server, not heard from: then servers only.
+        let more: HashSet<_> = storage.iter().copied().chain([ids[3]]).collect();
+        assert!(!releases(second, first, &more));
+    }
+
+    /// Servers and computers with little or ample room, each copying and freeing as the others
+    /// did last. It must come to rest, with no device taking what is then dropped again.
+    #[test]
+    fn placement_with_computers_comes_to_rest() {
+        const SIZE: u64 = 10;
+        let (mut on_computers, mut moved, mut alone) = (0, 0, 0);
+        for seed in 0u64..400 {
+            let mut random = (0u64..).map(|n| u64::from_le_bytes(blake3::hash(&[seed, n].map(u64::to_le_bytes).concat()).as_bytes()[..8].try_into().unwrap()));
+            let mut below = move |n: u64| random.next().unwrap() % n;
+            let (servers, computers) = (below(4) as usize, 1 + below(3) as usize);
+            let n = servers + computers;
+            let ids: Vec<_> = (0..n).map(|i| SecretKey::from_bytes(blake3::hash(&[seed, i as u64].map(u64::to_le_bytes).concat()).as_bytes()).public()).collect();
+            let storage: HashSet<_> = ids.iter().copied().collect();
+            let computer: Vec<bool> = (0..n).map(|i| i >= servers).collect();
+            let ample = below(3) == 0;
+            let capacity: Vec<u64> = (0..n).map(|_| if ample { 1000 } else { SIZE * (1 + below(8)) }).collect();
+            let target = 1 + below(2) as usize;
+            let blobs: Vec<_> = (0..6u64).map(|b| Hash::new([seed, b].map(u64::to_le_bytes).concat())).collect();
+            let mut has: Vec<HashSet<Hash>> = vec![HashSet::new(); n];
+            // The files arrive at a computer.
+            has[n - 1] = blobs.iter().copied().collect();
+            let mut capacity = capacity;
+            capacity[n - 1] = 1000;
+            let mut rounds = 0;
+            loop {
+                let mut changed = false;
+                for i in 0..n {
+                    let mut st = State::default();
+                    for j in (0..n).filter(|&j| j != i) {
+                        let mut p = member(blobs[0], ids[j], Some(computer[j]), false, capacity[j].saturating_sub(SIZE * has[j].len() as u64));
+                        p.ann.capacity = Some(capacity[j]);
+                        p.complete = has[j].clone();
+                        st.peers.insert(ids[j], p);
+                    }
+                    for &h in &has[i] { st.blobs.insert(h, Item { bytes: SIZE, complete: true, used: Instant::now() }); }
+                    let mut free = capacity[i].saturating_sub(SIZE * has[i].len() as u64);
+                    for &h in &blobs {
+                        if has[i].contains(&h) {
+                            // Extend lets go of spare copies at once, Replicate when it needs the room.
+                            if (target == 1 || free < SIZE) && st.can_release(&h, ids[i], computer[i], st.few_servers(ids[i], &storage, target), true, &storage, target) {
+                                has[i].remove(&h);
+                                st.blobs.remove(&h);
+                                free += SIZE;
+                                changed = true;
+                            }
+                        } else if free >= SIZE && st.storage_place(&h, SIZE, ids[i], computer[i], capacity[i], &storage, &HashSet::new(), target,
+                            Instant::now(), room_to_move(free, SIZE)) == Place::Take
+                            // As `next_replicas` holds back a move or a takeover.
+                            && (st.holders(&h, &storage).count() < target || room_to_move(free, SIZE)) {
+                            moved += usize::from(st.storage_holders(&h, &storage, computer[i]) >= target);
+                            has[i].insert(h);
+                            st.blobs.insert(h, Item { bytes: SIZE, complete: true, used: Instant::now() });
+                            free -= SIZE;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed { break }
+                rounds += 1;
+                assert!(rounds < 50, "seed {seed}: it never comes to rest");
+            }
+            for h in &blobs {
+                assert!(has.iter().any(|b| b.contains(h)), "seed {seed}: lost");
+                let on_servers = has[..servers].iter().filter(|b| b.contains(h)).count();
+                if ample && servers >= target {
+                    assert!(on_servers >= target, "seed {seed}: left on computers");
+                    if target == 1 { assert!(has[servers..].iter().all(|b| !b.contains(h)), "seed {seed}: Extend frees computers") }
+                }
+                if ample && servers == 0 && target == 1 {
+                    let first = (0..n).filter(|&i| ids.iter().all(|&o| o == ids[i] || fixed_ahead(h, ids[i], o))).collect::<Vec<_>>();
+                    assert_eq!((0..n).filter(|&i| has[i].contains(h)).collect::<Vec<_>>(), first, "seed {seed}: the upload moves on and the writer lets go");
+                    alone += usize::from(first != [n - 1]);
+                }
+                on_computers += has[servers..].iter().filter(|b| b.contains(h)).count();
+            }
+        }
+        assert!(on_computers > 0 && moved > 0 && alone > 0, "the cases were not met");
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Rule {
+        Real,
+        /// A computer drops as soon as it has announced that it no longer lists a copy.
+        NoWait,
+        /// The wait is shorter than the time a member stays online without being heard.
+        ShortWait,
+        /// Servers count any computer, whatever the fixed order. Computers are not bound by that
+        /// order, and one that has just become a server relies on it at once. Counting only
+        /// those ahead in it, as older builds do, is covered by the wait.
+        ServersRelyOnComputers,
+        /// Computers count each other whatever the fixed order.
+        AnyOrder,
+        /// Computers count copies that other computers have stopped listing.
+        CountsWithdrawn,
+    }
+
+    /// Random pools of new and older builds, each deciding by what it last heard. Announcements
+    /// take up to the offline time and arrive in any order, and a proof succeeds until the blob
+    /// store has collected the copy. Tiers change, builds are upgraded and downgraded, phones
+    /// become keepers and back, members join late or are unknown to some, devices restart. A
+    /// drop must never leave fewer than the pool's number of copies. Returns how many pools it
+    /// did in, and how many copies computers and others dropped.
+    fn deletion_model(rule: Rule, seeds: std::ops::Range<u64>) -> (usize, usize, usize) {
+        // The times of `wire::OFFLINE_AFTER`, `GC_EVERY`, `HEARTBEAT` and `WITHDRAWN_FOR`.
+        const OFFLINE: u64 = 7;
+        const GC: u64 = 6;
+        const WAIT: u64 = 2 * (OFFLINE + GC + 2);
+        const PAUSE: u64 = 2 * OFFLINE + 2;
+        struct Device {
+            id: EndpointId,
+            old: bool,
+            /// The saved setting, which an older build ignores.
+            computer: bool,
+            portable: bool,
+            /// Until when others may still count on the copies of one that became a phone.
+            pause: u64,
+            has: HashSet<usize>,
+            /// Dropped copies that the blob store has not collected yet, with until when.
+            ghosts: HashMap<usize, u64>,
+            /// Copies left out of the listing, with when that was first sent.
+            withdrawn: HashMap<usize, Option<u64>>,
+            /// What it last heard from each of the others, and when and in which order.
+            view: State,
+            heard: HashMap<EndpointId, (u64, u64)>,
+            /// Which devices are in its member list.
+            knows: Vec<bool>,
+        }
+        struct Message { arrives: u64, from: usize, to: usize, sent: u64, tier: Option<bool>, portable: bool, complete: HashSet<Hash>, has: HashSet<Hash> }
+        let keys: Vec<SecretKey> = (0..6u8).map(|i| SecretKey::from_bytes(&[i + 1; 32])).collect();
+        let template = member(Hash::new("template"), keys[0].public(), None, false, 1000);
+        let base = Instant::now();
+        let (mut lost, mut by_computers, mut by_others) = (0, 0, 0);
+        for seed in seeds {
+            let mut random = (0u64..).map(|n| u64::from_le_bytes(blake3::hash(&[seed, n].map(u64::to_le_bytes).concat()).as_bytes()[..8].try_into().unwrap()));
+            let mut below = move |n: u64| random.next().unwrap() % n;
+            let n = 3 + below(3) as usize;
+            let target = 1 + below(3) as usize;
+            let blobs: Vec<Hash> = (0..3u64).map(|b| Hash::new([seed, b].map(u64::to_le_bytes).concat())).collect();
+            // How often things change. Quiet pools let computers see their waits through.
+            let churn = [20, 100, 1000][below(3) as usize];
+            let mixed = below(2) == 0;
+            let late = (below(2) == 0).then(|| 10 + below(100));
+            // Some have only computers, which go by each other.
+            let only_computers = below(4) == 0;
+            let mut devices: Vec<Device> = (0..n).map(|i| Device {
+                id: keys[i].public(), old: !only_computers && mixed && below(3) == 0, computer: only_computers || below(2) == 0, portable: below(6) == 0, pause: 0,
+                has: (0..blobs.len()).filter(|_| below(4) != 0).collect(), ghosts: HashMap::new(), withdrawn: HashMap::new(),
+                view: State::default(), heard: HashMap::new(), knows: (0..n).map(|j| late.is_none() || j != n - 1 || i == n - 1).collect(),
+            }).collect();
+            // Links that are down, until when.
+            let mut down: HashMap<(usize, usize), u64> = HashMap::new();
+            let mut messages: Vec<Message> = vec![];
+            let mut bad = false;
+            for tick in 0..250u64 {
+                let joined = |i: usize| i != n - 1 || late.is_none_or(|at| tick >= at);
+                if late.is_some_and(|at| tick >= at) && below(8) == 0 { devices[below(n as u64) as usize].knows[n - 1] = true }
+                if below(churn) == 0 {
+                    let d = &mut devices[below(n as u64) as usize];
+                    match below(4) {
+                        0 => d.computer = only_computers || !d.computer,
+                        1 => {
+                            d.portable = !d.portable;
+                            if d.portable { d.pause = tick + PAUSE }
+                        }
+                        // Upgraded, downgraded or restarted: the new run has heard nothing yet.
+                        what => {
+                            if what == 2 && !only_computers { d.old = !d.old }
+                            d.withdrawn.clear();
+                            d.view = State::default();
+                            // It still drops nothing on what it heard before.
+                            d.heard.values_mut().for_each(|h| h.0 = 0);
+                        }
+                    }
+                }
+                if below(4) == 0 {
+                    let (a, b) = (below(n as u64) as usize, below(n as u64) as usize);
+                    let until = tick + 1 + below(4 * OFFLINE);
+                    down.insert((a, b), until);
+                    down.insert((b, a), until);
+                }
+                // Everyone says what it lists and is.
+                for (from, d) in devices.iter_mut().enumerate().filter(|(i, _)| joined(*i)) {
+                    let tier = (!d.old).then_some(d.computer && !d.portable);
+                    let complete: HashSet<Hash> = d.has.iter().filter(|b| !d.withdrawn.contains_key(b)).map(|&b| blobs[b]).collect();
+                    d.withdrawn.values_mut().for_each(|out| { out.get_or_insert(tick); });
+                    for to in (0..n).filter(|&to| to != from && joined(to)) {
+                        if down.get(&(from, to)).is_some_and(|&until| tick < until) { continue }
+                        let delay = if below(3) == 0 { OFFLINE - below(2) } else { below(2) };
+                        let has = d.has.iter().map(|&b| blobs[b]).collect();
+                        messages.push(Message { arrives: tick + delay, from, to, sent: tick + 1, tier, portable: d.portable, complete: complete.clone(), has });
+                    }
+                }
+                let (now, later): (Vec<_>, Vec<_>) = messages.into_iter().partition(|m| m.arrives <= tick);
+                messages = later;
+                for m in now {
+                    let id = devices[m.from].id;
+                    let d = &mut devices[m.to];
+                    if !d.knows[m.from] || d.heard.get(&id).is_some_and(|&(_, sent)| sent >= m.sent) && d.view.peers.contains_key(&id) { continue }
+                    let p = d.view.peers.entry(id).or_insert_with(|| Peer {
+                        ann: template.ann.clone(), signed: template.signed.clone(), complete: HashSet::new(),
+                        partial: HashSet::new(), wanted: HashMap::new(), past: None, last_seen: None,
+                    });
+                    let listed = if rule == Rule::CountsWithdrawn && d.computer && m.tier == Some(true) { m.has } else { m.complete };
+                    (p.ann.addr.id, p.ann.fallback, p.ann.transient, p.ann.stable, p.complete) = (id, m.tier, m.portable, !m.portable, listed);
+                    d.heard.insert(id, (tick, m.sent));
+                }
+                // Keepers, and those that others may still take for one.
+                let counted: Vec<bool> = devices.iter().enumerate().map(|(i, d)| joined(i) && (!d.portable || tick < d.pause)).collect();
+                let count = |devices: &[Device], b: usize| devices.iter().zip(&counted).filter(|(d, c)| **c && d.has.contains(&b)).count();
+                let before: Vec<usize> = (0..blobs.len()).map(|b| count(&devices, b)).collect();
+                // Who has each copy, or can still show it.
+                let shows: Vec<HashSet<EndpointId>> = (0..blobs.len()).map(|b| devices.iter()
+                    .filter(|d| d.has.contains(&b) || d.ghosts.get(&b).is_some_and(|&until| tick < until))
+                    .map(|d| d.id).collect()).collect();
+                // Some drop copies, all going by what was there before any of the others did.
+                let mut drops = Vec::new();
+                for (i, d) in devices.iter_mut().enumerate() {
+                    if !joined(i) || below(2) == 0 { continue }
+                    let mine: HashSet<_> = (0..n).filter(|&j| d.knows[j]).map(|j| keys[j].public()).collect();
+                    for (id, p) in d.view.peers.iter_mut() {
+                        p.last_seen = d.heard.get(id).filter(|&&(heard, _)| heard > 0 && tick - heard < OFFLINE).map(|_| Instant::now());
+                    }
+                    let computer = !d.old && !d.portable && d.computer;
+                    // Now and then nothing needs the space.
+                    let pressed = below(40) != 0;
+                    let mut withheld = HashSet::new();
+                    for b in d.has.clone() {
+                        if !pressed || d.portable && tick < d.pause { continue }
+                        let h = blobs[b];
+                        d.view.blobs.insert(h, Item { bytes: 10, complete: true, used: base });
+                        let releases = |storage: &HashSet<EndpointId>| {
+                            if d.portable {
+                                d.view.backed_up_by_n(&h, storage, target)
+                            } else if d.old {
+                                d.view.holders(&h, storage).filter(|p| fixed_ahead(&h, p.ann.addr.id, d.id)).count() >= target
+                            } else if rule == Rule::ServersRelyOnComputers && !computer {
+                                d.view.holders(&h, storage).filter(|p| is_fallback(p) || fixed_ahead(&h, p.ann.addr.id, d.id)).count() >= target
+                            } else {
+                                // How many servers there are goes by all members, not those that show a copy.
+                                let few = d.view.few_servers(d.id, &mine, target);
+                                if rule == Rule::AnyOrder && computer {
+                                    d.view.holders(&h, storage).filter(|p| few || !is_fallback(p)).count() >= target
+                                } else {
+                                    d.view.can_release(&h, d.id, computer, few, true, storage, target)
+                                }
+                            }
+                        };
+                        if !releases(&mine) { continue }
+                        if computer {
+                            withheld.insert(b);
+                            let wait = match rule { Rule::NoWait => 0, Rule::ShortWait => OFFLINE / 3, _ => WAIT };
+                            if !d.withdrawn.get(&b).copied().flatten().is_some_and(|out| tick > out + wait) { continue }
+                        }
+                        // Whoever it relies on has to show the copy first.
+                        let shown = mine.iter().copied().filter(|id| shows[b].contains(id)
+                            && keys.iter().position(|k| k.public() == *id).is_some_and(|j| down.get(&(i, j)).is_none_or(|&until| tick >= until))).collect();
+                        if releases(&shown) { drops.push((i, b)) }
+                    }
+                    d.withdrawn.retain(|b, _| withheld.contains(b));
+                    for b in withheld { d.withdrawn.entry(b).or_default(); }
+                }
+                for &(i, b) in &drops {
+                    let d = &mut devices[i];
+                    d.has.remove(&b);
+                    d.withdrawn.remove(&b);
+                    d.ghosts.insert(b, tick + GC);
+                    if !d.old && !d.portable && d.computer { by_computers += 1 } else { by_others += 1 }
+                }
+                for (b, &had) in before.iter().enumerate() {
+                    bad |= drops.iter().any(|&(_, dropped)| dropped == b) && count(&devices, b) < had.min(target);
+                }
+                // Copies get made again, so that there is something to drop.
+                for _ in 0..2 {
+                    let (i, b) = (below(n as u64) as usize, below(blobs.len() as u64) as usize);
+                    if below(3) == 0 && joined(i) && devices.iter().any(|d| d.has.contains(&b)) { devices[i].has.insert(b); }
+                }
+            }
+            lost += usize::from(bad);
+        }
+        (lost, by_computers, by_others)
+    }
+
+    #[test]
+    fn computers_dropping_copies_never_leaves_fewer_than_the_target() {
+        let (lost, by_computers, by_others) = deletion_model(Rule::Real, 0..400);
+        assert_eq!(lost, 0, "pools that lost a copy");
+        assert!(by_computers > 500 && by_others > 3000, "only {by_computers} and {by_others} copies were ever dropped");
+        // The wait keeps computers safe from each other without the order, which lets one of two drop.
+        assert_eq!(deletion_model(Rule::AnyOrder, 0..400).0, 0);
+        // The model finds what each part of the rule prevents.
+        for rule in [Rule::NoWait, Rule::ShortWait, Rule::ServersRelyOnComputers, Rule::CountsWithdrawn] {
+            assert!((0..30).any(|n| deletion_model(rule, n * 100..(n + 1) * 100).0 > 0), "{rule:?} lost nothing");
+        }
+    }
+
+    /// A computer C, an older build O just promoted from a phone, and a server S, in that fixed
+    /// order, with one copy wanted. S may drop for O, which has not heard of S's tier and drops
+    /// for C. C has not heard of either, so it would drop for S if it did so at once.
+    #[test]
+    fn a_computer_does_not_drop_in_the_round_that_others_drop_for_it() {
+        let ids: Vec<_> = (0..3).map(|_| SecretKey::generate().public()).collect();
+        let h = (0u64..).map(|n| Hash::new(n.to_le_bytes()))
+            .find(|h| fixed_ahead(h, ids[0], ids[1]) && fixed_ahead(h, ids[1], ids[2])).unwrap();
+        let (c, o, s) = (ids[0], ids[1], ids[2]);
+        let storage: HashSet<_> = ids.iter().copied().collect();
+        let view = |others: &[(EndpointId, Option<bool>)]| {
+            let mut st = State::default();
+            st.blobs.insert(h, Item { bytes: 10, complete: true, used: Instant::now() });
+            for &(id, tier) in others { st.peers.insert(id, member(h, id, tier, true, 100)); }
+            st
+        };
+        let server = view(&[(c, COMPUTER), (o, None)]);
+        assert!(server.can_release(&h, s, false, false, true, &storage, 1), "S drops for O");
+        let older = view(&[(c, COMPUTER), (s, SERVER)]);
+        assert_eq!(older.holders(&h, &storage).filter(|p| fixed_ahead(&h, p.ann.addr.id, o)).count(), 1, "O drops for C");
+        let mut computer = view(&[(s, SERVER)]);
+        assert!(computer.can_release(&h, c, true, false, true, &storage, 1), "C still lists S");
+        computer.withdrawn.insert(h, None);
+        assert!(!computer.withdrawn_long_enough(&h), "nothing has gone out yet");
+        computer.withdrawals_out(&[h], Instant::now());
+        assert!(!computer.withdrawn_long_enough(&h));
+        // By the time it may drop, it has heard that S holds nothing.
+        computer.peers.get_mut(&s).unwrap().complete.clear();
+        assert!(!computer.can_release(&h, c, true, false, true, &storage, 1));
     }
 
     #[test]
@@ -3762,7 +4330,7 @@ mod tests {
             if !has { p.complete = Default::default() }
             st.peers.insert(id, p);
         }
-        let place = |stalled: &HashSet<_>| st.storage_place(&h, 10, me, 1, &storage, stalled, 2, Instant::now(), false);
+        let place = |stalled: &HashSet<_>| st.storage_place(&h, 10, me, false, 1, &storage, stalled, 2, Instant::now(), false);
         let begun = Instant::now();
         let mut stalls = Stalls::default();
         let mut held = HashMap::from([(holds, 1), (idle, 0)]);
@@ -4140,6 +4708,45 @@ mod tests {
         Ok(())
     }
 
+    /// A server that is short of room repairs before it takes a file over from a computer, and
+    /// never gives its last slot to a takeover.
+    #[tokio::test]
+    async fn a_takeover_never_takes_the_room_of_a_repair() -> Result<()> {
+        // Room for one of the two files, and for both.
+        for cache in [100, 1000] {
+            let (home, core, _tx, full, computer) = three_boxes(cache).await?;
+            let now = core.started + Duration::from_secs(8);
+            // Whichever file comes first.
+            for n in 0..20 {
+                let [on_both, on_computer] = [0, 1].map(|i| Hash::new(format!("{n} {i}")));
+                {
+                    let mut st = core.state.write().unwrap();
+                    st.wanted = [(on_both, 100), (on_computer, 100)].into();
+                    let mut s = member(on_both, full, SERVER, true, 0);
+                    s.ann.capacity = Some(100);
+                    st.peers.insert(full, s);
+                    let mut c = member(on_both, computer, COMPUTER, true, 1000);
+                    c.complete.insert(on_computer);
+                    st.peers.insert(computer, c);
+                }
+                let batch = || core.next_replicas(now);
+                assert_eq!(batch().iter().map(|c| c.hash).collect::<Vec<_>>(), [on_computer], "the repair, {cache}");
+                core.state.write().unwrap().blobs.insert(on_computer, Item { bytes: 100, complete: true, used: now });
+                let after = batch();
+                if cache == 100 {
+                    assert!(after.is_empty());
+                } else {
+                    assert_eq!(after.iter().map(|c| c.hash).collect::<Vec<_>>(), [on_both], "then the takeover");
+                    assert!(core.still_needed(Candidate { ..after[0] }));
+                }
+                core.state.write().unwrap().blobs.remove(&on_computer);
+            }
+            core.stop(Instant::now() + Duration::from_secs(2)).await;
+            std::fs::remove_dir_all(home)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_device_that_fails_to_take_a_file_over_is_passed_over() {
         let mut ids: Vec<_> = (0..4).map(|_| SecretKey::generate().public()).collect();
@@ -4155,7 +4762,7 @@ mod tests {
             if !has { (p.complete, p.ann.free) = (Default::default(), 500) }
             st.peers.insert(id, p);
         }
-        let place = |stalled| st.storage_place(&h, 10, me, 1000, &storage, &stalled, 2, Instant::now(), true);
+        let place = |stalled| st.storage_place(&h, 10, me, false, 1000, &storage, &stalled, 2, Instant::now(), true);
         assert_eq!(place(HashSet::new()), Place::Owed, "the first one gets its chance, and is timed");
         assert_eq!(place(HashSet::from([fails])), Place::Take);
     }
@@ -4192,12 +4799,12 @@ mod tests {
                         st.peers.insert(ids[j], p);
                     }
                     let free = CAPACITY - SIZE * has[i].len() as u64;
-                    let wants: Vec<_> = blobs.iter().filter(|&h| !has[i].contains(h) && st.storage_place(h, SIZE, ids[i], CAPACITY,
+                    let wants: Vec<_> = blobs.iter().filter(|&h| !has[i].contains(h) && st.storage_place(h, SIZE, ids[i], false, CAPACITY,
                         &storage, &HashSet::new(), 2, Instant::now(), room_to_move(free, SIZE)) == Place::Take).collect();
                     let Some(&&h) = wants.get(round as usize % wants.len().max(1)) else { continue };
                     if free >= SIZE {
                         has[i].insert(h);
-                    } else if let Some(&old) = blobs.iter().find(|&h| has[i].contains(h) && st.safe_storage_surplus(h, ids[i], &storage, 2)) {
+                    } else if let Some(&old) = blobs.iter().find(|&h| has[i].contains(h) && st.safe_storage_surplus(h, ids[i], false, false, &storage, 2)) {
                         has[i].remove(&old);
                     }
                 }
@@ -4221,7 +4828,7 @@ mod tests {
                 p.ann.capacity = Some(1000);
                 st.peers.insert(id, p);
             }
-            let place = |st: &State, moves| st.storage_place(&h, 10, me, 1000, &storage, &HashSet::new(), 2, Instant::now(), moves);
+            let place = |st: &State, moves| st.storage_place(&h, 10, me, false, 1000, &storage, &HashSet::new(), 2, Instant::now(), moves);
             let useful = fixed_ahead(&h, me, last);
             assert_eq!(place(&st, true) == Place::Take, useful, "taken only if the last holder can then drop its copy");
             assert_eq!(place(&st, false), Place::Leave, "nothing moves while there is room");
@@ -4903,7 +5510,7 @@ mod tests {
         let id = laptop.ann.addr.id;
         let storage = HashSet::from([id, me]);
         st.peers.insert(id, laptop);
-        let place = |st: &State| st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 1, Instant::now(), false);
+        let place = |st: &State| st.storage_place(&h, 10, me, false, 1, &storage, &HashSet::new(), 1, Instant::now(), false);
         assert_eq!(place(&st), Place::Take);
         assert!(!st.backed_up_by_n(&h, &storage, 1));
         // A legacy peer can serve data but has not agreed to the pool's eviction rule.
@@ -5579,22 +6186,132 @@ mod tests {
             writer.ann.free = 900;
             let mut receiver = State::default();
             receiver.peers.insert(a, writer);
-            let place = receiver.storage_place(&h, 10, b, 1000, &storage, &HashSet::new(), 1, Instant::now(), true);
+            let place = receiver.storage_place(&h, 10, b, false, 1000, &storage, &HashSet::new(), 1, Instant::now(), true);
             if place != Place::Take { continue }
             moved += 1;
             let mut source = State::default();
             source.blobs.insert(h, Item { bytes: 10, complete: true, used: Instant::now() });
             source.mine.insert(h);
-            assert!(!source.can_release(&h, a, true, &storage, 1));
+            assert!(!source.can_release(&h, a, false, false, true, &storage, 1));
             let mut peer = holder(h, false);
             peer.ann.addr.id = b;
             peer.ann.capacity = Some(1000);
             source.peers.insert(b, peer);
-            assert!(source.can_release(&h, a, true, &storage, 1));
-            assert!(!source.can_release(&h, a, true, &storage, 2));
-            assert!(!receiver.safe_storage_surplus(&h, b, &storage, 1));
+            assert!(source.can_release(&h, a, false, false, true, &storage, 1));
+            assert!(!source.can_release(&h, a, false, false, true, &storage, 2));
+            assert!(!receiver.safe_storage_surplus(&h, b, false, false, &storage, 1));
         }
         assert!((1..100).contains(&moved));
+    }
+
+    #[tokio::test]
+    async fn a_computer_stops_listing_a_copy_before_it_drops_it() -> Result<()> {
+        let solo = crate::node::testing::Solo::new("computer").await;
+        let core = solo.core.clone();
+        let h = Hash::new("on a server too");
+        core.store.tags().set(blob_tag(&h), raw(h)).await?;
+        // One that is behind this device in the fixed order, which a server would not go by.
+        let (other, id) = (0u64..).map(|_| Config::new(core.pool, "test".into(), "server".into()))
+            .map(|c| { let id = c.key().public(); (c, id) }).find(|(_, id)| fixed_ahead(&h, core.ep.id(), *id)).unwrap();
+        core.change_members(|log, _| {
+            log.add(&core.key, other.as_device(), Role::Storage, now_ms())?;
+            log.set_copies(&core.key, Some(1), now_ms())
+        })?;
+        core.set_fallback(true)?;
+        // Nothing then works out again what the pool needs, which would not have this blob.
+        solo.quiet().await;
+        let server = || {
+            let mut p = holder(h, false);
+            (p.ann.addr.id, p.ann.capacity) = (id, Some(1000));
+            p
+        };
+        {
+            let mut st = core.state.write().unwrap();
+            st.wanted.insert(h, 100);
+            st.blobs.insert(h, Item { bytes: 100, complete: true, used: Instant::now() - RECENT - Duration::from_secs(10) });
+            st.peers.insert(id, server());
+        }
+        let storage = HashSet::from([core.ep.id(), id]);
+        let keepers = || storage.clone();
+        let evict = || core.evict_with(&keepers, HEALTHY_DISK);
+        let held = || core.state.read().unwrap().blobs.contains_key(&h);
+        let out = || core.state.read().unwrap().withdrawn.get(&h).copied();
+        evict().await?;
+        assert!(held() && out().is_some(), "first it only stops listing it");
+        let end = Instant::now() + Duration::from_secs(20);
+        while out().flatten().is_none() {
+            assert!(Instant::now() < end, "never announced");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let first = out();
+        evict().await?;
+        assert!(held() && out() == first, "the wait goes on");
+        assert_eq!(core.fresh_status().copies.unwrap().short_bytes, 0, "the server's copy is the one");
+        // A server that goes away brings it back.
+        core.state.write().unwrap().peers.get_mut(&id).unwrap().complete.clear();
+        evict().await?;
+        assert!(held() && out().is_none());
+        // So does becoming a server, which then goes by the fixed order.
+        core.state.write().unwrap().peers.insert(id, server());
+        evict().await?;
+        assert!(out().is_some());
+        core.set_fallback(false)?;
+        evict().await?;
+        assert!(held() && out().is_none());
+        core.set_fallback(true)?;
+        evict().await?;
+        let long_ago = Instant::now().checked_sub(2 * crate::node::WITHDRAWN_FOR);
+        core.state.write().unwrap().withdrawn.insert(h, long_ago);
+        evict().await?;
+        assert!(held(), "others may still take it for a server");
+        *core.tier_since.lock().unwrap() = long_ago.unwrap();
+        // It asks the server first, which does not exist, and so cannot show its copy.
+        core.evict_proven(&keepers, HEALTHY_DISK, Instant::now(), true).await?;
+        assert!(held() && out().is_some());
+        core.evict_proven(&keepers, HEALTHY_DISK, Instant::now(), true).await?;
+        assert!(held() && out().is_none(), "the copy here can be the only good one, so it is listed again");
+        core.doubted.lock().unwrap().clear();
+        core.evict_proven(&keepers, HEALTHY_DISK, Instant::now(), true).await?;
+        assert!(held() && out().is_none(), "and is never withdrawn without a proof");
+        core.state.write().unwrap().withdrawn.insert(h, long_ago);
+        evict().await?;
+        assert!(!held() && out().is_none());
+        solo.end().await;
+        Ok(())
+    }
+
+    /// What a computer announces while it waits to drop a copy. A server that leaves then knows
+    /// that its own is the last one it can count on.
+    #[tokio::test]
+    async fn a_server_that_heard_a_withdrawal_counts_its_copy_as_the_last() -> Result<()> {
+        let solo = crate::node::testing::Solo::new("leaves").await;
+        let core = solo.core.clone();
+        let file = solo.share("photo", b"a photo").await;
+        solo.quiet().await;
+        let mut computer = holder(file.hash, false);
+        let mac = Config::new(core.pool, "test".into(), "mac".into());
+        let id = mac.key().public();
+        (computer.ann.addr.id, computer.ann.capacity, computer.ann.fallback) = (id, Some(1000), COMPUTER);
+        core.change_members(|log, _| log.add(&core.key, mac.as_device(), Role::Editor, now_ms()))?;
+        core.state.write().unwrap().peers.insert(id, computer);
+        assert!(crate::leave::risks(&core.fresh_status()).is_none());
+        // With enough servers it may have dropped the copy since it was last heard.
+        let server = Config::new(core.pool, "test".into(), "server".into());
+        core.change_members(|log, _| {
+            log.add(&core.key, server.as_device(), Role::Storage, now_ms())?;
+            log.set_copies(&core.key, Some(1), now_ms())
+        })?;
+        solo.quiet().await;
+        assert!(crate::leave::risks(&core.fresh_status()).is_none(), "it is online");
+        let heard = core.state.write().unwrap().peers.get_mut(&id).unwrap().last_seen.replace(Instant::now() - wire::OFFLINE_AFTER - Duration::from_secs(1));
+        assert!(crate::leave::risks(&core.fresh_status()).is_some());
+        core.state.write().unwrap().peers.get_mut(&id).unwrap().last_seen = heard;
+        // Its next listing leaves the copy out.
+        core.state.write().unwrap().peers.get_mut(&id).unwrap().complete.clear();
+        assert_eq!(core.fresh_status().only_here, 1);
+        assert!(crate::leave::risks(&core.fresh_status()).is_some());
+        solo.end().await;
+        Ok(())
     }
 
     #[tokio::test]

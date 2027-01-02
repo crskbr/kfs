@@ -70,6 +70,8 @@ pub enum Action {
     SetCacheDays { device: EndpointId, days: u32 },
     /// Download every file to this device, as `puddle keep .` does. It does not make it count as a copy.
     SetOffline { device: EndpointId, on: bool },
+    /// Hold copies for the pool only when servers cannot: a computer rather than a server.
+    SetFallback { device: EndpointId, on: bool },
     RemoveDevice { device: EndpointId },
     RemovePerson { person: EndpointId },
     CreatePool { name: String, copies: Option<u8>, members: Vec<OrderMember> },
@@ -202,6 +204,9 @@ impl Order {
         if let Action::SetOffline { device, .. } = &self.action {
             ensure!(*device == self.executor, "offline setting is for another device");
         }
+        if let Action::SetFallback { device, .. } = &self.action {
+            ensure!(*device == self.executor, "computer setting is for another device");
+        }
         match &self.action {
             Action::CreatePool { name, copies, members } => {
                 ensure!(self.pool_id == "00".repeat(32), "create order must not name an existing pool");
@@ -275,6 +280,9 @@ impl Order {
             }
             Action::SetOffline { device, on } => {
                 action.push(13); action.extend_from_slice(device.as_bytes()); action.push(u8::from(*on));
+            }
+            Action::SetFallback { device, on } => {
+                action.push(15); action.extend_from_slice(device.as_bytes()); action.push(u8::from(*on));
             }
             Action::RemoveDevice { device } => { action.push(5); action.extend_from_slice(device.as_bytes()); }
             Action::RemovePerson { person } => { action.push(6); action.extend_from_slice(person.as_bytes()); }
@@ -532,6 +540,7 @@ fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
         Action::SetOffload { device, .. } => (2, *device.as_bytes()),
         Action::SetCacheDays { device, .. } => (3, *device.as_bytes()),
         Action::SetOffline { device, .. } => (13, *device.as_bytes()),
+        Action::SetFallback { device, .. } => (15, *device.as_bytes()),
         Action::RemoveDevice { device } => (5, *device.as_bytes()),
         Action::RemovePerson { person } => (6, *person.as_bytes()),
         Action::CreatePool { .. } => (7, id.0),
@@ -907,11 +916,14 @@ mod tests {
         let mut offline = base.clone();
         offline.id = Hex32([14; 32]);
         offline.action = Action::SetOffline { device: base.executor, on: true };
+        let mut fallback = base.clone();
+        fallback.id = Hex32([16; 32]);
+        fallback.action = Action::SetFallback { device: base.executor, on: true };
         let mut extended = serde_json::to_value(&set).unwrap();
         extended["action"]["settings"]["cache_days"] = 7.into();
         assert!(serde_json::from_value::<Order>(extended).is_err());
         let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
-            ("add_devices", add), ("set_device", set), ("accept_pool", accept), ("set_offline", offline), ("add_backups", backups)].into_iter().map(|(name, order)| {
+            ("add_devices", add), ("set_device", set), ("accept_pool", accept), ("set_offline", offline), ("add_backups", backups), ("set_fallback", fallback)].into_iter().map(|(name, order)| {
             serde_json::json!({"name":name, "order":order,
                 "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
                 "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())})

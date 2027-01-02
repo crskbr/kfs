@@ -767,7 +767,7 @@ mod tests {
         // A listing is a claim. Only a device that can show the copy lets others drop theirs.
         let box_id = box_node.ep.id();
         let (holders, wanted) = (HashSet::from([box_id]), [victim]);
-        let ask = || alice.prove(&wanted, false, &holders, 1);
+        let ask = || alice.prove(&wanted, false, false, &holders, 1);
         assert!(ask().await.get(&victim).is_some_and(|ids| ids.contains(&box_id)));
         std::fs::remove_file(&box_chunk_path)?;
         assert!(box_node.state.read().unwrap().blobs[&victim].complete, "nobody noticed yet");
