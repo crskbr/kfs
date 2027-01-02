@@ -33,7 +33,7 @@ impl Report {
             ..Self::default()
         };
         let mut copies = Vec::new();
-        for (&hash, item) in &st.blobs {
+        for (&hash, item) in st.blobs.iter() {
             if item.complete {
                 copies.push(hash);
             } else {

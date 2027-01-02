@@ -203,8 +203,8 @@ impl Core {
         {
             let mut st_guard = self.state.write().unwrap();
             let st = &mut *st_guard;
-            match st.blobs.get_mut(&grant.hash) {
-                Some(b) if b.complete && !st.damaged.contains(&grant.hash) => b.used = Instant::now(),
+            match st.blobs.get(&grant.hash) {
+                Some(b) if b.complete && !st.damaged.contains(&grant.hash) => { st.blobs.touch(&grant.hash, Instant::now()); }
                 _ => return Ok(Err(Refusal::NoCopy)),
             }
         }
@@ -317,9 +317,7 @@ impl Core {
             if ok {
                 let now = Instant::now();
                 for h in &unique {
-                    if let Some(b) = st.blobs.get_mut(h) {
-                        b.used = now;
-                    }
+                    st.blobs.touch(h, now);
                 }
             }
             ok

@@ -113,7 +113,7 @@ const QUICK: u64 = 64 << 20;
 /// Copies in flight share this many units, one unit per piece (see `units`).
 const BUDGET: u64 = 32;
 /// Candidates looked up in one pass over the wanted list.
-const BATCH: usize = 64;
+const BATCH: usize = 1024;
 /// Moves caused by a changed placement are paced by the two-second storage loop.
 const PLACEMENT_BATCH: usize = 8;
 const STORAGE_OFFLINE_WAIT: Duration = Duration::from_secs(15 * 60);
@@ -218,6 +218,43 @@ pub struct Item {
     pub bytes: u64,
     pub complete: bool,
     pub used: Instant,
+}
+
+/// Keep the accounting beside the map. Only timestamps may change in place.
+#[derive(Default)]
+pub(super) struct Blobs {
+    items: HashMap<Hash, Item>,
+    incomplete: HashSet<Hash>,
+    pub(super) bytes: u128,
+}
+
+impl std::ops::Deref for Blobs {
+    type Target = HashMap<Hash, Item>;
+    fn deref(&self) -> &Self::Target { &self.items }
+}
+
+impl Blobs {
+    pub(super) fn insert(&mut self, hash: Hash, item: Item) {
+        if item.complete { self.incomplete.remove(&hash); } else { self.incomplete.insert(hash); }
+        self.bytes += u128::from(item.bytes);
+        if let Some(old) = self.items.insert(hash, item) { self.bytes -= u128::from(old.bytes); }
+    }
+
+    pub(super) fn remove(&mut self, hash: &Hash) -> Option<Item> {
+        let old = self.items.remove(hash)?;
+        self.incomplete.remove(hash);
+        self.bytes -= u128::from(old.bytes);
+        Some(old)
+    }
+
+    pub(super) fn touch(&mut self, hash: &Hash, now: Instant) -> bool {
+        let Some(item) = self.items.get_mut(hash) else { return false };
+        item.used = now;
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Item> { self.items.values_mut() }
 }
 
 // Copy tools can restore mtime after rewriting a file. Include inode and change
@@ -617,7 +654,7 @@ impl Core {
 
     /// Restore what this device already stores.
     pub(super) async fn load_storage(&self) -> Result<()> {
-        let mut blobs = HashMap::new();
+        let mut blobs = Blobs::default();
         for hash in self.tagged("blob/").await {
             // What the database says. Opening each blob instead would fail on the first whose
             // file is gone, and one lost file must not keep the pool from starting.
@@ -1013,14 +1050,16 @@ impl Core {
     /// Register a blob before its first byte arrives, so garbage collection leaves it
     /// alone and others learn we have parts of it.
     pub(super) async fn keep(&self, hash: Hash) -> Result<()> {
-        if let Some(b) = self.state.write().unwrap().blobs.get_mut(&hash) {
-            b.used = Instant::now();
+        if self.state.write().unwrap().blobs.touch(&hash, Instant::now()) {
             return Ok(());
         }
         let _gate = self.cache_gate.lock().await;
         self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
         let item = Item { bytes: 0, complete: false, used: Instant::now() };
-        self.state.write().unwrap().blobs.entry(hash).or_insert(item);
+        {
+            let mut st = self.state.write().unwrap();
+            if !st.blobs.contains_key(&hash) { st.blobs.insert(hash, item); }
+        }
         self.publish.notify_one();
         Ok(())
     }
@@ -2125,25 +2164,15 @@ impl Core {
 
     /// Refresh how much of each incomplete blob has arrived.
     pub(super) async fn refresh_blobs(&self) -> Result<()> {
-        let open: Vec<Hash> = {
-            let st = self.state.read().unwrap();
-            let ver = TrackedRead::version(&st);
-            if self.all_complete_at.load(Ordering::Relaxed) == ver {
-                return Ok(());
-            }
-            let open: Vec<Hash> = st.blobs.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect();
-            if open.is_empty() {
-                self.all_complete_at.store(ver, Ordering::Relaxed);
-                return Ok(());
-            }
-            open
-        };
+        let open: Vec<Hash> = self.state.read().unwrap().blobs.incomplete.iter().copied().collect();
         for h in open {
             let b = self.store.blobs().observe(h).await?;
             // The look was taken before the await. A copy that finished meanwhile stays complete.
-            if let Some(c) = self.state.write().unwrap().blobs.get_mut(&h).filter(|c| !c.complete) {
+            let mut st = self.state.write().unwrap();
+            if let Some(mut c) = st.blobs.get(&h).filter(|c| !c.complete).cloned() {
                 c.bytes = b.total_bytes();
                 c.complete = b.is_complete();
+                st.blobs.insert(h, c.clone());
                 if c.complete {
                     self.dirty.notify_one();
                 }
@@ -2154,16 +2183,7 @@ impl Core {
 
     /// A device that may evict its own uploads budgets for them too, even while they stay.
     pub(super) fn cache_used(&self, st: &TrackedRead<'_, State>) -> u64 {
-        let ver = TrackedRead::version(st);
-        let mut cache = self.cached_used.lock().unwrap();
-        if let Some((v, bytes)) = *cache
-            && v == ver
-        {
-            return bytes;
-        }
-        let bytes = st.cache_used();
-        *cache = Some((ver, bytes));
-        bytes
+        st.cache_used()
     }
 
     // Leave room for the database, filesystem overhead and other applications.
@@ -2224,15 +2244,18 @@ impl Core {
                     break;
                 }
                 queue.pop_front();
-                // Space can change while a batch waits for its turn.
+                // Space and demand can change while a batch waits for its turn.
+                if !marked && !self.keeps_copies() { continue }
                 {
                     let st = self.state.read().unwrap();
+                    if st.wanted.get(&hash) != Some(&size) || st.blobs.get(&hash).is_some_and(|b| b.complete) { continue }
                     if marked {
                         let marks = self.marks.read().unwrap();
                         if !marks.current(st.generation) || !marks.blobs.contains(&hash) { continue }
                     }
                     let flight = self.inflight.lock().unwrap();
-                    if remaining(&st, &hash, size) > self.disk_room(&st, &flight) {
+                    let need = remaining(&st, &hash, size);
+                    if need > self.disk_room(&st, &flight) || !marked && need > self.copy_room(&st).saturating_sub(owed(&st, &flight)) {
                         continue;
                     }
                 }
@@ -2590,15 +2613,15 @@ impl Core {
         let (mut blocked, mut bytes) = (0, 0u64);
         let mut moves = Vec::new();
         // Old versions only get the space that current files leave.
-        let (old, current): (Vec<_>, Vec<_>) = st.wanted.iter().partition(|(h, _)| st.past.contains(*h));
-        let currents = current.len();
-        for (i, (hash, &size)) in current.into_iter().chain(old).enumerate() {
-            if batch.len() >= BATCH || i >= currents && blocked > 0 {
+        let current = st.wanted.iter().filter(|(h, _)| !st.past.contains(*h)).map(|e| (false, e));
+        let past = st.wanted.iter().filter(|(h, _)| st.past.contains(*h)).map(|e| (true, e));
+        for (old, (hash, &size)) in current.chain(past) {
+            if batch.len() >= BATCH || old && blocked > 0 {
                 break;
             }
             if marked.contains(hash) || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || flight.contains_key(hash)
-                || size > free && (i >= currents || size > limit)
+                || size > free && (old || size > limit)
                 || skip.contains_key(hash)
             {
                 continue;
@@ -2617,7 +2640,7 @@ impl Core {
             } else if chosen {
                 free -= size;
                 batch.push(Candidate { hash: *hash, size, marked: false });
-                if batch.len() >= PLACEMENT_BATCH { break }
+                if batch.len() >= BATCH { break }
             }
         }
         stalls.passed(now, &held, owed_blobs, batch.is_empty());
@@ -2990,6 +3013,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn completion_checks_visit_only_unfinished_blobs() {
+        let mut blobs = Blobs::default();
+        for i in 0..10_000u64 {
+            let h = Hash::new(i.to_le_bytes());
+            blobs.insert(h, Item { bytes: i, complete: false, used: Instant::now() });
+            if i % 100 == 0 { blobs.remove(&h); }
+            else if i % 100 != 1 { blobs.insert(h, Item { bytes: i + 1, complete: true, used: Instant::now() }); }
+        }
+        assert_eq!(blobs.incomplete.iter().count(), 100);
+        assert_eq!(blobs.incomplete, blobs.iter().filter(|(_, b)| !b.complete).map(|(h, _)| *h).collect());
+        assert_eq!(blobs.bytes, blobs.values().map(|b| u128::from(b.bytes)).sum::<u128>());
+    }
+
     #[tokio::test]
     async fn storage_repairs_copy_shortfalls_before_moving_other_blobs() -> Result<()> {
         let home = std::env::temp_dir().join(format!("puddle-repair-placement-{:016x}", rand::random::<u64>()));
@@ -3038,6 +3075,17 @@ mod tests {
             }
         }
         let moves: Vec<_> = core.next_replicas(now).into_iter().map(|c| c.hash).collect();
+
+        // A single pass finds every repair that fits, even beyond the move limit.
+        let missing: HashSet<_> = (0..200).map(|i| Hash::new(format!("repair {i}"))).collect();
+        {
+            let mut st = core.state.write().unwrap();
+            st.wanted.extend(missing.iter().map(|&h| (h, 1)));
+            st.peers.get_mut(&other).unwrap().complete.extend(missing.iter().copied());
+            st.peers.get_mut(&donor).unwrap().ann.free = 0;
+        }
+        let batch: HashSet<_> = core.next_replicas(now).into_iter().map(|c| c.hash).collect();
+        assert_eq!(batch, missing);
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         assert_eq!((repairs, moves), (vec![short], vec![moveable]));
@@ -3343,7 +3391,7 @@ mod tests {
         let h = {
             let mut st = core.state.write().unwrap();
             let h = *st.mine.iter().next().unwrap();
-            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT;
+            st.blobs.items.get_mut(&h).unwrap().used = Instant::now() - RECENT;
             let other = holder(h, true);
             st.peers.insert(other.ann.addr.id, other);
             h
@@ -3496,7 +3544,7 @@ mod tests {
             let Body::File(f) = &st.index.records["file"].heads[0].body else { panic!("not a file") };
             let h = f.hash;
             st.mine.clear();
-            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT * 2;
+            st.blobs.items.get_mut(&h).unwrap().used = Instant::now() - RECENT * 2;
             h
         };
         // Not members here, so they are soon forgotten again.
@@ -3582,7 +3630,7 @@ mod tests {
         core.state.write().unwrap().peers.insert(server_id, server);
         let storage = HashSet::from([server_id]);
         *core.uncounted_since.lock().unwrap() = Some(Instant::now() - NOT_COUNTED_AFTER);
-        let used_ago = |h: Hash, secs: u64| core.state.write().unwrap().blobs.get_mut(&h).unwrap().used = Instant::now() - Duration::from_secs(secs);
+        let used_ago = |h: Hash, secs: u64| core.state.write().unwrap().blobs.items.get_mut(&h).unwrap().used = Instant::now() - Duration::from_secs(secs);
         used_ago(old, 600);
         used_ago(recent, 120);
         used_ago(kept, 600);

@@ -266,7 +266,7 @@ struct State {
     /// Blobs of files this device added or changed last.
     mine: HashSet<Hash>,
     /// File blobs stored here, whole or in part.
-    blobs: HashMap<Hash, storage::Item>,
+    blobs: storage::Blobs,
     /// Complete copies here that turned out to be unreadable or changed. Nobody is told
     /// that they are complete, or others could drop a good copy because of one.
     damaged: HashSet<Hash>,
@@ -330,7 +330,7 @@ impl State {
     }
 
     fn cache_used(&self) -> u64 {
-        self.blobs.values().map(|b| b.bytes).sum()
+        self.blobs.bytes.min(u128::from(u64::MAX)) as u64
     }
 
     /// Whether `pred` holds for every blob of `f` (its list and every chunk when chunked).
@@ -527,8 +527,6 @@ pub struct Core {
     pub(crate) latest: Mutex<Option<serde_json::Value>>,
     /// Cached blob/file counts for `status()`, taken only as a leaf lock after `state`.
     status_counts: Mutex<Option<CachedCounts>>,
-    /// Cached `cache_used` result: `(state_version, bytes)`. Leaf lock only.
-    cached_used: Mutex<Option<(u64, u64)>>,
     room: Mutex<storage::Room>,
     /// Decoded chunk lists for reading, bounded LRU by memory. Leaf lock only.
     chunk_lists: Mutex<storage::ListCache>,
@@ -536,8 +534,6 @@ pub struct Core {
     chunk_reads: Mutex<HashMap<Hash, (u64, u64)>>,
     /// Chunk lists that recently failed to fetch or decode, so one bad list does not spin. Leaf lock only.
     list_skip: Mutex<HashMap<Hash, Instant>>,
-    /// State version at which `refresh_blobs` saw no incomplete blobs. 0 means unknown.
-    all_complete_at: AtomicU64,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
     /// Files deleted here lately. Taken before the tree, and let go of before the rest.
@@ -1050,12 +1046,10 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         saved_peers: Default::default(),
         latest: Default::default(),
         status_counts: Default::default(),
-        cached_used: Default::default(),
         room: Default::default(),
         chunk_lists: Mutex::new(storage::ListCache::new()),
         chunk_reads: Default::default(),
         list_skip: Default::default(),
-        all_complete_at: AtomicU64::new(0),
         cache_gate: Default::default(),
         marks: Default::default(),
         tree: Tracked::new(Tree::empty()),
@@ -2979,7 +2973,7 @@ impl Core {
             st.wanted = wanted.iter().copied().collect();
             st.past.clear();
             st.wanted_known = known;
-            st.blobs.clear();
+            st.blobs = Default::default();
             for &h in held {
                 let bytes = st.wanted.get(&h).copied().unwrap_or(0);
                 st.blobs.insert(h, storage::Item { bytes, complete: true, used: Instant::now() });
