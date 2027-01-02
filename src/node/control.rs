@@ -220,6 +220,7 @@ impl Core {
             let mut status = self.fresh_status();
             if self.edits() {
                 status.unindexed = self.unshared().await?;
+                status.unmerged = self.unmerged().await;
             }
             return Ok(serde_json::to_value(status)?);
         }
@@ -323,8 +324,9 @@ impl Core {
             Request::Members => return Ok(serde_json::to_value(self.status().peers)?),
             Request::Invite { role, uses, days } => return Ok(json!(self.invite(role, uses, days)?)),
             Request::Remove { device, recovery } => {
-                let name = self.remove_member(&device, recovery)?;
-                return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has")));
+                let (name, unseen) = self.remove_member(&device, recovery)?;
+                let lost = if unseen { ". Changes it made that had not reached this or another device with the key are not in the pool" } else { "" };
+                return Ok(json!(format!("Removed {name:?}. It gets no further changes, but may keep what it already has{lost}")));
             }
             #[cfg(feature = "service")]
             Request::RunOrder { order, assertion } => {
@@ -763,7 +765,57 @@ impl Core {
         })
     }
 
-    pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<String> {
+    /// How many files have a change here, or a version, that no other member with the key has
+    /// listed. Once this device has left, nothing leads anyone to its own list, so such a change
+    /// would be lost to the pool, even with its contents on a storage device.
+    pub(crate) async fn unmerged(&self) -> usize {
+        if !self.edits() {
+            return 0;
+        }
+        let now = now_ms();
+        // Without history, which every device lets go of by its own clock.
+        let mut left: std::collections::BTreeMap<String, Record> = self.state.read().unwrap().index.records.iter()
+            .map(|(path, r)| (path.clone(), Record { heads: r.heads.clone(), ..Default::default() }))
+            .collect();
+        let lists: Vec<_> = {
+            let m = self.members.read().unwrap();
+            let st = self.state.read().unwrap();
+            // Only members who edit publish a list, once their own copy of it is saved.
+            st.peers.iter()
+                .filter(|(id, p)| **id != self.ep.id() && m.view.role(id).is_some_and(Role::edits) && p.remembered(now))
+                .filter_map(|(_, p)| p.ann.index.and_then(|(key, root)| Some((listing_key(m.ring.get(&key)?), root))))
+                .collect()
+        };
+        for (key, root) in lists {
+            let theirs: Result<Index> = async {
+                let mut theirs = Index::default();
+                let root: Root = wire::read(&self.store.blobs().get_bytes(root).await?)?;
+                for hash in root.buckets.into_iter().flatten() {
+                    let bytes = self.store.blobs().get_bytes(hash).await?;
+                    for (path, record) in Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)? {
+                        if left.contains_key(&path) {
+                            theirs.merge(&path, &record);
+                        }
+                    }
+                }
+                Ok(theirs)
+            }
+            .await;
+            match theirs {
+                // They have it if adding ours changes nothing.
+                Ok(mut theirs) => left.retain(|path, mine| match theirs.records.contains_key(path) {
+                    true => theirs.merge(path, mine),
+                    // Nothing to delete on a device that never had the file.
+                    false => mine.heads.iter().any(|h| h.body != Body::Deleted),
+                }),
+                Err(e) => tracing::warn!("reading another device's list of files: {e:#}"),
+            }
+        }
+        left.len()
+    }
+
+    /// Returns the device's name, and whether it may have made changes that this device never got.
+    pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<(String, bool)> {
         let (id, name) = {
             let m = self.members.read().unwrap();
             let others = || m.view.members.iter().filter(|(id, _)| **id != self.pool);
@@ -780,6 +832,14 @@ impl Core {
         };
         ensure!(id != self.ep.id(), "to remove this device itself, use `puddle leave`");
         let may = self.members.read().unwrap().view.may_remove(&self.ep.id(), &id);
+        // Asked before the removal, which forgets what was heard from it.
+        let unseen = {
+            let m = self.members.read().unwrap();
+            let st = self.state.read().unwrap();
+            m.view.role(&id).is_some_and(Role::edits)
+                && (!m.role.is_some_and(Role::trusted) || st.pending.contains_key(&id) || st.tried.contains_key(&id)
+                    || !st.peers.get(&id).is_some_and(Peer::online))
+        };
         if let Some(code) = recovery {
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&code)?);
             ensure!(root.public() == self.pool, "that recovery code belongs to another pool");
@@ -792,7 +852,7 @@ impl Core {
             ensure!(may, "this device may not remove {name:?}; an admin who was there before it can, or use --recovery");
             self.change_members(|log, ring| log.remove(&self.key, id, ring, now_ms()))?;
         }
-        Ok(name)
+        Ok((name, unseen))
     }
 }
 

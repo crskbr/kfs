@@ -2086,6 +2086,7 @@ impl Core {
                 (online, generation) = (now_online, now_generation);
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+            self.release_removed().await;
             // At the start, every hour, and at once when the setting changes.
             let keep = self.keep_history();
             if pruned.is_none_or(|(k, at)| k != keep || at.elapsed() > Duration::from_secs(3600))
@@ -2101,6 +2102,30 @@ impl Core {
             if saved.elapsed() > Duration::from_secs(5) {
                 saved = Instant::now();
                 self.save_changed_peers();
+            }
+        }
+    }
+
+    /// Let go of the listings kept for devices that were removed. Nothing can be read from
+    /// them any more: a removed member's list is not merged, as it could have changed it since.
+    async fn release_removed(&self) {
+        let gone: Vec<(EndpointId, HashSet<Hash>)> = {
+            let m = self.members.read().unwrap();
+            let mut st = self.state.write().unwrap();
+            let st = &mut *st;
+            let removed: HashSet<EndpointId> = st.kept.keys().chain(st.tried.keys())
+                // A listing still being loaded would tag more, so it comes next time.
+                .filter(|id| !m.view.members.contains_key(*id) && !st.loads.contains_key(*id))
+                .copied().collect();
+            removed.into_iter().map(|id| {
+                let mut hashes = st.kept.remove(&id).unwrap_or_default();
+                hashes.extend(st.tried.remove(&id).unwrap_or_default());
+                (id, hashes)
+            }).collect()
+        };
+        for (id, hashes) in gone {
+            for h in hashes {
+                self.store.tags().delete(format!("peer/{id}/{}", h.to_hex())).await.ok();
             }
         }
     }
@@ -2568,6 +2593,7 @@ impl Core {
             last_copies: counts.last_copies,
             unsure: counts.unsure,
             unindexed: self.unindexed.load(Ordering::Relaxed),
+            unmerged: 0,
             unavailable: tree.unavailable,
             damaged: counts.damaged,
             cached: counts.cached,
@@ -2799,6 +2825,10 @@ pub struct Status {
     pub unsure: usize,
     /// Files on disk not yet published, or changed since they were published.
     pub unindexed: usize,
+    /// Files with a change here that no other member with the key has. Only counted when a
+    /// running pool is asked for its status; absent on older daemons.
+    #[serde(default)]
+    pub unmerged: usize,
     /// Files in the folder that no online member can serve right now.
     pub unavailable: usize,
     /// Copies here that are damaged and wait for a good one from another device.
@@ -3316,6 +3346,17 @@ mod tests {
         assert_eq!(members(), before, "the others heard of an admin that was never saved");
         recover(&fresh).await?;
         assert_eq!(members(), before + 1);
+        // A removed member's listings are let go of.
+        let gone = SecretKey::generate().public();
+        let listing = Hash::new("a listing");
+        core.keep_listing(listing, &gone, &mut HashSet::new()).await?;
+        core.state.write().unwrap().kept.insert(gone, HashSet::from([listing]));
+        core.release_removed().await;
+        assert!(core.tagged(&format!("peer/{gone}/")).await.is_empty());
+        // It was never heard from, so whether it changed anything is not known.
+        let code = crypto::recovery_encode(&root.to_bytes());
+        let (_, unseen) = core.remove_member("new", Some(code.to_string()))?;
+        assert!(unseen);
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
@@ -3403,6 +3444,7 @@ mod tests {
         core.refresh_wanted().await;
         core.evict().await?;
         assert!(has_bobs(&core));
+        assert!(!may_leave(&core), "left although no list is known");
         core.save_peers();
         assert_eq!(std::fs::read(home.join("peers.bin"))?, b"\xff\xff", "the next start must wait for bob too");
         // Removing bob does not make his list known. It waits for the others as for any departed editor.

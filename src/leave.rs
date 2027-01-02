@@ -293,11 +293,12 @@ pub(crate) struct Risks {
     pub last_copies: usize,
     pub unindexed: usize,
     pub unsure: usize,
+    pub unmerged: usize,
 }
 
 pub(crate) fn risks(s: &Status) -> Option<Risks> {
-    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0 || s.unsure > 0).then_some(Risks {
-        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed, unsure: s.unsure,
+    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0 || s.unsure > 0 || s.unmerged > 0).then_some(Risks {
+        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed, unsure: s.unsure, unmerged: s.unmerged,
     })
 }
 
@@ -318,6 +319,12 @@ impl Risks {
         }
         if self.unindexed > 0 {
             out.push(format!("{} still being indexed", plural(self.unindexed, "file")));
+        }
+        if self.unmerged > 0 {
+            out.push(format!(
+                "the latest changes to {} have not reached another device that can read the pool (a storage device cannot)",
+                plural(self.unmerged, "file")
+            ));
         }
         if self.unsure > 0 {
             out.push(format!(
