@@ -155,8 +155,20 @@ pub fn ensure_trusted(home: &Path) -> Result<()> {
 #[cfg(feature = "cli")]
 pub fn ensure_may_recover(base: &Path, pool: iroh::EndpointId) -> Result<()> {
     use anyhow::Context;
-    for home in pool_homes(base)? {
-        let other = pool_id(&home).with_context(|| format!("the pool in {} cannot be read, so it is not known whether this device only stores \
+    let mut homes = vec![base.to_owned()];
+    match std::fs::read_dir(base.join("pools")) {
+        Ok(list) => for entry in list { homes.push(entry?.path()) },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::Error::new(e).context("reading the list of pools on this device")),
+    }
+    for home in homes {
+        // `pool_homes` leaves out a folder that may not be opened. Here that is no answer.
+        let other = match home.join("config.json").try_exists() {
+            Ok(false) => continue,
+            Ok(true) => pool_id(&home),
+            Err(e) => Err(e.into()),
+        };
+        let other = other.with_context(|| format!("the pool in {} cannot be read, so it is not known whether this device only stores \
             the pool you are recovering. If it does, never enter its recovery code here. If not, move that folder somewhere else and try again", home.display()))?;
         if other == pool { ensure_trusted(&home)? }
     }
@@ -496,7 +508,11 @@ mod tests {
         for pool in [root.public(), other] {
             assert!(crate::ensure_may_recover(&all, pool).unwrap_err().to_string().contains("never enter its recovery code here"));
         }
+        // Nor does a folder that cannot be opened count as none. A link to itself fails for root too.
         std::fs::rename(all.join("pools/second"), base.join("aside")).unwrap();
+        std::os::unix::fs::symlink("second", all.join("pools/second")).unwrap();
+        assert!(crate::ensure_may_recover(&all, root.public()).unwrap_err().to_string().contains("never enter its recovery code here"));
+        std::fs::remove_file(all.join("pools/second")).unwrap();
         assert!(crate::ensure_may_recover(&all, root.public()).is_ok());
         std::fs::remove_dir_all(&base).unwrap();
     }
