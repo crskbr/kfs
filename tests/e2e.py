@@ -827,6 +827,25 @@ def spread_storage(t):
     assert server.status()["cached"] == total and writer.status()["copies"]["short_bytes"] == 0
     t.ok("and the computer then gives up its own")
 
+def mount_fails(t):
+    """A Linux server whose folder cannot be mounted goes on storing copies."""
+    if sys.platform != "linux":
+        raise Skip("a Mac stops the pool, so that the app can say why")
+    a = t.node("alice").create().start().wait_role("admin")
+    server = t.node("server", flags=["--cache", "20M"], mount=True)
+    # Only so that no FUSE is asked for here: what is in the way fails the mount first.
+    server.extra_env["PUDDLE_TEST_NO_ATTACH"] = "1"
+    server.mnt.mkdir(parents=True)
+    (server.mnt / "in-the-way").write_text("")
+    t.admit(a, server)
+    (a.work / "file.bin").write_bytes(os.urandom(MB))
+    until("the server stores the file", lambda: server.status()["cached"] >= sealed(MB))
+    until("and says why there is no folder", lambda: "has no folder here" in server.log.read_text())
+    until("its status says so too", lambda: "is not empty" in (server.status().get("mount_error") or ""))
+    assert server.status()["mount"] is None
+    assert (server.mnt / "in-the-way").exists()
+    t.ok("a server that cannot mount still stores copies")
+
 def growing_storage(t):
     """Two boxes are nearly full. A third one makes room for new files with two copies each."""
     if not knows("PUDDLE_TEST_STORAGE_WAIT_SECS"):
@@ -2747,12 +2766,20 @@ def every_pool(t):
         b.cli("create", "second", "--name", "bob")
         until("second pool mounts", lambda: os.path.ismount(mnt / "second"))
         until("failure is reported", lambda: "is not empty" in log.read_text())
-        info = {p["name"]: p for p in json.loads(b.cli("pools", "--json"))}
-        assert "is not empty" in info["blocked"]["error"] and info["blocked"]["status"] is None
+        infos = lambda: {p["name"]: p for p in json.loads(b.cli("pools", "--json"))}
+        until("the pool says why", lambda: "is not empty" in (infos()["blocked"]["error"] or ""))
+        info = infos()
+        if sys.platform == "darwin":
+            assert info["blocked"]["status"] is None
+        else:
+            # Without its folder the pool still runs, and says why it has none.
+            assert info["blocked"]["status"]["mount"] is None
+            assert "running without its folder" in b.cli("pools")
         assert info["e2e"]["error"] is None and info["e2e"]["status"]["mount"] == str(mnt / "e2e")
         assert (mnt / "e2e/note").read_text() == "from alice"
         (mnt / "blocked/file").unlink()
         until("failed pool is retried", lambda: os.path.ismount(mnt / "blocked"), 45)
+        until("the failure is gone", lambda: all(p["error"] is None for p in json.loads(b.cli("pools", "--json"))))
         until("all pools in status", lambda: pools() == ["blocked", "e2e", "second"])
         if sys.platform == "darwin":
             assert not (old / "e2e").exists() and (old / "second/stray").exists()
@@ -4055,7 +4082,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, recovery_twice, restored_admin, unlisted, leaving, leaving_unmerged, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, mount_fails, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, recovery_twice, restored_admin, unlisted, leaving, leaving_unmerged, leaving_interrupted,
              every_pool, sign_in_key, join_at_start, docker_entrypoint, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":

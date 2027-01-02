@@ -3050,6 +3050,7 @@ impl Core {
             notice: self.notice(&m.view).map(Into::into),
             mount: None,
             mount_on: None,
+            mount_error: None,
             files: counts.files,
             conflicts: tree.conflicts.len(),
             shared: counts.shared,
@@ -3291,6 +3292,9 @@ pub struct Status {
     /// device cannot read the pool.
     #[serde(default)]
     pub mount_on: Option<bool>,
+    /// Why the folder could not be mounted. The pool runs without it, and it is tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_error: Option<String>,
     pub files: usize,
     /// Unresolved conflict copies in the mounted tree.
     #[serde(default)]

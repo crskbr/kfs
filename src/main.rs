@@ -573,7 +573,7 @@ struct PoolInfo {
     low_disk: Option<bool>,
     /// Absent unless the pool is running.
     status: Option<node::Status>,
-    /// Why the running puddle could not start this pool; it keeps retrying.
+    /// Why the running puddle could not start this pool, or show its folder; it keeps retrying.
     error: Option<String>,
 }
 
@@ -581,7 +581,8 @@ fn pool_info(base: &Path, home: &Path) -> Result<PoolInfo> {
     let name = puddle::pool_name(home)?;
     let status = read_status(home).ok();
     let failed = status.is_none() && supervisor::running(base);
-    let error = failed.then(|| supervisor::last_error(home)).flatten();
+    let error = failed.then(|| supervisor::last_error(home)).flatten()
+        .or_else(|| status.as_ref()?.mount_error.clone());
     let low_disk = rustix::fs::statvfs(home).ok()
         .map(|disk| disk.f_bavail.saturating_mul(disk.f_frsize) < 512 * 1024 * 1024);
     Ok(PoolInfo { name, low_disk, status, error })
@@ -1179,7 +1180,8 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             }
             for p in pools {
                 let state = match (&p.status, &p.error) {
-                    (Some(s), _) => s.mount.as_ref().map_or("running".into(), |m| format!("mounted at {}", m.display())),
+                    (Some(_), Some(e)) => format!("running without its folder: {e}"),
+                    (Some(s), None) => s.mount.as_ref().map_or("running".into(), |m| format!("mounted at {}", m.display())),
                     (None, Some(e)) => format!("failed: {e}"),
                     (None, None) => "not running".into(),
                 };
@@ -1869,6 +1871,9 @@ fn print_status(s: &node::Status) {
     }
     if let Some(n) = &s.notice {
         println!("Note: {n}");
+    }
+    if let Some(e) = &s.mount_error {
+        println!("The folder cannot be shown here, and is tried again: {e}");
     }
     for w in s.peers.iter().filter_map(node::PeerStatus::warning) {
         println!("Warning: {w}");

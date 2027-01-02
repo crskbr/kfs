@@ -4435,31 +4435,36 @@ mod tests {
         solo.published().await;
         let found = scan(&core.set.work).unwrap().0;
         assert_eq!(core.state.read().unwrap().staged.len(), 150);
-        // Waits for the gate like a change through the mount, and gets it in between.
+        // The gate goes to whoever asked first. So settling asks while it is held here, then the
+        // change, like one through the mount, which gets it in between.
+        let held = core.mount_gate.read().await;
         let c = core.clone();
-        let change = tokio::spawn(async move {
-            loop {
-                let _gate = c.mount_gate.write().await;
-                let left: Vec<String> = c.state.read().unwrap().staged.keys().cloned().collect();
-                if left.len() == 150 {
-                    drop(_gate);
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                if left.len() < 4 { return left }
-                let base = c.state.read().unwrap().staged[&left[0]].base;
-                // About to be written to; shared again, but not announced; and another version.
-                c.staged_new(&left[0], base);
-                let mut st = c.state.write().unwrap();
-                let published = st.published;
-                st.staged.get_mut(&left[1]).unwrap().generation = published + 100;
-                st.staged.get_mut(&left[2]).unwrap().base = Some([9; 32]);
-                return left;
-            }
-        });
-        core.settle(&found, true).await;
-        let left = change.await.unwrap();
+        let settling = tokio::spawn(async move { c.settle(&found, true).await });
+        let end = Instant::now() + Duration::from_secs(20);
+        // Nobody else gets to read once a writer waits.
+        while core.mount_gate.try_read().is_ok() {
+            assert!(Instant::now() < end, "settling never asked for the gate");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let change = core.mount_gate.write();
+        tokio::pin!(change);
+        let waits = std::future::poll_fn(|cx| std::task::Poll::Ready(change.as_mut().poll(cx).is_pending()));
+        assert!(waits.await);
+        drop(held);
+        let gate = change.await;
+        let left: Vec<String> = core.state.read().unwrap().staged.keys().cloned().collect();
         assert_eq!(left.len(), 50, "the gate was let go of after a hundred files");
+        {
+            let base = core.state.read().unwrap().staged[&left[0]].base;
+            // About to be written to; shared again, but not announced; and another version.
+            core.staged_new(&left[0], base);
+            let mut st = core.state.write().unwrap();
+            let published = st.published;
+            st.staged.get_mut(&left[1]).unwrap().generation = published + 100;
+            st.staged.get_mut(&left[2]).unwrap().base = Some([9; 32]);
+        }
+        drop(gate);
+        settling.await.unwrap();
         for (i, path) in left.iter().enumerate() {
             assert_eq!(core.set.work.join(path).exists(), i < 3, "{i}");
         }
