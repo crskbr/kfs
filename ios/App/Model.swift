@@ -156,6 +156,9 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
             } catch is CancellationError {
             } catch { issue = message(error) }
             if action == .stop {
+                // What stopped is written down next, and why. iOS may end the app right after this.
+                let end = ContinuousClock.now + .seconds(1)
+                while transfer != nil && .now < end { try? await Task.sleep(for: .milliseconds(20)) }
                 endAssertion()
                 longAdd.closed()
             }
@@ -195,9 +198,10 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         var consoleWork: Task<Void, Never>?
         var consolePolled = false
         var filesWork: Task<Void, Never>?
-        while round == mine && !Task.isCancelled && !yielding && goOn() {
+        func going() -> Bool { round == mine && !Task.isCancelled && !yielding && goOn() }
+        while going() {
             try? await Task.sleep(for: .milliseconds(500))
-            guard round == mine else { break }
+            guard going() else { break }
             guard life.phase == .running, issue == nil else {
                 if issue != nil { break }
                 continue
@@ -209,7 +213,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
                 }
             }
             guard let rows = try? await owner.refresh() else { continue }
-            guard round == mine else { break }
+            guard going() else { break }
             // iOS may take seconds to hand over its edits, which must not hold up the end.
             if filesWork == nil {
                 filesWork = Task {
@@ -251,11 +255,11 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         Task {
             let found = (try? await owner.interrupted(row.id, large: large)) ?? []
             let items = found.filter { !resumed.contains($0.id) }
-            resumed.formUnion(row.pending.map(\.id))
-            if !items.isEmpty, transfer == nil, working {
-                await submit(items, pool: row.id, asked: false)
-            }
-            resuming = false
+            defer { resuming = false }
+            // The user has started another. This is looked at again after it.
+            guard transfer == nil, working else { return }
+            resumed.formUnion((items.isEmpty ? row.pending : items).map(\.id))
+            if !items.isEmpty { await submit(items, pool: row.id, asked: false) }
             // Looks for more.
             invalidate()
         }

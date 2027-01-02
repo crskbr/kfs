@@ -38,13 +38,18 @@ struct Storage: Sendable {
             try Self.prepare(dir, protection: protection)
         }
         try Self.prepare(inbox, protection: Self.waiting)
-        // Requests of older versions can only be read while the device is unlocked.
+        try Self.prepare(uploads, protection: .completeUntilFirstUserAuthentication)
+        try Self.prepare(pools, protection: .completeUntilFirstUserAuthentication)
+    }
+
+    /// Requests of older versions can only be read while the device is unlocked, and only changed then.
+    /// So try again each time the pools open.
+    func migrate() {
+        let files = FileManager.default
         for case let url as URL in files.enumerator(at: inbox, includingPropertiesForKeys: nil) ?? .init()
         where (try? Self.protectionClass(url)) == .complete {
             try? files.setAttributes([.protectionKey: Self.waiting], ofItemAtPath: url.path)
         }
-        try Self.prepare(uploads, protection: .completeUntilFirstUserAuthentication)
-        try Self.prepare(pools, protection: .completeUntilFirstUserAuthentication)
     }
 
     static func prepare(_ directory: URL, protection: FileProtectionType) throws {

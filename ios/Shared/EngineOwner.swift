@@ -75,6 +75,7 @@ final class EngineOwner: @unchecked Sendable {
                 engine = try Engine(base: storage.pools.path, keys: keys, relay: relay)
             }
             self.observer = observer
+            storage?.migrate()
         }
     }
 
@@ -365,6 +366,7 @@ final class TransferControl: Sendable {
         var completed = 0
         var cancelled = false
         var byUser = false
+        var failed = false
     }
     private let state = Mutex(State())
     private let monitor = DispatchQueue(label: "com.puddlefs.progress")
@@ -395,6 +397,10 @@ final class TransferControl: Sendable {
 
     /// What the user did not stop goes on by itself later.
     var stoppedByUser: Bool { state.withLock { $0.byUser } }
+
+    /// Something could not be added.
+    var failed: Bool { state.withLock { $0.failed } }
+    func fail() { state.withLock { $0.failed = true } }
 
     func cancel(byUser: Bool = false) {
         let transfers = state.withLock { $0.cancelled = true; $0.byUser = $0.byUser || byUser; return Array($0.active.values) }

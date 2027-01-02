@@ -175,6 +175,7 @@ extension Model {
                             }
                         }
                     } catch {
+                        control.fail()
                         control.finish(UUID())
                         failures.append(name + " — " + message(error))
                     }

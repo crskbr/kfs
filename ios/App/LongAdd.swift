@@ -11,6 +11,7 @@ import UIKit
     /// Where files were added since the work began. An earlier add may still be on its way to other
     /// devices when the next one starts, also in another pool.
     private var pools: Set<String> = []
+    private var controls: [TransferControl] = []
     private var asked = false
     private var finished = true
     private var result = false
@@ -23,8 +24,10 @@ import UIKit
     func start(_ model: Model, _ pool: String, _ control: TransferControl) {
         self.control = control
         pools.insert(pool)
+        controls.append(control)
         guard work == nil else { return }
-        (pools, asked, finished, result) = ([pool], false, false, false)
+        (pools, controls) = ([pool], [control])
+        (asked, finished, result) = (false, false, false)
         work = Task { [weak self, weak model] in
             // Most adds are over before iOS has shown anything.
             try? await Task.sleep(for: .seconds(1))
@@ -32,7 +35,7 @@ import UIKit
             let done = await self.follow(model)
             // Whoever cancelled it has seen to the rest, and another may have begun.
             guard !Task.isCancelled else { return }
-            (self.finished, self.result) = (true, done)
+            (self.finished, self.result) = (true, done && !self.controls.contains { $0.failed })
             (self.work, self.control) = (nil, nil)
             // In the background the pools are closed first.
             if model.inFront { self.complete() }

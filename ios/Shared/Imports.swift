@@ -293,6 +293,7 @@ final class ImportQueue: Sendable {
                 try FileManager.default.removeItem(at: done)
             }
         } catch {
+            control.fail()
             let paused = error is CancellationError || (error as? EngineError) == .NotRunning
             pending.problem = paused ? "Adding paused." : message(error)
             pending.interrupted = paused && !control.stoppedByUser
