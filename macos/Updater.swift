@@ -110,12 +110,41 @@ final class Updater: ObservableObject {
         }
     }
 
-    /// Called when quitting, after every pool has stopped. Swaps the apps in one step, so a
-    /// failure leaves the old one whole, and opens whichever is there once this process ends.
-    func finish() {
+    nonisolated static func canReplace(clean: Bool, mounts: String?, inUse: Bool) -> Bool {
+        guard clean, !inUse, let mounts else { return false }
+        return !mounts.contains(" (puddle,") && !mounts.contains(" (puddle)")
+    }
+
+    /// One pid is enough. A negative result means the check itself failed.
+    nonisolated static func executableInUse(_ binary: URL) -> Bool {
+        var pid: pid_t = 0
+        return proc_listpidspath(UInt32(PROC_ALL_PIDS), 0, binary.path, 0, &pid, Int32(MemoryLayout<pid_t>.size)) != 0
+    }
+
+    private func readyToReplace(_ installed: URL, clean: Bool) -> Bool {
+        guard clean else { return false }
+        let mount = Process(), output = Pipe()
+        mount.executableURL = URL(fileURLWithPath: "/sbin/mount")
+        mount.standardOutput = output
+        do { try mount.run() } catch { return false }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        mount.waitUntilExit()
+        guard mount.terminationStatus == 0, !data.isEmpty else { return false }
+        // Check the executable itself, including commands started outside this app.
+        let binary = installed.appendingPathComponent("Contents/Helpers/puddle")
+        return Self.canReplace(clean: clean, mounts: String(data: data, encoding: .utf8), inUse: Self.executableInUse(binary))
+    }
+
+    /// Swap only after a clean shutdown, then reopen once this process ends.
+    func finish(clean: Bool) {
         guard let staged else { return }
         self.staged = nil
         let installed = Bundle.main.bundleURL
+        guard readyToReplace(installed, clean: clean) else {
+            try? FileManager.default.removeItem(at: staged.folder)
+            Self.makeAlert("Update postponed", "Puddle could not confirm that every pool and command stopped. Close open files and try updating again later.").runModal()
+            return
+        }
         if renamex_np(staged.app.path, installed.path, UInt32(RENAME_SWAP)) != 0 {
             Self.makeAlert("Puddle was not updated", String(cString: strerror(errno))).runModal()
         }

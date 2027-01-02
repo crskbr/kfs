@@ -55,6 +55,11 @@ struct AlertTests {
         check(replicate, 395000)
         check(replicate, 398600, [.single])
 
+        let oldVersions = pool(#""mode":"replicate","copies":{"target":2,"short_items":0,"short_bytes":42,"usable_capacity":1024},"#, online: true)
+        check(extend, 398601)
+        check(oldVersions, 398602)
+        check(oldVersions, 402202, [.single])
+
         // Two pools share one banner, but resolving one must not reset the other.
         let first = pool(issues)
         let second = pool(issues, id: "another")

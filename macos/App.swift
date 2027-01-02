@@ -25,8 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        Engine.shared.stop {
-            Updater.shared.finish()
+        Engine.shared.stop { clean in
+            Updater.shared.finish(clean: clean)
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

@@ -2297,7 +2297,7 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
-        let copies = Some({
+        let copies = (m.role != Some(Role::Storage) || st.wanted_known).then(|| {
             let target = m.view.replicas();
             let here = !self.set.uncounted();
             let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
@@ -2863,7 +2863,7 @@ pub struct Status {
     pub mode: String,
     #[serde(default)]
     pub availability: String,
-    /// Pool-wide storage copy target and progress. Absent on older daemons.
+    /// Pool-wide storage copy target and progress. Absent on older daemons or while storage lacks a complete wanted list.
     #[serde(default)]
     pub copies: Option<CopiesStatus>,
     /// On a storage device: blobs of current files that do not fit here.
