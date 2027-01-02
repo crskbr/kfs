@@ -130,17 +130,22 @@ pub fn pool_id(home: &Path) -> Result<iroh::EndpointId> {
 }
 
 /// Refuses the recovery code on a device that only stores the pool, before anybody types it: whoever
-/// runs that device is not meant to read the files, and the code opens all of them.
+/// runs that device is not meant to read the files, and the code opens all of them. Also where
+/// nothing says what the device may do.
 #[cfg(feature = "cli")]
 pub fn ensure_trusted(home: &Path) -> Result<()> {
+    use anyhow::Context;
     let cfg = Config::load(home)?;
-    let invited = cfg.joining.as_ref().is_some_and(|i| i.role == members::Role::Storage);
-    let blind = match std::fs::read(home.join("members.bin")) {
-        Ok(bytes) => Log::decode(cfg.pool, &bytes)?.view().is_blind(&cfg.key().public()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+    let invited = cfg.joining.as_ref().map(|i| i.role.trusted());
+    let trusted = match std::fs::read(home.join("members.bin")) {
+        Ok(bytes) => Log::decode(cfg.pool, &bytes)?.view().was_trusted(&cfg.key().public()) && invited != Some(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            invited.context("the member list of this pool is missing here, so it is not known whether this device may read the files. \
+                If it only stores encrypted copies, never enter its recovery code here. Use the code on a device that you trust with the files")?
+        }
         Err(e) => return Err(anyhow::Error::new(e).context("reading the member list")),
     };
-    anyhow::ensure!(!invited && !blind, NOT_HERE);
+    anyhow::ensure!(trusted, NOT_HERE);
     Ok(())
 }
 
@@ -421,5 +426,42 @@ mod tests {
         }]);
         let s: crate::Status = serde_json::from_value(old).unwrap();
         assert!(s.puddle.is_none() && s.peers[0].puddle.is_none());
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_recovery_code_is_asked_for_only_where_the_device_may_read_the_files() {
+        use crate::{config::{Config, Invite}, members::{Log, Role}};
+        let base = std::env::temp_dir().join(format!("puddle-trusted-{:016x}", rand::random::<u64>()));
+        let root = iroh::SecretKey::generate();
+        let config = |name: &str| Config::new(root.public(), "test".into(), name.into());
+        let (admin, reader, store) = (config("admin"), config("reader"), config("store"));
+        let (mut log, _) = Log::create(&root, admin.as_device(), 1).unwrap();
+        log.add(&root, reader.as_device(), Role::Reader, 2).unwrap();
+        log.add(&root, store.as_device(), Role::Storage, 3).unwrap();
+        let check = |cfg: &Config, log: Option<&Log>| {
+            let home = base.join(format!("{:016x}", rand::random::<u64>()));
+            std::fs::create_dir_all(&home).unwrap();
+            cfg.save(&home).unwrap();
+            if let Some(log) = log { std::fs::write(home.join("members.bin"), log.encode()).unwrap() }
+            let answer = crate::ensure_trusted(&home).map_err(|e| e.to_string());
+            assert!(answer.as_ref().err().is_none_or(|e| e.contains("never enter its recovery code here")), "{answer:?}");
+            answer.is_ok()
+        };
+        assert!(check(&admin, Some(&log)) && check(&reader, Some(&log)) && !check(&store, Some(&log)));
+        // A removal does not change what a device was there for, so an owner who was removed can go on.
+        let ring = log.view().unlock(&admin.key().public(), &admin.seal());
+        for cfg in [&reader, &store] { log.remove(&root, cfg.key().public(), &ring, 4).unwrap() }
+        assert!(log.view().role(&store.key().public()).is_none());
+        assert!(check(&reader, Some(&log)) && !check(&store, Some(&log)));
+        // Nothing says what these are for.
+        assert!(!check(&config("unknown"), Some(&log)) && !check(&admin, None) && !check(&store, None));
+        // One that was not let in yet knows that from its invite.
+        for (role, may) in [(Role::Editor, true), (Role::Storage, false)] {
+            let mut cfg = config("new");
+            cfg.joining = Some(Invite { seed: [7; 32], role, expires: u64::MAX });
+            assert_eq!(check(&cfg, None), may);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

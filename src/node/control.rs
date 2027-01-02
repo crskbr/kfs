@@ -1024,7 +1024,7 @@ impl Core {
 
     /// Returns the device's name, and whether it may have made changes that this device never got.
     pub(crate) fn remove_member(&self, device: &str, recovery: Option<String>) -> Result<(String, bool)> {
-        ensure!(recovery.is_none() || !self.members.read().unwrap().view.is_blind(&self.ep.id()), crate::NOT_HERE);
+        ensure!(recovery.is_none() || self.members.read().unwrap().view.was_trusted(&self.ep.id()), crate::NOT_HERE);
         let (id, name) = {
             let m = self.members.read().unwrap();
             let others = || m.view.members.iter().filter(|(id, _)| **id != self.pool);

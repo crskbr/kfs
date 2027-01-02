@@ -390,6 +390,8 @@ impl Core {
     pub(super) async fn share(&self, path: &str, days: u32) -> Result<Value> {
         ensure!(self.edits(), "only admins and editors can share files outside the pool");
         ensure!((1..=MAX_DAYS).contains(&days), "a link lasts 1–{MAX_DAYS} days");
+        // A file is also found with extra slashes, but what this is compared with has none.
+        let path = &path.split('/').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
         ensure!(!storage::hidden(path), "this is a system file, which stays on this device and is not shared");
         // Whoever opens a link must not end up with a file that they cannot see, or that
         // their shell runs, so `puddle get` refuses these names.
@@ -854,6 +856,7 @@ async fn from_any_with<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::testing::Solo;
     use std::sync::atomic::AtomicUsize;
 
     fn noise(len: usize, seed: u64) -> Vec<u8> {
@@ -1460,7 +1463,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_link_is_never_for_a_version_that_was_not_shown_or_is_not_current() {
-        use crate::{index::{Head, Record, Vv}, node::testing::{Solo, stranger}};
+        use crate::{index::{Head, Record, Vv}, node::testing::stranger};
         let solo = Solo::new("share-seen").await;
         let (theirs, file) = (stranger(), |n: u8| FileBody::new(Hash::new([n]), 5000, [n; 32], [n; 32], false));
         let head = |vv: &[(u64, u64)], body| Head { vv: Vv::from_iter(vv.iter().copied()), mtime: 1, time: 1, author: theirs, body };
@@ -1492,6 +1495,26 @@ mod tests {
             assert_eq!(Some(link.key[0]), shown().0, "{why}");
             assert!(conflicts > 0 || link.key == file(version).key, "{why}");
             solo.core.shares.lock().unwrap().clear();
+        }
+        solo.end().await;
+    }
+
+    #[tokio::test]
+    async fn a_path_with_more_slashes_gives_no_older_version() {
+        let solo = Solo::new("share-slashes").await;
+        let work = crate::layout::work(&solo.home).unwrap();
+        for dir in ["docs", "caf\u{e9}"] {
+            std::fs::create_dir(work.join(dir)).unwrap();
+            solo.share(&format!("{dir}/memo"), b"before redaction").await;
+            let slashes = [format!("{dir}//memo"), format!("/{dir}/memo/"), format!("//{dir}///memo")];
+            for path in &slashes {
+                assert_eq!(solo.core.share(path, 1).await.unwrap()["path"], format!("{dir}/memo"));
+            }
+            std::fs::write(work.join(dir).join("memo"), b"redacted").unwrap();
+            for path in &slashes {
+                let refused = solo.core.share(path, 1).await.unwrap_err().to_string();
+                assert!(refused.contains("still being saved"), "{path}: {refused}");
+            }
         }
         solo.end().await;
     }
