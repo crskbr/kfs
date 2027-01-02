@@ -204,11 +204,22 @@ def only_copies(t):
             assert (a.work / name).read_bytes() == data, f"{name} is not what was written"
         except FileNotFoundError:
             pass
-    # The first file may have been in the copy of the list or not. Without its encrypted copy
-    # it is missing then, and stays in the work folder.
-    until("they have encrypted copies again",
-          lambda: (v := verified(a))["verified"] >= 2 and v["verified"] + v["missing"] == 3 and not v["corrupt"], 120)
+    # The first file may have been in the copy of the list or not. It is in the work folder either way.
+    until("all have encrypted copies again", lambda: verified(a)["verified"] == 3, 120)
     t.ok("files that only the work folder still had were shared again")
+
+
+def only_copies_listed(t):
+    """An editor with nobody else loses its store while it runs. Its list, which it still writes, has
+    all files, but their only contents are in the work folder."""
+    a, _, _ = setup(t, [], files=5, size=100_000)
+    until("the files are shared", lambda: a.status()["files"] == 5 and a.status()["unindexed"] == 0, 60)
+    delete(a.home / "blobs")
+    until("alice ends", lambda: a.proc.poll() is not None, 120)
+    a.start()
+    until("all have encrypted copies again", lambda: (s := verified(a))["verified"] == 5 and not s["missing"], 60)
+    until("all count as shared", lambda: (s := a.status())["files"] == 5 and s["unindexed"] == 0, 30)
+    t.ok("files that the list knew and only the work folder had were encrypted again")
 
 
 def server_gone(t):
@@ -856,8 +867,8 @@ def burst_mounted(t, files=200, rounds=10):
 
 
 ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, list_restored,
-       only_copies, server_gone, false_copies, burst, burst_killed, burst_shared, flapping, disk_full, upgrade,
-       big_file_overwritten, burst_mounted]
+       only_copies, only_copies_listed, server_gone, false_copies, burst, burst_killed, burst_shared,
+       flapping, disk_full, upgrade, big_file_overwritten, burst_mounted]
 # These run in nightly.yml: with them the job on each push would pass 15 minutes.
 NIGHTLY = [flapping, disk_full, upgrade, big_file_overwritten, burst_mounted]
 

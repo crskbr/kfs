@@ -470,7 +470,7 @@ mod tests {
         assert!(core.with_tree(|t| t.find("g").is_none() && t.file_count() == 2), "the copy of the list knew them");
         // Before anything else is done, and for a start after this one.
         assert!(!clean("f") && !clean("g") && clean("same"));
-        assert_eq!(core.status().unindexed, 2, "they pass for shared");
+        assert_eq!(core.status().unindexed, 3, "they pass for shared");
         // It does not get to share them before it is killed again.
         crash(core, &work).await;
         drop(stop);
@@ -482,6 +482,7 @@ mod tests {
         // The version that the list had was in the store.
         assert_eq!(versions(&core, "f").await, (2, vec!["two".to_string()]), "kept beside what the list had");
         assert_eq!(std::fs::read_to_string(work.join("same")).unwrap(), "same", "its encrypted copy is gone");
+        assert_eq!(versions(&core, "same").await, (1, vec!["same".to_string()]), "nobody else can open it");
         end(home, core).await;
     }
 
@@ -618,6 +619,68 @@ mod tests {
         core.settle_on_stop().await;
         assert!(!core.set.work.join("f").exists());
         solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_without_its_encrypted_copy_is_encrypted_again() {
+        use crate::node::{testing::Solo, verify::{Check, check}};
+        for (name, older_key) in [("small", false), ("big", false), ("big", true)] {
+            let solo = Solo::new("encrypt-again").await;
+            let core = &solo.core;
+            let mut f = solo.share("f", &if name == "big" { big("f") } else { b"small".to_vec() }).await;
+            if older_key {
+                // As when a member was removed since, which gives the pool a new key.
+                let key = [9; 32];
+                core.members.write().unwrap().ring.insert(rand::random(), key);
+                f = core.seal_with(&core.set.work.join("f"), super::super::storage::SealKind::File, &key).await.unwrap().0;
+                core.state.write().unwrap().index.records.get_mut("f").unwrap().heads[0].body = crate::index::Body::File(f.clone());
+                core.rebuild();
+            }
+            std::fs::remove_file(solo.home.join("blobs/data").join(format!("{}.data", f.hash.to_hex()))).ok();
+            core.suspect(f.hash);
+            core.state.write().unwrap().damaged.insert(f.hash);
+            assert_eq!(core.unshared().await.unwrap(), 1, "this device could leave with the only copy");
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            while core.unshared().await.unwrap() > 0 {
+                assert!(std::time::Instant::now() < end, "{name}, older key {older_key}: not encrypted again");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(check(&core.store, f.hash).await.unwrap(), Check::Verified);
+            assert_eq!(solo.file("f"), f);
+            solo.end().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_touched_copy_does_not_bring_back_what_others_replaced() {
+        use crate::{index::Body, node::testing::{Solo, stranger}};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for (deleted, edited) in [(false, false), (true, false), (false, true), (true, true)] {
+            let solo = Solo::new("touched").await;
+            let core = &solo.core;
+            let other = solo.share("other", b"newer").await;
+            let path = core.set.work.join("f");
+            std::fs::write(&path, "old").unwrap();
+            // It does not give way before the test is through.
+            core.pins.lock().unwrap().insert(path.metadata().unwrap().ino(), 1);
+            core.import_now().await;
+            solo.published().await;
+            solo.cover("f", stranger(), if deleted { Body::Deleted } else { Body::File(other) });
+            if edited {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            } else {
+                std::fs::File::options().append(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(9)).unwrap();
+            }
+            core.import_now().await;
+            {
+                let st = core.state.read().unwrap();
+                let heads = &st.index.records["f"].heads;
+                let back = heads.iter().any(|h| matches!(&h.body, Body::File(f) if f.plain == *blake3::hash(b"old").as_bytes()));
+                assert_eq!(back, edited, "deleted {deleted}, edited {edited}");
+                assert!(st.staged["f"].is_clean());
+            }
+            solo.end().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
