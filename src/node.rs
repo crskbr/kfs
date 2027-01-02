@@ -499,6 +499,7 @@ struct StatusKey {
     readable: bool,
     online: Vec<EndpointId>,
     target: usize,
+    extends: bool,
     transient: bool,
     uncounted: bool,
     counted: Vec<EndpointId>,
@@ -1283,6 +1284,11 @@ impl Core {
     /// Whether others count on this device to hold copies. A phone never does.
     fn keeps_copies(&self) -> bool {
         !self.set.uncounted()
+    }
+
+    /// Whether files stay where they were added. Then no device makes copies by itself.
+    pub(crate) fn extends(&self) -> bool {
+        self.members.read().unwrap().view.extends()
     }
 
     fn copies_target(&self) -> u8 {
@@ -2716,7 +2722,7 @@ impl Core {
             (peer.online() && peer.ann.stable && !peer.ann.transient).then_some((id, peer.ann.capacity?))
         }).collect();
         let compute_copies = || (m.role != Some(Role::Storage) || st.wanted_known).then(|| {
-            let target = m.view.replicas();
+            let (target, extends) = (m.view.replicas(), m.view.extends());
             let total_capacity = boxes.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(*c));
             let usable_capacity = usable_capacity(boxes.iter().map(|(_, c)| *c).collect(), target as usize);
             let mut counts = HashMap::with_capacity(st.wanted.len());
@@ -2733,14 +2739,14 @@ impl Core {
                     }
                 }
                 least = least.min(n);
-                let missing = (target as usize).saturating_sub(n);
+                let missing = if extends { 0 } else { (target as usize).saturating_sub(n) };
                 if missing > 0 { short_blobs += 1 }
                 short_bytes = short_bytes.saturating_add(size.saturating_mul(missing as u64));
                 counts.insert(*hash, n);
             }
             let short_items = if m.role == Some(Role::Storage) { short_blobs } else {
                 tree.nodes.values().filter(|n| match &n.kind {
-                    crate::index::Kind::File(f) => !st.all_blobs(f, |h| counts.get(h).copied().unwrap_or(0) >= target as usize),
+                    crate::index::Kind::File(f) => !extends && !st.all_blobs(f, |h| counts.get(h).copied().unwrap_or(0) >= target as usize),
                     _ => false,
                 }).count()
             };
@@ -2783,6 +2789,7 @@ impl Core {
             role: m.role,
             online,
             target: m.view.replicas() as usize,
+            extends: m.view.extends(),
             readable: m.role.is_some_and(Role::trusted) && m.view.epoch().is_some_and(|(_, id)| m.ring.contains_key(&id)),
             transient,
             uncounted,
@@ -3063,7 +3070,7 @@ impl Core {
             cache_limit: if self.set.whole_disk() { self.volume().1 } else { self.set.cache_limit() },
             cache_limited: self.set.cache_limited(),
             replicas: m.view.replicas() as usize,
-            mode: if m.view.replicas() == 1 { "extend" } else { "replicate" }.into(),
+            mode: if m.view.extends() { "extend" } else { "replicate" }.into(),
             availability: if uncounted { "unstable" } else { "stable" }.into(),
             copies: counts.copies.clone(),
             no_room: self.room.lock().unwrap().blobs,
@@ -3114,7 +3121,7 @@ impl Core {
         let role = self.role();
         let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
         // Read before the lock below is held: taking it twice can deadlock with a writer.
-        let (target, keep) = (self.copies_target(), self.keep_history());
+        let (target, keep, choice) = (self.copies_target(), self.keep_history(), self.members.read().unwrap().view.copy_choice());
         let backup = role == Some(Role::Storage);
         let reported = self.members.read().unwrap().view.governed.as_ref().and_then(|g| {
             let mut settings = g.settings.get(&self.ep.id())?.clone();
@@ -3157,7 +3164,7 @@ impl Core {
             transient: self.set.transient,
             complete: counts.complete && self.unindexed.load(Ordering::Relaxed) == 0,
             capacity: self.keeps_copies().then(|| self.room_for_pool(counts.holds_bytes)),
-            copies: Some(target),
+            copies: Some(choice),
             recovery_unsaved: self.set.home.join("recovery.key").exists(),
         }
     }

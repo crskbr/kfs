@@ -225,6 +225,27 @@ fn leave_order_and_resume() {
 }
 
 #[test]
+fn with_extend_files_that_stay_here_do_not_wait_but_leaving_still_warns() {
+    let app = App::new();
+    app.create();
+    let pool = app.start();
+    app.import(&pool, b"only copy");
+    until(|| pool.status().unwrap().unindexed == 0);
+    let waits = || {
+        let s = pool.status().unwrap();
+        let mut shown = Vec::new();
+        pool.call(|s| Ok(s.view(|v| v.walk(&mut |p| shown.push(p.only_here))))).unwrap();
+        (s.only_here, s.only_here_bytes > 0, shown)
+    };
+    assert_eq!(waits(), (1, true, vec![true]));
+    pool.call(|s| Ok(s.set_copies(Some(0), true)?)).unwrap();
+    assert_eq!(waits(), (0, false, vec![false]));
+    let root = text(app.dir.path());
+    assert!(matches!(app.engine.leave("test".into(), root, false, false), Err(UnsafeLeave { only_here: 1, .. })));
+    assert!(pool.status().is_ok());
+}
+
+#[test]
 fn leaving_names_the_files_whose_copies_are_damaged() {
     let app = App::new();
     app.create();

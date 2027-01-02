@@ -215,7 +215,7 @@ impl Order {
                     && !name.contains('/') && !name.chars().any(char::is_control), "invalid pool name");
                 // A local pool home also disallows these path characters and hidden names.
                 crate::layout::validate(name)?;
-                ensure!(copies.is_none_or(|n| (1..=8).contains(&n)), "invalid copy count");
+                ensure!(copies.is_none_or(|n| n <= 8), "invalid copy count");
                 check_members(members)?;
                 ensure!(members.iter().any(|member| member.device == self.executor),
                     "maker is not a named member");
@@ -233,7 +233,7 @@ impl Order {
                     "a backup server keeps every file and has no folder");
             }
             Action::SetCopies { previous, copies } => {
-                ensure!((1..=16).contains(previous) && (1..=16).contains(copies) && previous != copies, "invalid copy targets");
+                ensure!(*previous <= 16 && *copies <= 16 && previous != copies, "invalid copy targets");
             }
             Action::SetHistory { previous, days } => {
                 ensure!(keep_of(*previous).valid() && keep_of(*days).valid() && previous != days, "invalid history times");
@@ -290,7 +290,8 @@ impl Order {
                 action.push(7);
                 action.extend_from_slice(&(name.len() as u16).to_be_bytes());
                 action.extend_from_slice(name.as_bytes());
-                action.push(copies.unwrap_or(0));
+                // Zero stands for no choice here, so Extend, which is 0 copies, needs another value.
+                action.push(match copies { None => 0, Some(0) => 255, Some(n) => *n });
                 encode_members(&mut action, members);
             }
             Action::SetCopies { previous, copies } => action.extend_from_slice(&[10, *previous, *copies]),
@@ -900,6 +901,9 @@ mod tests {
         create.id = Hex32([10; 32]);
         create.pool_id = "00".repeat(32);
         create.action = Action::CreatePool { name: "family".into(), copies: Some(2), members: members.clone() };
+        let mut extend = create.clone();
+        extend.id = Hex32([17; 32]);
+        extend.action = Action::CreatePool { name: "family".into(), copies: Some(0), members: members.clone() };
         let mut add = base.clone();
         add.id = Hex32([11; 32]);
         let others: Vec<_> = members.into_iter().filter(|m| m.device != base.executor).collect();
@@ -923,7 +927,7 @@ mod tests {
         extended["action"]["settings"]["cache_days"] = 7.into();
         assert!(serde_json::from_value::<Order>(extended).is_err());
         let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
-            ("add_devices", add), ("set_device", set), ("accept_pool", accept), ("set_offline", offline), ("add_backups", backups), ("set_fallback", fallback)].into_iter().map(|(name, order)| {
+            ("add_devices", add), ("set_device", set), ("accept_pool", accept), ("set_offline", offline), ("add_backups", backups), ("set_fallback", fallback), ("create_pool_extend", extend)].into_iter().map(|(name, order)| {
             serde_json::json!({"name":name, "order":order,
                 "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
                 "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())})
@@ -947,7 +951,7 @@ mod tests {
             altered.action = Action::CreatePool { name: bad.into(), copies: None, members: vec![member.clone()] };
             assert!(altered.validate().is_err(), "accepted {bad:?}");
         }
-        for invalid in [0, 9] {
+        for invalid in [9, 255] {
             let mut altered = order.clone();
             altered.action = Action::CreatePool { name: "pool".into(), copies: Some(invalid), members: vec![member.clone()] };
             assert!(altered.validate().is_err());

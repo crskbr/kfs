@@ -491,9 +491,9 @@ struct PoolRow: View {
             }
             if unindexed > 0 { return ("Still indexing \(count(unindexed, "file"))", "clock", .secondary) }
             guard status.files > 0 || status.role == "storage" else { return nil }
-            return copies.target == 1
-                ? ("Extend · One stable copy required", "externaldrive", .secondary)
-                : ("Replicate ×\(copies.target) · Copy target met", "checkmark.circle", .secondary)
+            return status.mode == "extend"
+                ? ("Extend · Files stay where they are added", "externaldrive", .secondary)
+                : ("\(copies.target > 2 ? "Custom" : "Replicate") (\(copies.target)) · Copy target met", "checkmark.circle", .secondary)
         }
         if status.mode != nil { return nil }
         let needsBackup = status.inventory?.needsBackup ?? status.onlyHere ?? 0
@@ -673,22 +673,26 @@ struct DevicesSheet: View {
 }
 
 private struct StoragePicker: View {
+    /// Zero is Extend.
     @Binding var copies: Int
-    let original: Int
 
     var body: some View {
-        Picker("Mode", selection: Binding(
-            get: { copies == 1 },
-            set: { copies = $0 ? 1 : max(2, original) }
+        Picker("Copies", selection: Binding(
+            get: { min(copies, 3) },
+            set: { copies = $0 }
         )) {
-            Text("Extend").tag(true)
-            Text("Replicate").tag(false)
+            Text("Extend").tag(0)
+            Text("Replicate (1)").tag(1)
+            Text("Replicate (2)").tag(2)
+            Text("Custom").tag(3)
         }
-        if copies > 1 {
-            Stepper("Stable copies per file: \(copies)", value: $copies, in: 2...16)
+        if copies > 2 {
+            Stepper("Stable copies per file: \(copies)", value: $copies, in: 3...16)
         }
-        Text(copies == 1
-             ? "The pool keeps one copy per file. Losing a stable device can permanently lose files."
+        Text(copies == 0
+             ? "Files stay on the device where they are added, and no copies are made. Losing a device permanently loses its files."
+             : copies == 1
+             ? "At least one stable device has each file. Losing it can permanently lose files."
              : "Each copy needs a different stable device. Only admins can change the pool’s storage policy.")
             .font(.callout).foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -740,7 +744,7 @@ struct SettingsSheet: View {
             Text("Settings for \(pool.name)").font(.title3.bold())
             Form {
                 Section("Pool storage") {
-                    StoragePicker(copies: $copies, original: original.copies)
+                    StoragePicker(copies: $copies)
                         .disabled(!isAdmin || pool.status?.mode == nil)
                     if let current = pool.status?.copies, current.target == copies {
                         let usable = ByteCountFormatter.string(fromByteCount: Int64(clamping: current.usableCapacity), countStyle: .file)
@@ -803,8 +807,10 @@ struct SettingsSheet: View {
             Button("Cancel", role: .cancel) {}
             Button("Reduce Protection", role: .destructive) { save() }
         } message: {
-            Text(copies == 1
-                 ? "Extend keeps just one stable copy of each file. If a device fails, its files can be lost permanently."
+            Text(copies == 0
+                 ? "With Extend no copies are made. If a device fails, the files added there can be lost permanently."
+                 : copies == 1
+                 ? "The pool keeps just one stable copy of each file. If a device fails, its files can be lost permanently."
                  : "The pool may remove extra copies. With \(copies) stable copies per file, fewer device failures can be tolerated.")
         }
     }
@@ -926,7 +932,7 @@ struct AddSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .onSubmit(submit)
             if mode == .create {
-                StoragePicker(copies: $copies, original: 2)
+                StoragePicker(copies: $copies)
             }
             if mode == .join {
                 HStack {
@@ -950,11 +956,11 @@ struct AddSheet: View {
         .frame(width: 380)
         .disabled(busy)
         .interactiveDismissDisabled(busy)
-        .alert("Create a pool with one copy per file?", isPresented: $confirmExtend) {
+        .alert(copies == 0 ? "Create a pool without copies?" : "Create a pool with one copy per file?", isPresented: $confirmExtend) {
             Button("Cancel", role: .cancel) {}
-            Button("Create with Extend", role: .destructive) { performSubmit() }
+            Button("Create", role: .destructive) { performSubmit() }
         } message: {
-            Text("If a stable device fails, the files it holds can be lost permanently.")
+            Text("If a device fails, the files it holds can be lost permanently.")
         }
         .sheet(isPresented: $scanning) { InviteScanner { text = $0 } }
         .sheet(isPresented: $showingIdentity) {
@@ -966,7 +972,7 @@ struct AddSheet: View {
 
     private func submit() {
         guard !trimmed.isEmpty, !busy else { return }
-        if mode == .create && copies == 1 { confirmExtend = true } else { performSubmit() }
+        if mode == .create && copies < 2 { confirmExtend = true } else { performSubmit() }
     }
 
     private func performSubmit() {

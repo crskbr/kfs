@@ -357,7 +357,7 @@ struct SettingsTests {
         precondition(limited.availability == .unstable && limited.limitSpace && limited.gb == 10)
         precondition(limited.copies == 3 && current.copies?.shortItems == 1)
         let extended = try decodeStatus(#""availability":"stable","mode":"extend","replicas":1,"#)
-        precondition(PoolSettings(status: extended).copies == 1)
+        precondition(PoolSettings(status: extended).copies == 0)
 
         func check(_ from: PoolSettings, _ to: PoolSettings, _ expected: [String], line: UInt = #line) {
             let actual = settingsArguments(pool: "docs", from: from, to: to)
@@ -381,10 +381,11 @@ struct SettingsTests {
         precondition(limited.sendsCacheBytes(from: unlimited))
         precondition(!stable.sendsCacheBytes(from: limited))
         precondition(storageArguments(copies: 2).isEmpty)
-        precondition(storageArguments(copies: 1) == ["--mode", "extend", "--acknowledge-risk"])
+        precondition(storageArguments(copies: 0) == ["--mode", "extend", "--acknowledge-risk"])
+        precondition(storageArguments(copies: 1, previous: 0) == ["--mode", "replicate", "--replicas", "1", "--acknowledge-risk"])
         precondition(storageArguments(copies: 16) == ["--mode", "replicate", "--replicas", "16"])
         var extend = stable
-        extend.copies = 1
+        extend.copies = 0
         check(stable, extend, ["--pool=docs", "set", "--mode", "extend", "--acknowledge-risk"])
         check(extend, stable, ["--pool=docs", "set", "--mode", "replicate", "--replicas", "3"])
         var edited = stable

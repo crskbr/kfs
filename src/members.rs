@@ -135,7 +135,8 @@ pub enum Body {
     /// Names the previous grant hash so every updated peer can trace the permission
     /// back to its human-approved origin epoch.
     RenewEnrollment { user: EndpointId, previous: OpHash },
-    /// Desired copies on distinct stable devices. None restores the pool default.
+    /// Desired copies on distinct stable devices. Zero is Extend: files stay where they were
+    /// added, and no device makes copies by itself. None restores the pool default.
     SetCopies { number: u32, copies: Option<u8> },
     /// By the root, right after it admits itself: from now on only orders signed by one of
     /// these passkeys, and the root, change who is in the pool. See `governed`.
@@ -434,7 +435,7 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
         Body::UserName { sealed, .. } => ensure!(sealed.is_empty() || (41..=40 + MAX_NAME).contains(&sealed.len()), "bad label size"),
         Body::Epoch { number, .. } => ensure!(*number >= 1, "epoch numbers start at 1"),
         Body::KeepHistory { keep, .. } => ensure!(keep.valid(), "history is kept for 1 to 3650 days, or forever"),
-        Body::SetCopies { copies, .. } => ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default"),
+        Body::SetCopies { copies, .. } => ensure!(copies.is_none_or(|n| n <= 16), "copies must be 1 to 16, 0 to extend, or default"),
         Body::Founding { founding } => {
             ensure!(op.author == *pool && op.n == 2, "only the root founds a pool, once");
             founding.validate()?;
@@ -1117,9 +1118,9 @@ impl Log {
         self.push(me, Body::KeepHistory { number, keep }, now).map(drop)
     }
 
-    /// Admin only. Set the pool's copy target, or restore the default.
+    /// Admin only. Set the pool's copy target, or restore the default. Zero is Extend.
     pub fn set_copies(&mut self, me: &SecretKey, copies: Option<u8>, now: u64) -> Result<()> {
-        ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default");
+        ensure!(copies.is_none_or(|n| n <= 16), "copies must be 1 to 16, 0 to extend, or default");
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can change copies");
         ensure!(view.keyed.contains(&me.public()), NO_KEY_YET);
@@ -1938,10 +1939,22 @@ impl View {
         self.copies.and_then(|c| c.2)
     }
 
-    /// One stable copy extends capacity. Two or more replicate the data.
+    /// Whether files stay on the devices where they were added, and no device makes copies by
+    /// itself. A device still drops a copy only if `replicas` others have it.
+    pub fn extends(&self) -> bool {
+        self.copies() == Some(0)
+    }
+
+    /// What the pool is set to: a number of copies, or zero for Extend.
     /// Keep the signed setting optional so older logs and resets need no migration.
-    pub fn replicas(&self) -> u8 {
+    pub fn copy_choice(&self) -> u8 {
         self.copies().unwrap_or(2)
+    }
+
+    /// How many stable devices must have a file before another may drop it. In Extend that is
+    /// one, though no device makes that copy by itself.
+    pub fn replicas(&self) -> u8 {
+        self.copy_choice().max(1)
     }
 
     pub fn keep(&self) -> Keep {
@@ -3051,6 +3064,29 @@ mod tests {
     }
 
     #[test]
+    fn extend_is_a_target_of_zero_that_still_needs_one_copy_before_a_drop() {
+        let (_root, creator, mut log, _k1) = pool();
+        let other = join(&mut log, &creator.key, Role::Admin, "other");
+        give_key(&mut log, &creator, &other);
+        let seen = |log: &Log| (log.view().extends(), log.view().copy_choice(), log.view().replicas());
+        assert_eq!(seen(&log), (false, 2, 2));
+        log.set_copies(&creator.key, Some(0), NOW).unwrap();
+        assert_eq!(seen(&log), (true, 0, 1));
+        assert_eq!(seen(&Log::decode(log.pool, &log.encode()).unwrap()), (true, 0, 1));
+        // Two changes made apart: the higher number wins on every device.
+        let (mut a, mut b) = (log.clone(), log.clone());
+        a.set_copies(&creator.key, Some(1), NOW).unwrap();
+        b.set_copies(&other.key, Some(3), NOW).unwrap();
+        b.set_copies(&other.key, Some(0), NOW).unwrap();
+        let (from_a, from_b) = (a.ops(), b.ops());
+        a.merge(from_b);
+        b.merge(from_a);
+        assert_eq!((seen(&a), seen(&b)), ((true, 0, 1), (true, 0, 1)));
+        a.set_copies(&creator.key, Some(1), NOW).unwrap();
+        assert_eq!(seen(&a), (false, 1, 1));
+    }
+
+    #[test]
     fn only_admins_set_how_long_history_is_kept() {
         let (_root, creator, mut log, _k1) = pool();
         let ed = join(&mut log, &creator.key, Role::Editor, "ed");
@@ -3107,7 +3143,6 @@ mod tests {
         give_key(&mut log, &creator, &other);
         assert_eq!(log.view().copies(), None);
         assert!(log.set_copies(&editor.key, Some(2), NOW).is_err());
-        assert!(log.set_copies(&creator.key, Some(0), NOW).is_err());
         assert!(log.set_copies(&creator.key, Some(17), NOW).is_err());
         log.set_copies(&creator.key, Some(2), NOW).unwrap();
         let (mut a, mut b) = (log.clone(), log.clone());
@@ -3739,6 +3774,17 @@ mod tests {
         let create = Action::CreatePool { name: "family".into(), copies: Some(2), members: named(devices) };
         let founding = Founding { passkeys: vec![passkey(7).0], create: ordered(None, devices[0], create, 7) };
         Log::found(root, &devices[0].device, founding, NOW).unwrap().0
+    }
+
+    #[test]
+    fn a_console_pool_can_be_made_to_extend() {
+        let (root, a) = (SecretKey::generate(), who("a"));
+        let create = Action::CreatePool { name: "family".into(), copies: Some(0), members: named(&[&a]) };
+        let founding = Founding { passkeys: vec![passkey(7).0], create: ordered(None, &a, create, 7) };
+        let mut log = Log::found(&root, &a.device, founding, NOW).unwrap().0;
+        assert_eq!((log.view().extends(), log.view().replicas()), (true, 1));
+        log.set_copies(&a.key, Some(2), NOW).unwrap();
+        assert_eq!((log.view().extends(), log.view().replicas()), (false, 2));
     }
 
     fn order(log: &mut Log, by: &Who, action: Action) -> Result<()> {

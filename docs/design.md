@@ -900,9 +900,9 @@ handled one by one as they arrive, and the mount gets its turn every 50 ms while
 and 256 MB for each of the others. Each bucket is refused beyond 64 MB, so an index whose buckets would be
 larger is split into more of them.
 
-The pool sets how many distinct stable devices should hold each encrypted blob. Extend
-asks for one copy, so losing its holder can lose the data. Replicate asks for two to
-sixteen, with two as the default. A file split into chunks needs its list and every chunk
+The pool sets how many distinct stable devices should hold each encrypted blob: one to
+sixteen, with two as the default. With one, losing its holder can lose the data. Extend
+makes no copies at all. A file split into chunks needs its list and every chunk
 protected. Different chunks can be on different devices.
 
 In a manually created pool any stable computer can hold a copy, including a reader.
@@ -936,9 +936,9 @@ for more data is limited by both that allowance and the disk budget. A transient
 count, since its ordinary blob listing can omit copies it may drop. Only the listing is
 used for transfers, replication and eviction.
 
-An admin may set `copies` to 1 through 16 in the signed member log, or clear it. In a pool made
+An admin may set `copies` to 0 through 16 in the signed member log, or clear it. In a pool made
 in the console any device except a backup server may. Selecting
-Extend or lowering the target requires acknowledging possible data loss. Like the
+Extend, one copy or lowering the target requires acknowledging possible data loss. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
 tie. Wall clocks do not choose the value. Storage devices can read this operation without a
 pool key. A missing or cleared value means two copies, regardless of any old local
@@ -955,8 +955,11 @@ checks that there is room for that one and goes on. Above 256 MB it asks for the
 copy a blob only if the size in the list is right.
 
 For each blob, stable devices use a rendezvous score `-ln(U) / capacity`, where U is made
-from the blob hash and device ID. The N lowest eligible scores win. A complete holder is
-eligible. A missing holder must announce enough free space. This spreads equal-sized boxes
+from the blob hash and device ID. Complete holders count first, whatever their scores. If M of the N copies are
+missing, the M lowest eligible scores among the other devices win. So a file added on a stable device is one of its
+copies, and no more are made than are missing. Older builds let the N lowest scores of all win, holders
+included. Those are never fewer devices, so together they can make more copies but never leave one out.
+Such a device must announce enough free space. This spreads equal-sized boxes
 roughly evenly and gives a larger box proportionally more blobs. A full box falls out of the
 missing candidates, so the next box takes its place. Free space is only a claim: a box that
 has completed nothing for 15 minutes while copies are owed is passed over until it does. A single blob owed for a day is copied by the next box in
@@ -971,10 +974,9 @@ takes a server's last slot from a file that has too few copies. Servers that are
 therefore leave files on computers. The copy loop launches at most eight
 placement moves per two-second pass, with the existing transfer budget, and checks disk space
 again before each transfer. Joining, removal and a changed limit alter the candidate set.
-In Replicate, extra copies may remain while there is room. A blob that has its N copies
-moves only when that lets a nearly full device drop one. Extend also moves uploads off
-a writer with room to spare, and releases idle surplus copies even without space pressure.
-In both modes the new holder must rank ahead of the old one in the order of deletion below.
+Extra copies may remain while there is room, except with a target of one, which
+releases idle surplus copies even without space pressure. A blob that has its N copies
+moves only when that lets a nearly full device drop one. The new holder must rank ahead of the old one in the order of deletion below.
 Servers make these moves between servers. Computers make them between computers only when servers
 are too few, as below, since otherwise no deletion goes by a copy on a computer.
 A stable device repairs shortages before making these moves, so moving an extra copy
@@ -986,6 +988,12 @@ listing gets a fresh 15-minute grace period. A server reserves only servers' lis
 member is excluded immediately. If no online stable device has a complete copy, the grace period is bypassed so an online
 computer can supply it. A partition can therefore produce extra copies. After reconnection,
 the normal surplus checks apply. An unavailable file still needs a source.
+
+Extend is a `SetCopies` of zero. In the order that makes a pool it is signed as 255, since zero
+there stands for no choice. A device then fetches only marked paths, files that are opened, and a damaged copy
+of its own that no stable device has whole. Nothing counts as short. Dropping a copy still follows the rules for a target of one:
+a stable device must hold it. So a full laptop keeps what only it has, and also what it opened from
+another laptop. Letting it rely on that one instead would need a promise that no build gives.
 
 Until a stable device knows the wanted list, for example after a restart, it treats every
 complete blob as wanted. Capacity can change while announcements are delayed, so the weighted
@@ -1037,7 +1045,7 @@ of that drop for most of 30 seconds, could outlast it. Announcements normally ar
 seconds, and this is accepted.
 
 When N holders already
-exist in Replicate, a device makes a placement move only while another server has less than a tenth
+exist, a device makes a placement move only while another server has less than a tenth
 of its capacity free, or no room for one more blob of that size. The receiving device needs room
 for two blobs of that size, so one slot stays free after the move. A box that just freed a slot
 under pressure does not immediately copy the surplus again. An incomplete download may always
@@ -1201,6 +1209,8 @@ generated on this device carry that name in the existing ticket field.
   availability. They can download from peers without the stable marker but do not rely on them to
   satisfy the target or release a wanted copy. Upgrade all holders before relying on the
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
+- Up to 0.4.3 a `SetCopies` of zero is kept but ignored, so such a device goes by the target before
+  it and keeps at least as many copies as asked for. It cannot join a pool made in the console with Extend.
 - A device that does not know `accept_pool` could not read a list of orders with one in it.
   Devices therefore report `can_accept_pools`, and the console refuses the order for others. The same
   goes for `add_backups` and `can_add_backups`, for the device that carries it out and for the one it adds.

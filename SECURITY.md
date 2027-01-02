@@ -116,7 +116,8 @@ may collide and never prove identity. Its view still says things about the files
 - **Pool copy target.** Storage devices can read the signed copy target and see which devices
   announce themselves as stable, and which of those say they are computers. They see
   capacity, free space and encrypted blob holdings.
-  Extend requires just one stable copy. Losing that device can permanently lose data.
+  With Extend no copies are made, so losing the device where a file was added permanently loses
+  it. Replicate (1) requires just one stable copy. Losing that device can permanently lose data.
   Replicate needs enough distinct stable devices online with room for all the required
   copies. Devices can share a failure, for example if they use the same physical disk.
   Keep an independent backup.
