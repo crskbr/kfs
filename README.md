@@ -1031,7 +1031,8 @@ file. What differs is how each is set up, which you also choose in the console:
   servers that hold them or have room. It is for a computer that stays in one place and is usually
   on. Files move from it to the servers: a server with room makes its own copy, and the computer
   gives up its copy only once enough **servers** have shown theirs, a few minutes after it stops
-  counting it. Servers that are nearly full can leave files on computers. In Replicate it then keeps the file while it has
+  counting it. Servers that are nearly full can leave files on computers. With fewer servers than
+  copies wanted, computers also move files among themselves. In Replicate it then keeps the file while it has
   room, for quick access, and drops it when it needs the space; in Extend it drops it at once. Its
   copies count toward the target meanwhile. Choose Portable for a computer that is often off or
   moves around. A device added as a computer stores copies like a server until you choose **Leave

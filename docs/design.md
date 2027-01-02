@@ -970,8 +970,9 @@ again before each transfer. Joining, removal and a changed limit alter the candi
 In Replicate, extra copies may remain while there is room. A blob that has its N copies
 moves only when that lets a nearly full device drop one. Extend also moves uploads off
 a writer with room to spare, and releases idle surplus copies even without space pressure.
-In both modes the new holder must rank ahead of the old one in the order of deletion below. Only
-servers make these moves, and only from servers, since no deletion goes by a copy on a computer.
+In both modes the new holder must rank ahead of the old one in the order of deletion below.
+Servers make these moves between servers. Computers make them between computers only when servers
+are too few, as below, since otherwise no deletion goes by a copy on a computer.
 A stable device repairs shortages before making these moves, so moving an extra copy
 cannot take space from a repair the device is ready to make.
 
@@ -992,8 +993,8 @@ earliest N holders in that chain cannot all delete; following the chain ends at 
 holders. Older builds use the same order and count every holder, so what a server relies on is a
 part of what they would, and they mix safely.
 
-A computer may drop what any N servers hold, in any order, so no order keeps two devices from
-relying on each other. It drops in two steps instead. When it would drop a copy that the pool
+A computer may drop what any N servers hold, in any order, so no order keeps a computer and a
+server from relying on each other. It drops in two steps instead. When it would drop a copy that the pool
 wants, it only leaves the blob out of what it says it holds, as complete or partial, and keeps
 it. This copy no longer counts in its own status either. 150 seconds after the first announcement
 without the blob has gone out, it may drop it, if N servers still show it. By then every member
@@ -1013,6 +1014,15 @@ who they know as members. A server or an older build that still takes a computer
 rely on it, but only until the computer's withdrawal reaches it, long before the computer drops.
 A device goes by the tier its peers announced and by its own setting, never by the member log or
 the console.
+
+A pool can have fewer than N members that keep copies and are servers, as a pool of only Macs
+does. A computer then also goes by computers ahead of it in the fixed order, so that copies can
+still move and be dropped among them. Every member that keeps copies counts as a server unless it
+has announced that it is a computer, also one that is offline or was never heard from, and this
+is read again before each deletion. The same two steps apply, and a copy that was left out of a
+listing is never relied on. Either the wait or the order is enough to keep computers safe from
+each other, whatever the number of servers is believed to be. The order is what lets one of two drop: in any order each
+could stop listing its copy for the other, find the other's gone and list its own again.
 
 The wait covers one device that relied on the computer. A chain of three, each dropping a copy
 while relying on a proof from the one before that had just dropped its own, and each not hearing
