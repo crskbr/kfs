@@ -2506,11 +2506,19 @@ impl Core {
     }
 }
 
+/// What `export` did.
+#[derive(Default)]
+pub struct Exported {
+    /// How many files got another name because the disk takes theirs for the name of a
+    /// different file, as macOS does when names differ only in capitals.
+    pub renamed: usize,
+    /// Files and folders that could not be saved, and why.
+    pub failed: Vec<(String, String)>,
+}
+
 /// Decrypt every file stored in full on this device into `dest`, except those already
-/// there. For a pool that is not running. Returns how many files got another name because
-/// the disk takes theirs for the name of a different file, as macOS does when names
-/// differ only in capitals.
-pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
+/// there. For a pool that is not running. Goes on after a file that cannot be saved.
+pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<Exported> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
     let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
     let store = open_store(home, true).await?;
@@ -2518,81 +2526,87 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
         let (index, _) = load_index(&store, home, &ring).await?;
         let records = index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
         let tree = Tree::build(records, &HashSet::new(), &Tree::empty(), now_ms());
+        let mut out = Exported::default();
         for dir in tree.dirs_under("") {
-            real_folder(dest, &dir)?;
+            if let Err(e) = real_folder(dest, &dir) {
+                out.failed.push((dir, format!("{e:#}")));
+            }
         }
         std::fs::create_dir_all(home.join("tmp"))?;
         // A file appears under its own name only once it is complete: trying again after an
         // interruption takes what is there for finished, and then deletes the pool's copy.
         let id = blake3::hash(home.as_os_str().as_encoded_bytes()).to_hex();
         let part = dest.join(format!(".puddle-unfinished-{}", &id[..16]));
-        let mut renamed = 0;
         for (path, f, mtime) in tree.files_under("") {
-            if !store.blobs().has(f.hash).await? {
-                continue;
+            match export_one(&store, home, dest, &part, &path, f, mtime).await {
+                Ok(renamed) => out.renamed += usize::from(renamed),
+                Err(e) => out.failed.push((path, format!("{e:#}"))),
             }
-            // For a chunked file, decode its list and ensure every chunk is present locally.
-            let chunk_list = if f.is_chunked() {
-                let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
-                ensure!(raw.len() as u64 == f.sealed(), "chunk list size mismatch");
-                let plain = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw)?;
-                let list = chunks::decode(&plain, f.len())?;
-                let mut seen = HashSet::new();
-                let mut complete = true;
-                for c in list.chunks() {
-                    if seen.insert(c.hash) && !store.blobs().has(c.hash).await? {
-                        complete = false;
-                        break;
-                    }
-                }
-                if !complete {
-                    continue;
-                }
-                Some(list)
-            } else {
-                None
-            };
-            let Some(target) = free_place(dest, &path, f)? else { continue };
-            renamed += usize::from(target != dest.join(&path));
-            let sealed = home.join("tmp").join(format!("export-{:016x}", rand::random::<u64>()));
-            std::fs::remove_file(&part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-            let written = async {
-                if let Some(list) = chunk_list {
-                    export_chunked(&store, f, &list, &part, mtime).await?;
-                } else {
-                    store.blobs().export(f.hash, &sealed).finish().await?;
-                    let (path, f, sealed, to) = (path.clone(), f.clone(), sealed.clone(), part.clone());
-                    tokio::task::spawn_blocking(move || {
-                        crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
-                        // One that leads out of the pool is saved as a file that says where to.
-                        if f.is_link()
-                            && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
-                            && crate::index::link_stays(&path, &goal)
-                        {
-                            std::fs::remove_file(&to)?;
-                            return Ok(std::os::unix::fs::symlink(goal, &to)?);
-                        }
-                        finish_exported(&to, f.exec, mtime)
-                    })
-                    .await??;
-                }
-                std::fs::rename(&part, &target)?;
-                std::fs::File::open(target.parent().context("no parent folder")?)?.sync_all()?;
-                anyhow::Ok(())
-            }
-            .await;
-            std::fs::remove_file(&sealed).ok();
-            if written.is_err() {
-                std::fs::remove_file(&part).ok();
-            }
-            written.with_context(|| format!("writing {}", target.display()))?;
         }
         std::fs::remove_file(&part).ok();
-        anyhow::Ok(renamed)
+        anyhow::Ok(out)
     }
     .await;
     store.shutdown().await.ok();
     result.context("saving your files")
+}
+
+/// Save one file, by way of `part`. Does nothing if it is not stored in full, or saved already.
+/// Returns whether it got another name.
+async fn export_one(store: &Store, home: &Path, dest: &Path, part: &Path, path: &str, f: &FileBody, mtime: u64) -> Result<bool> {
+    if !store.blobs().has(f.hash).await? {
+        return Ok(false);
+    }
+    // For a chunked file, decode its list and ensure every chunk is present locally.
+    let chunk_list = if f.is_chunked() {
+        let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
+        ensure!(raw.len() as u64 == f.sealed(), "chunk list size mismatch");
+        let plain = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw)?;
+        let list = chunks::decode(&plain, f.len())?;
+        let mut seen = HashSet::new();
+        for c in list.chunks() {
+            if seen.insert(c.hash) && !store.blobs().has(c.hash).await? {
+                return Ok(false);
+            }
+        }
+        Some(list)
+    } else {
+        None
+    };
+    let Some(target) = free_place(dest, path, f)? else { return Ok(false) };
+    let sealed = home.join("tmp").join(format!("export-{:016x}", rand::random::<u64>()));
+    std::fs::remove_file(part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    let written = async {
+        if let Some(list) = chunk_list {
+            export_chunked(store, f, &list, part, mtime).await?;
+        } else {
+            store.blobs().export(f.hash, &sealed).finish().await?;
+            let (path, f, sealed, to) = (path.to_string(), f.clone(), sealed.clone(), part.to_owned());
+            tokio::task::spawn_blocking(move || {
+                crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
+                // One that leads out of the pool is saved as a file that says where to.
+                if f.is_link()
+                    && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
+                    && crate::index::link_stays(&path, &goal)
+                {
+                    std::fs::remove_file(&to)?;
+                    return Ok(std::os::unix::fs::symlink(goal, &to)?);
+                }
+                finish_exported(&to, f.exec, mtime)
+            })
+            .await??;
+        }
+        std::fs::rename(part, &target)?;
+        std::fs::File::open(target.parent().context("no parent folder")?)?.sync_all()?;
+        anyhow::Ok(())
+    }
+    .await;
+    std::fs::remove_file(&sealed).ok();
+    if written.is_err() {
+        std::fs::remove_file(part).ok();
+    }
+    written?;
+    Ok(target != dest.join(path))
 }
 
 /// Set permissions, mtime and flush a decrypted file before renaming it into place.
@@ -2600,7 +2614,8 @@ fn finish_exported(to: &Path, exec: bool, mtime: u64) -> Result<()> {
     let file = std::fs::File::options().write(true).open(to)?;
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
-    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
+    // Another member may have set a time that this disk cannot store.
+    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime)).ok();
     rustix::fs::fsync(&file)?;
     Ok(())
 }
@@ -2693,6 +2708,50 @@ fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{index::Head, node::testing::{Solo, stranger}};
+
+    /// A head from another member that covers nothing here.
+    fn foreign(body: Body) -> Record {
+        Record { heads: vec![Head { vv: crate::index::Vv::from([(7, 1)]), mtime: u64::MAX, time: 1, author: stranger(), body }], past: vec![] }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_saves_every_other_file_and_deletes_nothing_if_one_is_bad() {
+        let solo = Solo::new("export").await;
+        for i in 0..20 {
+            std::fs::write(solo.core.set.work.join(format!("{i}-good")), format!("good {i}")).unwrap();
+        }
+        let good = solo.share("3-good", b"good 3").await;
+        let mut big = vec![0; 900_000];
+        blake3::Hasher::new().finalize_xof().fill(&mut big);
+        let damaged = solo.share("m-damaged", &big).await;
+        solo.receive("m-wrong-key", foreign(Body::File(FileBody::new(good.hash, good.blob_size(), [3; 32], [4; 32], false))));
+        solo.receive("m-odd-time", foreign(Body::File(good)));
+        solo.published().await;
+        let home = solo.stop().await;
+        let blob = home.join("blobs/data").join(format!("{}.data", damaged.hash.to_hex()));
+        let mut raw = std::fs::read(&blob).unwrap();
+        raw[5000] ^= 1;
+        std::fs::write(&blob, raw).unwrap();
+
+        let user = home.with_extension("user");
+        std::fs::create_dir(&user).unwrap();
+        let (saved, cfg) = (user.join("test (left puddle)"), home.join("config.json"));
+        let leave = |lose| crate::leave(&home, &home, &user, true, lose, None, None);
+        for _ in 0..2 {
+            let e = format!("{:#}", leave(false).unwrap_err());
+            assert!(e.contains("m-damaged") && e.contains("m-wrong-key") && e.contains("--lose-unsaved") && !e.contains("-good"), "{e}");
+            assert!(cfg.exists() && blob.exists());
+        }
+        for i in 0..20 {
+            assert_eq!(std::fs::read(saved.join(format!("{i}-good"))).unwrap(), format!("good {i}").as_bytes());
+        }
+        assert_eq!(std::fs::read(saved.join("m-odd-time")).unwrap(), b"good 3");
+        let done = leave(true).unwrap();
+        assert!(done.contains("Deleted without saving: ") && done.contains("\"m-damaged\" ("), "{done}");
+        assert!(!cfg.exists() && !blob.exists() && !saved.join("m-damaged").exists() && saved.join("0-good").exists());
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
 
     #[test]
     fn weighted_placement_balances_and_moves_only_new_owners() {

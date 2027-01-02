@@ -70,7 +70,7 @@ pub use join::{enroll, request_approval};
 pub use join::{PendingSummary, all_pending_enrollments, cancel_pending_enrollment, pending_enrollment};
 #[cfg(feature = "cli")]
 pub use share::get;
-pub use storage::export;
+pub use storage::{Exported, export};
 
 /// What a device whose key is withheld tells its user.
 const WITHHELD: &str = "the invite this device used had expired, was cancelled, was used by others too, or came from a device without access, so it gets no \

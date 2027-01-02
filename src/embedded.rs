@@ -380,14 +380,15 @@ fn outside(home: &Path, parent: &Path) -> Result<PathBuf> {
     Ok(parent)
 }
 
-/// Resume from the durable marker, even if the keys have already gone.
-pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
+/// Resume from the durable marker, even if the keys have already gone. Fails with `UnsafeLeave`
+/// and deletes nothing if some files cannot be saved, unless `lose_unsaved` is set.
+pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, lose_unsaved: bool) -> Result<Option<PathBuf>> {
     let dir = home(base, name)?;
     ensure!(leave::is_leaving(&dir), Problem::NotRunning);
     let _lock = lock(&dir)?;
     #[cfg(feature = "phone-service")]
     crate::service::phone::before_leaving(base, &*store)?;
-    finish(&dir, name, parent, store, false)
+    finish(&dir, name, parent, store, false, lose_unsaved)
 }
 
 /// Remove a pool whose keys are gone, as after restoring a phone from a backup. It cannot
@@ -404,11 +405,11 @@ pub fn forget(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) 
         }
         leave::prepare(&dir, name, &outside(&dir, parent)?)?;
     }
-    finish(&dir, name, parent, store, true)
+    finish(&dir, name, parent, store, true, false)
 }
 
 /// The caller holds the lock, and the pool is marked as leaving.
-fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_up: bool) -> Result<Option<PathBuf>> {
+fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_up: bool, lose_unsaved: bool) -> Result<Option<PathBuf>> {
     let mut dest = leave::previous(dir)?.ok_or(Problem::NotRunning)?;
     if !dest.try_exists()? {
         // iOS may move the app's folders when it updates the app. The folder then has the
@@ -423,7 +424,13 @@ fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_
         fs::remove_file(leave::marker(dir))?;
         dest.exists().then_some(dest)
     } else {
-        leave::finish(dir, name, dest, Some(store), give_up)?.0.filter(|d| d.exists())
+        leave::finish(dir, name, dest, Some(store), give_up, lose_unsaved).map_err(|e| match e.downcast_ref::<leave::Unsaved>() {
+            Some(unsaved) => {
+                tracing::warn!("some files could not be saved: {unsaved}");
+                Problem::UnsafeLeave { only_here: unsaved.0.len(), last_copies: 0, unindexed: 0 }.into()
+            }
+            None => e,
+        })?.0.filter(|d| d.exists())
     };
     let _ = fs::remove_dir(dir);
     Ok(result)

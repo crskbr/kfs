@@ -331,7 +331,9 @@ impl Engine {
         })
     }
 
-    /// Start before leaving. After interruption call leave again without starting.
+    /// Start before leaving. After interruption call leave again without starting. That also
+    /// goes for `UnsafeLeave` after the pool stopped, which counts the files that could not be
+    /// saved. `force` then deletes them with the rest.
     pub fn leave(&self, name: String, destination: String, force: bool) -> Result<Option<String>> {
         let name = embedded::nfc(&name);
         let pool = self.sessions.lock().unwrap().get(&name).cloned();
@@ -340,6 +342,7 @@ impl Engine {
         if let Some(journal) = &journal && !journal.close()? {
             return Err(EngineError::UnsafeLeave { only_here: 0, last_copies: 0, unindexed: journal.count()? });
         }
+        let lose_unsaved = force && pool.is_none();
         if let Some(pool) = pool {
             pool.guard(|| {
                 let slot = pool.session.write().unwrap();
@@ -355,7 +358,7 @@ impl Engine {
             let _guard = self.enrollment.lock().unwrap_or_else(|e| e.into_inner());
             let _runtime = self.runtime.enter();
             self.drop_files(&name)?;
-            Ok(embedded::finish_leave(&self.base, &name, Path::new(&destination), self.keys.clone())?
+            Ok(embedded::finish_leave(&self.base, &name, Path::new(&destination), self.keys.clone(), lose_unsaved)?
                 .map(|p| p.to_string_lossy().into_owned()))
         })
     }

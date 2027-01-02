@@ -1079,7 +1079,7 @@ mod tests {
         let id = metadata(&home)?.key_store_id.unwrap();
 
         store.fail_delete.store(true, Relaxed);
-        let leave = || crate::leave(&dirs.0, &home, &dirs.0, true, None, Some(store.clone()));
+        let leave = || crate::leave(&dirs.0, &home, &dirs.0, true, false, None, Some(store.clone()));
         assert_eq!(leave().unwrap_err().to_string(), "could not delete this pool's keys");
         assert!(!path(&home).exists() && retired_path(&home).is_file());
         assert!(store.load(&id)?.is_some());

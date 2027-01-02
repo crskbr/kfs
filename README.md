@@ -769,6 +769,10 @@ index, cache and snapshots from this device. Other pools are not touched. If lea
 interrupted, Puddle will not start that pool until you finish with
 `puddle --pool family leave --force`.
 
+If a file cannot be saved, for example because its copy here is damaged, Puddle saves all the
+others, lists the ones it could not save, and deletes nothing. The same command tries
+again. `puddle --pool family leave --force --lose-unsaved` deletes those files with the rest.
+
 ## Storage devices
 
 This is about devices that join with a storage invite. A **Storage box** in a pool made in

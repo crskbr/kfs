@@ -467,6 +467,9 @@ enum Cmd {
         /// Leave even if files would be lost or stop being available
         #[arg(long)]
         force: bool,
+        /// Also delete the files that could not be saved, which an earlier attempt listed
+        #[arg(long, requires = "force")]
+        lose_unsaved: bool,
         /// Folder to save your files in, instead of your home folder
         #[arg(long, hide = true)]
         files_to: Option<PathBuf>,
@@ -1276,9 +1279,9 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                 println!("A running pool applies this within a few seconds.");
             }
         }
-        Cmd::Leave { force, files_to } => {
+        Cmd::Leave { force, lose_unsaved, files_to } => {
             let home = if all { only_pool(&base)? } else { home };
-            println!("{}", puddle::leave(&base, &home, &user, force, files_to.as_deref(), None)?);
+            println!("{}", puddle::leave(&base, &home, &user, force, lose_unsaved, files_to.as_deref(), None)?);
         }
         Cmd::Start(args) => {
             if all && args.mount.is_some() {

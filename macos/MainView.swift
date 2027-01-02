@@ -833,7 +833,11 @@ struct LeaveSheet: View {
             }
             HStack {
                 if result == nil && error != nil {
-                    Button("Leave Anyway", role: .destructive) { leave(force: true) }.disabled(busy)
+                    if unsaved {
+                        Button("Leave Without Them", role: .destructive) { leave(force: true, loseUnsaved: true) }.disabled(busy)
+                    } else {
+                        Button("Leave Anyway", role: .destructive) { leave(force: true) }.disabled(busy)
+                    }
                 }
                 Spacer()
                 if busy { ProgressView().controlSize(.small) }
@@ -851,13 +855,16 @@ struct LeaveSheet: View {
         .frame(width: 380)
     }
 
-    private func leave(force: Bool) {
+    /// Whether puddle stopped because it could not save some files, which it lists.
+    private var unsaved: Bool { error?.contains("--lose-unsaved") == true }
+
+    private func leave(force: Bool, loseUnsaved: Bool = false) {
         guard !busy else { return }
         busy = true
         error = nil
         Task {
             do {
-                result = try await engine.leave(pool, force: force)
+                result = try await engine.leave(pool, force: force, loseUnsaved: loseUnsaved)
             } catch {
                 self.error = error.localizedDescription
             }
