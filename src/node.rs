@@ -827,7 +827,7 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
     let root: Root = wire::read(&store.blobs().get_bytes(root).await?)?;
     for hash in root.buckets.into_iter().flatten() {
         let bytes = store.blobs().get_bytes(hash).await?;
-        for (path, record) in Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)? {
+        for (path, record) in Index::decode_own(&crypto::open_bytes(&key, b"index", &bytes)?, now_ms())? {
             index.merge(&path, &record);
         }
         seen.insert(hash);
@@ -1648,14 +1648,27 @@ impl Core {
     /// Merge one bucket of a listing. `merge` tells whether an item changed anything. After an
     /// error the bucket is merged again with the next announcement that has it.
     fn merged<T>(&self, bucket: Hash, items: Vec<T>, mut merge: impl FnMut(&mut State, T) -> Result<bool>) {
-        let mut st = self.state.write().unwrap();
-        let (mut changed, mut refused) = (false, None);
-        for item in items {
-            match merge(&mut st, item) {
-                Ok(c) => changed |= c,
-                Err(e) => refused = Some(e),
+        /// How long the mount may have to wait for the state.
+        const SLICE: Duration = Duration::from_millis(50);
+        let (mut items, mut refused) = (items.into_iter(), None);
+        let mut st = loop {
+            let (mut st, begun, mut changed) = (self.state.write().unwrap(), Instant::now(), false);
+            let done = loop {
+                let Some(item) = items.next() else { break true };
+                match merge(&mut st, item) {
+                    Ok(c) => changed |= c,
+                    Err(e) => refused = Some(e),
+                }
+                if begun.elapsed() > SLICE { break false }
+            };
+            if changed {
+                st.generation += 1;
+                self.publish.notify_one();
             }
-        }
+            if done { break st }
+            drop(st);
+            std::thread::sleep(Duration::from_millis(1));
+        };
         if st.merged.len() > 200_000 {
             st.merged.clear();
             st.merged.shrink_to_fit();
@@ -1663,10 +1676,6 @@ impl Core {
         match refused {
             None => { st.merged.insert(bucket); }
             Some(e) => tracing::warn!("some changes of another member were not taken over: {e:#}"),
-        }
-        if changed {
-            st.generation += 1;
-            self.publish.notify_one();
         }
     }
 
@@ -1849,7 +1858,7 @@ impl Core {
             });
             // The index and what it needs, unless neither it nor the key has changed.
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
-                |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets()), st.index.encode_older()),
+                |(id, key)| (st.generation, id, listing_key(&key), st.index.parts(), st.index.encode_older()),
             );
             let spared = key.map(|(id, key)| ((st.spared.revision(), id), key)).filter(|(at, _)| last.spared != Some(*at))
                 .map(|(at, key)| (at, st.spared.seal(at.1, &listing_key(&key))));
@@ -3019,6 +3028,36 @@ mod tests {
         core.accept(Signed::new(&ann, &key, &core.pool), true, vec![]);
         assert_eq!(counts(), (true, true));
         solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_over_the_limits_does_not_stop_the_pool_or_leaving() {
+        let solo = testing::Solo::new("heads").await;
+        solo.share("good", b"good").await;
+        let head = |k| crate::index::Head {
+            vv: crate::index::Vv::from([(k, 1)]), mtime: 1, time: 1, author: testing::stranger(), body: Body::Deleted,
+        };
+        let many = |from: u64| Record { heads: (from..from + 1024).map(head).collect(), past: vec![] };
+        solo.receive("p", many(1));
+        solo.receive("p", many(5000));
+        assert_eq!(solo.core.state.read().unwrap().index.records["p"].heads.len(), 1024, "refused");
+        // An earlier version took it over.
+        {
+            let mut st = solo.core.state.write().unwrap();
+            st.index.records.get_mut("p").unwrap().heads.extend(many(5000).heads);
+            st.generation += 1;
+        }
+        solo.core.publish.notify_one();
+        solo.published().await;
+        let solo = solo.restart().await.unwrap();
+        assert!(solo.core.state.read().unwrap().index.records["p"].heads.len() <= 1024);
+        solo.published().await;
+        let home = solo.stop().await;
+        let dest = home.join("exported");
+        std::fs::create_dir(&dest).unwrap();
+        export(&home, &dest, &Config::load_with(&home, None).unwrap()).await.unwrap();
+        assert_eq!(std::fs::read(dest.join("good")).unwrap(), b"good");
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]

@@ -37,6 +37,18 @@ modified time, an author, and a file, a folder or a deletion. When records merge
 - An edit made without seeing a deletion wins over it. Losing an edit is worse than seeing a
   file come back.
 
+A record has limits, because devices refuse what is over them: 1,024 current versions, 4,096
+entries in a version vector, and 8,192 in all of those with more than 16 entries. Only a hostile
+member comes near. If merging would go over a limit, the device keeps what it had and
+does not take over that record, so for this one path the result depends on what came first. No rule
+was found that drops some of the versions, loses none and gives the same result in any order. An
+edit or deletion covers the versions that its device has, which makes room, and the devices
+agree again. An edit that would make its own vector too long covers only the versions that fit, and the others stay as
+conflicts. Records over the limits in another device's list are left out, and the rest of the list is read. Older
+builds refuse the whole bucket of 1 to 4,096 that such a record is in, so a device never sends one.
+Versions before this could save one. At the start it is brought within the limits, with the files for
+which there is no room in the history.
+
 Clocks never decide which edit survives. They only choose which conflicting version keeps the
 plain name: the newest, except that a version some online device can serve goes before one
 that none can. A conflict name that would be too long, or that a file already has, is changed
@@ -648,8 +660,9 @@ number of paths. A device fetches a small root that names each bucket's hash, th
 buckets that changed. The list of blobs a device holds works the same way. Storage devices
 cannot read the index, so they get a separate list of the blobs the pool needs, which names
 every chunk of a large file. Buckets are
-handled one by one as they arrive, and a member's lists are refused beyond 4 GB for the index
-and 256 MB for each of the others.
+handled one by one as they arrive, and the mount gets its turn every 50 ms while one is merged. A member's lists are refused beyond 4 GB for the index
+and 256 MB for each of the others. Each bucket is refused beyond 64 MB, so an index whose buckets would be
+larger is split into more of them.
 
 The pool sets how many distinct stable devices should hold each encrypted blob. Extend
 asks for one copy, so losing its holder can lose the data. Replicate asks for two to

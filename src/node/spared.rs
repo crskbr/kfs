@@ -150,7 +150,7 @@ pub(super) fn save(home: &std::path::Path, sealed: Option<&[u8]>) -> Result<()> 
 impl State {
     /// Merges what a peer says about `path`. Returns true if anything changed.
     pub(super) fn join(&mut self, path: &str, other: &Record, judge: &Judge) -> Result<bool> {
-        let Some(new) = self.index.joined(path, other) else { return Ok(false) };
+        let Some(new) = self.index.joined(path, other)? else { return Ok(false) };
         let old = self.index.records.get(path).map_or(&[][..], |r| &r.heads);
         self.spared.add(path, judge.lost(old, &new))?;
         self.index.records.insert(path.to_string(), new);

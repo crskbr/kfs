@@ -24,6 +24,12 @@ pub const TAG_PREFIX: &str = "\0tag/";
 const PAST_MAX: usize = 30;
 const HEADS_MAX: usize = 1024;
 const VV_MAX: usize = 4096;
+/// Comparing versions takes time for each pair of them and each entry. Of those with more than
+/// `VV_LONG` entries, a record may have only this many entries in all.
+const VV_LONG: usize = 16;
+const VV_TOTAL: usize = 2 * VV_MAX;
+/// Largest plaintext of a bucket that, once sealed, other devices still accept.
+const PART_MAX: usize = crate::wire::MAX_BUCKET as usize - 1024;
 pub(crate) const SIZE_MAX: u64 = 1 << 50;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -278,25 +284,17 @@ impl<'de> Deserialize<'de> for Vv {
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> std::result::Result<Vv, A::Error> {
+                // `fits` checks the length, so that a long one costs only its own record.
                 let cap = access.size_hint().unwrap_or(0).min(64);
                 let mut entries: Vec<(u64, u64)> = Vec::with_capacity(cap);
                 let mut unordered: Option<BTreeMap<u64, u64>> = None;
                 while let Some((k, v)) = access.next_entry::<u64, u64>()? {
                     if let Some(map) = &mut unordered {
-                        if !map.contains_key(&k) && map.len() >= VV_MAX {
-                            return Err(serde::de::Error::custom("version vector too long"));
-                        }
                         map.insert(k, v);
                     } else if entries.last().is_none_or(|&(prev, _)| k > prev) {
-                        if entries.len() >= VV_MAX {
-                            return Err(serde::de::Error::custom("version vector too long"));
-                        }
                         entries.push((k, v));
                     } else {
                         let mut map: BTreeMap<u64, u64> = entries.drain(..).collect();
-                        if !map.contains_key(&k) && map.len() >= VV_MAX {
-                            return Err(serde::de::Error::custom("version vector too long"));
-                        }
                         map.insert(k, v);
                         unordered = Some(map);
                     }
@@ -430,6 +428,47 @@ fn stamp(rec: &Record, now: u64) -> u64 {
     rec.heads.iter().map(|h| h.time).chain(replaced).fold(now, u64::max)
 }
 
+/// Whether other devices accept a record like this.
+fn fits(rec: &Record) -> Result<()> {
+    ensure!(rec.heads.len() <= HEADS_MAX, "too many versions at once");
+    ensure!(rec.heads.iter().all(|h| h.vv.len() <= VV_MAX), "version vector too long");
+    let long: usize = rec.heads.iter().map(|h| h.vv.len()).filter(|n| *n > VV_LONG).sum();
+    ensure!(long <= VV_TOTAL, "version vectors too long");
+    Ok(())
+}
+
+/// A name for the version vector entry of one single change.
+fn own_name(me: &EndpointId, now: u64, path: &str) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(me.as_bytes()).update(&now.to_le_bytes()).update(path.as_bytes());
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// Brings a record that this device saved within the limits. No file is lost: versions for which
+/// there is no room go into the history.
+fn tame(path: &str, rec: &mut Record, now: u64) {
+    canon(rec);
+    if fits(rec).is_ok() {
+        return;
+    }
+    for h in rec.heads.iter_mut().filter(|h| h.vv.len() > VV_MAX) {
+        // No other device has taken it over, so it can be counted anew.
+        h.vv = Vv::from([(own_name(&h.author, h.time, path), 1)]);
+    }
+    let mut all = std::mem::take(&mut rec.heads);
+    all.sort_by_key(|h| (!matches!(h.body, Body::File(_)), Reverse(h.time)));
+    for h in all {
+        let (author, mtime) = (h.author, h.mtime);
+        rec.heads.push(h);
+        if fits(rec).is_err()
+            && let Some(Head { body: Body::File(body), .. }) = rec.heads.pop()
+        {
+            rec.past.push(Past { body, mtime, author, replaced: now, by: author });
+        }
+    }
+    canon(rec);
+}
+
 fn absorb(into: &mut Record, from: Record) {
     into.heads.extend(from.heads);
     into.past.extend(from.past);
@@ -475,19 +514,25 @@ fn pack<T: Serialize>(groups: &[Vec<T>]) -> Vec<Option<Vec<u8>>> {
 }
 
 impl Index {
-    /// The record at `path` with `other` joined into it. None if that changes nothing.
-    pub fn joined(&self, path: &str, other: &Record) -> Option<Record> {
+    /// The record at `path` with `other` joined into it. None if that changes nothing. Fails
+    /// if other devices would not accept the result. There is no rule that drops some of the
+    /// versions, loses nothing, and gives the same result in any order.
+    pub fn joined(&self, path: &str, other: &Record) -> Result<Option<Record>> {
         if !valid_name(path) {
-            return None;
+            return Ok(None);
         }
         let mut merged = self.records.get(path).cloned().unwrap_or_default();
         absorb(&mut merged, other.clone());
-        (!merged.heads.is_empty() && self.records.get(path) != Some(&merged)).then_some(merged)
+        if merged.heads.is_empty() || self.records.get(path) == Some(&merged) {
+            return Ok(None);
+        }
+        fits(&merged)?;
+        Ok(Some(merged))
     }
 
     /// Joins `other` into the record at `path`. Returns true if anything changed.
     pub fn merge(&mut self, path: &str, other: &Record) -> bool {
-        let Some(merged) = self.joined(path, other) else { return false };
+        let Ok(Some(merged)) = self.joined(path, other) else { return false };
         self.records.insert(path.to_string(), merged);
         true
     }
@@ -503,41 +548,8 @@ impl Index {
         if matches!(rec.heads.as_slice(), [only] if same_body(&only.body, &body)) {
             return;
         }
-        let now = stamp(rec, now);
-        let mut vv = Vv::new();
-        for h in &rec.heads {
-            for (k, v) in &h.vv {
-                vv.bump(*k, *v);
-            }
-        }
-        let mine = self.slot.unwrap_or_else(|| short(&me));
-        let next = vv.get(&mine).copied().unwrap_or(0).saturating_add(1);
-        vv.insert(mine, next);
-        let new_plain = match &body {
-            Body::File(f) => Some(f.plain),
-            _ => None,
-        };
-        for h in std::mem::take(&mut rec.heads) {
-            if let Body::File(f) = h.body
-                && new_plain != Some(f.plain)
-            {
-                rec.past.push(Past {
-                    body: f,
-                    mtime: h.mtime,
-                    author: h.author,
-                    replaced: now,
-                    by: me,
-                });
-            }
-        }
-        rec.heads = vec![Head {
-            vv,
-            mtime,
-            time: now,
-            author: me,
-            body,
-        }];
-        canon(rec);
+        let gone = std::mem::take(&mut rec.heads);
+        self.put(path, gone, vec![], me, body, mtime, now);
     }
 
     /// Publishes a new version that replaces only what the user saw: the version whose
@@ -556,28 +568,48 @@ impl Index {
         if same || (gone.is_empty() && body == Body::Deleted) {
             return;
         }
-        let mut vv = Vv::new();
-        for (k, v) in gone.iter().flat_map(|h| &h.vv) {
-            vv.bump(*k, *v);
-        }
-        let now = self.records.get(path).map_or(now, |r| stamp(r, now));
+        self.put(path, gone, stay, me, body, mtime, now);
+    }
+
+    /// Writes `body` in place of the versions in `gone`, next to those in `stay`. Together they
+    /// are the current ones.
+    #[allow(clippy::too_many_arguments)]
+    fn put(&mut self, path: &str, mut gone: Vec<Head>, mut stay: Vec<Head>, me: EndpointId, body: Body, mtime: u64, now: u64) {
         let mine = self.slot.unwrap_or_else(|| short(&me));
-        let seen = old.iter().filter_map(|h| h.vv.get(&mine)).max().copied().unwrap_or(0);
+        let seen = gone.iter().chain(&stay).filter_map(|h| h.vv.get(&mine)).max().copied().unwrap_or(0);
+        let rec = self.records.entry(path.to_string()).or_default();
+        let now = gone.iter().chain(&stay).map(|h| h.time).fold(stamp(rec, now), u64::max);
+        if stay.len() >= HEADS_MAX {
+            // There is no room for one more, so the others go into the history.
+            gone.append(&mut stay);
+        }
+        // What would make the vector too long for other devices stays, as a conflict.
+        gone.sort_by_key(|h| h.vv.len());
+        let mut vv = Vv::new();
+        gone.retain(|h| {
+            let new = h.vv.iter().filter(|(k, _)| vv.get(k).is_none()).count();
+            let room = vv.len() + new < VV_MAX;
+            if room {
+                h.vv.iter().for_each(|(k, v)| vv.bump(*k, *v));
+            } else {
+                stay.push(h.clone());
+            }
+            room
+        });
         let mut next = vv.clone();
-        next.insert(mine, seen.saturating_add(1));
-        if stay.iter().any(|h| covers(&next, &h.vv)) {
+        if let Some(n) = seen.checked_add(1) {
+            next.insert(mine, n);
+        }
+        if seen == u64::MAX || stay.iter().any(|h| covers(&next, &h.vv)) {
             // One of the versions to keep was written here, and a higher counter would
-            // cover it as well. Count this change under a name of its own.
-            let mut h = blake3::Hasher::new();
-            h.update(me.as_bytes()).update(&now.to_le_bytes()).update(path.as_bytes());
-            vv.insert(u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes")), 1);
+            // cover it as well, or there is none. Count this change under a name of its own.
+            vv.insert(own_name(&me, now, path), 1);
             next = vv;
         }
         let kept = match &body {
             Body::File(f) => Some(f.plain),
             _ => None,
         };
-        let rec = self.records.entry(path.to_string()).or_default();
         rec.heads = stay;
         for h in gone {
             if let Body::File(f) = h.body
@@ -627,6 +659,22 @@ impl Index {
         pack(&groups)
     }
 
+    /// `encode`, with as many buckets as it takes for other devices to accept each.
+    pub fn parts(&self) -> Vec<Option<Vec<u8>>> {
+        self.parts_within(PART_MAX)
+    }
+
+    fn parts_within(&self, max: usize) -> Vec<Option<Vec<u8>>> {
+        let mut count = self.buckets();
+        loop {
+            let parts = self.encode(count);
+            if count >= 4096 || parts.iter().flatten().all(|p| p.len() <= max) {
+                return parts;
+            }
+            count *= 16;
+        }
+    }
+
     /// The replaced versions that `encode` leaves out, as one postcard `Vec<(path, versions)>`
     /// per bucket. None if there are none. A file's versions are spread by the day they were
     /// replaced, so a file that is saved often resends one day and not its whole history.
@@ -667,29 +715,40 @@ impl Index {
         rec.past.len() != before
     }
 
-    /// Parses one bucket from a peer. Rejects anything outside the limits; the result
-    /// is canonical and sorted by path.
-    pub fn decode(bytes: &[u8]) -> Result<Vec<(String, Record)>> {
+    fn parse(bytes: &[u8]) -> Result<Vec<(String, Record)>> {
         let (items, rest) = postcard::take_from_bytes::<Vec<(String, Record)>>(bytes)?;
         ensure!(rest.is_empty(), "trailing bytes after index bucket");
-        let mut out: BTreeMap<String, Record> = BTreeMap::new();
-        for (path, rec) in items {
-            ensure!(valid_name(&path), "bad path in index bucket");
-            ensure!(
-                !rec.heads.is_empty() && rec.heads.len() <= HEADS_MAX,
-                "bad head count"
-            );
+        for (path, rec) in &items {
+            ensure!(valid_name(path), "bad path in index bucket");
+            ensure!(!rec.heads.is_empty(), "no version in index bucket");
             ensure!(rec.past.len() <= PAST_MAX, "history too long");
-            for h in &rec.heads {
-                ensure!(h.vv.len() <= VV_MAX, "version vector too long");
-                check_body(&h.body)?;
-            }
-            for p in &rec.past {
-                ensure!(p.body.blob_size <= SIZE_MAX, "file larger than the limit");
-            }
-            absorb(out.entry(path).or_default(), rec);
+            rec.heads.iter().try_for_each(|h| check_body(&h.body))?;
+            ensure!(rec.past.iter().all(|p| p.body.blob_size <= SIZE_MAX), "file larger than the limit");
         }
-        Ok(out.into_iter().collect())
+        let paths: HashSet<&String> = items.iter().map(|(path, _)| path).collect();
+        ensure!(paths.len() == items.len(), "a path is twice in an index bucket");
+        Ok(items)
+    }
+
+    /// Parses one bucket from a peer. Rejects what no device writes, and leaves out records that
+    /// are over the limits, as an older puddle may send them next to good ones. The result is
+    /// canonical and sorted by path.
+    pub fn decode(bytes: &[u8]) -> Result<Vec<(String, Record)>> {
+        let mut items = Self::parse(bytes)?;
+        items.retain(|(path, rec)| {
+            fits(rec).inspect_err(|e| tracing::warn!("ignoring what another member says about {path:?}: {e:#}")).is_ok()
+        });
+        items.iter_mut().for_each(|(_, rec)| canon(rec));
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(items)
+    }
+
+    /// Parses one bucket that this device saved itself. An earlier version could save records
+    /// over the limits. They must not stop it from starting.
+    pub fn decode_own(bytes: &[u8], now: u64) -> Result<Vec<(String, Record)>> {
+        let mut items = Self::parse(bytes)?;
+        items.iter_mut().for_each(|(path, rec)| tame(path, rec, now));
+        Ok(items)
     }
 
     /// Encrypted hash and size of every file this index refers to, current or history.
@@ -1639,7 +1698,12 @@ mod tests {
             heads: (0..HEADS_MAX as u64 + 1).map(head).collect(),
             past: vec![],
         };
-        assert!(Index::decode(&one(too_many_heads)).is_err());
+        // A record over the limits does not take the others in its bucket with it.
+        let only_good = |bad: Record| {
+            let items = [("bad".to_string(), bad), ("good".to_string(), good.clone())];
+            assert_eq!(Index::decode(&encode(&items)).unwrap(), items[1..]);
+        };
+        only_good(too_many_heads);
         let no_heads = Record {
             heads: vec![],
             past: vec![],
@@ -1652,7 +1716,13 @@ mod tests {
             }],
             past: vec![],
         };
-        assert!(Index::decode(&one(wide_vv)).is_err());
+        only_good(wide_vv);
+        let slow = Record {
+            heads: (0..3).map(|n| Head { vv: (0..VV_MAX as u64).map(|k| (k, 1 + (k + n) % 3)).collect(), ..head(1) }).collect(),
+            past: vec![],
+        };
+        only_good(slow);
+        assert!(Index::decode(&encode(&[("p".into(), good.clone()), ("p".into(), good.clone())])).is_err(), "twice");
         let huge = Record {
             heads: vec![Head {
                 body: match fbody("x") {
@@ -1696,6 +1766,128 @@ mod tests {
         let mut trailing = one(good.clone());
         trailing.push(0);
         assert!(Index::decode(&trailing).is_err());
+    }
+
+    fn heads(vvs: impl IntoIterator<Item = Vv>, body: Body) -> Record {
+        let head = |vv| Head { vv, mtime: 1, time: 1, author: id(2), body: body.clone() };
+        Record { heads: vvs.into_iter().map(head).collect(), past: vec![] }
+    }
+
+    fn long(from: u64) -> Vv {
+        (from..from + VV_MAX as u64).map(|k| (k, 1)).collect()
+    }
+
+    /// Everything an index lists gets through to another device.
+    fn all_accepted(i: &Index) {
+        let sent: usize = i.parts().iter().flatten().map(|b| Index::decode(b).unwrap().len()).sum();
+        assert_eq!(sent, i.records.len());
+    }
+
+    #[test]
+    fn a_merge_never_makes_a_record_that_others_refuse() {
+        let many = |from: u64| heads((from..from + HEADS_MAX as u64).map(|k| Vv::from([(k, 1)])), fbody("x"));
+        for (a, b) in [(many(1), many(5000)), (heads([long(1), long(9_000)], fbody("x")), heads([long(20_000)], fbody("y")))] {
+            let mut i = Index::default();
+            assert!(i.merge("p", &a));
+            assert!(i.joined("p", &b).is_err());
+            assert!(!i.merge("p", &b));
+            assert_eq!(i.records["p"].heads.len(), a.heads.len(), "what was here stays");
+            all_accepted(&i);
+            // Another device had the other part first. An edit that replaces one part lets
+            // the other in again.
+            i.write("p", id(1), fbody("edit"), 2, 2);
+            all_accepted(&i);
+            let mut j = Index::default();
+            j.merge("p", &b);
+            if a.heads.len() == HEADS_MAX {
+                j.write("p", id(3), fbody("other edit"), 2, 2);
+                merge_all(&mut i, &j);
+                merge_all(&mut j, &i);
+                assert_eq!(i, j);
+                assert_eq!(i.records["p"].heads.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn an_edit_that_cannot_cover_every_version_keeps_the_rest_as_conflicts() {
+        for all in [true, false] {
+            let mut i = Index::default();
+            i.merge("p", &heads([long(1)], fbody("one")));
+            i.merge("p", &heads([long(9_000)], fbody("two")));
+            i.merge("p", &heads([Vv::from([(7, 2)])], fbody("short")));
+            if all {
+                i.write("p", id(1), fbody("edit"), 3, 3);
+            } else {
+                let Body::File(short) = fbody("short") else { unreachable!() };
+                i.write_over("p", Some(short.plain), id(1), fbody("edit"), 3, 3);
+            }
+            all_accepted(&i);
+            let rec = &i.records["p"];
+            let has = |s: &str| rec.heads.iter().any(|h| h.body == fbody(s));
+            assert!(has("edit") && !has("short") && rec.past.len() == 1, "{all}");
+            assert!(has("one") && has("two"), "{all}");
+            // A second edit replaces the first one.
+            i.write("p", id(1), fbody("again"), 4, 4);
+            assert_eq!(i.records["p"].heads.len(), 3);
+        }
+        // With every place taken, an edit that would leave them all replaces them instead.
+        let mut i = Index::default();
+        i.merge("p", &heads((1..=HEADS_MAX as u64).map(|k| Vv::from([(k, 1)])), fbody("x")));
+        i.write_over("p", None, id(1), fbody("new"), 3, 3);
+        all_accepted(&i);
+        assert_eq!((i.records["p"].heads.len(), i.records["p"].past.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_change_at_the_largest_counter_replaces_the_old_version() {
+        let me = id(1);
+        for over in [false, true] {
+            let Body::File(old) = fbody("old") else { unreachable!() };
+            let mut mine = Index::default();
+            mine.merge("p", &heads([Vv::from([(short(&me), u64::MAX)])], fbody("old")));
+            let mut other = mine.clone();
+            if over {
+                mine.write_over("p", Some(old.plain), me, Body::Deleted, 1, 1);
+            } else {
+                mine.write("p", me, Body::Deleted, 1, 1);
+            }
+            merge_all(&mut other, &mine);
+            assert_eq!(other.records["p"].heads.len(), 1, "deleted and not deleted at once");
+            assert_eq!(other, mine);
+        }
+    }
+
+    #[test]
+    fn an_own_list_over_the_limits_is_read_and_loses_no_file() {
+        // As earlier versions could save it: after merging, and after an edit over long vectors.
+        let mut i = Index::default();
+        let many = (0..HEADS_MAX as u64 + 500).map(|k| Head { vv: Vv::from([(k, 1)]), mtime: 1, time: k, author: id(2), body: fbody(&k.to_string()) });
+        i.records.insert("many".into(), Record { heads: many.collect(), past: vec![] });
+        i.records.insert("long".into(), heads([(0..VV_MAX as u64 + 5).map(|k| (k, 1)).collect()], fbody("edit")));
+        i.write("good", id(1), fbody("good"), 1, 1);
+        let bucket = i.encode(1).remove(0).unwrap();
+        let mut own = Index::default();
+        for (path, rec) in Index::decode_own(&bucket, 77).unwrap() {
+            assert!(own.merge(&path, &rec), "{path}");
+        }
+        all_accepted(&own);
+        assert_eq!(own.wanted(), i.wanted());
+        assert_eq!(own.records["good"], i.records["good"]);
+        let many = &own.records["many"];
+        assert_eq!((many.heads.len(), many.past.len()), (HEADS_MAX, 500));
+        assert!(many.heads.iter().all(|h| h.time >= 500) && many.past.iter().all(|p| p.replaced == 77), "the newest stay current");
+    }
+
+    #[test]
+    fn a_list_takes_more_buckets_when_one_would_be_too_large() {
+        let mut i = Index::default();
+        for n in 0..300 {
+            i.write(&format!("f{n}"), id(1), fbody("x"), 1, 1);
+        }
+        assert_eq!(i.parts(), i.encode(16));
+        let most = i.encode(16).iter().flatten().map(Vec::len).max().unwrap();
+        assert_eq!(i.parts_within(most - 1), i.encode(256));
     }
 
     #[test]
@@ -2152,7 +2344,7 @@ mod tests {
             }
         }
 
-        // Repeated keys at the VV_MAX boundary stay within limits; VV_MAX + 1 unique keys fail.
+        // Repeated keys at the VV_MAX boundary stay within limits; VV_MAX + 1 unique keys do not.
         let mut at_limit: Vec<(u64, u64)> = (0..VV_MAX as u64).rev().map(|k| (k, 1)).collect();
         at_limit.push((0, 99));
         at_limit.push((42, 77));
@@ -2165,7 +2357,7 @@ mod tests {
 
         at_limit.push((VV_MAX as u64, 1));
         let raw_too_big = postcard::to_stdvec(&RawMap(&at_limit)).unwrap();
-        assert!(postcard::from_bytes::<Vv>(&raw_too_big).is_err());
+        assert!(fits(&heads([postcard::from_bytes::<Vv>(&raw_too_big).unwrap()], fbody("x"))).is_err());
     }
 
     #[test]
