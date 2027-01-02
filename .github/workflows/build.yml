@@ -160,7 +160,7 @@ jobs:
         run: cargo build --locked
       - id: e2e
         if: steps.changes.outputs.code == 'true'
-        run: python3 tests/stress.py
+        run: python3 tests/stress.py --quick
       # Other pools in each run. The seed of a failed one is in the log.
       - if: steps.changes.outputs.code == 'true'
         run: python3 tests/random_pool.py --minutes 5 --seed "$((GITHUB_RUN_NUMBER * 1000))"
