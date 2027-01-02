@@ -645,7 +645,8 @@ impl Core {
                 }
             }
         }
-        let ring = self.members.read().unwrap().ring.clone();
+        // Also with a key that a removal took from this device: it opened this list before.
+        let ring = self.members.read().unwrap().log.every_key(&self.ep.id(), &self.seal);
         // Without it this device would forget its own latest changes, so do not go on.
         let list_copy::Loaded { index, merged, restored } =
             list_copy::load_list(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
@@ -658,10 +659,12 @@ impl Core {
         if list_copy::unfinished(&self.set.home) {
             self.copied.recover();
         }
-        let keep_unknown = list_copy::keep_unknown(&self.set.home);
+        let keep_unknown = list_copy::keep_unknown(&self.set.home, now_ms(), wire::Puddle::local().build * 1000);
         let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| serde_json::from_slice(&b)
+                .inspect_err(|e| tracing::warn!("work.json is damaged; checking the files in the work folder again: {e}"))
+                .ok())
             .unwrap_or_default();
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
@@ -927,6 +930,12 @@ impl Core {
             awaited.retain(|id, _| peers.get(id).is_none_or(|p| p.ann.wanted.is_none()));
             // A list missing since the last start may name blobs that no other list does.
             known = !wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty();
+            // Empty and not just unread: every editor is here with its list, and asks for nothing.
+            let mut editors = m.view.members.iter().filter(|(id, m)| **id != self.pool && m.role.edits()).peekable();
+            st.wanted_empty = wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty()
+                && editors.peek().is_some()
+                && editors.all(|(id, _)| !st.pending.contains_key(id)
+                    && st.peers.get(id).is_some_and(|p| p.ann.wanted.is_some()));
         } else {
             wanted.extend(st.index.wanted());
             st.snapshots.retain(|h, _| live_manifests.contains(h));
@@ -2272,6 +2281,7 @@ impl Core {
     async fn evict_proven(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64), now: Instant, ask: bool) -> Result<()> {
         let _one = self.evicting.lock().await;
         self.refresh_blobs().await?;
+        wire::tick();
         let limit = self.set.cache_limit();
         let limited = self.set.cache_limited();
         let me = self.ep.id();
@@ -2419,6 +2429,7 @@ impl Core {
             // Not held while asking, since reading anything new waits for it.
             let _gate = self.cache_gate.lock().await;
             // Membership, placement and availability can all change between deletions.
+            wire::tick();
             let latest_target = self.copies_target();
             let mut latest_storage = storage();
             if ask && self.state.read().unwrap().blobs.get(&h).is_some_and(|b| b.complete) {
@@ -2608,7 +2619,7 @@ impl Core {
 /// differ only in capitals.
 pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
-    let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
+    let ring = log.every_key(&cfg.key().public(), &cfg.seal());
     let store = open_store(home, true).await?;
     let result = async {
         let index = list_copy::load_list(&store, home, &ring).await?.index;

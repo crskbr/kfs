@@ -19,6 +19,12 @@ def data_files(n):
     return sorted((n.home / "blobs/data").glob("*.data"))
 
 
+def delete(folder):
+    """A running puddle deletes and adds files in it at the same time."""
+    while folder.exists():
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def held(a, name):
     return (a.peer(name) or {}).get("files")
 
@@ -84,7 +90,7 @@ def store_removed(t):
     a, (box,), want = setup(t, ["box"])
     until("box holds all", lambda: box.status()["cached"] >= 20 * MB, 60)
     box.stop()
-    shutil.rmtree(box.home / "blobs")
+    delete(box.home / "blobs")
     try:
         box.start()
         until("box has them again", lambda: verified(box)["verified"] == 20, 120)
@@ -92,7 +98,7 @@ def store_removed(t):
     except AssertionError:
         print("\n".join(box.log.read_text().splitlines()[-15:]))
         raise
-    shutil.rmtree(box.home / "blobs")
+    delete(box.home / "blobs")
     t0 = time.time()
     try:
         until("alice stops counting them, they return or the box ends", lambda: box.proc.poll() is not None or held(a, "box") == 0 or len(data_files(box)) == 20, 120)
@@ -113,7 +119,7 @@ def editor_store_removed(t):
     b = t.admit(a, t.node("bob", flags=[]))
     until("three copies", lambda: a.status()["copies"]["short_bytes"] == 0, 120)
     b.stop()
-    shutil.rmtree(b.home / "blobs")
+    delete(b.home / "blobs")
     b.start()
     until("bob lists all", lambda: b.status()["files"] == 20, 60)
     t.ok("an editor that lost its store starts again")
@@ -121,7 +127,7 @@ def editor_store_removed(t):
     until("its new file spreads", lambda: a.status()["files"] == 21 and box.status()["files"] == 21, 60)
     until("bob has copies again", lambda: verified(b)["verified"] == 21, 120)
     (b.work / "last.txt").write_bytes(b"last")
-    shutil.rmtree(b.home / "blobs")
+    delete(b.home / "blobs")
     until("bob ends or recovers", lambda: b.proc.poll() is not None or verified(b)["verified"] == 22, 120)
     if b.proc.poll() is not None:
         b.start()
@@ -142,7 +148,7 @@ def list_restored(t):
     a.settled()
     until("the box has the late file", lambda: a.status()["copies"]["short_bytes"] == 0 and box.status()["files"] == 21, 60)
     a.stop(signal.SIGKILL)
-    shutil.rmtree(a.home / "blobs")
+    delete(a.home / "blobs")
     # The first start finds nobody who could know the list, and ends before anybody does. The box is
     # only held, since without discovery a restart would part them for good.
     box.proc.send_signal(signal.SIGSTOP)

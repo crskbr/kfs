@@ -495,7 +495,7 @@ fn check_body(body: &Body) -> Result<()> {
     Ok(())
 }
 
-fn bucket(path: &str, count: usize) -> usize {
+pub(crate) fn bucket(path: &str, count: usize) -> usize {
     let h = u64::from_le_bytes(
         blake3::hash(path.as_bytes()).as_bytes()[..8]
             .try_into()

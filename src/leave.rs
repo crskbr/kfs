@@ -55,6 +55,7 @@ pub const OWN_FILES: &[&str] = &[
     "nfs.sock",
     "life.json",
     "life.tmp",
+    "restored.json",
     "recovery.key",
     "backup.json",
     "orders-passkeys.json",
@@ -106,6 +107,9 @@ pub fn try_lock(home: &Path) -> Result<Option<File>> {
 /// Returns the one line to print. Call from a multithreaded Tokio runtime.
 #[cfg(feature = "cli")]
 pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Option<&Path>, store: Option<std::sync::Arc<dyn KeyStore>>) -> Result<String> {
+    if store.is_none() && let Some(dest) = unfinished(home)? {
+        return clean_up(base, home, user, dest);
+    }
     let name = if store.is_none() {
         Config::load(home)?.name
     } else {
@@ -141,7 +145,8 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
             None => bail!("start puddle first so it can check that your files are safe, or use --force"),
             Some(s) => {
                 if let Some(risk) = risks(s) {
-                    let risks = risk.describe(s.role.as_deref() == Some("storage"));
+                    let editor = s.peers.iter().any(|p| p.role == "admin" || p.role == "editor");
+                    let risks = risk.describe(s.role.as_deref() == Some("storage"), editor);
                     bail!(
                         "Not leaving {name:?}: {}. Wait for the other members to copy them and for indexing to finish, or add --force to leave anyway",
                         risks.join("; ")
@@ -190,6 +195,43 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
     })
 }
 
+/// Where the files went, if a leave was cut off after it deleted `config.json`. That happens
+/// only once they are all saved there, so what is left needs no keys.
+pub(crate) fn unfinished(home: &Path) -> Result<Option<PathBuf>> {
+    if home.join("config.json").try_exists()? || config::retired_path(home).try_exists()? {
+        return Ok(None);
+    }
+    previous(home)
+}
+
+/// The name of the pool that such a leave was for, from the folder it saved the files in.
+pub(crate) fn unfinished_name(home: &Path) -> Option<String> {
+    let dest = unfinished(home).ok()??;
+    let folder = dest.file_name()?.to_str()?;
+    Some(folder.rsplit_once(" (left puddle)")?.0.to_owned())
+}
+
+/// Delete the rest of a pool whose files are saved.
+#[cfg(feature = "cli")]
+fn clean_up(base: &Path, home: &Path, user: &Path, dest: PathBuf) -> Result<String> {
+    let lock = acquire(home)?;
+    let name = unfinished_name(home);
+    delete_own(home)?;
+    std::fs::remove_file(marker(home)).context("removing the leaving marker")?;
+    if let Some(name) = &name {
+        let _ = std::fs::remove_dir(layout::mount_root(user).join(name));
+    }
+    if home != base {
+        let _ = std::fs::remove_dir(home);
+    }
+    drop(lock);
+    let name = name.map_or_else(|| "the pool".into(), |n| format!("{n:?}"));
+    Ok(match dest.try_exists()? {
+        true => format!("Left {name}. The files stored on this device are in {}", dest.display()),
+        false => format!("Left {name}. No files were stored on this device"),
+    })
+}
+
 // A marker from an interrupted leave may already name where the files went.
 pub(crate) fn previous(home: &Path) -> Result<Option<PathBuf>> {
     match std::fs::read(marker(home)) {
@@ -230,6 +272,8 @@ pub(crate) fn finish(home: &Path, name: &str, dest: PathBuf, store: Option<std::
     let renamed = if store.is_some() && retired.try_exists()? {
         0 // The files were already saved before the config was retired.
     } else {
+        // A leave that was cut off may have removed it already, as it was empty.
+        std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
         match Config::load_with(home, store.clone()) {
             Err(e) if give_up && e.is::<config::MissingKeys>() => {
                 move_files(&home.join("work"), &dest)?;
@@ -255,17 +299,20 @@ pub(crate) struct Risks {
     pub only_here: usize,
     pub last_copies: usize,
     pub unindexed: usize,
+    pub unsure: usize,
+    pub unmerged: usize,
 }
 
 pub(crate) fn risks(s: &Status) -> Option<Risks> {
-    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0).then_some(Risks {
-        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed,
+    (s.only_here > 0 || s.last_copies > 0 || s.unindexed > 0 || s.unsure > 0 || s.unmerged > 0).then_some(Risks {
+        only_here: s.only_here, last_copies: s.last_copies, unindexed: s.unindexed, unsure: s.unsure, unmerged: s.unmerged,
     })
 }
 
 #[cfg(feature = "cli")]
 impl Risks {
-    fn describe(&self, storage: bool) -> Vec<String> {
+    /// `editor`: whether another device of the pool can edit it.
+    fn describe(&self, storage: bool, editor: bool) -> Vec<String> {
         let mut out = Vec::new();
         if self.last_copies > 0 {
             let (what, fate) = if storage { ("blob", "LOST") } else { ("file", "gone from the pool") };
@@ -280,6 +327,20 @@ impl Risks {
         }
         if self.unindexed > 0 {
             out.push(format!("{} still being indexed", plural(self.unindexed, "file")));
+        }
+        if self.unmerged > 0 {
+            let files = plural(self.unmerged, "file");
+            out.push(if editor {
+                format!("the latest changes to {files} have not reached another device that can edit the pool")
+            } else {
+                format!("the latest changes to {files} would be lost to the pool: no other device in it can edit, so none can pass them on")
+            });
+        }
+        if self.unsure > 0 {
+            out.push(format!(
+                "it is not known yet what the pool still needs, and {} here {} on no other device seen (keep puddle running and the other devices online)",
+                plural(self.unsure, "blob"), if self.unsure == 1 { "is" } else { "are" }
+            ));
         }
         out
     }
@@ -410,6 +471,42 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), OWN_FILES.len(), "duplicate names");
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn a_leave_cut_off_while_deleting_can_be_finished() {
+        let parent = scratch("leave-resume");
+        let (base, dest) = (parent.join("home"), parent.join("family (left puddle) 2"));
+        std::fs::create_dir_all(base.join("blobs")).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("note.txt"), b"saved").unwrap();
+        // config.json went first. The rest is still here.
+        std::fs::write(base.join("blobs/data"), b"sealed").unwrap();
+        std::fs::write(base.join("members.bin"), b"log").unwrap();
+        std::fs::write(marker(&base), dest.as_os_str().as_bytes()).unwrap();
+        assert_eq!(layout::private_home(&base, "family").unwrap(), base);
+        assert_eq!(layout::private_home(&base, "other").unwrap(), base.join("pools/other"));
+        // A file among the pools is not one, and does not get in the way.
+        std::fs::create_dir(base.join("pools")).unwrap();
+        std::fs::write(base.join("pools/.DS_Store"), b"").unwrap();
+        assert_eq!(crate::cli::pool_to_leave(&base), Some(base.clone()));
+        std::fs::remove_file(marker(&base)).unwrap();
+        assert_eq!(crate::cli::pool_to_leave(&base), None);
+        std::fs::write(marker(&base), dest.as_os_str().as_bytes()).unwrap();
+        let said = leave(&base, &base, &parent, false, None, None).unwrap();
+        assert!(said.starts_with("Left \"family\".") && said.contains(dest.to_str().unwrap()), "{said}");
+        assert!(!base.join("blobs").exists() && !base.join("members.bin").exists() && !is_leaving(&base));
+        assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"saved");
+        std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_message_says_whether_another_editor_exists() {
+        let risk = Risks { only_here: 0, last_copies: 0, unindexed: 0, unsure: 0, unmerged: 1 };
+        assert!(risk.describe(false, true)[0].contains("have not reached another device that can edit"));
+        assert!(risk.describe(false, false)[0].contains("no other device in it can edit"));
     }
 
     #[test]

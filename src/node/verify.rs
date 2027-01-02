@@ -743,4 +743,87 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_editor_does_not_leave_with_changes_nobody_else_can_name() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("puddle-left-{:016x}", rand::random::<u64>()));
+        let (a_home, b_home, c_home) = (dir.join("alice"), dir.join("box"), dir.join("bob"));
+        for h in [&a_home, &b_home, &c_home] { std::fs::create_dir_all(h)?; }
+        let root = SecretKey::generate();
+        let alice_cfg = Config::new(root.public(), "test".into(), "alice".into());
+        let box_cfg = Config::new(root.public(), "test".into(), "box".into());
+        let bob_cfg = Config::new(root.public(), "test".into(), "bob".into());
+        let now = now_ms();
+        let (mut log, key) = Log::create(&root, alice_cfg.as_device(), now)?;
+        let ring = Ring::from([(crate::members::key_id(&key), key)]);
+        log.add(&root, box_cfg.as_device(), Role::Storage, now + 1)?;
+        log.add(&root, bob_cfg.as_device(), Role::Editor, now + 2)?;
+        log.grant(&root, bob_cfg.key().public(), &ring, now + 3)?;
+        alice_cfg.init(&a_home, &log)?;
+        box_cfg.init(&b_home, &log)?;
+        bob_cfg.init(&c_home, &log)?;
+
+        let open = |home: PathBuf| async move {
+            let work = crate::layout::work(&home)?;
+            let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+            let (_tx, mut stop) = watch::channel(false);
+            start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+        };
+        let alice = open(a_home.clone()).await?;
+        let mut loaded = Config::load_with(&b_home, None)?;
+        loaded.peers = vec![alice.addr()];
+        loaded.save(&b_home)?;
+        let box_node = open(b_home.clone()).await?;
+
+        // Alice is set to Unstable, as a laptop is: her copies leave once the storage device has them.
+        alice.set_offload(true)?;
+        let mut data = vec![0u8; 300 << 10];
+        let mut s = 5u64;
+        for b in &mut data { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *b = s as u8; }
+        std::fs::write(alice.set.work.join("thesis.doc"), &data)?;
+        alice.import_now().await;
+        alice.refresh_wanted().await;
+        alice.rebuild();
+        let hash = {
+            let st = alice.state.read().unwrap();
+            let Body::File(f) = &st.index.records["thesis.doc"].heads[0].body else { panic!("not a file") };
+            f.hash
+        };
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !(box_node.state.read().unwrap().blobs.get(&hash).is_some_and(|b| b.complete)
+            && alice.state.read().unwrap().peers.get(&box_node.ep.id()).is_some_and(|p| p.online() && p.complete.contains(&hash)))
+        {
+            assert!(Instant::now() < deadline, "the storage device did not copy the file");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The storage device has the contents, but only alice can name them.
+        let mut status = alice.fresh_status();
+        status.unindexed = alice.unshared().await?;
+        assert_eq!((status.only_here, status.last_copies), (0, 0));
+        status.unmerged = alice.unmerged().await;
+        assert_eq!(status.unmerged, 1);
+        assert!(crate::leave::risks(&status).is_some());
+
+        // Bob, who has the key, comes online and merges the list.
+        let mut loaded = Config::load_with(&c_home, None)?;
+        loaded.peers = vec![alice.addr(), box_node.addr()];
+        loaded.save(&c_home)?;
+        let bob = open(c_home.clone()).await?;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while alice.unmerged().await != 0 {
+            assert!(Instant::now() < deadline, "bob did not publish what alice wrote");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(bob.state.read().unwrap().index.records.contains_key("thesis.doc"));
+
+        // A change that bob has not seen stands in the way again.
+        bob.stop(Instant::now() + Duration::from_secs(2)).await;
+        alice.edit(|index, me, now| index.write("thesis.doc", me, Body::Deleted, now, now));
+        assert_eq!(alice.unmerged().await, 1);
+
+        alice.stop(Instant::now() + Duration::from_secs(2)).await;
+        box_node.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&dir).ok();
+        Ok(())
+    }
 }
