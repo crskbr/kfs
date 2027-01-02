@@ -2826,7 +2826,7 @@ impl Core {
         if st.wanted.get(&hash) != Some(&size) || st.blobs.get(&hash).is_some_and(|b| b.complete) { return false }
         if marked {
             let marks = self.marks.read().unwrap();
-            if !marks.current(st.generation) || !marks.blobs.contains(&hash) { return false }
+            if !marks.known(st.generation) || !marks.blobs.contains(&hash) { return false }
         } else if st.storage_holders(&hash, &storage) >= target + usize::from(moving) {
             return false;
         }
@@ -3167,7 +3167,7 @@ impl Core {
         let marks = self.marks.read().unwrap();
         let flight = self.inflight.lock().unwrap();
         let empty = HashSet::new();
-        let marked = if role.trusted() && marks.current(st.generation) { &marks.blobs } else { &empty };
+        let marked = if role.trusted() && marks.known(st.generation) { &marks.blobs } else { &empty };
         if !automatic && marked.is_empty() { return vec![] }
         let mut disk = self.disk_room(&st, &flight);
         let mut free = self.copy_room(&st).saturating_sub(owed(&st, &flight));

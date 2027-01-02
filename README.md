@@ -48,7 +48,7 @@ For an x86-64 server. In an empty folder, which should not be `~/puddle`:
     docker compose exec puddle puddle up
 
 Approve the link that the last command prints, and add the device to a pool in
-[the console](#the-console) as a **Storage box**. The console also sets how much space it may use.
+[the console](#the-console) as a **Storage server**. The console also sets how much space it may use.
 Without a limit, Puddle leaves 5% of the disk free (at least 2 GB, at most 20 GB).
 
 The container keeps its keys and its encrypted copies in the volume `data`. To keep them on another
@@ -858,7 +858,7 @@ deletes a file that could still be saved.
 
 ## Storage devices
 
-This is about devices that join with a storage invite. A **Storage box** in a pool made in
+This is about devices that join with a storage invite. A **Storage server** in a pool made in
 [the console](#make-a-pool-in-the-console) holds the pool key and can read the files.
 
 A storage device keeps encrypted copies of files for the other members. It cannot read
@@ -917,7 +917,7 @@ in by hand, run `docker compose exec puddle puddle up` and approve the link ther
 
 ### Give another Docker container access to a pool
 
-On a trusted Linux server, choose **Storage box with folder** for the device in the
+On a trusted Linux server, choose **Always-on server** for the device in the
 console. It stores copies for the pool and lets apps read and write files. For example,
 a downloader can save videos to `/puddle/YouTube`. The server holds the pool key.
 A device joined with a storage invite cannot mount the folder.
@@ -943,7 +943,7 @@ A device joined with a storage invite cannot mount the folder.
 Run `docker compose up -d` and check that the pool is mounted before starting a
 download. The parent directory is read-only so the app cannot write there while
 Puddle is down. The app can change files in **every mounted pool** under it.
-To stop showing a pool, close open files and choose **Storage box** for that pool.
+To stop showing a pool, close open files and choose **Storage server** for that pool.
 
 ## The console
 
@@ -1011,14 +1011,23 @@ An order can expire while the device is away, in which case approve it again.
 All devices in such a pool are equals: each one can read and change every file. What differs is
 how each is set up, which you also choose in the console:
 
-- **Storage box** provides stable storage without showing the folder. **Storage box with
-  folder** also lets apps open and change files there. Both follow the pool's Extend or
-  Replicate setting and the device's space limit. Without a limit, Puddle leaves 5% of
-  the disk free (at least 2 GB, at most 20 GB). Both have the pool key. For an untrusted
-  server, make a pool on the command line and add a [storage device](#storage-devices).
-- **Computer** keeps the files you open there, up to its limit, or 5 GB if none is set.
-- **Laptop** keeps recently used files until it needs space and enough online
-  storage boxes report copies.
+- **Storage server** stores copies for the pool without showing the folder. It has the pool key and
+  can read the files. For an untrusted server, make a pool on the command line and add a
+  [storage device](#storage-devices).
+- **Always-on server** stores copies and shows the folder, so apps can open and change files there.
+- **Home computer** works the same way. The console only shows it under another name. If it is
+  off for over 15 minutes, other devices may start making new copies, so choose Portable for a computer
+  that is often off.
+- **Portable** shows the folder and keeps recently used files until it needs space and enough other
+  devices report copies. Its own copies do not count. Phones are always Portable.
+  On a computer, turn on **Download every file** on the device's page to have the whole pool there
+  offline. It still does not count as a copy. It can go over the space limit. This is the same as
+  `puddle keep .`, and `puddle keep --stop .` also turns it off.
+
+The first three follow the pool's Extend or Replicate setting. Each device can have a space limit.
+Without one, a device that stores copies leaves 5% of the disk free (at least 2 GB, at most 20 GB),
+and a phone uses up to 5 GB. A device set up in the console before as **Computer** keeps its settings
+and shows as **Custom** until you choose another.
 
 Adding a device, removing one and changing its settings here are also approved with a passkey.
 No device can add or remove another by itself, so `puddle invite` refuses in such a pool, and

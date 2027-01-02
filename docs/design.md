@@ -270,7 +270,13 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 A mark belongs to a name, so a rename needs no special handling and a replacement at
 the same name is kept. The live tree gives the current blobs under each marked path,
 including visible conflict copies. Names are compared in NFC. Eviction waits for this
-set to catch up after a change. History and snapshots get no extra protection.
+set to catch up after a change, and for every chunk list in it. Downloads do not wait for a
+missing chunk list: one file that no online device has must not hold up the others. History and snapshots get no extra protection.
+
+The console can set or remove the mark on the whole pool (`set_offline`), for a portable computer
+that should have every file but goes away too often to count as a copy. Like the cache time it is a
+local setting and stays out of the member log, where older versions could not read it. A device
+reports `offline` if it knows this order, and the console offers it only then.
 
 Marked copies go first in the same queue as replicas, even on unstable devices. They
 count against the cache like other copies but can exceed the limit. Background copies

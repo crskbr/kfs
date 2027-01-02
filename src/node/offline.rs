@@ -54,6 +54,12 @@ impl Marks {
         self.paths.is_empty() || (self.generation == Some(generation) && self.complete)
     }
 
+    /// Whether `blobs` belongs to this generation. Chunk lists may still be missing, so it can name
+    /// what to download, but not what may be removed.
+    pub(super) fn known(&self, generation: u64) -> bool {
+        self.paths.is_empty() || self.generation == Some(generation)
+    }
+
     pub(super) fn refresh(&mut self, tree: &Tree, st: &State) {
         if self.current(st.generation) { return }
         let mut blobs = HashSet::new();
@@ -118,11 +124,32 @@ impl Core {
             }
             marks.insert(path.clone());
         }
+        self.save_marks(marks)?;
+        Ok(path)
+    }
+
+    /// The caller holds `cache_gate`.
+    fn save_marks(&self, marks: BTreeSet<String>) -> Result<()> {
         write_durable(&self.set.home.join("keep.json"), &serde_json::to_vec(&marks)?)?;
         *self.marks.write().unwrap() = Marks { paths: marks, ..Default::default() };
         self.dirty.notify_one();
         self.publish.notify_one();
-        Ok(path)
+        Ok(())
+    }
+
+    /// Whether `puddle keep .` is in force.
+    #[cfg(feature = "service")]
+    pub(super) fn whole_pool_marked(&self) -> bool {
+        self.marks.read().unwrap().paths.contains("")
+    }
+
+    /// Set or remove the mark on the whole pool. The caller holds `cache_gate`.
+    #[cfg(feature = "service")]
+    pub(super) fn mark_whole_pool(&self, on: bool) -> Result<()> {
+        let mut marks = self.marks.read().unwrap().paths.clone();
+        let changed = if on { marks.insert(String::new()) } else { marks.remove("") };
+        if changed { self.save_marks(marks)? }
+        Ok(())
     }
 
     pub(super) fn offline_info(&self, reply: &mut Value) {
@@ -207,6 +234,8 @@ mod tests {
         st.generation = 3;
         marks.refresh(&tree, &st);
         assert!(!marks.current(3), "missing chunk list keeps marks incomplete");
+        assert!(marks.known(3) && !marks.known(2));
+        assert_eq!(marks.blobs, HashSet::from([file("c").hash, chunked.hash]), "the rest can be downloaded meanwhile");
         st.chunks.insert(chunked.hash, vec![(c1, 100), (c2, 200)]);
         marks.refresh(&tree, &st);
         assert!(marks.current(3));
