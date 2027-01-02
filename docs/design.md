@@ -159,6 +159,10 @@ app to do. There, `src/store_flush.rs` answers the call and syncs each of the st
 
 ## The mounted folder
 
+On Linux a folder that cannot be mounted does not stop the pool: a server without `/dev/fuse` still
+stores copies, which other devices count on, and tries the folder again every 30 seconds. On a Mac
+the pool stops with the reason, which the app shows, as when its extension is off.
+
 The mount shows the pool's tree with the `work` folder on top. A file being written or edited
 is a plain file in `work`. Anything else is decrypted as it is read.
 
@@ -622,8 +626,8 @@ record. It replaces the pending record before using a token and saves new pool
 keys in the existing per-pool Keychain records. If the console ends the link, the phone keeps
 the passkeys it trusts for the next sign-in, like a computer. Only Sign Out forgets them.
 
-All members are equal, apart from backup servers, which never get the key. A storage server is only a
-member that is told to keep everything and show no folder. The owner's passkeys decide who is in the pool, not any device, so there is no
+All members are equal, apart from backup servers, which never get the key. A server is only a
+member that is told to keep everything. The owner's passkeys decide who is in the pool, not any device, so there is no
 admin device to lose or to steal.
 
 - **Founding.** The device named in the order makes a root key, as for any pool. The root admits
@@ -911,7 +915,7 @@ Such a device is a server or a computer. The owner makes it a computer with a pa
 `settings.json`, like `set_offline`; nothing goes in the member log. The order means nothing
 while the device does not keep everything, and a backup server takes no such order. A computer
 holds copies only while there are not enough servers that hold a blob or have room for it, so
-that files move to the servers. A home computer is a better holder than a laptop and a worse one
+that files move to the servers. A computer is a better holder than a laptop and a worse one
 than a server. Its copies count in status and toward the target like any other, until it is
 about to drop them. Every stable
 device says which it is in its announcements. One that says nothing, an older build, is a server.
@@ -1026,7 +1030,8 @@ each other, whatever the number of servers is believed to be. The order is what 
 could stop listing its copy for the other, find the other's gone and list its own again.
 
 The wait covers one device that relied on the computer, and nobody relies on that one in turn
-unless it is a server with an older build. A chain of three, each dropping a copy
+unless it is a server that took the computer for one: it has an older build, or had not yet heard
+of the computer's tier. A chain of three, each dropping a copy
 while relying on a proof from the one before that had just dropped its own, and each not hearing
 of that drop for most of 30 seconds, could outlast it. Announcements normally arrive within
 seconds, and this is accepted.

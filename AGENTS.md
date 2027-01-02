@@ -9,7 +9,7 @@ their only copy of a file in it, so losing or leaking data is the worst thing a 
 - **Storage devices never get a pool key,** and never see a file name or contents. The
   `storage` scenario searches one's disk for both. That is the storage role. In a pool made in the
   console only a backup server has it, and `a_backup_server_holds_every_file_and_can_read_none`
-  searches its disk. Every other member there has the key, also a storage server.
+  searches its disk. Every other member there has the key, also an always-on server.
 - **In a pool made in the console, only passkeys and the recovery code change who is a member.**
   No device can, and a removal is final.
 - **Encrypt only what was hashed.** A file's key comes from its contents, so encrypting other
