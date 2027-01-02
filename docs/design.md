@@ -46,6 +46,9 @@ A device counts its own edits in version vectors under a random name. The name b
 copy of the pool's data: a copy restored from a backup gets a new one, or it would reuse old
 numbers and others would take its edits for ones they have already replaced. It is recognised
 by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed.
+A number says that its author had seen all lower ones. So a change
+that leaves a version of the same name alone, such as deleting one of two conflict copies, is
+counted under a second name, which that device uses for that file only.
 
 Replaced and deleted versions are kept for 90 days, without a limit on their number: with one,
 a program that saves every few seconds pushed out the last good version within minutes. The

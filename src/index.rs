@@ -395,6 +395,15 @@ fn covers(a: &Vv, b: &Vv) -> bool {
     a != b && b.iter().all(|(k, v)| a.get(k).copied().unwrap_or(0) >= *v)
 }
 
+/// Everything that the authors of `heads` had seen.
+fn union(heads: &[Head]) -> Vv {
+    let mut vv = Vv::new();
+    for (k, v) in heads.iter().flat_map(|h| &h.vv) {
+        vv.bump(*k, *v);
+    }
+    vv
+}
+
 /// Brings a record to canonical form, so equal sets always give equal bytes.
 /// Zero counters are dropped (they mean nothing) so `covers` compares exactly.
 fn canon(rec: &mut Record) {
@@ -489,31 +498,43 @@ impl Index {
         true
     }
 
+    /// Counts a change made here in `vv`, which has what it replaces. A count says that its
+    /// author had seen all lower ones. So where a version in `stay` was counted under the same
+    /// name and not seen, the change is counted under the next of a few names that only this
+    /// copy of the pool uses for this file. Otherwise a later change could cover that version.
+    fn count<'a>(&self, path: &str, me: EndpointId, vv: &mut Vv, stay: impl IntoIterator<Item = &'a Vv, IntoIter: Clone>) {
+        let stay = stay.into_iter();
+        let mine = self.slot.unwrap_or_else(|| short(&me));
+        let other = |n: u32| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"apart").update(&mine.to_le_bytes()).update(&n.to_le_bytes()).update(path.as_bytes());
+            u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes"))
+        };
+        let at = |vv: &Vv, name| vv.get(&name).copied().unwrap_or(0);
+        let fits = |name: &u64| at(vv, *name) < u64::MAX && stay.clone().all(|h| at(h, *name) <= at(vv, *name));
+        let name = std::iter::once(mine).chain((0..).map(other)).find(fits).expect("there are more names than versions");
+        vv.insert(name, at(vv, name) + 1);
+    }
+
     /// Publishes a new version of `path` from `me`. It covers every head seen so far, so
     /// it replaces them all. Replaced files go to history unless the content is the same.
     pub fn write(&mut self, path: &str, me: EndpointId, body: Body, mtime: u64, now: u64) {
         if !valid_name(path) {
             return;
         }
-        let rec = self.records.entry(path.to_string()).or_default();
+        let old = self.records.get(path);
         // Touching a file with identical content must not create a new version.
-        if matches!(rec.heads.as_slice(), [only] if same_body(&only.body, &body)) {
+        if old.is_some_and(|r| matches!(r.heads.as_slice(), [only] if same_body(&only.body, &body))) {
             return;
         }
-        let now = stamp(rec, now);
-        let mut vv = Vv::new();
-        for h in &rec.heads {
-            for (k, v) in &h.vv {
-                vv.bump(*k, *v);
-            }
-        }
-        let mine = self.slot.unwrap_or_else(|| short(&me));
-        let next = vv.get(&mine).copied().unwrap_or(0).saturating_add(1);
-        vv.insert(mine, next);
+        let now = old.map_or(now, |r| stamp(r, now));
+        let mut vv = union(old.map_or(&[], |r| &r.heads));
+        self.count(path, me, &mut vv, []);
         let new_plain = match &body {
             Body::File(f) => Some(f.plain),
             _ => None,
         };
+        let rec = self.records.entry(path.to_string()).or_default();
         for h in std::mem::take(&mut rec.heads) {
             if let Body::File(f) = h.body
                 && new_plain != Some(f.plain)
@@ -548,28 +569,23 @@ impl Index {
             Body::File(f) => over == Some(f.plain) || matches!(&body, Body::File(new) if new.plain == f.plain),
             Body::Dir | Body::Deleted => true,
         };
-        let (gone, stay): (Vec<Head>, Vec<Head>) = old.iter().cloned().partition(replaces);
+        let (gone, mut stay): (Vec<Head>, Vec<Head>) = old.iter().cloned().partition(replaces);
         let same = !gone.is_empty() && gone.iter().all(|h| same_body(&h.body, &body));
         if same || (gone.is_empty() && body == Body::Deleted) {
             return;
         }
-        let mut vv = Vv::new();
-        for (k, v) in gone.iter().flat_map(|h| &h.vv) {
-            vv.bump(*k, *v);
+        let mut next = union(&gone);
+        // A version to keep that `gone` claims to have seen is counted anew, or this change would
+        // cover it. Older puddle builds write such claims, and so does a disk that was rolled back.
+        for i in 0..stay.len() {
+            let mut vv = stay[i].vv.clone();
+            if vv == next || covers(&next, &vv) {
+                self.count(path, me, &mut vv, stay.iter().map(|h| &h.vv).chain([&next]));
+                stay[i].vv = vv;
+            }
         }
         let now = self.records.get(path).map_or(now, |r| stamp(r, now));
-        let mine = self.slot.unwrap_or_else(|| short(&me));
-        let seen = old.iter().filter_map(|h| h.vv.get(&mine)).max().copied().unwrap_or(0);
-        let mut next = vv.clone();
-        next.insert(mine, seen.saturating_add(1));
-        if stay.iter().any(|h| covers(&next, &h.vv)) {
-            // One of the versions to keep was written here, and a higher counter would
-            // cover it as well. Count this change under a name of its own.
-            let mut h = blake3::Hasher::new();
-            h.update(me.as_bytes()).update(&now.to_le_bytes()).update(path.as_bytes());
-            vv.insert(u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().expect("8 bytes")), 1);
-            next = vv;
-        }
+        self.count(path, me, &mut next, stay.iter().map(|h| &h.vv));
         let kept = match &body {
             Body::File(f) => Some(f.plain),
             _ => None,
@@ -1980,6 +1996,38 @@ mod tests {
         // The same contents again change nothing, whatever they are said to replace.
         ia.write_over("f", None, a, fbody("mine"), 9, 9);
         assert_eq!(files(&ia), 2);
+    }
+
+    #[test]
+    fn deleting_a_conflict_copy_keeps_the_other_version() {
+        let [mut a, mut b, mut c] = [1, 2, 3].map(|n| Index { slot: Some(n), ..Index::default() });
+        b.write_over("f", None, id(2), fbody("bob 1"), 2, 2);
+        c.write_over("f", None, id(3), fbody("carol"), 1, 1);
+        merge_all(&mut a, &b);
+        merge_all(&mut a, &c);
+        // Alice edits one and deletes the other. Bob, still apart, saves his again.
+        a.write_over("f", Some(plain("bob 1")), id(1), fbody("alice"), 3, 3);
+        a.write_over("f", Some(plain("carol")), id(1), Body::Deleted, 4, 4);
+        b.write_over("f", Some(plain("bob 1")), id(2), fbody("bob 2"), 3, 3);
+        merge_all(&mut a, &b);
+        a.write_over("f", Some(plain("bob 2")), id(1), Body::Deleted, 5, 5);
+        assert!(a.records["f"].heads.iter().any(|h| h.body == fbody("alice")), "it was neither replaced nor deleted");
+    }
+
+    #[test]
+    fn many_saves_beside_a_conflict_stay_readable() {
+        let [mut a, mut b] = [1, 2].map(|n| Index { slot: Some(n), ..Index::default() });
+        a.write_over("f", None, id(1), fbody("mine"), 1, 1);
+        b.write_over("f", None, id(2), fbody("theirs"), 2, 2);
+        merge_all(&mut a, &b);
+        let mut over = "theirs".to_string();
+        for i in 0..VV_MAX as u64 + 10 {
+            let text = i.to_string();
+            a.write_over("f", Some(plain(&over)), id(1), fbody(&text), i, i);
+            over = text;
+        }
+        assert!(a.records["f"].heads.iter().all(|h| h.vv.len() <= 2));
+        assert_eq!(received(&a, true), Index { slot: None, ..a });
     }
 
     #[test]
