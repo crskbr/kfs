@@ -1045,7 +1045,8 @@ impl Tree {
         }
     }
 
-    fn under(&self, path: &str) -> Vec<&Node> {
+    /// Everything at or below `path`.
+    pub(crate) fn under(&self, path: &str) -> Vec<&Node> {
         let mut out = Vec::new();
         let mut todo: Vec<&Node> = self.find(path).into_iter().collect();
         while let Some(node) = todo.pop() {

@@ -526,6 +526,27 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_is_not_renamed_to_where_its_files_have_no_path() {
+        let (home, core, files, _stop) = shared("long", &[("other", "other")]).await;
+        // 19 bytes short of the longest path that a pool holds.
+        let rest = format!("/{0}/{0}/{0}/{0}", "n".repeat(250));
+        core.arrive(&format!("a{rest}"), None, b"deep").await;
+        core.arrive("a/near", None, b"near").await;
+        save(&files, "a/new", "new").await.unwrap();
+        assert!(matches!(rename(&files, "a", &"b".repeat(21)).await, Err(NFS3ERR_NAMETOOLONG)));
+        assert_eq!(text(&files, &format!("a{rest}")).await.as_deref(), Some("deep"));
+        assert_eq!(text(&files, "a/new").await.as_deref(), Some("new"));
+        let fits = "b".repeat(20);
+        rename(&files, "a", &fits).await.unwrap();
+        for (name, want) in [(rest.as_str(), "deep"), ("/near", "near"), ("/new", "new")] {
+            assert_eq!(text(&files, &format!("{fits}{name}")).await.as_deref(), Some(want));
+        }
+        assert_eq!(core.with_tree(|t| t.file_count()), 3);
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_file_written_without_opening_it_stays_until_the_write_is_made() {
         let texts = [("a", "old"), ("b", "old"), ("c", "old")];
         let (home, core, files, _stop) = shared("unopened", &texts).await;

@@ -168,7 +168,8 @@ impl Files {
         let full = self.work(path);
         let meta = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            // A pool's path can be longer than this disk takes. Then it is only in the pool.
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         if meta.is_symlink() && hidden(path) {
@@ -428,6 +429,11 @@ impl Files {
         if hidden(from) && !hidden(to) && has_links(&self.work(from))? {
             return Err(Error::CrossDevice);
         }
+        // A file whose new path is longer than a pool can hold would be deleted under its
+        // old name and never appear under the new one.
+        if !self.fits(from, to)? {
+            return Err(Error::Io(io::ErrorKind::InvalidFilename.into()));
+        }
         // Let rename replace an empty directory atomically. A disk failure must
         // leave the shared tree and the previous destination intact.
         let local = self.local(from)?;
@@ -444,6 +450,33 @@ impl Files {
             self.core.adopt(to).map_err(|e| Error::Io(io::Error::other(e)))?;
         }
         Ok(())
+    }
+
+    /// Whether everything in a folder still has a path that a pool can hold once the folder
+    /// is named `to`, in the pool and in the work folder.
+    fn fits(&self, from: &str, to: &str) -> Result<bool> {
+        if to.len() <= from.len() {
+            return Ok(true);
+        }
+        let fits = |path: &str| path_ok(&format!("{to}{}", &path[from.len()..]));
+        if !self.core.with_tree(|tree| tree.under(from).iter().all(|node| fits(&node.path))) {
+            return Ok(false);
+        }
+        let mut todo: Vec<String> = self.local(from)?.iter().map(|_| from.to_string()).collect();
+        while let Some(dir) = todo.pop() {
+            for entry in fs::read_dir(self.work(&dir))? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                let path = format!("{dir}/{name}");
+                if !fits(&path) {
+                    return Ok(false);
+                }
+                if entry.file_type()?.is_dir() {
+                    todo.push(path);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Change names under the mount gate. The old file may have to be fetched before

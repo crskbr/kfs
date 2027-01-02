@@ -182,6 +182,7 @@ fn error(e: io::Error) -> nfsstat3 {
         io::ErrorKind::DirectoryNotEmpty => NFS3ERR_NOTEMPTY,
         io::ErrorKind::StorageFull => NFS3ERR_NOSPC,
         io::ErrorKind::PermissionDenied => NFS3ERR_ACCES,
+        io::ErrorKind::InvalidFilename => NFS3ERR_NAMETOOLONG,
         _ => NFS3ERR_IO,
     }
 }
