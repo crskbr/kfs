@@ -932,7 +932,7 @@ for more data is limited by both that allowance and the disk budget. A transient
 count, since its ordinary blob listing can omit copies it may drop. Only the listing is
 used for transfers, replication and eviction.
 
-An admin may set `copies` to 1 through 16 in the signed member log, or clear it. In a pool made
+An admin may set `copies` to 0 through 16 in the signed member log, or clear it. In a pool made
 in the console any device except a backup server may. Selecting
 Extend, one copy or lowering the target requires acknowledging possible data loss. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
@@ -985,9 +985,8 @@ member is excluded immediately. If no online stable device has a complete copy, 
 computer can supply it. A partition can therefore produce extra copies. After reconnection,
 the normal surplus checks apply. An unavailable file still needs a source.
 
-Extend is the member operation `Extend`, written right after a `SetCopies` of one and naming its hash.
-It applies while that is the setting that wins, so the result does not depend on the order of arrival, and any
-later `SetCopies` ends it. A device then fetches only marked paths, files that are opened, and a damaged copy
+Extend is a `SetCopies` of zero. In the order that makes a pool it is signed as 255, since zero
+there stands for no choice. A device then fetches only marked paths, files that are opened, and a damaged copy
 of its own that no stable device has whole. Nothing counts as short. Dropping a copy still follows the rules for a target of one:
 a stable device must hold it. So a full laptop keeps what only it has, and also what it opened from
 another laptop. Letting it rely on that one instead would need a promise that no build gives.
@@ -1205,9 +1204,8 @@ generated on this device carry that name in the existing ticket field.
   availability. They can download from peers without the stable marker but do not rely on them to
   satisfy the target or release a wanted copy. Upgrade all holders before relying on the
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
-- To a build that does not know `Extend`, the pool has a target of one. It goes on making that copy and
-  drops its own by the same rule, so there are more copies than asked for and never fewer. Such a
-  device reports no `extend`, and the console gets it no order to change to Extend or away from it.
+- Up to 0.4.3 a `SetCopies` of zero is kept but ignored, so such a device goes by the target before
+  it and keeps at least as many copies as asked for. It cannot join a pool made in the console with Extend.
 - A device that does not know `accept_pool` could not read a list of orders with one in it.
   Devices therefore report `can_accept_pools`, and the console refuses the order for others. The same
   goes for `add_backups` and `can_add_backups`, for the device that carries it out and for the one it adds.

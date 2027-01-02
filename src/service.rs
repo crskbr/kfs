@@ -948,10 +948,6 @@ pub struct ReportedSettings {
     /// out an order to change that. None on a phone and a backup server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<bool>,
-    /// Whether the pool keeps files where they were added, with `copies` 1. Also says that this
-    /// device can carry out an order to change that. None on a backup server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extend: Option<bool>,
 }
 
 /// Per-pool summary published by each running pool to the supervisor's registry.
@@ -977,7 +973,7 @@ pub struct PoolSnapshot {
     pub complete: bool,
     /// How much of the pool this device could hold, if it is there to keep every file.
     pub capacity: Option<u64>,
-    /// How many devices should have each file, if the pool sets it.
+    /// How many devices should have each file, or 0 if files stay where they were added.
     pub copies: Option<u8>,
     /// The recovery code is only on this device so far.
     pub recovery_unsaved: bool,

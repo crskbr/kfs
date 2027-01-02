@@ -791,7 +791,7 @@ For a pool made in the console, open **Pools**, select the pool and look under
 so not a backup server, can also change the target with `puddle set`, without a passkey. At least one online
 member must support console storage changes. Version 0.4.0 can receive the new
 target from that member. When creating a pool in the console, choose up to eight
-copies. After creation you can raise the target to sixteen, or choose **Extend**.
+copies. After creation you can raise the target to sixteen.
 
     puddle create family --mode replicate --replicas 3
     puddle set --mode replicate --replicas 3
@@ -839,8 +839,8 @@ without a saved limit frees space when its disk runs low. A limit given to
 `puddle start` overrides the saved limit until it stops.
 
 Upgrade every device before relying on this policy. Up to version 0.4.3 Extend meant one stable
-copy, which is now Replicate (1), and a pool set to that keeps it. Devices with those versions go on
-making one copy in a pool that extends. Earlier builds can transfer files
+copy, which is now Replicate (1), and a pool set to that keeps it. Devices with those versions ignore
+Extend. Earlier builds can transfer files
 but their copies do not satisfy the new target. Existing signed copy targets carry
 over. Old per-device replica counts are ignored. Computers with offloading or cache
 expiry enabled remain unstable and retain their previous cache behavior until you

@@ -1028,7 +1028,7 @@ async fn a_phone_gets_pools_and_settings_from_the_console() {
     let (reported, sent) = (&report.pools[0], serde_json::to_value(&report).unwrap());
     assert_eq!(report.kind, "phone");
     assert!(!reported.complete && reported.capacity.is_none() && reported.device_proof.is_some());
-    assert_eq!(sent["pools"][0]["settings"], serde_json::json!({ "keep": "used", "limit": crate::settings::DEFAULT_CACHE, "mount": true, "can_set_copies": true, "extend": false, "short_bytes": 0, "history_days": 90 }));
+    assert_eq!(sent["pools"][0]["settings"], serde_json::json!({ "keep": "used", "limit": crate::settings::DEFAULT_CACHE, "mount": true, "can_set_copies": true, "short_bytes": 0, "history_days": 90 }));
     app.step(&base, keys.clone(), &running).await.unwrap();
     assert_eq!(state.lock().unwrap().results, [("b1".repeat(16), "done".to_owned()), ("b2".repeat(16), "refused".to_owned())]);
     assert_eq!(running.0.as_ref().unwrap().console_mount(), Some(false));

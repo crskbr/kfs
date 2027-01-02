@@ -3120,7 +3120,7 @@ impl Core {
         let role = self.role();
         let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
         // Read before the lock below is held: taking it twice can deadlock with a writer.
-        let (target, keep, extend) = (self.copies_target(), self.keep_history(), self.extends());
+        let (target, keep, choice) = (self.copies_target(), self.keep_history(), self.members.read().unwrap().view.copy_choice());
         let backup = role == Some(Role::Storage);
         let reported = self.members.read().unwrap().view.governed.as_ref().and_then(|g| {
             let mut settings = g.settings.get(&self.ep.id())?.clone();
@@ -3133,15 +3133,14 @@ impl Core {
             // A backup server takes no order but one for its own limit, and has no such settings.
             if backup {
                 return Some(crate::service::ReportedSettings { settings, can_set_copies: false, history_days: None, short_bytes: None,
-                    cache_days: None, offline: None, fallback: None, extend: None })
+                    cache_days: None, offline: None, fallback: None })
             }
             Some(crate::service::ReportedSettings { settings, can_set_copies: true,
                 history_days: Some(keep.days().unwrap_or(0)),
                 short_bytes: counts.copy_progress.filter(|c| c.0 == target).map(|c| c.1),
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()),
                 offline: (!self.set.transient).then(|| self.whole_pool_marked()),
-                fallback: (!self.set.transient).then(|| self.set.fallback()),
-                extend: Some(extend) })
+                fallback: (!self.set.transient).then(|| self.set.fallback()) })
         });
         let removals = {
             let m = self.members.read().unwrap();
@@ -3164,7 +3163,7 @@ impl Core {
             transient: self.set.transient,
             complete: counts.complete && self.unindexed.load(Ordering::Relaxed) == 0,
             capacity: self.keeps_copies().then(|| self.room_for_pool(counts.holds_bytes)),
-            copies: Some(target),
+            copies: Some(choice),
             recovery_unsaved: self.set.home.join("recovery.key").exists(),
         }
     }
