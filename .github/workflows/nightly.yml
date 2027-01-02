@@ -44,7 +44,9 @@ jobs:
         with:
           name: nightly-logs-${{ github.job }}-${{ matrix.part }}
           # Only process logs, never the adjacent home and mount directories.
-          path: /var/tmp/puddle-e2e-*/*/*/log
+          path: |
+            /var/tmp/puddle-e2e-*/*/*/log
+            /var/tmp/puddle-e2e-*/random_pool/*/*/log
           retention-days: 7
 
   # Merging, versions and history alone, with many more pools than the unit tests take.

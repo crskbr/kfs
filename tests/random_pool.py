@@ -142,6 +142,9 @@ class Trial:
               lambda: (s := n.status()) and s["pid"] == n.proc.pid and s["role"])
         if n.mount:
             n.wait_mounted()
+        # A killed device goes back to the list it saved last, and gets newer changes from the
+        # others again. The next step may need any of them.
+        self.changed |= self.past.keys() | self.live.keys()
 
     def conflict(self, path):
         b = self.rng.choice(self.editors[1:])
