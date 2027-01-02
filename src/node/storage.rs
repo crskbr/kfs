@@ -627,7 +627,8 @@ impl Core {
                 }
             }
         }
-        let ring = self.members.read().unwrap().ring.clone();
+        // Also with a key that a removal took from this device: it opened this list before.
+        let ring = self.members.read().unwrap().log.every_key(&self.ep.id(), &self.seal);
         // Without it this device would forget its own latest changes, so do not go on.
         let (index, merged) = load_index(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
         let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
@@ -2496,7 +2497,7 @@ impl Core {
 /// differ only in capitals.
 pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
-    let ring = log.view().unlock(&cfg.key().public(), &cfg.seal());
+    let ring = log.every_key(&cfg.key().public(), &cfg.seal());
     let store = open_store(home, true).await?;
     let result = async {
         let (index, _) = load_index(&store, home, &ring).await?;

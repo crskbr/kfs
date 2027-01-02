@@ -432,6 +432,40 @@ fn answer(state: &Mutex<Fake>, req: &TestReq) -> TestReply {
     }
 }
 
+/// One that has a welcome already, and one that was unlinked since the order was signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_takes_no_welcome_does_not_keep_it_from_the_others() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let (url, server) = start_server(move |req| {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let device = body["device_key"].as_str().unwrap().to_owned();
+        let reply = match device.as_str() {
+            "known" => TestReply::status(409, "Conflict"),
+            "unlinked" => TestReply::status(404, "Not Found"),
+            "busy" => TestReply::status(503, "Service Unavailable"),
+            _ => TestReply::status(204, "OK"),
+        };
+        seen.lock().unwrap().push(device);
+        async move { reply }
+    }).await;
+    let home = scratch("skips");
+    std::fs::create_dir_all(&home).unwrap();
+    let client = build_client().unwrap();
+    let mailbox = orders_client::HttpMailbox { client: &client, base_url: &url, token: "t" };
+    let id = Hex32([5; 32]);
+    let list = |names: &[&str]| names.iter().map(|n| (n.to_string(), "sealed".to_string())).collect::<Vec<_>>();
+    pools::mark_due(&home, &id).unwrap();
+    // Anything else is tried again later.
+    assert!(mailbox.send_welcomes(&home, &id, list(&["busy"])).await.is_err());
+    assert_eq!(pools::due(&home), [id]);
+    mailbox.send_welcomes(&home, &id, list(&["known", "unlinked", "new"])).await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), ["busy", "known", "unlinked", "new"]);
+    assert!(pools::due(&home).is_empty());
+    server.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// Four devices that run the whole time without a pool. One order makes a pool on the first
 /// and puts the next two in it, another adds the fourth, and a third removes a device.
 #[tokio::test(flavor = "multi_thread")]

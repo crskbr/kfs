@@ -209,8 +209,10 @@ impl HttpMailbox<'_> {
             let body = serde_json::to_vec(&serde_json::json!({ "order_id": order, "device_key": device, "sealed": sealed }))?;
             let call = self.client.post(format!("{}/v1/welcomes", self.base_url));
             let (status, _) = self.send(call, Some(body), super::MAX_RESPONSE_BYTES).await?;
-            // It has one already: this was cut off before.
-            ensure!(status.is_success() || status == reqwest::StatusCode::CONFLICT, "service refused a welcome: {status}");
+            // It has one already, as this was cut off before, or the service no longer knows the
+            // device, as it was unlinked since. The others still need theirs.
+            ensure!(status.is_success() || matches!(status, reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND),
+                "service refused a welcome: {status}");
         }
         pools::told(home, order)
     }

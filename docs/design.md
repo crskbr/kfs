@@ -45,7 +45,8 @@ until the version can be shown.
 A device counts its own edits in version vectors under a random name. The name belongs to one
 copy of the pool's data: a copy restored from a backup gets a new one, or it would reuse old
 numbers and others would take its edits for ones they have already replaced. It is recognised
-by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed.
+by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed. The
+same copy must not sign member operations either, see [Members](#members).
 
 Replaced and deleted versions are kept for 90 days, without a limit on their number: with one,
 a program that saves every few seconds pushed out the last good version within minutes. The
@@ -331,6 +332,11 @@ one before it by the same author.
   The member that accepts a device checks these limits. The list itself cannot: it has no
   clock, and cannot tell which of two joins came first. So a dishonest member can still add
   a device to the list. The others then do not hand it the pool key.
+- **An invite that stops counting** because its maker was removed by somebody who had not heard
+  of it takes the device off the list, without a removal. A device that reaches nobody asks up to eight
+  members where it stands. If those that answer do not list it, it shows a notice. It only tells, and
+  changes nothing: an admin that was away may simply not have heard of it yet. One member
+  that does list it is enough, so a single dishonest one cannot cause this while another answers.
 - **Having the key is what makes an admin count.** Such an extra device could hold an admin
   invite. So a new pool key, history setting or copy target only counts from a device given the
   key by the recovery code, or by a device that was itself given it that way. A device let in
@@ -345,6 +351,32 @@ one before it by the same author.
   remaining devices. The removal stands even if the key cannot be changed at that moment; that
   is tried again until it is done. A member that has not heard of the removal keeps serving the
   device until it does.
+- **What a removal takes from others.** The cut also voids a key that the removed device handed to
+  somebody the remover had not heard of. That device gets nothing new, as its invite predates the
+  new key. To read the file list that it saved itself, at the start and when it leaves, a device
+  therefore tries every key that was ever sealed to it, also by operations that do not count.
+  Otherwise the only copy of a file could not be opened any more. What is encrypted now never
+  depends on those keys.
+- **A number used twice.** Two operations by one author with the same number are both void, or a
+  removed device could rewrite its past. An honest author can do that too: an admin restored from
+  a backup does not know what it signed since, and the recovery code can be used on two devices
+  that are out of contact. If one of the two was a removal, the device is a member again. Counting
+  both instead is not possible, because older versions would work out another member list and another
+  current key. So replay stays as it is, and the members do this:
+  - A copy restored from a backup signs no operation, and does not help with the recovery code,
+    until it has merged the log of a member that it hears from live. `restored.json` records that
+    across restarts. The only member of a pool has nobody to wait for, and `puddle members --alone` says
+    that no other device is left. This cannot help if that member is behind as well.
+  - Every device finds the same void removals in the log. While somebody who signed one may still
+    remove that device, nobody hands it a key or seals a new one to it. Void removals by others are
+    not looked at: a removed admin could otherwise keep the key from everybody.
+  - A device that finds its own removal void signs it again under a new number, with the cut of
+    the first one, and then changes the key. The key always changes, because an older version may have
+    handed it over meanwhile.
+  - Nobody can do that for the recovery code. `puddle status`, `puddle members`, their `--json` output
+    (`removal_undone`), the Mac app and the log name the devices until somebody removes them again. They
+    still have the key from before. Changing it at once was rejected: an older version would
+    hand over each new key, and each time the key would change again.
 - **A new key** is sealed to at most 256 devices at once, and the others are granted it
   afterwards. At most 256 older keys travel with it, taking turns between the members that made
   them. Every key opens the older ones that came with it, so the rest are still found.
@@ -379,7 +411,11 @@ one before it by the same author.
   also keeps the issue time for each action and target, so an earlier signed
   setting cannot overwrite a newer one when a server reorders delivery. A crash
   after the record but before the action loses that order: the admin must sign a
-  new one. A torn journal fails closed. No local clock participates in member-log
+  new one. A record is written at once, and taken back if the disk is full. One that was cut
+  off is filled up with zeros: its order did not run, and any order that its ID could name stays
+  refused, while others go on. An order that is delivered again after it was used up is
+  reported as done while the value it asked for is in force, and otherwise refused, since it would
+  undo what was decided later. No local clock participates in member-log
   merge. WebAuthn signature counters are not used as replay protection: synced
   passkeys commonly report zero, and the durable order IDs provide it instead.
   In a pool that was not made in the console, an order can only change the
@@ -861,6 +897,11 @@ generated on this device carry that name in the existing ticket field.
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
 - A device that does not know `accept_pool` could not read a list of orders with one in it.
   Devices therefore report `can_accept_pools`, and the console refuses the order for others.
+- Member operations keep their rules about numbers used twice, so all versions work out the same
+  members and the same key. Up to 0.4.1 a device still hands the current key to a device whose
+  removal is void, does not make its own removal again, and signs at once after it was restored from a backup.
+  It accepts a removal made again like any other, and the key change that comes with it ends
+  what it handed over.
 - `Founding` and `Ordered` operations are kept but ignored by an older build. It cannot join a
   pool made in the console, and a device that goes back to one stops there: it sees only the root as
   a member, so it refuses to connect to the others and changes nothing.

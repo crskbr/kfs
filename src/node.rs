@@ -72,6 +72,18 @@ pub use storage::export;
 /// What a device whose key is withheld tells its user.
 const WITHHELD: &str = "the invite this device used had expired, was cancelled, was used by others too, or came from a device without access, so it gets no \
     access to the files; leave this pool and join again with a new invite";
+/// What a device is told that was removed, when that has to be done again.
+const UNDONE: &str = "an admin removed this device, so it gets no new keys; leave this pool, and ask for a new invite if that was a mistake";
+/// What a device is told that others do not list. It may be right that they do not know it yet,
+/// so it goes on: what is changed here is kept, and shared once a member knows it.
+const UNLISTED: &str = "the devices that this one can reach do not have it in their member list, so changes made here are not shared. Its invite \
+    stops counting if the device that made it is removed by one that had not heard of it. If this is still so once every device of the pool has \
+    been online, leave this pool, which saves your files, and join again with a new invite";
+/// Why a copy restored from a backup changes nothing about the members.
+const RESTORED: &str = "this copy of the pool was restored from a backup, so it cannot change the members, invites or settings of the pool until it has \
+    heard from another device of the pool. If no other device is left, run `puddle members --alone`";
+/// Exists while the above holds.
+const RESTORED_FILE: &str = "restored.json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
 /// How old the times in `peers.bin` may get. After a crash, a device whose clock is wrong
 /// goes by them until it hears from someone.
@@ -556,6 +568,10 @@ pub struct Core {
     clock: AtomicU64,
     /// See `Index::slot`.
     slot: u64,
+    /// Whether this is a copy from a backup that has not heard from another member yet.
+    restored: AtomicBool,
+    /// Whether the members that could be reached do not know this device.
+    unlisted: AtomicBool,
     started: Instant,
 }
 
@@ -572,6 +588,9 @@ pub fn now_ms() -> u64 {
 /// The name under which this installation counts its writes: see `Index::slot`. It is kept
 /// next to the inode number and creation time of its own file, which a copy or a restored
 /// backup does not have in common with the original, so each gets a name of its own.
+///
+/// A copy also has a member list from back then, and does not know which numbers it gave to
+/// member operations since. `RESTORED_FILE` says so until it has heard from another member.
 fn write_slot(home: &std::path::Path) -> Result<u64> {
     use std::os::unix::fs::MetadataExt;
     let path = home.join("life.json");
@@ -585,6 +604,8 @@ fn write_slot(home: &std::path::Path) -> Result<u64> {
     {
         return Ok(slot);
     }
+    // First, because without the old mark nothing shows any more that this is a copy.
+    if path.try_exists()? { write_durable(&home.join(RESTORED_FILE), b"true")?; }
     let slot = rand::random();
     let tmp = home.join("life.tmp");
     // Not overwritten in place: a restored file would keep its creation time.
@@ -894,6 +915,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     let made = share::load_made(&set.home)?;
     let deletes = if set.transient { deletes::Deletes::load(&set.home) } else { Default::default() };
     let slot = write_slot(&set.home).context("reading the write counter's name")?;
+    let restored = set.home.join(RESTORED_FILE).try_exists()?;
     let (key, seal, pool) = (cfg.key(), cfg.seal(), cfg.pool);
     let log = Log::decode(pool, &std::fs::read(set.home.join("members.bin")).context("reading the member list")?)
         .context("the member list is damaged")?;
@@ -1021,6 +1043,8 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         waiting: Default::default(),
         clock: AtomicU64::new(0),
         slot,
+        restored: AtomicBool::new(restored),
+        unlisted: AtomicBool::new(false),
         started: Instant::now(),
     });
     core.role_changed();
@@ -1166,7 +1190,43 @@ impl Core {
     fn change_members<T>(&self, f: impl FnOnce(&mut Log, &Ring) -> Result<T>) -> Result<T> {
         // Serialize writers, but let the mount read the current role during the sync.
         let writer = self.member_writer.lock().unwrap();
+        self.may_sign()?;
         self.change_members_locked(&writer, true, f)
+    }
+
+    /// Add what another member knows. Unlike any other change this signs nothing.
+    fn merge_members(&self, theirs: &Log) -> Result<()> {
+        let writer = self.member_writer.lock().unwrap();
+        self.change_members_locked(&writer, true, |log, _| {
+            log.merge(theirs.ops());
+            Ok(())
+        })
+    }
+
+    /// Whether this device would sign with a member list that may be out of date because it was
+    /// restored from a backup. Two operations with one number are both void, so what it signed
+    /// after the backup was made would be undone, for instance a removal. In a pool made in the
+    /// console the numbers do not matter.
+    fn held_back(&self, view: &View) -> bool {
+        self.restored.load(Ordering::Relaxed) && view.governed.is_none()
+            && view.members.keys().any(|id| *id != self.ep.id() && *id != self.pool)
+    }
+
+    fn may_sign(&self) -> Result<()> {
+        ensure!(!self.held_back(&self.members.read().unwrap().view), RESTORED);
+        Ok(())
+    }
+
+    /// The member list here is up to date again, as far as a member that is online now knows.
+    fn caught_up(&self) -> Result<()> {
+        if !self.restored.load(Ordering::Relaxed) { return Ok(()) }
+        if let Err(e) = std::fs::remove_file(self.set.home.join(RESTORED_FILE))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).context("removing restored.json");
+        }
+        self.restored.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn change_members_locked<T>(
@@ -1263,10 +1323,15 @@ impl Core {
             *self.waiting.write().unwrap() = Some("this device was removed from the pool".into());
         } else if role.is_some() {
             let locked = role.is_some_and(Role::trusted) && self.pool_key().is_none();
-            let withheld = self.members.read().unwrap().view.withheld(&self.ep.id(), now_ms());
-            *self.waiting.write().unwrap() = locked.then(|| {
-                if withheld { WITHHELD } else { "waiting for a device that can hand over the pool's key" }.into()
-            });
+            let (undone, withheld) = {
+                let view = &self.members.read().unwrap().view;
+                (view.undone.contains_key(&self.ep.id()), view.withheld(&self.ep.id(), now_ms()))
+            };
+            *self.waiting.write().unwrap() = locked.then(|| match (undone, withheld) {
+                (true, _) => UNDONE,
+                (_, true) => WITHHELD,
+                _ => "waiting for a device that can hand over the pool's key",
+            }.into());
         }
         self.dirty.notify_one();
         self.publish.notify_one();
@@ -1283,9 +1348,11 @@ impl Core {
             if self.leaving.load(Ordering::Relaxed) || !self.role().is_some_and(Role::trusted) {
                 continue;
             }
-            let (revoke, rotate, lacking, renew) = {
+            let (redo, revoke, rotate, lacking, renew) = {
                 let m = self.members.read().unwrap();
+                if self.held_back(&m.view) { continue }
                 let me = self.ep.id();
+                let redo = m.view.must_redo(&me);
                 let revoke = !m.view.revocation_targets(me).is_empty();
                 let rotate = m.view.needs_rotation() && m.view.may_rotate(&me);
                 let lacking = m.view.without_key(now_ms());
@@ -1300,9 +1367,17 @@ impl Core {
                 } else {
                     false
                 };
-                (revoke, rotate, lacking, renew)
+                (redo, revoke, rotate, lacking, renew)
             };
-            let result = if revoke {
+            let result = if redo {
+                self.change_members(|log, ring| {
+                    let again = log.redo_removals(&self.key, ring, now_ms())?;
+                    let names: Vec<_> = again.iter().filter_map(|id| log.view().name(id)).collect();
+                    tracing::warn!("{:?}: a removal made on this device did not count, because this device used its number twice, as a \
+                        copy restored from a backup can. Removed again, with a new pool key: {names:?}", self.name);
+                    Ok(())
+                })
+            } else if revoke {
                 self.change_members(|log, ring| log.finish_revocations(&self.key, ring, now_ms()))
             } else if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))
@@ -1380,6 +1455,8 @@ impl Core {
             if let Some(p) = st.peers.get_mut(&id)
                 && (p.ann.log, p.ann.holds, p.ann.index, p.ann.wanted) == (a.log, a.holds, a.index, a.wanted)
             {
+                // Its member list was merged when it was loaded.
+                if live && let Err(e) = self.caught_up() { tracing::warn!("{e:#}"); }
                 let was_online = p.online();
                 let changed = p.ann.transient != a.transient || p.ann.stable != a.stable;
                 let chunks_changed = p.ann.knows_chunks() != a.knows_chunks();
@@ -1541,7 +1618,9 @@ impl Core {
         if !live && from.first() == Some(&id) && from.len() > 1 {
             from.rotate_left(1);
         }
-        let have = self.state.read().unwrap().kept.get(&id).is_some_and(|k| k.contains(&a.log));
+        // A backup made while puddle ran can hold this list without what it says being merged.
+        let have = !self.restored.load(Ordering::Relaxed)
+            && self.state.read().unwrap().kept.get(&id).is_some_and(|k| k.contains(&a.log));
         // Kept only once it turns out to be from a member.
         let _guard = self.store.tags().temp_tag(raw(a.log)).await?;
         let bytes = self.swarm.fetch_small(a.log, &from, MAX_BUCKET).await?;
@@ -1550,16 +1629,14 @@ impl Core {
             let ours = self.members.read().unwrap().log.clone();
             // Only take the write lock and save when there is something new.
             if { ours }.merge(theirs.ops()) {
-                self.change_members(|log, _| {
-                    log.merge(theirs.ops());
-                    Ok(())
-                })?;
+                self.merge_members(&theirs)?;
             }
         }
         let (author, role) = {
             let m = self.members.read().unwrap();
             (m.view.role(&id).context("not a member")?, m.role.context("this device is not a member")?)
         };
+        if live { self.caught_up()?; }
         self.keep_listing(a.log, &id, keep).await?;
         self.lookup.add_endpoint_info(a.addr.clone());
         if !from.contains(&id) {
@@ -2022,6 +2099,7 @@ impl Core {
         loop {
             tokio::time::sleep(HEARTBEAT / 2).await;
             if self.state.read().unwrap().peers.values().any(Peer::online) {
+                self.unlisted.store(false, Ordering::Relaxed);
                 continue;
             }
             let mut peers: Vec<EndpointId> = {
@@ -2218,6 +2296,13 @@ impl Core {
 
     pub fn waiting(&self) -> Option<String> {
         self.waiting.read().unwrap().clone()
+    }
+
+    /// What the user should know while this device takes part all the same.
+    fn notice(&self, view: &View) -> Option<&'static str> {
+        view.role(&self.ep.id())?;
+        if self.unlisted.load(Ordering::Relaxed) { return Some(UNLISTED) }
+        self.held_back(view).then_some(RESTORED)
     }
 
     pub fn status(&self) -> Status {
@@ -2521,6 +2606,8 @@ impl Core {
                 connection: self.gate.connection(id),
                 removable: m.view.may_remove(&self.ep.id(), id),
                 withheld: m.view.withheld(id, now),
+                removal_undone: m.view.undone.get(id).map(|by| by.iter()
+                    .map(|id| m.view.name(id).unwrap_or_else(|| id.fmt_short().to_string())).collect::<Vec<_>>().join(", ")),
                 files: counts.peer_files.get(id).copied().unwrap_or(0),
                 downloaded: down.get(id).copied().unwrap_or(0),
                 keeper: m.view.keeps_copies(id),
@@ -2550,6 +2637,7 @@ impl Core {
             device: self.device.clone(),
             role: m.role.map(|r| r.to_string()),
             waiting,
+            notice: self.notice(&m.view).map(Into::into),
             mount: None,
             mount_on: None,
             files: counts.files,
@@ -2763,6 +2851,9 @@ pub struct Status {
     pub role: Option<String>,
     /// Why this device is not taking part (yet).
     pub waiting: Option<String>,
+    /// Something to know about this device, which takes part all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     /// Made in the console, where its devices and their settings are managed.
     #[serde(default)]
     pub governed: bool,
@@ -2882,6 +2973,9 @@ pub struct PeerStatus {
     /// Let in against the limits of its invite, so nobody hands it the key.
     #[serde(default)]
     pub withheld: bool,
+    /// Who removed it, if that removal does not count and has to be made again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal_undone: Option<String>,
     pub files: usize,
     pub downloaded: u64,
     #[serde(default)]
@@ -2892,6 +2986,18 @@ pub struct PeerStatus {
     pub stable: Option<bool>,
     #[serde(default)]
     pub held_files: Option<usize>,
+}
+
+impl PeerStatus {
+    /// What to tell about a device that was removed in vain.
+    pub fn warning(&self) -> Option<String> {
+        let by = self.removal_undone.as_ref()?;
+        let how = if self.removable { "" } else { "--recovery " };
+        Some(format!("{} ({}) was removed but is STILL A MEMBER. The removal (signed by: {by}) does not count, because its signer gave the same \
+            number to another change, for instance with the recovery code on two devices that were out of contact, or on a copy restored from a \
+            backup. It gets no new key from this device, but it can read what is added until the removal is made again: puddle remove {how}{}",
+            self.name, self.id, self.id))
+    }
 }
 
 #[cfg(test)]
@@ -2995,6 +3101,7 @@ mod tests {
         std::fs::create_dir(&backup).unwrap();
         let slot = write_slot(&home).unwrap();
         assert_eq!(write_slot(&home).unwrap(), slot);
+        assert!(!home.join(RESTORED_FILE).exists(), "neither a new home nor a restart is a copy");
         // `cp -p` keeps the times, as Time Machine and rsync do.
         let copy = |from: &std::path::Path, to: &std::path::Path| {
             std::fs::remove_file(to.join("life.json")).ok();
@@ -3005,6 +3112,7 @@ mod tests {
         copy(&backup, &home);
         let new = write_slot(&home).unwrap();
         assert_ne!(new, slot);
+        assert!(home.join(RESTORED_FILE).exists());
         assert_eq!(write_slot(&home).unwrap(), new);
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -387,3 +387,147 @@ async fn stop_keeps_unpublished_changed_and_open_files() -> Result<()> {
     assert_eq!(fs::read_dir(work)?.count(), 0);
     Ok(())
 }
+
+/// An admin that was away removes the device that let this one in, and so takes back the key that
+/// device handed over. What is stored here must still open, or the only copy of a file is gone.
+#[tokio::test]
+async fn a_device_reads_and_saves_its_files_after_its_key_was_taken_back() -> Result<()> {
+    let now = now_ms();
+    let root = SecretKey::generate();
+    let cfg = |n: &str| Config::new(root.public(), "test".into(), n.into());
+    let (e, l, f) = (cfg("e"), cfg("laptop"), cfg("f"));
+    let (mut log, _) = Log::create(&root, e.as_device(), now)?;
+    let ring = |log: &Log, c: &Config| log.view().unlock(&c.key().public(), &c.seal());
+    log.add(&e.key(), l.as_device(), Role::Editor, now)?;
+    let r = ring(&log, &e);
+    log.grant(&e.key(), l.key().public(), &r, now)?;
+    let seed = log.invite(&e.key(), Role::Editor, 1, now + 3_600_000, now)?;
+    let mut far = log.clone();
+    let op = log.join(&f.key(), &seed, f.as_device(), now)?;
+    log.merge(vec![op]);
+    let r = ring(&log, &l);
+    log.grant(&l.key(), f.key().public(), &r, now)?;
+
+    let home = Home(std::env::temp_dir().join(format!("puddle-cut-{}", rand::random::<u64>())));
+    f.init(&home.0, &log)?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    let core = home.open(false).await?;
+    fs::write(core.set.work.join("draft"), b"the only copy")?;
+    core.import_now().await;
+    until(|| core.state.read().unwrap().published == 1).await;
+    stop(core).await;
+    check_file(&home, b"the only copy").await?;
+
+    let r = ring(&far, &e);
+    far.remove(&e.key(), l.key().public(), &r, now)?;
+    let core = home.open(false).await?;
+    core.merge_members(&far)?;
+    assert!(core.role() == Some(Role::Editor) && core.pool_key().is_none());
+    assert_eq!(core.waiting().as_deref(), Some(WITHHELD));
+    // Changed while it has no key, so that nothing can be published.
+    fs::write(core.set.work.join("later"), b"written since")?;
+    core.import_now().await;
+    stop(core).await;
+
+    let core = home.open(false).await?;
+    let f = file(&core);
+    assert_eq!(core.read(&f, 0..f.len()).await?, b"the only copy");
+    stop(core).await;
+    assert_eq!(fs::read(home.0.join("work/later"))?, b"written since");
+    let dest = home.0.join("out");
+    fs::create_dir(&dest)?;
+    storage::export(&home.0, &dest, &Config::load_with(&home.0, None)?).await?;
+    assert_eq!(fs::read(dest.join("draft"))?, b"the only copy");
+    Ok(())
+}
+
+fn restore_from_backup(home: &Home) -> Result<()> {
+    // A copy of the file is another file, which is how a restored home is recognised.
+    let (file, copy) = (home.0.join("life.json"), home.0.join("copy"));
+    fs::copy(&file, &copy)?;
+    Ok(fs::rename(copy, file)?)
+}
+
+#[tokio::test]
+async fn a_restored_copy_signs_nothing_until_it_heard_from_a_member() -> Result<()> {
+    let now = now_ms();
+    let root = SecretKey::generate();
+    let cfg = |n: &str| Config::new(root.public(), "test".into(), n.into());
+    let (a, b) = (cfg("a"), cfg("b"));
+    let (alone, _) = Log::create(&root, a.as_device(), now)?;
+    let mut log = alone.clone();
+    log.add(&a.key(), b.as_device(), Role::Admin, now)?;
+    let invite = |core: &Core| core.change_members(|log, _| log.invite(&core.key, Role::Editor, 1, now_ms() + 60_000, now_ms()));
+    let home = Home(std::env::temp_dir().join(format!("puddle-restored-{}", rand::random::<u64>())));
+    a.init(&home.0, &log)?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    let core = home.open(false).await?;
+    invite(&core)?;
+    until(|| core.members.read().unwrap().view.without_key(now_ms()).is_empty()).await;
+    stop(core).await;
+
+    restore_from_backup(&home)?;
+    // Also after another restart, when nothing else tells that this is a copy.
+    for _ in 0..2 {
+        let core = home.open(false).await?;
+        let before = core.members.read().unwrap().log.ops();
+        assert!(invite(&core).unwrap_err().to_string().contains("restored from a backup"));
+        assert!(core.remove_member("b", None).is_err() && core.status().notice.is_some());
+        // The recovery code numbers its changes by the same list.
+        assert!(core.remove_member("b", Some(crypto::recovery_encode(&root.to_bytes()))).is_err());
+        assert!(core.members.read().unwrap().log.ops() == before);
+        // Taking in what others know is no change of its own.
+        core.merge_members(&log)?;
+        stop(core).await;
+    }
+    let core = home.open(false).await?;
+    assert!(core.go_on_alone()? && !core.go_on_alone()?);
+    invite(&core)?;
+    assert!(core.status().notice.is_none());
+    stop(core).await;
+    let core = home.open(false).await?;
+    invite(&core)?;
+    stop(core).await;
+
+    // The only member there is has nobody to wait for.
+    let home = Home(std::env::temp_dir().join(format!("puddle-restored-{}", rand::random::<u64>())));
+    a.init(&home.0, &alone)?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    stop(home.open(false).await?).await;
+    restore_from_backup(&home)?;
+    let core = home.open(false).await?;
+    assert!(core.status().notice.is_none());
+    invite(&core)?;
+    stop(core).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_device_makes_its_own_undone_removal_again() -> Result<()> {
+    let now = now_ms();
+    let root = SecretKey::generate();
+    let cfg = |n: &str| Config::new(root.public(), "test".into(), n.into());
+    let (a, t) = (cfg("a"), cfg("thief"));
+    let (mut log, _) = Log::create(&root, a.as_device(), now)?;
+    log.add(&a.key(), t.as_device(), Role::Editor, now)?;
+    let ring = log.view().unlock(&a.key().public(), &a.seal());
+    log.grant(&a.key(), t.key().public(), &ring, now)?;
+    let mut backup = log.clone();
+    log.remove(&a.key(), t.key().public(), &ring, now)?;
+    backup.invite(&a.key(), Role::Editor, 1, now + 60_000, now)?;
+    log.merge(backup.ops());
+    let number = log.view().epoch().unwrap().0;
+    assert!(log.view().role(&t.key().public()).is_some());
+    let home = Home(std::env::temp_dir().join(format!("puddle-redo-{}", rand::random::<u64>())));
+    a.init(&home.0, &log)?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    let core = home.open(false).await?;
+    let warning = core.status().peers[0].warning();
+    assert!(warning.is_none_or(|w| w.contains("thief")));
+    until(|| core.members.read().unwrap().view.removed.contains(&t.key().public())).await;
+    stop(core).await;
+    let saved = Log::decode(root.public(), &fs::read(home.0.join("members.bin"))?)?.view();
+    assert!(saved.removed.contains(&t.key().public()) && saved.undone.is_empty());
+    assert!(saved.epoch().unwrap().0 > number && saved.unlock(&t.key().public(), &t.seal()).len() == 1);
+    Ok(())
+}

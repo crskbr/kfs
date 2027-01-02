@@ -36,6 +36,8 @@ struct Peer: Decodable, Identifiable {
     /// Its invite was no longer valid when it joined, so it cannot read the files.
     /// Missing from older versions of puddle.
     let withheld: Bool?
+    /// Who removed it, if that does not count and has to be done again.
+    let removalUndone: String?
     let files: Int
     let stable: Bool?
     let keeper: Bool?
@@ -97,6 +99,8 @@ struct PoolStatus: Decodable {
     let role: String?
     /// Why this device is not taking part (yet).
     let waiting: String?
+    /// Something to know about this device, which takes part all the same.
+    let notice: String?
     /// Made in the console, which also manages its devices and their settings.
     let governed: Bool?
     let files: Int
