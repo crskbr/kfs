@@ -2149,6 +2149,11 @@ def code_on_storage(t):
             p.wait()
     assert {p["name"] for p in box.status()["peers"]} == {"alice"}
     t.ok("neither puddle remove nor puddle recover asks for the code there")
+    box.refusal(*recover, "--check", contains="never enter its recovery code here")
+    other = t.node("other")
+    other.cli("join", a.invite("editor"), "--local-name", "pending")
+    other.cli(*recover, "--check")
+    t.ok("the Mac app can ask that first, and a device invited to read the files may have the code")
     # It still works on a device that can read the files.
     print("  " + a.cli("remove", "box", "--recovery", input=a.recovery + "\n"))
     t.ok("a device with the key takes it")

@@ -1917,9 +1917,9 @@ impl View {
     }
 
     /// Whether this device was let in to read the files, also if it has left or was removed since.
-    /// Not if nothing says so.
-    pub fn was_trusted(&self, id: &EndpointId) -> bool {
-        !self.is_blind(id) && self.nodes.get(id).is_some_and(|n| n.role.trusted())
+    /// None if it was never let in.
+    pub fn was_trusted(&self, id: &EndpointId) -> Option<bool> {
+        self.nodes.get(id).map(|n| n.role.trusted() && !self.is_blind(id))
     }
 
     /// Whether this device is there to hold copies for the others: a storage device, or a
@@ -4127,8 +4127,8 @@ mod tests {
         let v = log.view();
         assert!(v.removed.contains(&s.device.id) && v.role(&s.device.id).is_none() && !v.needs_rotation() && v.epoch() == epoch);
         // It was never meant to read the files, unlike one that had the key.
-        assert!(!v.was_trusted(&s.device.id) && !v.was_trusted(&who("nobody").device.id));
-        assert!(v.removed.contains(&c.device.id) && v.was_trusted(&c.device.id) && v.was_trusted(&a.device.id));
+        assert_eq!((v.was_trusted(&s.device.id), v.was_trusted(&who("nobody").device.id)), (Some(false), None));
+        assert!(v.removed.contains(&c.device.id) && v.was_trusted(&c.device.id) == Some(true) && v.was_trusted(&a.device.id) == Some(true));
         assert!(order(&mut log, &a, backup(&[&s])).is_err());
         assert!(order(&mut log, &a, Action::AddDevices { members: named(&[&s]) }).is_err());
         // The other leaves.
@@ -4203,7 +4203,7 @@ mod tests {
         two.merge(one.ops());
         assert_eq!(format!("{:?}", one.view()), format!("{:?}", two.view()));
         let v = one.view();
-        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id) && v.is_blind(&x.device.id) && !v.was_trusted(&x.device.id) && v.was_trusted(&b.device.id));
+        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id) && v.is_blind(&x.device.id) && v.was_trusted(&x.device.id) == Some(false) && v.was_trusted(&b.device.id) == Some(true));
         assert!(v.needs_rotation(), "it has the current key");
         // It opens what it was given, and gets nothing new.
         assert!(holds_current(&one, &x));

@@ -1110,9 +1110,12 @@ struct RecoverSheet: View {
     @LocalState private var error: String?
     @LocalState private var busy = false
 
-    private var ready: Bool {
-        !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !code.isEmpty
-    }
+    /// The address for which puddle said that the code may be entered on this Mac.
+    @LocalState private var checked: String?
+
+    private var from: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var asksForCode: Bool { checked != nil && checked == from }
+    private var ready: Bool { asksForCode ? !code.isEmpty : !from.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1125,9 +1128,14 @@ struct RecoverSheet: View {
             } else {
                 TextField("Address", text: $address)
                     .textFieldStyle(.roundedBorder)
-                SecureField("Recovery code", text: $code)
-                    .textFieldStyle(.roundedBorder)
+                    .disabled(busy)
                     .onSubmit(use)
+                // Not before it is known that this Mac is meant to read the files.
+                if asksForCode {
+                    SecureField("Recovery code", text: $code)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(use)
+                }
             }
             if let error {
                 Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
@@ -1137,7 +1145,7 @@ struct RecoverSheet: View {
                 if busy { ProgressView().controlSize(.small) }
                 if result == nil {
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("Use Code", action: use)
+                    Button(asksForCode ? "Use Code" : "Continue", action: use)
                         .keyboardShortcut(.defaultAction)
                         .disabled(!ready || busy)
                 } else {
@@ -1153,11 +1161,15 @@ struct RecoverSheet: View {
         guard ready, !busy else { return }
         busy = true
         error = nil
-        let from = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secret = code
+        let (from, secret, asked) = (from, code, asksForCode)
         Task {
             do {
-                result = try await engine.recover(from: from, code: secret)
+                if asked {
+                    result = try await engine.recover(from: from, code: secret)
+                } else {
+                    try await engine.checkRecovery(from: from)
+                    checked = from
+                }
             } catch {
                 self.error = error.localizedDescription
             }

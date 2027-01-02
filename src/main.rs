@@ -261,6 +261,9 @@ enum Cmd {
     Recover {
         #[arg(long)]
         from: String,
+        /// Only say whether the code may be entered here. The Mac app runs this before it asks for it
+        #[arg(long, hide = true)]
+        check: bool,
         /// What other members see this device as [default: the computer's name]
         #[arg(long = "name")]
         device: Option<String>,
@@ -1002,14 +1005,12 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                 println!("\nIt stays on this device for now.");
             }
         }
-        Cmd::Recover { from, device, relay, discovery } => {
+        Cmd::Recover { from, check, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
-            for other in layout::private_homes(&base)? {
-                // One that cannot say which pool it is must not get in the way of others.
-                if puddle::pool_id(&other).is_ok_and(|id| id == t.pool) { puddle::ensure_trusted(&other)?; }
-            }
+            puddle::ensure_may_recover(&base, t.pool)?;
             let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
+            if check { return Ok(()) }
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
             let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
             cfg.peers = t.peers;
