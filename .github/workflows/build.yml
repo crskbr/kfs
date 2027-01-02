@@ -407,6 +407,9 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Start the image with compose.yaml
         run: |
+          docker compose config | grep -A 3 'command:'
+          export PUDDLE_CACHE=1G
+          docker compose config | grep -A 5 'command:' | grep 1G
           docker compose up -d --pull never --wait --wait-timeout 60
           sleep 5
           docker compose exec -T puddle puddle pools

@@ -10,7 +10,8 @@
 # sign-in key from the console in a file named .env next to this one, as PUDDLE_KEY=<key>.
 #
 # Without the console: make an invite on an admin device with `puddle invite --role storage` and
-# put it in .env as PUDDLE_JOIN=<invite>. A device that joins this way cannot read any file.
+# put it in .env as PUDDLE_JOIN=<invite>, with the space it may use for each pool as
+# PUDDLE_CACHE=100G, or it keeps 5 GB. A device that joins this way cannot read any file.
 #
 # To update: docker compose pull && docker compose up -d
 services:
@@ -19,8 +20,8 @@ services:
     restart: unless-stopped
     # Use the host network for direct connections. Discovery stays off by default.
     network_mode: host
-    # Limit the space per pool here instead of in the console:
-    # command: start --no-mount --cache 100G
+    # PUDDLE_CACHE takes precedence over the limit set in the console. Leave it out to use that one.
+    command: start --no-mount ${PUDDLE_CACHE:+--cache $PUDDLE_CACHE}
     environment:
       # The user and group that own the data.
       PUID: 1000
@@ -39,11 +40,10 @@ services:
       - data:/data
 
     # To also show pools as folders, for other containers to use, create /srv/puddle owned by
-    # PUID:PGID, uncomment the lines below and choose "Storage box with folder" in the console.
+    # PUID:PGID, remove --no-mount above, uncomment the lines below and choose "Storage box with folder" in the console.
     # With invites, use an editor or reader invite instead.
     # See "Give another Docker container access to a pool" in the README.
     #  - /srv/puddle:/data/puddle:rshared
-    # command: start
     # devices: [/dev/fuse]
     # cap_add: [SYS_ADMIN]
     # security_opt: ["apparmor:unconfined"]

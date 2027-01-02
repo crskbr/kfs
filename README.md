@@ -863,8 +863,10 @@ file named `.env` next to `compose.yaml`, then run `docker compose up -d`:
 
     PUDDLE_JOIN=<ticket>
     PUDDLE_NAME=server
+    PUDDLE_CACHE=100G
 
-To limit the space for each pool, uncomment the `--cache` line in `compose.yaml`.
+`PUDDLE_CACHE` is the space it may use for each pool. Without it, a device that joined with an invite
+keeps up to 5 GB.
 
 `PUDDLE_JOIN` takes several invites separated by spaces, and also works for `puddle start`
 outside Docker. Pools the device is already in are skipped, so it can stay set after the
@@ -904,8 +906,8 @@ A device joined with a storage invite cannot mount the folder.
 
 1. Create an empty directory such as `/srv/puddle` owned by the Puddle container's
    `PUID` and `PGID`. Its host mount must support shared propagation.
-2. In `compose.yaml`, uncomment `command: start`, so the console controls mounting,
-   and the `rshared` bind mount and FUSE settings. Keep the
+2. In `compose.yaml`, remove `--no-mount` so the console controls mounting, and
+   uncomment the `rshared` bind mount and FUSE settings. Keep the
    existing `/data` volume private to Puddle.
 3. Run the app as the same user and group. Add this bind mount under the app's
    `volumes` so it sees the pools even after Puddle restarts.

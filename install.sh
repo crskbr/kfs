@@ -54,6 +54,7 @@ main() {
 
     # Moved into place in one step, which also works while the old one runs.
     mkdir -p "$dir"
+    [ ! -d "$dir/puddle" ] || fail "$dir/puddle is a folder. Move it away first"
     new=$dir/.puddle.$$
     cp "$tmp/puddle" "$new"
     chmod 755 "$new"
