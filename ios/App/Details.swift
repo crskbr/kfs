@@ -32,7 +32,7 @@ struct PoolDetails: View {
                             LabeledContent("Files stored here", value: held.formatted())
                         }
                         LabeledContent("Pool data stored", value: bytes(status.usedBytes))
-                        LabeledContent("Last background sync", value: BackgroundSync.state)
+                        LabeledContent("Last background sync", value: BackgroundSync.state(status.importID))
                         if let memory = memoryUsed() { LabeledContent("App memory", value: bytes(memory)) }
                     }
                 }
@@ -189,7 +189,8 @@ struct FilesToggle: View {
                         do {
                             try await editAsAnotherApp(pool)
                             // As when iOS wakes the app. The simulator cannot do that.
-                            model.notice = await model.sync(for: .seconds(8)).applied ? "Edited" : "Not synced"
+                            while !model.closed { try await Task.sleep(for: .milliseconds(100)) }
+                            model.notice = await model.sync(for: .seconds(8), large: false).applied ? "Edited" : "Not synced"
                         } catch { model.notice = "\(error)" }
                     }
                 }

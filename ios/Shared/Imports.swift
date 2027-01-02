@@ -41,18 +41,31 @@ struct Pending: Codable, Identifiable, Equatable, Sendable {
     var pool: String?
     var destination: String?
     var problem: String?
+    /// Adding stopped because the app had to, not because of the user or the file.
+    var interrupted: Bool?
+    /// How often adding has started since the user last asked for it.
+    var tries: Int?
+    var size: Int?
+
+    /// Whether to go on without being asked. After a crash there is no problem either. A file that
+    /// may be the cause of crashes is not tried for ever.
+    func resumes(large: Bool) -> Bool {
+        (problem == nil || interrupted == true) && (tries ?? 0) < 5 && (large || (size ?? .max) <= Self.large)
+    }
+
+    private static let large = 100_000_000
 
     func directory(_ storage: Storage) -> URL { storage.inbox.appending(component: id.uuidString) }
 
     func isLarge(_ storage: Storage) -> Bool {
         let source = directory(storage).appending(path: "source")
         let size = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        return (size ?? Int.max) > 100_000_000
+        return (size ?? Int.max) > Self.large
     }
 
     func save(_ storage: Storage) throws {
         try JSONEncoder().encode(self).write(to: directory(storage).appending(path: "request"),
-                                            options: [.atomic, .completeFileProtection])
+                                            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 
     static func all(_ storage: Storage) throws -> [Pending] { try directories(storage).map(read) }
@@ -77,12 +90,12 @@ struct Pending: Codable, Identifiable, Equatable, Sendable {
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
         _ = try childPath(folder, name)
-        let item = Self(id: UUID(), device: device, folder: folder, name: name, pool: pool)
+        var item = Self(id: UUID(), device: device, folder: folder, name: name, pool: pool)
         // Only expose complete requests to readers. A crash during a provider
         // copy leaves an incomplete file in staging, never in the retry list.
         let dir = storage.staging.appending(component: item.id.uuidString)
         do {
-            try Storage.prepare(dir, protection: .complete)
+            try Storage.prepare(dir, protection: Storage.waiting)
             let source = dir.appending(path: "source")
             if pickedPhoto {
                 // The picker already made a protected, private copy for us.
@@ -96,8 +109,9 @@ struct Pending: Codable, Identifiable, Equatable, Sendable {
                 }
                 if let error = coordinationError ?? failure { throw error }
             }
+            item.size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize
             try JSONEncoder().encode(item).write(to: dir.appending(path: "request"),
-                                                options: [.atomic, .completeFileProtection])
+                                                options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             try FileManager.default.moveItem(at: dir, to: item.directory(storage))
             return item
         } catch {
@@ -147,7 +161,7 @@ func protectedCopy(_ source: URL, to url: URL) throws {
     guard fstat(input.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
         throw EngineError.BadName
     }
-    try Data().write(to: url, options: [.withoutOverwriting, .completeFileProtection])
+    try Data().write(to: url, options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
     let output = try FileHandle(forWritingTo: url)
     defer { try? output.close() }
     while let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty {
@@ -256,6 +270,9 @@ final class ImportQueue: Sendable {
         do {
             guard !control.cancelled else { throw CancellationError() }
             guard try pool.status().importID == item.device else { throw StorageError.pending }
+            pending.tries = (pending.tries ?? 0) + 1
+            // Otherwise this is saved with the destination.
+            if pending.destination != nil { try metadata.withLock { try pending.save(storage) } }
             // Claims include in-flight requests that stat cannot see yet. Hold
             // the lock through the durable reservation, never through import.
             let version = try pending.submit(storage: storage, reserve: metadata) { path in
@@ -276,8 +293,9 @@ final class ImportQueue: Sendable {
                 try FileManager.default.removeItem(at: done)
             }
         } catch {
-            pending.problem = error is CancellationError || (error as? EngineError) == .NotRunning
-                ? "Adding paused." : message(error)
+            let paused = error is CancellationError || (error as? EngineError) == .NotRunning
+            pending.problem = paused ? "Adding paused." : message(error)
+            pending.interrupted = paused && !control.stoppedByUser
             try metadata.withLock {
                 if FileManager.default.fileExists(atPath: pending.directory(storage).path) {
                     try pending.save(storage)

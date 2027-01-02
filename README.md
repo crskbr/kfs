@@ -137,6 +137,9 @@ Tap **Sign In**, approve this device in the browser, and return to Puddle.
 Add the device to a pool in [the console](#the-console). The pool appears in
 Puddle and, when enabled in the console, under **Browse → Locations** in Files.
 Open Puddle to pick up changes. iOS may also give it time to sync in the background.
+After you leave Puddle it goes on for up to about 25 seconds, so that other devices get what you
+changed. Adding large files can take longer, and iOS then shows the progress. Closing Puddle
+in the app switcher stops all of this until you open it again.
 
 Use **Settings** to see whether the device is signed in, open **Manage in Console**,
 or **Sign Out**. Leave all console-managed pools before signing out. Other pools

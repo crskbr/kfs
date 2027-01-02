@@ -55,6 +55,89 @@ final class RulesTests: XCTestCase {
         XCTAssertNil(life.finished(.stop))
     }
 
+    func testStaysForAWhile() {
+        var life = Lifecycle()
+        XCTAssertFalse(life.stay())
+        XCTAssertEqual(life.request(true), .start)
+        // Left before the pools were open.
+        XCTAssertTrue(life.stay())
+        XCTAssertNil(life.finished(.start))
+        XCTAssertEqual(life.phase, .running)
+        XCTAssertEqual(life.sync(false), .stop)
+        // Back in front while it closes, and gone again: it owes nothing but the close.
+        XCTAssertNil(life.request(true))
+        XCTAssertFalse(life.stay())
+        XCTAssertEqual(life.finished(.stop), .start)
+        XCTAssertNil(life.finished(.start))
+        // Back in time: the engine was never stopped.
+        XCTAssertTrue(life.stay())
+        XCTAssertNil(life.request(true))
+        XCTAssertEqual(life.phase, .running)
+        XCTAssertFalse(life.syncing)
+    }
+
+    func testSyncWatch() {
+        typealias Look = SyncWatch.Look
+        func watch() -> SyncWatch { SyncWatch(patience: .seconds(15), hearing: .seconds(8)) }
+        // A pool nobody else has open does not hold up another for longer than the wait.
+        var one = watch()
+        let pools = [Look(id: "a"), Look(id: "b", online: false)]
+        XCTAssertFalse(one.note(pools, at: .seconds(1)))
+        XCTAssertFalse(one.note(pools, at: .seconds(9)))
+        XCTAssertEqual(one.synced, ["a"])
+        XCTAssertTrue(one.note(pools, at: .seconds(15)))
+        XCTAssertEqual(one.synced, ["a"])
+        XCTAssertFalse(one.unfinished)
+        // It is no longer in step once the other device has gone.
+        _ = one.note([Look(id: "a", online: false), pools[1]], at: .seconds(16))
+        XCTAssertTrue(one.synced.isEmpty)
+        // There is more time for what only this device has.
+        var alone = watch()
+        XCTAssertFalse(alone.note([Look(id: "a", online: false, shared: false)], at: .seconds(44)))
+        XCTAssertTrue(alone.note([Look(id: "a", online: false, shared: false)], at: .seconds(45)))
+        // Neither does one that does not open.
+        var broken = watch()
+        XCTAssertTrue(broken.note([Look(id: "a", open: false)], at: .seconds(15)))
+        XCTAssertTrue(broken.synced.isEmpty)
+        // Edits need no other device, and what is on its way needs time.
+        var busy = watch()
+        XCTAssertFalse(busy.note([Look(id: "a", online: false, applied: false)], at: .seconds(60)))
+        XCTAssertFalse(busy.applied)
+        XCTAssertFalse(busy.note([Look(id: "a", shared: false)], at: .seconds(61)))
+        XCTAssertFalse(busy.note([Look(id: "a", shared: false)], at: .seconds(99)))
+        XCTAssertTrue(busy.applied && busy.unfinished && busy.synced.isEmpty)
+        XCTAssertTrue(busy.note([Look(id: "a")], at: .seconds(100)))
+        XCTAssertEqual(busy.synced, ["a"])
+        XCTAssertFalse(busy.unfinished)
+        // Only the user can solve this. It is not called synced.
+        var stuck = watch()
+        XCTAssertFalse(stuck.note([Look(id: "a", applied: false, stuck: true)], at: .seconds(1)))
+        XCTAssertTrue(stuck.note([Look(id: "a", applied: false, stuck: true)], at: .seconds(9)))
+        XCTAssertTrue(stuck.synced.isEmpty)
+        XCTAssertFalse(stuck.unfinished)
+        var adding = watch()
+        _ = adding.note([Look(id: "a", adding: true)], at: .seconds(1))
+        XCTAssertTrue(adding.unfinished && !adding.large)
+        _ = adding.note([Look(id: "a", large: true)], at: .seconds(1))
+        XCTAssertTrue(adding.large && !adding.unfinished)
+    }
+
+    func testWhatGoesOnByItself() {
+        func item(_ problem: String?, _ interrupted: Bool?, tries: Int? = nil, size: Int? = 1) -> Pending {
+            Pending(id: UUID(), device: "d", folder: "", name: "n", problem: problem, interrupted: interrupted, tries: tries, size: size)
+        }
+        XCTAssertTrue(item(nil, nil).resumes(large: false))
+        XCTAssertTrue(item("Adding paused.", true).resumes(large: false))
+        // Stopped by the user, by an older version, or because of the file.
+        XCTAssertFalse(item("Adding paused.", false).resumes(large: true))
+        XCTAssertFalse(item("Adding paused.", nil).resumes(large: true))
+        XCTAssertFalse(item(nil, nil, tries: 5).resumes(large: true))
+        for size in [nil, 200_000_000] {
+            XCTAssertFalse(item(nil, nil, size: size).resumes(large: false))
+            XCTAssertTrue(item(nil, nil, size: size).resumes(large: true))
+        }
+    }
+
     func testSlowEngine() {
         struct Fake {
             var running = false

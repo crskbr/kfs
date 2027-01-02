@@ -279,6 +279,19 @@ private final class MemoryKeys: KeyStore, Sendable {
         let resumed = try await owner.refresh()
         let pending = try XCTUnwrap(resumed.first?.pending)
         XCTAssertFalse(pending.isEmpty)
+        let interrupted = try await owner.interrupted("test", large: false)
+        XCTAssertEqual(Set(interrupted.map(\.id)), Set(pending.map(\.id)))
+        // What the user stopped waits for them.
+        let stopped = TransferControl()
+        stopped.cancel(byUser: true)
+        let again = try await owner.withPool("test") { pool, _ in pool }
+        do {
+            try await imports.submit(pending[0], pool: again, storage: storage, control: stopped)
+            XCTFail("added after it was stopped")
+        } catch {}
+        let others = try await owner.interrupted("test", large: false)
+        XCTAssertEqual(others.count, pending.count - 1)
+        XCTAssertFalse(others.contains { $0.id == pending[0].id })
         let read = try await owner.withPool("test") { pool, _ in
             try pool.read(path: "sample", offset: 0, count: 1024 * 1024)
         }

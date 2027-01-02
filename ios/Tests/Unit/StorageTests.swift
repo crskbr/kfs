@@ -22,7 +22,7 @@ final class StorageTests: XCTestCase {
         for dir in [storage.pools, storage.inbox, storage.previews, storage.staging] {
             XCTAssertEqual(try dir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
             if let protection = try Storage.protectionClass(dir) {
-                XCTAssertEqual(protection, dir == storage.pools ? .completeUntilFirstUserAuthentication : .complete)
+                XCTAssertEqual(protection, dir == storage.previews ? .complete : .completeUntilFirstUserAuthentication)
             }
         }
     }

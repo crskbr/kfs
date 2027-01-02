@@ -158,7 +158,7 @@ final class EngineOwner: @unchecked Sendable {
         for _ in 0..<(patient.withLock { $0 } ? 0 : 15) {
             do { return try engine.start(name: name, changes: observer) }
             catch EngineError.AlreadyRunning {
-                Turn.ask()
+                Turn.files.ask()
                 Thread.sleep(forTimeInterval: 0.2)
                 try check()
             }
@@ -328,6 +328,15 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
+    /// Files whose adding was interrupted, as they are now. Large ones start again from the beginning,
+    /// so they need more time than iOS gives a short sync.
+    func interrupted(_ name: String, large: Bool) async throws -> [Pending] {
+        try await withPool(name) { [self] pool, storage in
+            let device = try pool.status().importID
+            return try imports.readable(storage).filter { $0.device == device && $0.resumes(large: large) }
+        }
+    }
+
     /// Drop the private copy of a file that is not being added right now.
     func discard(_ item: Pending) async throws {
         try await run { [self] _, storage in try imports.discard(item, storage) }
@@ -355,12 +364,15 @@ final class TransferControl: Sendable {
         var active: [UUID: Transfer] = [:]
         var completed = 0
         var cancelled = false
+        var byUser = false
     }
     private let state = Mutex(State())
     private let monitor = DispatchQueue(label: "com.puddlefs.progress")
     let total: Int
+    /// Files are being added, which goes on for a while after the user leaves.
+    let adding: Bool
 
-    init(total: Int = 1) { self.total = total }
+    init(total: Int = 1, adding: Bool = false) { (self.total, self.adding) = (total, adding) }
 
     func begin(_ id: UUID = UUID()) throws -> Transfer {
         try state.withLock { value in
@@ -381,8 +393,11 @@ final class TransferControl: Sendable {
     var completed: Int { state.withLock { $0.completed } }
     var cancelled: Bool { state.withLock { $0.cancelled } }
 
-    func cancel() {
-        let transfers = state.withLock { $0.cancelled = true; return Array($0.active.values) }
+    /// What the user did not stop goes on by itself later.
+    var stoppedByUser: Bool { state.withLock { $0.byUser } }
+
+    func cancel(byUser: Bool = false) {
+        let transfers = state.withLock { $0.cancelled = true; $0.byUser = $0.byUser || byUser; return Array($0.active.values) }
         monitor.async { for transfer in transfers { transfer.cancel() } }
     }
 

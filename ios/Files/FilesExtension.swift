@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 @preconcurrency import FileProvider
+import OSLog
 import Synchronization
 import UniformTypeIdentifiers
 
@@ -46,11 +47,13 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
         progress.fileOperationKind = .downloading
         let transfer = Transfer()
         progress.cancellationHandler = { transfer.cancel() }
+        // What iOS fetches by itself can wait until the app is done.
+        let person = !request.isSystemRequest
         Pools.work.async { [pool, manager] in
             do {
                 guard let manager else { throw NSFileProviderError(.providerNotFound) }
                 let file = try manager.temporaryDirectoryURL().appending(component: "puddle-\(UUID().uuidString)")
-                let item = try pool.fetch(identifier, to: file, transfer: transfer, progress: progress)
+                let item = try pool.fetch(identifier, to: file, transfer: transfer, progress: progress, ask: person)
                 done.value(file, item, nil)
             } catch {
                 done.value(nil, nil, progress.isCancelled ? CocoaError(.userCancelled) : report(error, identifier))
@@ -75,7 +78,10 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Foundation.Progress {
         let (done, template) = (Unchecked(completionHandler), Unchecked(template))
         Pools.edits.async { [pool] in
-            do { done.value(try pool.create(template.value, contents: url, options: options), [], false, nil) }
+            do {
+                done.value(try pool.create(template.value, contents: url, options: options), [], false, nil)
+                wakeApp()
+            }
             catch { done.value(nil, [], false, report(error, template.value.parentItemIdentifier)) }
         }
         return Foundation.Progress()
@@ -89,6 +95,7 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
             do {
                 let new = try pool.change(item.value, base: baseVersion.contentVersion, fields: changedFields, contents: contents)
                 done.value(new, [], false, nil)
+                if !changedFields.isDisjoint(with: [.contents, .filename, .parentItemIdentifier]) { wakeApp() }
             } catch { done.value(nil, [], false, report(error, item.value.itemIdentifier)) }
         }
         return Foundation.Progress()
@@ -102,10 +109,21 @@ final class FilesExtension: NSObject, NSFileProviderReplicatedExtension, @unchec
             do {
                 try pool.delete(identifier, base: baseVersion.contentVersion, recursive: options.contains(.recursive))
                 done.value(nil)
+                wakeApp()
             } catch { done.value(report(error, identifier)) }
         }
         return Foundation.Progress()
     }
+}
+
+/// Only the app can pass a change on. iOS decides when it runs, and whether an extension like this
+/// one may ask at all. If not, the change waits for the app's own next turn.
+private func wakeApp() {
+    let log = Logger(subsystem: "com.puddlefs.ios.files", category: "wake")
+    do {
+        try Wake.ask(short: 0, long: 0)
+        log.notice("Asked iOS to run Puddle")
+    } catch { log.error("iOS refused to run Puddle: \(error as NSError, privacy: .public)") }
 }
 
 /// Apple's completion handlers may be called on any thread, but do not say so.
@@ -274,7 +292,7 @@ final class Pools: Sendable {
 
     static func open(_ id: String) -> Pools {
         all.withLock { pools in
-            if pools.isEmpty { Turn.onAsk { Pools.stopAll() } }
+            if pools.isEmpty { Turn.files.onAsk { Pools.stopAll() } }
             if let pool = pools[id] { return pool }
             let pool = Pools(id: id)
             pools[id] = pool
@@ -392,12 +410,12 @@ final class Pools: Sendable {
 
     // MARK: Contents
 
-    func fetch(_ identifier: NSFileProviderItemIdentifier, to file: URL, transfer: Transfer, progress: Foundation.Progress) throws -> NSFileProviderItem {
+    func fetch(_ identifier: NSFileProviderItemIdentifier, to file: URL, transfer: Transfer, progress: Foundation.Progress, ask: Bool) throws -> NSFileProviderItem {
         let catalog = try catalog()
         let before = try catalog.item(id: identifier.rawValue)
         progress.totalUnitCount = Int64(clamping: before.size)
         if try catalog.waitingContents(id: before.id, destination: file.path) { return try same(before, file) }
-        let light = try take(transfer)
+        let light = try take(transfer) { ask && !progress.isCancelled }
         defer { giveBack(transfer) }
         let timer = DispatchSource.makeTimerSource(queue: Self.work)
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
@@ -419,14 +437,23 @@ final class Pools: Sendable {
     }
 
     /// Opening takes the pool's lock, so hold it only while something is being fetched. iOS
-    /// may suspend this process at any other time.
-    private func take(_ transfer: Transfer) throws -> LightPool {
+    /// may suspend this process at any other time. The app may be finishing its work in the
+    /// background. It closes the pools within seconds if asked, but not while it is on screen.
+    private func take(_ transfer: Transfer, ask: () -> Bool) throws -> LightPool {
         let name = try catalog().about().name
-        return try state.withLock {
-            let light = try $0.light ?? LightPool.open(base: Self.base(), name: name, keys: keys, relay: relays)
-            $0.light = light
-            $0.transfers[ObjectIdentifier(transfer)] = transfer
-            return light
+        let end = ContinuousClock.now + .seconds(4)
+        while true {
+            do {
+                return try state.withLock {
+                    let light = try $0.light ?? LightPool.open(base: Self.base(), name: name, keys: keys, relay: relays)
+                    $0.light = light
+                    $0.transfers[ObjectIdentifier(transfer)] = transfer
+                    return light
+                }
+            } catch EngineError.AlreadyRunning where ContinuousClock.now < end && ask() {
+                Turn.app.ask()
+                Thread.sleep(forTimeInterval: 0.25)
+            }
         }
     }
 
