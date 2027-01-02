@@ -920,7 +920,7 @@ An unstable device can supply a download, even the only copy, but never counts t
 the target. It offers no free space and makes no automatic replicas. It can still cache
 what it reads and download explicitly kept paths. Replication and eviction use online
 members. The checks before leaving also remember offline copies for 30 days on ordinary
-devices. A device that slept takes every peer for offline until it hears from it again: the
+devices, except those of computers in a pool with enough servers, which may be gone since. A device that slept takes every peer for offline until it hears from it again: the
 clock that times heartbeats stands still during sleep, so the wall clock is compared with it. Like eviction, leaving does not trust the list of what the pool needs while it is
 incomplete or older than the latest change to the index: every blob without another counted
 copy then stands in the way.
@@ -995,7 +995,7 @@ part of what they would, and they mix safely.
 
 A computer may drop what any N servers hold, in any order, so no order keeps a computer and a
 server from relying on each other. It drops in two steps instead. When it would drop a copy that the pool
-wants, it only leaves the blob out of what it says it holds, as complete or partial, and keeps
+wants, N servers first have to show theirs, since nobody can fetch a copy that is not listed. Then it only leaves the blob out of what it says it holds, as complete or partial, and keeps
 it. This copy no longer counts in its own status either. 150 seconds after the first announcement
 without the blob has gone out, it may drop it, if N servers still show it. By then every member
 has heard the new list or takes the computer for offline: an announcement can be 35 seconds on
@@ -1004,12 +1004,13 @@ dropped its own copy just before, relying on the computer's, can still answer a 
 blob store collects that copy, up to 30 seconds later. The wait is twice the offline time and the
 collection time together, with two heartbeats to spare. The computer lists the blob again as soon
 as the reasons to drop it are gone: fewer than N servers, a mark, a recent use, a higher target,
-no more need for the space, or no longer being a computer. A restart forgets what was left out and
+no more need for the space, no longer being a computer, or a server that could not show its
+copy, which is then not asked for five minutes. A restart forgets what was left out and
 begins again.
 
-A change of tier therefore needs no pause. A computer made a server lists everything again and
-drops by the fixed order. A server made a computer has to withdraw and wait before it drops
-anything by the other rule. Neither depends on what the others have heard, on their version or on
+A computer made a server lists everything again and drops by the fixed order at once. A server
+made a computer has to withdraw and wait, and drops nothing in the first 225 seconds after that
+change or a start: others may have taken it for a server until then. Neither depends on what the others have heard, on their version or on
 who they know as members. A server or an older build that still takes a computer for a server may
 rely on it, but only until the computer's withdrawal reaches it, long before the computer drops.
 A device goes by the tier its peers announced and by its own setting, never by the member log or
@@ -1024,7 +1025,7 @@ listing is never relied on. Either the wait or the order is enough to keep compu
 each other, whatever the number of servers is believed to be. The order is what lets one of two drop: in any order each
 could stop listing its copy for the other, find the other's gone and list its own again.
 
-The wait covers one device that relied on the computer. A chain of three, each dropping a copy
+The wait covers one device that relied on the computer, and only an older build does. A chain of three, each dropping a copy
 while relying on a proof from the one before that had just dropped its own, and each not hearing
 of that drop for most of 30 seconds, could outlast it. Announcements normally arrive within
 seconds, and this is accepted.

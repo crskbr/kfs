@@ -613,6 +613,8 @@ pub struct Core {
     uncounted_since: Mutex<Option<Instant>>,
     /// Until when others may still take this device for one that keeps everything.
     keeper_until: Mutex<Instant>,
+    /// When this run started, or last became a computer or a server.
+    tier_since: Mutex<Instant>,
     /// Pace of the rounds that free space when the disk runs low in recent mode.
     pressure: Mutex<storage::Pressure>,
     stalls: Mutex<storage::Stalls>,
@@ -1138,6 +1140,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         uncounted_since: Default::default(),
         // It may have been told otherwise just before it stopped.
         keeper_until: Mutex::new(Instant::now() + NOT_COUNTED_AFTER),
+        tier_since: Mutex::new(Instant::now()),
         pressure: Default::default(),
         stalls: Default::default(),
         inflight: Default::default(),
@@ -2371,8 +2374,17 @@ impl Core {
     fn set_fallback(&self, on: bool) -> Result<()> {
         settings::save(&self.set.home, settings::Saved { fallback: Some(on), ..Default::default() })?;
         self.set.reload();
+        *self.tier_since.lock().unwrap() = Instant::now();
         self.publish.notify_one();
         Ok(())
+    }
+
+    /// Whether nobody can have taken this computer for a server since well before it withdrew
+    /// what it drops now. One that did may have dropped its own copy for the one here, and others
+    /// theirs for that one. Half of `WITHDRAWN_FOR` is time for an announcement to arrive, or for
+    /// this device to seem offline.
+    fn known_as_computer(&self) -> bool {
+        self.tier_since.lock().unwrap().elapsed() > withdrawn_for() * 3 / 2
     }
 
     /// Whether the console told this device to stop keeping everything so recently that others
@@ -2743,11 +2755,19 @@ impl Core {
         // evidence of backup. Desktops keep their usual 30-day window.
         let transient = self.set.transient;
         let uncounted = self.set.uncounted();
+        // With enough servers a computer drops copies, perhaps since it was last heard.
+        let few = {
+            let computer = self.set.fallback();
+            let keepers = m.view.members.keys().copied().filter(|&id| id != self.pool && !(computer && id == self.ep.id())
+                && (!m.view.is_governed() || m.view.keeps_copies(&id))).collect();
+            // Seen from the other computer, this device is a server too unless it says otherwise.
+            st.few_servers(self.pool, &keepers, m.view.replicas() as usize)
+        };
         let others: Vec<_> = st.peers.values()
             .filter(|p| {
                 p.ann.stable && !p.ann.transient
                     && !st.unconfirmed.contains_key(&p.ann.addr.id)
-                    && if transient { p.online() } else { p.remembered(now) }
+                    && if transient || !few && p.ann.fallback == Some(true) { p.online() } else { p.remembered(now) }
             })
             .collect();
         let mut counted: Vec<EndpointId> = others.iter().map(|p| p.ann.addr.id).collect();

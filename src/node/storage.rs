@@ -136,6 +136,8 @@ const OVERDUE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const PROVE_AT_ONCE: usize = 32;
 /// How long a device that could not show a copy is not asked for it again.
 const DOUBT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Copies that one pass of a computer asks about before it stops listing them.
+const WITHDRAW_AT_ONCE: usize = 8 * PROVE_AT_ONCE;
 /// Which devices showed that they have a blob.
 pub(super) type Proven = HashMap<Hash, HashSet<EndpointId>>;
 
@@ -809,7 +811,7 @@ impl State {
 
     /// Whether the pool has too few servers for the copies it wants, so that computers hold some
     /// for good. `keepers` are all members that hold copies. One not heard from is a server.
-    fn few_servers(&self, me: EndpointId, keepers: &HashSet<EndpointId>, target: usize) -> bool {
+    pub(super) fn few_servers(&self, me: EndpointId, keepers: &HashSet<EndpointId>, target: usize) -> bool {
         keepers.iter().filter(|&&id| id != me && !self.peers.get(&id).is_some_and(is_fallback)).take(target).count() < target
     }
 
@@ -2981,6 +2983,7 @@ impl Core {
         // A copy that counts is first left out of the listing, and dropped in a later pass.
         let computer = storage_member && fallback;
         let mut withheld = HashSet::new();
+        let mut asked: Vec<Hash> = Vec::new();
         let trusted = self.role().is_some_and(Role::trusted);
         let quiet = quiet_for();
         let generation;
@@ -3082,6 +3085,13 @@ impl Core {
             let mut freed = 0u64;
             let mut room = self.room.lock().unwrap();
             let few = st.few_servers(me, &storage_set, copies_target as usize);
+            let told = self.known_as_computer();
+            let doubted = self.doubted.lock().unwrap();
+            // A computer keeps listing a copy if one that it would go by could not show its own.
+            let believed = |h: &Hash| !ask || st.holders(h, &storage_set)
+                .filter(|p| State::relies_on(h, p, me, fallback, few))
+                .filter(|p| doubted.get(&(p.ann.addr.id, *h)).is_none_or(|at| at.elapsed() >= DOUBT_FOR))
+                .take(copies_target as usize).count() >= copies_target as usize;
             let drop = idle.into_iter()
                 .filter(|(h, b)| {
                     let expired = days != 0 && uncounted && !relied_on
@@ -3095,10 +3105,13 @@ impl Core {
                         && st.can_release(h, me, fallback, few, storage_member, &storage_set, copies_target as usize)
                         && !trusted_lists.contains(*h);
                     if !go { return false }
+                    let withdraws = computer && st.counts_as_copy(h);
+                    if withdraws && !believed(h) { return false }
                     freed = freed.saturating_add(b.bytes);
-                    if computer && st.counts_as_copy(h) {
+                    if withdraws {
+                        if !st.withdrawn.contains_key(*h) { asked.push(**h) }
                         withheld.insert(**h);
-                        return st.withdrawn_long_enough(h);
+                        return told && st.withdrawn_long_enough(h);
                     }
                     true
                 })
@@ -3110,6 +3123,13 @@ impl Core {
             }
             drop
         };
+        // While a copy is not listed nobody can fetch it here, so the others show theirs first.
+        for (i, batch) in asked.chunks(PROVE_AT_ONCE).enumerate().filter(|_| ask) {
+            let shown = if i * PROVE_AT_ONCE < WITHDRAW_AT_ONCE {
+                self.prove(batch, storage_member, fallback, &storage_set, copies_target as usize).await
+            } else { Proven::default() };
+            withheld.retain(|h| !batch.contains(h) || shown.get(h).is_some_and(|s| s.len() >= copies_target as usize));
+        }
         // Whatever this pass would not drop is listed again.
         self.withhold(withheld);
         let mut proven = Proven::default();
@@ -3150,7 +3170,7 @@ impl Core {
                 // be there, even if the holder just changed its list.
                 let few = st.few_servers(me, &keepers, latest_target as usize);
                 if st.blobs[&h].used.elapsed() <= quiet
-                    || computer && st.counts_as_copy(&h) && !st.withdrawn_long_enough(&h)
+                    || computer && st.counts_as_copy(&h) && !(self.known_as_computer() && st.withdrawn_long_enough(&h))
                     || !st.can_release(&h, me, fallback, few, storage_member, &latest_storage, latest_target as usize)
                     { continue }
                 let bytes = st.blobs.remove(&h).map_or(0, |b| b.bytes);
@@ -3321,7 +3341,8 @@ impl Core {
         // Only once nothing here repairs a shortage: these must not take the space for one.
         if batch.is_empty() {
             for (hash, size, moving) in moves {
-                if room_to_move(free, size) {
+                // A takeover frees nothing, so it waits for a repair that has no room yet.
+                if room_to_move(free, size) && (moving || blocked == 0) {
                     free -= size;
                     batch.push(Candidate { hash, size, marked: false, moving, spare: true });
                 }
@@ -6239,6 +6260,18 @@ mod tests {
         let long_ago = Instant::now().checked_sub(2 * crate::node::WITHDRAWN_FOR);
         core.state.write().unwrap().withdrawn.insert(h, long_ago);
         evict().await?;
+        assert!(held(), "others may still take it for a server");
+        *core.tier_since.lock().unwrap() = long_ago.unwrap();
+        // It asks the server first, which does not exist, and so cannot show its copy.
+        core.evict_proven(&keepers, HEALTHY_DISK, Instant::now(), true).await?;
+        assert!(held() && out().is_some());
+        core.evict_proven(&keepers, HEALTHY_DISK, Instant::now(), true).await?;
+        assert!(held() && out().is_none(), "the copy here can be the only good one, so it is listed again");
+        core.doubted.lock().unwrap().clear();
+        core.evict_proven(&keepers, HEALTHY_DISK, Instant::now(), true).await?;
+        assert!(held() && out().is_none(), "and is never withdrawn without a proof");
+        core.state.write().unwrap().withdrawn.insert(h, long_ago);
+        evict().await?;
         assert!(!held() && out().is_none());
         solo.end().await;
         Ok(())
@@ -6253,10 +6286,23 @@ mod tests {
         let file = solo.share("photo", b"a photo").await;
         solo.quiet().await;
         let mut computer = holder(file.hash, false);
-        (computer.ann.capacity, computer.ann.fallback) = (Some(1000), COMPUTER);
-        let id = computer.ann.addr.id;
+        let mac = Config::new(core.pool, "test".into(), "mac".into());
+        let id = mac.key().public();
+        (computer.ann.addr.id, computer.ann.capacity, computer.ann.fallback) = (id, Some(1000), COMPUTER);
+        core.change_members(|log, _| log.add(&core.key, mac.as_device(), Role::Editor, now_ms()))?;
         core.state.write().unwrap().peers.insert(id, computer);
         assert!(crate::leave::risks(&core.fresh_status()).is_none());
+        // With enough servers it may have dropped the copy since it was last heard.
+        let server = Config::new(core.pool, "test".into(), "server".into());
+        core.change_members(|log, _| {
+            log.add(&core.key, server.as_device(), Role::Storage, now_ms())?;
+            log.set_copies(&core.key, Some(1), now_ms())
+        })?;
+        solo.quiet().await;
+        assert!(crate::leave::risks(&core.fresh_status()).is_none(), "it is online");
+        let heard = core.state.write().unwrap().peers.get_mut(&id).unwrap().last_seen.replace(Instant::now() - wire::OFFLINE_AFTER - Duration::from_secs(1));
+        assert!(crate::leave::risks(&core.fresh_status()).is_some());
+        core.state.write().unwrap().peers.get_mut(&id).unwrap().last_seen = heard;
         // Its next listing leaves the copy out.
         core.state.write().unwrap().peers.get_mut(&id).unwrap().complete.clear();
         assert_eq!(core.fresh_status().only_here, 1);
