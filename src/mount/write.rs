@@ -31,6 +31,15 @@ pub(super) async fn naming<T, F: Future<Output = Res<Option<T>>>>(mut once: impl
     Err(NFS3ERR_EXIST)
 }
 
+/// What one attempt to rename came to.
+pub(super) enum Moved {
+    Done,
+    /// See `naming`.
+    InTheWay,
+    /// The file at this path leaves the pool, so its contents have to be here first.
+    Fetch(String, FileBody, u64),
+}
+
 fn in_the_way<T>(made: Res<T>) -> Res<Option<T>> {
     match made {
         Err(NFS3ERR_JUKEBOX) => Ok(None),
@@ -217,26 +226,28 @@ impl Puddle {
         Ok(Some((Handle::new(id), self.attr(id, &item))))
     }
 
-    /// One attempt to rename, which waits for what has to be fetched first. See `naming`.
-    pub(super) async fn move_once(&self, from: &Handle, name: &filename3<'_>, to: &Handle, new: &filename3<'_>) -> Res<Option<()>> {
-        loop {
-            let guard = self.namespace_change().await?;
-            let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
-            let staged = match self.files.move_item(&src, &dst) {
-                Err(FileError::Unavailable) => return Ok(None),
-                r => r?,
-            };
-            if let Some((body, mtime)) = staged {
-                // It leaves the pool, so its contents have to be here first.
-                drop(guard);
-                self.files.stage(&src, body, mtime, false, false, WAIT).await?;
-                continue;
+    /// One attempt to rename. It does not fetch what it needs: that can take long, and the
+    /// caller may hold what others wait for.
+    pub(super) async fn move_once(&self, from: &Handle, name: &filename3<'_>, to: &Handle, new: &filename3<'_>) -> Res<Moved> {
+        let _guard = self.namespace_change().await?;
+        let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
+        match self.files.move_item(&src, &dst) {
+            Err(FileError::Unavailable) => Ok(Moved::InTheWay),
+            Err(e) => Err(e.into()),
+            Ok(Some((body, mtime))) => Ok(Moved::Fetch(src, body, mtime)),
+            Ok(None) => {
+                if src != dst {
+                    self.ids.lock().unwrap().rename(&src, &dst);
+                }
+                Ok(Moved::Done)
             }
-            if src != dst {
-                self.ids.lock().unwrap().rename(&src, &dst);
-            }
-            return Ok(Some(()));
         }
+    }
+
+    /// Fetch what `move_once` asked for. The caller holds nothing: this waits for a download,
+    /// and for a file of another spelling that is still being shared.
+    pub(super) async fn fetch_to_move(&self, path: &str, body: FileBody, mtime: u64) -> Res<()> {
+        Ok(self.files.stage(path, body, mtime, false, false, WAIT).await?)
     }
 
     pub(super) fn delete(&self, path: &str) -> Res<()> {
@@ -319,7 +330,15 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn rename<'a>(&self, from: &Handle, name: &filename3<'a>, to: &Handle, new: &filename3<'a>) -> Res<()> {
-        naming(|| self.move_once(from, name, to, new)).await
+        naming(|| async {
+            loop {
+                match self.move_once(from, name, to, new).await? {
+                    Moved::Done => return Ok(Some(())),
+                    Moved::InTheWay => return Ok(None),
+                    Moved::Fetch(path, body, mtime) => self.fetch_to_move(&path, body, mtime).await?,
+                }
+            }
+        }).await
     }
 
     async fn symlink<'a>(

@@ -60,6 +60,10 @@ impl Core {
             let Some(there) = real.strip_prefix(&root).ok().and_then(Path::to_str) else {
                 return Err(io::ErrorKind::AlreadyExists.into());
             };
+            if Some(there) == moving && end < path.len() {
+                // It would have to be in itself: its name is the folder's on this disk.
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
             if there == wanted || Some(there) == moving {
                 continue;
             }

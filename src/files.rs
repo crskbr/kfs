@@ -280,6 +280,8 @@ impl Files {
     fn make_way(&self, path: &str, moving: Option<&str>, folder: bool) -> Result<PathBuf> {
         self.core.make_room(path, moving, folder).map_err(|e| match e.kind() {
             io::ErrorKind::ResourceBusy => Error::Unavailable,
+            // What a disk says that takes `docs` and `Docs` for one name.
+            io::ErrorKind::NotADirectory => Error::NotFolder,
             _ => e.into(),
         })?;
         let full = self.work(path);
@@ -366,7 +368,9 @@ impl Files {
                     return Err(Error::NotEmpty);
                 }
                 match fs::remove_dir(&full) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                    // It is only in the pool, also where a file of another spelling has its
+                    // folder's place on this disk.
+                    Err(e) if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Err(e.into()),
                     _ => {}
                 }
             }
@@ -394,10 +398,23 @@ impl Files {
         let counted = if away && !hidden(from) && (!self.core.set.transient || matches!(item, Item::Local { .. })) {
             self.may_delete(from)?
         } else { None };
-        match item {
-            Item::Remote { body, mtime } if hidden(to) => return Ok(Some((body, mtime))),
-            Item::Remote { .. } if hidden(from) => return Err(Error::Io(io::ErrorKind::PermissionDenied.into())),
-            Item::Remote { .. } => {
+        let local = match item {
+            Item::Local { path, .. } => {
+                let target = self.make_way(to, Some(from), false)?;
+                // Making way can take the file itself out of the work folder, as a shared
+                // copy in a folder whose name is wanted: on a Mac `Pics/x` is in the way of
+                // `pics`. Then it is moved as what the pool has.
+                match self.look(from)?.ok_or(Error::NotFound)? {
+                    Item::Local { .. } => Ok((path, target)),
+                    item => Err(item),
+                }
+            }
+            item => Err(item),
+        };
+        match local {
+            Err(Item::Remote { body, mtime }) if hidden(to) => return Ok(Some((body, mtime))),
+            Err(Item::Remote { .. }) if hidden(from) => return Err(Error::Io(io::ErrorKind::PermissionDenied.into())),
+            Err(Item::Remote { .. }) => {
                 // A copy being edited there is what was replaced.
                 if self.local(to)?.is_some() {
                     fs::remove_file(self.work(to))?;
@@ -406,8 +423,7 @@ impl Files {
                 self.core.rename(from, to);
                 self.core.unstage(to);
             }
-            Item::Local { path, .. } => {
-                let target = self.make_way(to, Some(from), false)?;
+            Ok((path, target)) => {
                 let base = self.core.seen(to).1;
                 fs::rename(&path, target)?;
                 self.core.overwriting(to);
@@ -419,7 +435,7 @@ impl Files {
                 }
                 self.core.prune_work(&path);
             }
-            Item::Dir { .. } => unreachable!("only for files"),
+            Err(_) => unreachable!("only for files"),
         }
         self.core.deleted(counted);
         Ok(None)

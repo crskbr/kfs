@@ -564,6 +564,8 @@ pub struct Core {
     pub changes: watch::Sender<u64>,
     /// Files on disk that are not published yet, as of the last scan.
     unindexed: AtomicUsize,
+    /// Paths in the work folder that the last scan passed over, for being too long.
+    passed: AtomicUsize,
     /// This pool is being left: announce that nothing is held here any more.
     leaving: AtomicBool,
     /// Why this device is not (yet) taking part, in words for the user.
@@ -1034,6 +1036,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         published: Default::default(),
         changes: Default::default(),
         unindexed: AtomicUsize::new(0),
+        passed: AtomicUsize::new(0),
         suspect: Notify::new(),
         mending: Default::default(),
         evicting: Default::default(),
@@ -1062,6 +1065,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
             core.load_persisted_wanted().await;
             core.refresh_wanted().await;
             core.rebuild();
+            core.recover_staged();
             core.restore_checkout().await;
             if core.set.control {
                 core.start_control()?;

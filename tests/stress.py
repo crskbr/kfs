@@ -143,6 +143,8 @@ def list_restored(t):
     until("the box has the late file", lambda: a.status()["copies"]["short_bytes"] == 0 and box.status()["files"] == 21, 60)
     a.stop(signal.SIGKILL)
     shutil.rmtree(a.home / "blobs")
+    # As when its readable copy had given way already. Alice would share it again from there.
+    (a.work / "late.bin").unlink(missing_ok=True)
     # The first start finds nobody who could know the list, and ends before anybody does. The box is
     # only held, since without discovery a restart would part them for good.
     box.proc.send_signal(signal.SIGSTOP)
@@ -160,6 +162,37 @@ def list_restored(t):
     until("alice has copies again", lambda: a.status()["copies"]["short_bytes"] == 0 and verified(a)["verified"] == 22, 120)
     assert verified(box)["verified"] == 22, "the box dropped files that the restored list did not name"
     t.ok("the list that the box had kept brought back the files that the copy did not have")
+
+
+def only_copies(t):
+    """An editor with nobody else is killed and loses its store, with files that it shared since the
+    copy of its list was made. They are still in its work folder, and are all there is of them."""
+    a, _, _ = setup(t, [], files=1, size=1000)
+    until("the first file is shared", lambda: a.status()["files"] == 1 and a.status()["unindexed"] == 0, 60)
+    until("the copy is written", lambda: (a.home / "filelist.bin").exists(), 30)
+    late = {"new.bin": os.urandom(5000), "changed.bin": os.urandom(6000)}
+    (a.work / "changed.bin").write_bytes(b"before the change")
+    a.settled()
+    for name, data in late.items():
+        (a.work / name).write_bytes(data)
+    a.settled()
+    until("they are listed", lambda: a.status()["files"] == 3, 30)
+    a.stop(signal.SIGKILL)
+    shutil.rmtree(a.home / "blobs")
+    for restart in range(2):
+        a.start()
+        # Killed again before it has shared anything.
+        if restart == 0:
+            a.stop(signal.SIGKILL)
+    until("the files are shared again", lambda: (s := a.status())["files"] == 3 and s["unindexed"] == 0, 60)
+    for name, data in late.items():
+        assert (a.work / name).read_bytes() == data, f"{name} is not what was written"
+    # The first file may have been in the copy of the list or not. Without its encrypted copy
+    # it is missing then, and stays in the work folder.
+    until("they have encrypted copies again",
+          lambda: (v := verified(a))["verified"] >= 2 and v["verified"] + v["missing"] == 3 and not v["corrupt"], 120)
+    assert sorted(p.name for p in a.work.iterdir()) == ["changed.bin", "f000.bin", "new.bin"]
+    t.ok("files that only the work folder still had were shared again")
 
 
 def server_gone(t):
@@ -310,7 +343,7 @@ def burst_shared(t, files=200, rounds=15):
     t.ok(f"both editors have the same {len(saved[0])} files, and none is torn")
 
 
-ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, list_restored, server_gone, false_copies, burst, burst_killed, burst_shared]
+ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, list_restored, only_copies, server_gone, false_copies, burst, burst_killed, burst_shared]
 
 if __name__ == "__main__":
     names = sys.argv[1:]

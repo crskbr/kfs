@@ -11,7 +11,7 @@ use std::{collections::HashMap, fs::File, io::Write, path::Path};
 use anyhow::Result;
 
 use super::{Core, storage::Staged};
-use crate::config::{write_durable, write_private};
+use crate::{config::{write_durable, write_private}, crypto::Key};
 
 /// When the log is longer than this, the list is written in full again.
 const LOG_MAX: u64 = 1 << 20;
@@ -64,6 +64,42 @@ impl Core {
             });
         }
         staged
+    }
+
+    /// After the file list came from its copy, it may lack what this device shared last, and
+    /// the store that had those versions may be gone too. A file in the work folder whose
+    /// version the list does not know under its name is then all there is of it. It counts
+    /// as changed from here on: it is shared again, and is not a copy that may go. That is
+    /// on the disk before anything else happens, for a start after this one.
+    pub(super) fn recover_staged(&self) {
+        if !super::list_copy::unfinished(&self.set.home) {
+            return;
+        }
+        let clean: Vec<(String, Key)> = {
+            let st = self.state.read().unwrap();
+            st.staged.iter().filter(|(_, s)| s.is_clean()).filter_map(|(path, s)| Some((path.clone(), s.base?))).collect()
+        };
+        let unknown: Vec<String> = clean.into_iter().filter(|(path, base)| {
+            let record = self.shown(path).0;
+            let st = self.state.read().unwrap();
+            !st.index.records.get(&record).is_some_and(|r| super::storage::kept(&st, [r], *base).is_some())
+        }).map(|(path, _)| path).collect();
+        if unknown.is_empty() {
+            return;
+        }
+        tracing::warn!(files = unknown.len(), "the restored file list does not know some files in the work folder; sharing them again");
+        {
+            let mut st = self.state.write().unwrap();
+            for path in &unknown {
+                if let Some(file) = st.staged.get_mut(path) {
+                    file.forget_clean();
+                }
+            }
+        }
+        self.unindexed.fetch_add(unknown.len(), std::sync::atomic::Ordering::Relaxed);
+        if let Err(e) = self.persist_staged(true) {
+            tracing::warn!("saving the list of files being edited: {e:#}");
+        }
     }
 
     /// Write the whole list, and start the log again.
@@ -146,13 +182,35 @@ mod tests {
             std::fs::create_dir_all(work.join(name).parent().unwrap()).unwrap();
             std::fs::write(work.join(name), text).unwrap();
         }
-        let set = Settings::new(home.clone(), work.clone(), iroh::RelayMode::Disabled, Discovery::default(), Saved::default());
+        let (core, stop) = open(&home, &work).await;
+        shared(&core, texts.len()).await;
+        (home, work, core, stop)
+    }
+
+    /// Start the pool that is in `home`.
+    async fn open(home: &std::path::Path, work: &std::path::Path) -> (Arc<Core>, impl Sized + use<>) {
+        let set = Settings::new(home.to_path_buf(), work.to_path_buf(), iroh::RelayMode::Disabled, Discovery::default(), Saved::default());
         let (tx, mut stop) = tokio::sync::watch::channel(false);
-        let core = start(Config::load_with(&home, None).unwrap(), set, &mut stop).await.unwrap().unwrap();
-        while core.with_tree(|t| t.file_count()) < texts.len() || core.unshared().await.unwrap() > 0 || !core.saved().await {
+        let core = start(Config::load_with(home, None).unwrap(), set, &mut stop).await.unwrap().unwrap();
+        (core, (tx, stop))
+    }
+
+    /// Wait until all that is in the work folder is shared, as so many files or more.
+    async fn shared(core: &Arc<Core>, files: usize) {
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while core.with_tree(|t| t.file_count()) < files || core.unshared().await.unwrap() > 0 || !core.saved().await {
+            assert!(std::time::Instant::now() < end, "gave up waiting for {files} shared files");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        (home, work, core, (tx, stop))
+    }
+
+    /// Stop as a crash does, which leaves the files in the work folder where they are.
+    async fn crash(core: Arc<Core>, work: &std::path::Path) {
+        use std::os::unix::fs::MetadataExt;
+        for entry in std::fs::read_dir(work).unwrap().flatten() {
+            core.pins.lock().unwrap().insert(entry.metadata().unwrap().ino(), 1);
+        }
+        core.stop(std::time::Instant::now()).await;
     }
 
     async fn end(home: PathBuf, core: Arc<Core>) {
@@ -285,6 +343,88 @@ mod tests {
         assert!(!log.exists());
         assert_eq!(names(serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap()), ["f", "g", "h"]);
         drop(_gate);
+        end(home, core).await;
+    }
+
+    /// What the pool shows as `name`, of each version that can still be read.
+    async fn versions(core: &Arc<Core>, name: &str) -> (usize, Vec<String>) {
+        let heads: Vec<_> = {
+            let st = core.state.read().unwrap();
+            let heads = st.index.records.get(name).map_or(&[][..], |r| &r.heads);
+            heads.iter().filter_map(|h| match &h.body {
+                crate::index::Body::File(f) => Some(f.clone()),
+                _ => None,
+            }).collect()
+        };
+        let mut texts = Vec::new();
+        for f in &heads {
+            texts.extend(core.read(f, 0..f.len()).await.ok().map(|bytes| String::from_utf8(bytes).unwrap()));
+        }
+        (heads.len(), texts)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_of_a_version_that_the_list_does_not_know_is_shared_again() {
+        let (home, work, core, _stop) = pool(&[("f", "one"), ("same", "same")]).await;
+        let old = core.state.read().unwrap().index.records["f"].clone();
+        std::fs::write(work.join("g"), "new").unwrap();
+        std::fs::write(work.join("f"), "two").unwrap();
+        shared(&core, 3).await;
+        // The list lost what was shared last, and nothing says so.
+        {
+            let mut st = core.state.write().unwrap();
+            st.index.records.remove("g");
+            st.index.records.insert("f".into(), old);
+        }
+        core.rebuild();
+        assert!(core.drop_staged("g").is_err() && core.drop_staged("f").is_err(), "the only copies");
+        // They look like copies of versions that were replaced, which give way at once.
+        shared(&core, 4).await;
+        assert_eq!(versions(&core, "g").await, (1, vec!["new".to_string()]));
+        let (heads, mut texts) = versions(&core, "f").await;
+        texts.sort();
+        assert_eq!((heads, texts), (2, vec!["one".to_string(), "two".to_string()]), "kept beside what the list had");
+        end(home, core).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restored_list_does_not_cost_the_files_it_does_not_know() {
+        let (home, work, core, stop) = pool(&[("f", "one"), ("same", "same")]).await;
+        core.copy_list(true).await.unwrap();
+        let copy = std::fs::read(home.join("filelist.bin")).unwrap();
+        // Since the copy was made: a new file, and a change to one that it has. Both are
+        // shared and still in the work folder.
+        std::fs::write(work.join("g"), "new").unwrap();
+        std::fs::write(work.join("f"), "two").unwrap();
+        shared(&core, 3).await;
+        crash(core, &work).await;
+        drop(stop);
+        // The crash took the store and the list with it.
+        std::fs::remove_dir_all(home.join("blobs")).unwrap();
+        std::fs::remove_file(home.join("index.json")).unwrap();
+        std::fs::write(home.join("filelist.bin"), &copy).unwrap();
+        let clean = |name: &str| {
+            let list = std::fs::read(home.join("work.json")).unwrap();
+            !serde_json::from_slice::<serde_json::Value>(&list).unwrap()[name]["clean"].is_null()
+        };
+        assert!(clean("f") && clean("g"));
+
+        let (core, stop) = open(&home, &work).await;
+        assert!(core.with_tree(|t| t.find("g").is_none() && t.file_count() == 2), "the copy of the list knew them");
+        // Before anything else is done, and for a start after this one.
+        assert!(!clean("f") && !clean("g") && clean("same"));
+        assert_eq!(core.status().unindexed, 2, "they pass for shared");
+        // It does not get to share them before it is killed again.
+        crash(core, &work).await;
+        drop(stop);
+        assert!(!clean("f") && !clean("g") && clean("same"));
+
+        let (core, _stop) = open(&home, &work).await;
+        shared(&core, 4).await;
+        assert_eq!(versions(&core, "g").await, (1, vec!["new".to_string()]));
+        // The version that the list had was in the store.
+        assert_eq!(versions(&core, "f").await, (2, vec!["two".to_string()]), "kept beside what the list had");
+        assert_eq!(std::fs::read_to_string(work.join("same")).unwrap(), "same", "its encrypted copy is gone");
         end(home, core).await;
     }
 

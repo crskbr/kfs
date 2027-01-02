@@ -40,7 +40,7 @@ use super::{
     Item, Puddle, MAX_TRANSFER, Type,
     open::{Changes, Files, Opened, id},
     root::{RootAttr, RootFs, RootKind},
-    write::naming,
+    write::{Moved, naming},
 };
 use crate::index::ROOT;
 
@@ -671,19 +671,26 @@ impl Conn {
                 let _busy = self.busy(moving);
                 let attempts = naming(|| async {
                     loop {
-                        // Let go between attempts, which can each wait for a download.
-                        let _books = self.books.read().await;
+                        // Let go between attempts, and before a download or a file of another
+                        // spelling is waited for: reading a folder needs `books` too.
+                        let books = self.books.read().await;
                         let item = fs.lookup(&id(from), &old_name).await?.as_u64();
                         let dir = matches!(fs.node(item)?.1, Item::Dir { .. });
                         let replaced = match fs.lookup(&id(to), &new_name).await {
                             Ok(found) => Some((found.as_u64(), matches!(fs.node(found.as_u64())?.1, Item::Dir { .. }))),
                             Err(_) => None,
                         };
-                        match fs.move_once(&id(from), &old_name, &id(to), &new_name).await {
-                            Err(NFS3ERR_JUKEBOX) => continue,
-                            Ok(None) => return Ok(None),
-                            r => r?,
-                        };
+                        match fs.move_once(&id(from), &old_name, &id(to), &new_name).await? {
+                            Moved::Done => {}
+                            Moved::InTheWay => return Ok(None),
+                            Moved::Fetch(path, body, mtime) => {
+                                drop(books);
+                                match fs.fetch_to_move(&path, body, mtime).await {
+                                    Ok(()) | Err(NFS3ERR_JUKEBOX) => continue,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
                         if from != to || name != new {
                             self.adjust(from, entry(&name, dir, item).wrapping_neg());
                             if let Some((old, old_dir)) = replaced {
@@ -1578,38 +1585,39 @@ mod tests {
         let home = std::env::temp_dir().join(format!("puddle-fskit-{}", rand::random::<u64>()));
         std::fs::create_dir(&home).unwrap();
         let server = pool(&home).await;
+        std::fs::create_dir_all(home.join("home/tmp")).unwrap();
+        server.files.fs.core.arrive("Readme.md", None, b"only in the pool").await;
         let mut c = Client::new(&server);
         c.call(HELLO, &VERSION.to_be_bytes()).await.ok().unwrap();
         let create = |name: &str| [&n(1)[..], &string(name), &[0], &0o644u32.to_be_bytes()].concat();
         let item = n(attr_from(&mut c.call(CREATE, &create("README.md")).await.ok().unwrap()).id);
-        c.call(OPEN, &item).await.ok().unwrap();
-        c.call(WRITE, &[&item[..], &n(0), &string("not shared yet")].concat()).await.ok().unwrap();
-        // The disk takes this for the same name, so it waits until the other is shared.
-        let waiting = c.tag + 1;
-        c.stream.write_all(&request(waiting, CREATE, &create("readme.md"))).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        c.stream.write_all(&request(waiting + 1, LIST, &[n(1), n(0)].concat())).await.unwrap();
-        c.tag += 2;
-        let asked = Instant::now();
-        let mut answered = vec![];
-        while answered.len() < 2 {
-            let mut reply = c.next().await.unwrap();
-            match reply.u64().unwrap() {
-                0 => {}
-                tag if tag == waiting => {
-                    // Made once the other was shared, or given up.
-                    let made = reply.u32().unwrap();
-                    assert!(made == 0 || made == Errno::EXIST.raw_os_error() as u32, "{made}");
-                    answered.push(tag);
-                }
-                tag => {
-                    assert_eq!(reply.u32(), Some(0));
-                    assert!(asked.elapsed() < Duration::from_secs(1), "reading the folder waited for the name");
-                    answered.push(tag);
+        // The disk takes each of these for the name of that file, so they wait until it is
+        // shared: a file that has to be fetched to leave the pool, and a new one.
+        let leave = [&n(1)[..], &string("Readme.md"), &n(1), &string("._gone")].concat();
+        for (op, payload) in [(RENAME, leave), (CREATE, create("readme.md"))] {
+            c.call(WRITE, &[&item[..], &n(0), &string("not shared yet")].concat()).await.ok().unwrap();
+            let waiting = c.tag + 1;
+            c.stream.write_all(&request(waiting, op, &payload)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.stream.write_all(&request(waiting + 1, LIST, &[n(1), n(0)].concat())).await.unwrap();
+            c.tag += 2;
+            let asked = Instant::now();
+            let mut answered = vec![];
+            while answered.len() < 2 {
+                let mut reply = c.next().await.unwrap();
+                match reply.u64().unwrap() {
+                    0 => {}
+                    // Done once the other was shared, or given up.
+                    tag if tag == waiting => answered.push(tag),
+                    tag => {
+                        assert_eq!(reply.u32(), Some(0));
+                        assert!(asked.elapsed() < Duration::from_secs(1), "reading the folder waited for the name in {op}");
+                        answered.push(tag);
+                    }
                 }
             }
+            assert_eq!(answered, [waiting + 1, waiting], "{op}");
         }
-        assert_eq!(answered, [waiting + 1, waiting]);
         server.files.fs.core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }

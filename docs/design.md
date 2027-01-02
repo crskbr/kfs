@@ -107,14 +107,15 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   would be deleted under the old name and fit under no new one. Nor to where a file in `work`
   would have a longer path than its disk takes, which on a Mac is 1,023 bytes with the path of
   `work` itself: the file could be neither opened nor shared. The scan passes over such a path
-  and logs it, and shares the other files.
+  and logs it, and shares the other files. What it passed over counts as not shared, for the
+  status and before the device leaves.
 - A Mac's disk takes `README.md` and `Readme.md` for one name, and so the two ways of writing
   an accented letter. A pool tells them apart, so `work` can hold only one of such files at a
   time. Before one is put there, a shared copy of the other is removed, and a folder that holds
   only files of this device takes the wanted spelling. A file takes the place of a folder only
   if nothing but shared copies was in it, and never renames it. While the other is still being changed,
-  the operation waits up to six seconds for it to be shared and then fails. Both can always be
-  read. A name that a Mac program writes with the other form of an accent means the file that
+  the operation waits up to six seconds for it to be shared and then fails. A file cannot be
+  moved into the folder whose place it has. Both can always be read. A name that a Mac program writes with the other form of an accent means the file that
   is there, unless the pool holds both forms.
 - Deletions are counted, and past a limit refused until the user answers. Holding them back from
   other devices instead would also hold back the edits made after them. Ordinary devices keep
@@ -162,7 +163,10 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 - The readable copy normally goes away about a minute after the last change. This spares
   editors that save often from encrypting and decrypting each time. When Puddle stops,
   it removes unused copies without waiting for that minute. An edit stays until
-  its index is safely on disk. Failed publications are retried. A file that cannot be
+  its index is safely on disk. A copy goes only when the file list has its very version,
+  current or in the history, and the encrypted copy of that is whole on this device or on one
+  that stays. A copy of a version that the list does not have is all there is of it, and is
+  shared again like a changed file. Failed publications are retried. A file that cannot be
   encrypted, as when the disk is full, is tried again after ten seconds and then after twice
   as long each time, up to ten minutes, or at once when it changes.
 - `work.json` lists the files in `work` with the version each started from, which is the
@@ -173,9 +177,11 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   a version would leave behind when the device leaves the pool. If the list cannot be written
   then, the log stays. Neither is forced to the disk. A file that a crash leaves without an
   entry counts as new, and is kept beside the version it replaced. At a start, entries whose
-  file is gone are dropped, and the scan checks the files again if the list was lost. A copy
+  file is gone are dropped, and the scan checks the files again if the list was lost. After
+  a start from `filelist.bin`, every file whose version that older file list does not have is
+  marked as changed, and the list is written before anything else. A copy
   under a name that was never shared, as after a crash right after its folder was renamed, is
-  removed once its version is in the pool under another name or no longer current.
+  removed once its version is in the pool under another name.
 
 `puddle keep` saves paths in the pool's private `keep.json`. They stay on this device.
 A mark belongs to a name, so a rename needs no special handling and a replacement at

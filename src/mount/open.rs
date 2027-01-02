@@ -641,6 +641,31 @@ mod tests {
         read(&[("docs", "a file"), ("Docs/f", "in Docs again"), ("Docs/new", "new in Docs")]).await;
         eventually("the change is shared", quiet).await;
         assert_eq!(core.with_tree(|t| t.file_count()), 7);
+
+        // With the file where the disk would have the folder, what is in the folder is in
+        // the pool alone, and is deleted and cleared away there.
+        core.arrive("Docs/sub/y", None, b"y").await;
+        let dir = async |path: &str| id(find(&files, path).await.unwrap());
+        files.fs.remove(&dir("Docs/sub").await, &name("y")).await.unwrap();
+        files.fs.remove(&dir("Docs").await, &name("sub")).await.unwrap();
+        {
+            let _gate = core.mount_gate.write().await;
+            core.drop_staged("Docs/f").unwrap();
+        }
+        // The file cannot go into the folder, which on this disk is the file itself.
+        let root = files.fs.root_dir();
+        assert!(matches!(files.fs.rename(&root, &name("docs"), &dir("Docs").await, &name("x")).await, Err(NFS3ERR_NOTDIR)));
+        read(&[("docs", "a file"), ("Docs/f", "in Docs again")]).await;
+
+        // A file takes the name of its own folder, whose copy of it is in the way.
+        core.arrive("Pics/other", None, b"other").await;
+        save(&files, "Pics/x", "x").await.unwrap();
+        eventually("the change is shared", quiet).await;
+        assert!(home.join("work/Pics/x").exists());
+        files.fs.rename(&dir("Pics").await, &name("x"), &root, &name("pics")).await.unwrap();
+        read(&[("pics", "x"), ("Pics/other", "other")]).await;
+        assert!(find(&files, "Pics/x").await.is_err());
+        assert_eq!(core.with_tree(|t| t.file_count()), 9);
         core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }
