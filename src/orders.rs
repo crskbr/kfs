@@ -233,7 +233,7 @@ impl Order {
                     "a backup server keeps every file and has no folder");
             }
             Action::SetCopies { previous, copies } => {
-                ensure!((1..=16).contains(previous) && (1..=16).contains(copies) && previous != copies, "invalid copy targets");
+                ensure!(*previous <= 16 && *copies <= 16 && previous != copies, "invalid copy targets");
             }
             Action::SetHistory { previous, days } => {
                 ensure!(keep_of(*previous).valid() && keep_of(*days).valid() && previous != days, "invalid history times");

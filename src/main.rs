@@ -501,11 +501,11 @@ enum OverwriteAnswer {
 
 #[derive(Args)]
 struct PolicyArgs {
-    /// Extend keeps one stable copy. Replicate keeps two unless a count is supplied.
+    /// Extend leaves files on the devices where they are added. Replicate keeps two unless a count is supplied.
     #[arg(long, value_parser = ["extend", "replicate"])]
     mode: Option<String>,
-    /// Stable copies across the pool, 2 to 16.
-    #[arg(long, value_parser = clap::value_parser!(u8).range(2..=16))]
+    /// Stable copies across the pool, 1 to 16.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
     replicas: Option<u8>,
     /// Accept possible data loss from extending or reducing the copy count.
     #[arg(long)]
@@ -515,9 +515,13 @@ struct PolicyArgs {
 impl PolicyArgs {
     fn target(&self) -> Result<Option<u8>> {
         match (self.mode.as_deref(), self.replicas) {
-            (Some("extend"), Some(_)) => bail!("extend keeps one copy; omit --replicas"),
+            (Some("extend"), Some(_)) => bail!("extend makes no copies; omit --replicas"),
             (Some("extend"), None) => {
                 ensure!(self.acknowledge_risk, "extend can lose files if a device fails; pass --acknowledge-risk");
+                Ok(Some(0))
+            }
+            (_, Some(1)) => {
+                ensure!(self.acknowledge_risk, "with one copy, files can be lost if a device fails; pass --acknowledge-risk");
                 Ok(Some(1))
             }
             (_, Some(n)) => Ok(Some(n)),
@@ -1271,7 +1275,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                     "cache_days": saved.cache_days.unwrap_or(0),
                     "replicas": view.replicas(),
                     "availability": availability,
-                    "mode": if view.replicas() == 1 { "extend" } else { "replicate" },
+                    "mode": if view.extends() { "extend" } else { "replicate" },
                     "offload": saved.offload,
                     "recent": saved.recent,
                     "mount": saved.mount,
@@ -1282,8 +1286,9 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             }
             let source = if view.keep_set().is_some() { "set by an admin" } else { "default" };
             println!("Old versions are kept {} on every device ({source})", view.keep());
-            match view.replicas() {
-                1 => println!("Extend: one stable copy. Device failure can lose files permanently."),
+            match view.copy_choice() {
+                0 => println!("Extend: files stay on the devices where they are added. Device failure can lose files permanently."),
+                1 => println!("Replicate: one stable copy per file. Device failure can lose files permanently."),
                 n => println!("Replicate: {n} stable copies per file"),
             }
             if changing {
@@ -1818,6 +1823,9 @@ fn item_count(n: usize, item: &str) -> String {
 fn backup_line(s: &node::Status, item: &str) -> Option<String> {
     let inventory = s.inventory.as_ref()?;
     let n = inventory.needs_backup;
+    if s.mode == "extend" {
+        return (n > 0).then(|| format!("{} only on devices whose copies do not count", item_count(n, item)));
+    }
     if s.replicas == 1 || s.replicas > 2 {
         if n > 0 { return Some(format!("{} below the stable copy target", item_count(n, item))) }
         return (s.files > 0 && s.unindexed == 0).then(|| format!("Every {item} meets the stable copy target"));
@@ -1895,8 +1903,10 @@ fn print_status(s: &node::Status) {
     let computer = if s.fallback { ", a computer that takes a copy only when servers cannot" } else { "" };
     println!("Pool mode: {}. This device: {}{computer}", s.mode, s.availability);
     if let Some(c) = &s.copies {
-        println!("Storage target: {} copies per blob, {} short ({} to copy). Online placement capacity: {} total, up to {} at target. Reported copies tolerate {} storage device losses",
-            c.target, item_count(c.short_items, item), human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
+        if s.mode == "extend" {
+            println!("Files stay on the devices where they are added. Online capacity: {} total", human(c.total_capacity));
+        } else { println!("Storage target: {} copies per blob, {} short ({} to copy). Online placement capacity: {} total, up to {} at target. Reported copies tolerate {} storage device losses",
+            c.target, item_count(c.short_items, item), human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance) }
     }
     if s.cache_days != 0 { println!("Cache time: {}", cache_time(s.cache_days)) }
     if s.offload {
@@ -1966,8 +1976,9 @@ mod tests {
             assert_eq!(target("").unwrap(), None);
             assert_eq!(target("--mode replicate").unwrap(), Some(2));
             assert_eq!(target("--replicas 3").unwrap(), Some(3));
-            assert_eq!(target("--mode extend --acknowledge-risk").unwrap(), Some(1));
-            for bad in ["--mode extend", "--mode extend --replicas 2 --acknowledge-risk", "--replicas 0", "--replicas 17"] {
+            assert_eq!(target("--mode extend --acknowledge-risk").unwrap(), Some(0));
+            assert_eq!(target("--replicas 1 --acknowledge-risk").unwrap(), Some(1));
+            for bad in ["--mode extend", "--replicas 1", "--mode extend --replicas 2 --acknowledge-risk", "--replicas 0", "--replicas 17"] {
                 assert!(target(bad).is_err());
             }
         }

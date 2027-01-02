@@ -858,7 +858,7 @@ impl State {
         if live >= target {
             // A computer drops nothing for a copy on another computer unless servers are few.
             return if allow_move && live == target && (!fallback || self.few_servers(me, storage, target)) {
-                self.move_place(hash, size, me, fallback, storage, stalled, target == 1)
+                self.move_place(hash, size, me, fallback, storage, stalled)
             } else { Place::Leave };
         }
         // Enough copies with those on computers: a server then takes its own only with room to spare.
@@ -875,22 +875,23 @@ impl State {
             if live + waiting >= target { return Place::Leave }
         }
         let mine = (me, capacity);
+        // The devices that hold it count already, so only as many more as are missing take it.
         let ahead = self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
-            p.online() && !p.ann.transient && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some()
+            !p.complete.contains(hash) && p.online() && !p.ann.transient && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some()
                 && !self.unconfirmed.contains_key(&id) && !self.pending.contains_key(&id)
-                && (p.complete.contains(hash) || !stalled.contains(&id) && if takeover { room_to_move(p.ann.free, size) } else { p.ann.free >= size })
+                && !stalled.contains(&id) && if takeover { room_to_move(p.ann.free, size) } else { p.ann.free >= size }
                 && if is_fallback(p) == fallback { ahead(hash, (id, p.ann.capacity.unwrap()), mine) } else { fallback }
         }).count();
-        if ahead < target { Place::Take } else if live < target { Place::Owed } else { Place::Leave }
+        if live + ahead < target { Place::Take } else { Place::Owed }
     }
 
-    /// Spread uploads in Extend even if the writer has plenty of space. Otherwise only
-    /// move to relieve a nearly full device. Only the last holder in the
+    /// A copy stays with its holder, such as the writer, and moves only to relieve a nearly full
+    /// device. Only the last holder in the
     /// fixed order may drop one, so any other move would use up space here for nothing. Moves
     /// only go to an earlier device in that order, so they come to an end. Servers move blobs
     /// between servers and computers between computers.
-    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, fallback: bool, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>, extend: bool) -> Place {
+    fn move_place(&self, hash: &Hash, size: u64, me: EndpointId, fallback: bool, storage: &HashSet<EndpointId>, stalled: &HashSet<EndpointId>) -> Place {
         let boxes = || self.peers.values().filter(|p| {
             let id = p.ann.addr.id;
             p.online() && !p.ann.transient && is_fallback(p) == fallback && storage.contains(&id) && p.ann.stable && p.ann.capacity.is_some()
@@ -899,7 +900,7 @@ impl State {
         let last = self.copies(boxes(), hash).reduce(|a, b| {
             if fixed_ahead(hash, a.ann.addr.id, b.ann.addr.id) { b } else { a }
         });
-        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && (extend || p.crowded(size))) { return Place::Leave }
+        if !last.is_some_and(|p| fixed_ahead(hash, me, p.ann.addr.id) && p.crowded(size)) { return Place::Leave }
         // One device takes it, the first that has the room. The others wait for it only so long.
         let first = boxes().any(|p| !p.complete.contains(hash) && !stalled.contains(&p.ann.addr.id)
             && room_to_move(p.ann.free, size) && fixed_ahead(hash, p.ann.addr.id, me));
@@ -2972,7 +2973,7 @@ impl Core {
         let offload = self.set.offload();
         let recent = self.set.recent();
         let days = self.set.cache_days();
-        let copies_target = self.copies_target();
+        let (copies_target, extends) = (self.copies_target(), self.extends());
         let storage_member = self.keeps_copies();
         let storage_set = storage();
         // Others may still be counting on the copies here, and dropping theirs.
@@ -3099,8 +3100,8 @@ impl Core {
                     let unknown = !st.wanted.contains_key(*h);
                     if unknown && keep_unknown { return false }
                     let obsolete = st.wanted_known && !st.wanted.contains_key(*h) && !st.mine.contains(*h);
-                    // Extend converges to one durable copy even without disk pressure.
-                    let redistribute = storage_member && copies_target == 1 && b.complete && !relied_on;
+                    // With a target of one, a spare copy goes even without disk pressure.
+                    let redistribute = storage_member && copies_target == 1 && !extends && b.complete && !relied_on;
                     let go = (obsolete || freed < need || expired || redistribute)
                         && st.can_release(h, me, fallback, few, storage_member, &storage_set, copies_target as usize)
                         && !trusted_lists.contains(*h);
@@ -3168,7 +3169,7 @@ impl Core {
                 }
                 // Turning the setting off lets others count on the copies here again.
                 if self.set.uncounted() != uncounted || self.set.offload() != offload || self.set.recent() != recent { break }
-                if latest_target != copies_target || self.set.cache_days() != days { break }
+                if latest_target != copies_target || self.extends() != extends || self.set.cache_days() != days { break }
                 // Other candidates may have taken time to delete. The backup must still
                 // be there, even if the holder just changed its list.
                 let few = st.few_servers(me, &keepers, latest_target as usize);
@@ -3253,7 +3254,10 @@ impl Core {
         // setting once: it can change while this runs.
         let Some(role) = self.role() else { return vec![] };
         let keeper = self.keeps_copies();
-        let target = self.copies_target() as usize;
+        let (target, extends) = {
+            let m = self.members.read().unwrap();
+            (m.view.replicas() as usize, m.view.extends())
+        };
         let storage = if keeper { self.storage_ids() } else { HashSet::new() };
         let capacity = self.set.cache_limit().min(self.volume().1).max(1);
         let automatic = keeper && now.duration_since(self.started) >= Duration::from_secs(8);
@@ -3312,6 +3316,8 @@ impl Core {
             if batch.len() >= BATCH || old && blocked > 0 {
                 break;
             }
+            // In Extend a device only replaces what it had and found damaged.
+            if extends && !st.damaged.contains(hash) { continue }
             if marked.contains(hash) || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || flight.contains_key(hash)
                 || size > free && (old || size > limit)
@@ -4026,7 +4032,7 @@ mod tests {
                     let mut free = capacity[i].saturating_sub(SIZE * has[i].len() as u64);
                     for &h in &blobs {
                         if has[i].contains(&h) {
-                            // Extend lets go of spare copies at once, Replicate when it needs the room.
+                            // With a target of one, spare copies go at once. Otherwise when the room is needed.
                             if (target == 1 || free < SIZE) && st.can_release(&h, ids[i], computer[i], st.few_servers(ids[i], &storage, target), true, &storage, target) {
                                 has[i].remove(&h);
                                 st.blobs.remove(&h);
@@ -4054,12 +4060,11 @@ mod tests {
                 let on_servers = has[..servers].iter().filter(|b| b.contains(h)).count();
                 if ample && servers >= target {
                     assert!(on_servers >= target, "seed {seed}: left on computers");
-                    if target == 1 { assert!(has[servers..].iter().all(|b| !b.contains(h)), "seed {seed}: Extend frees computers") }
+                    if target == 1 { assert!(has[servers..].iter().all(|b| !b.contains(h)), "seed {seed}: one copy frees computers") }
                 }
                 if ample && servers == 0 && target == 1 {
-                    let first = (0..n).filter(|&i| ids.iter().all(|&o| o == ids[i] || fixed_ahead(h, ids[i], o))).collect::<Vec<_>>();
-                    assert_eq!((0..n).filter(|&i| has[i].contains(h)).collect::<Vec<_>>(), first, "seed {seed}: the upload moves on and the writer lets go");
-                    alone += usize::from(first != [n - 1]);
+                    assert_eq!((0..n).filter(|&i| has[i].contains(h)).collect::<Vec<_>>(), [n - 1], "seed {seed}: the writer has the one copy, and keeps it");
+                    alone += 1;
                 }
                 on_computers += has[servers..].iter().filter(|b| b.contains(h)).count();
             }
@@ -6172,36 +6177,29 @@ mod tests {
         Ok(())
     }
 
+    /// A file added on a server is one of the copies. It stays there, and only the missing ones
+    /// are made, also when all servers look at the same time.
     #[test]
-    fn extend_distributes_a_stable_writers_files_without_disk_pressure() {
-        let a = SecretKey::generate().public();
-        let b = SecretKey::generate().public();
-        let storage = HashSet::from([a, b]);
-        let mut moved = 0;
+    fn a_file_added_on_a_server_is_one_of_its_copies() {
+        let ids: Vec<_> = (0..4u8).map(|n| SecretKey::from_bytes(&[n + 1; 32]).public()).collect();
+        let storage: HashSet<_> = ids.iter().copied().collect();
         for n in 0..100u64 {
             let h = Hash::new(n.to_le_bytes());
-            let mut writer = holder(h, false);
-            writer.ann.addr.id = a;
-            writer.ann.capacity = Some(1000);
-            writer.ann.free = 900;
-            let mut receiver = State::default();
-            receiver.peers.insert(a, writer);
-            let place = receiver.storage_place(&h, 10, b, false, 1000, &storage, &HashSet::new(), 1, Instant::now(), true);
-            if place != Place::Take { continue }
-            moved += 1;
-            let mut source = State::default();
-            source.blobs.insert(h, Item { bytes: 10, complete: true, used: Instant::now() });
-            source.mine.insert(h);
-            assert!(!source.can_release(&h, a, false, false, true, &storage, 1));
-            let mut peer = holder(h, false);
-            peer.ann.addr.id = b;
-            peer.ann.capacity = Some(1000);
-            source.peers.insert(b, peer);
-            assert!(source.can_release(&h, a, false, false, true, &storage, 1));
-            assert!(!source.can_release(&h, a, false, false, true, &storage, 2));
-            assert!(!receiver.safe_storage_surplus(&h, b, false, false, &storage, 1));
+            for target in 1..=4 {
+                let takes = (1..ids.len()).filter(|&me| {
+                    let mut st = State::default();
+                    for (i, &id) in ids.iter().enumerate().filter(|(i, _)| *i != me) {
+                        let mut p = holder(h, false);
+                        p.ann.addr.id = id;
+                        (p.ann.capacity, p.ann.free) = (Some(1000), 900);
+                        if i != 0 { p.complete.clear() }
+                        st.peers.insert(id, p);
+                    }
+                    st.storage_place(&h, 10, ids[me], false, 1000, &storage, &HashSet::new(), target, Instant::now(), true) == Place::Take
+                }).count();
+                assert_eq!(takes, target - 1, "blob {n}, target {target}");
+            }
         }
-        assert!((1..100).contains(&moved));
     }
 
     #[tokio::test]

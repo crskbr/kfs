@@ -804,7 +804,7 @@ def spread_storage(t):
         (writer.work / name).write_bytes(contents)
     writer.create().start().wait_role("admin")
     until("the second writer publishes", lambda: writer.status()["files"] == len(data))
-    writer.cli("set", "--availability", "unstable", "--mode", "extend", "--acknowledge-risk")
+    writer.cli("set", "--availability", "unstable", "--replicas", "1", "--acknowledge-risk")
     def holder(name, computer):
         node = t.node(name, flags=["--cache", "20M"])
         node.extra_env.update({"PUDDLE_TEST_RECENT_SECS": "2", "PUDDLE_TEST_WITHDRAWN_SECS": "5"})
@@ -1137,7 +1137,7 @@ def file_info(t):
     box.join(a.invite("storage")).start().wait_role("storage")
     until("one copy is short of two", lambda: info(a.mnt / "docs/one.txt")["state"] == "short", 60)
     assert info("docs")["stored"] == 0
-    a.cli("set", "--mode", "extend", "--acknowledge-risk")
+    a.cli("set", "--replicas", "1", "--acknowledge-risk")
     until("box reports the file", lambda: info(a.mnt / "docs/one.txt")["state"] == "stored", 60)
     i = info(a.mnt / "docs/one.txt")
     assert i["path"] == "docs/one.txt" and i["pool"] == POOL, i
@@ -3227,8 +3227,8 @@ def storage_policy(t):
     assert upload_state() == "short"
     assert json.loads(laptop.cli("info", "", "--json"))["stored"] == 0
     nas.refusal("set", "--mode", "extend", "--acknowledge-risk", contains="only an admin")
-    laptop.cli("set", "--mode", "extend", "--acknowledge-risk")
-    until("one stable copy satisfies extend", lambda: nas.status()["mode"] == "extend"
+    laptop.cli("set", "--replicas", "1", "--acknowledge-risk")
+    until("one stable copy is enough", lambda: nas.status()["mode"] == "replicate"
           and nas.status()["copies"]["short_items"] == 0 and nas.status()["replicas"] == 1)
     assert "Every file meets the stable copy target" in nas.cli("status")
     assert upload_state() == "stored"
@@ -3243,6 +3243,24 @@ def storage_policy(t):
     for device in (nas, backup):
         assert json.loads(device.cli("verify", "--json"))["verified"] == 1
     t.ok("both stable computers retain the file after the unstable laptop disconnects")
+
+    laptop.start()
+    nas.hears("laptop")
+    laptop.cli("set", "--mode", "extend", "--acknowledge-risk")
+    until("every device knows that the pool extends", lambda: all(d.status()["mode"] == "extend" for d in (nas, backup)))
+    more = os.urandom(MB)
+    (laptop.work / "stays").write_bytes(more)
+    until("the others know the file", lambda: all(d.status()["files"] == 2 for d in (nas, backup)))
+    # Longer than it took to copy the upload above.
+    time.sleep(12)
+    assert nas.status()["cached"] == backup.status()["cached"] == sealed(len(data))
+    assert laptop.status()["only_here"] == 1 and laptop.status()["copies"]["short_bytes"] == 0
+    t.ok("with Extend a file stays on the device where it was added")
+    laptop.cli("set", "--replicas", "1", "--acknowledge-risk")
+    until("one device copies it", lambda: nas.status()["cached"] + backup.status()["cached"] == 2 * sealed(len(data)) + sealed(len(more))
+          or nas.status()["cached"] + backup.status()["cached"] == sealed(len(data)) + sealed(len(more)), 60)
+    until("no more is missing", lambda: laptop.status()["copies"]["short_bytes"] == 0 and laptop.status()["only_here"] == 0, 60)
+    t.ok("and is copied once the pool asks for a copy again")
 
 
 def offloading(t):

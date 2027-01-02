@@ -358,16 +358,17 @@ extension PoolSettings {
         availability = status?.deviceAvailability ?? .stable
         gb = Double(status?.cacheLimit ?? 0) / Self.gigabyte
         limitSpace = status?.cacheLimited ?? false
-        copies = status?.copies?.target ?? (status?.mode == nil ? 2 : status?.replicas ?? 2)
+        copies = status?.mode == "extend" ? 0 : status?.copies?.target ?? (status?.mode == nil ? 2 : status?.replicas ?? 2)
         history = status?.historyDays ?? 0
     }
 }
 
-/// Creating a pool defaults to two copies. The sheet confirms any reduction first.
+/// Creating a pool defaults to two copies, and zero is Extend. The sheet confirms any reduction first.
 func storageArguments(copies: Int, previous: Int = 2) -> [String] {
     guard copies != previous else { return [] }
-    var args = copies == 1 ? ["--mode", "extend"] : ["--mode", "replicate", "--replicas", String(copies)]
-    if copies < previous { args.append("--acknowledge-risk") }
+    var args = copies == 0 ? ["--mode", "extend"] : ["--mode", "replicate", "--replicas", String(copies)]
+    // One copy always needs it, also when that is one more than before.
+    if copies < previous || copies == 1 { args.append("--acknowledge-risk") }
     return args
 }
 

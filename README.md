@@ -784,25 +784,38 @@ already disappeared from the local inventory.
 
 An admin chooses one storage policy for the whole pool. Changes require a running
 device and spread through the signed member log. New pools and pools without an
-explicit target use **Replicate ×2**.
+explicit target use **Replicate (2)**.
 
 For a pool made in the console, open **Pools**, select the pool and look under
 **Pool storage**. Approve changes with a founding passkey. Any device that can read the pool,
 so not a backup server, can also change the target with `puddle set`, without a passkey. At least one online
 member must support console storage changes. Version 0.4.0 can receive the new
 target from that member. When creating a pool in the console, choose up to eight
-copies. After creation you can raise the target to sixteen.
+copies. After creation you can raise the target to sixteen, or choose **Extend**.
 
     puddle create family --mode replicate --replicas 3
     puddle set --mode replicate --replicas 3
+    puddle set --replicas 1 --acknowledge-risk
     puddle set --mode extend --acknowledge-risk
-    puddle set --mode replicate --replicas 2
     puddle set                       # show pool policy and local settings
     puddle status                    # check progress and available capacity
 
-**Extend** aims for one durable copy of each part of each file across the stable
-devices. Losing a device can permanently lose files. **Replicate** aims for 2 to 16
-copies on distinct stable devices. Reducing the target requires `--acknowledge-risk`.
+There are four choices:
+
+- **Extend** leaves each file on the device where it was added. No device copies it by itself, so
+  losing that device permanently loses the file, and nobody can open it while the device is off.
+  Opening it elsewhere keeps a copy there, which may go again when space is needed and a stable
+  device has the file. A laptop cannot free the space of files that no stable device has.
+- **Replicate (1)** keeps at least one copy on a stable device. Losing that device can
+  permanently lose files.
+- **Replicate (2)** keeps at least two copies, on different stable devices.
+- **Custom** keeps the number you choose, up to 16.
+
+In a pool made in the console the stable devices are the backup servers and always-on servers, and
+computers while there are not enough of those. A file added on a stable device counts as one
+copy and stays there, unless that device is nearly full. So with Replicate (2) only one more is made.
+
+Reducing the target, or choosing one copy or Extend, requires `--acknowledge-risk`.
 Changing the target takes effect gradually. Check the shortfall before disconnecting
 a device. Extra copies may remain until space is needed.
 
@@ -817,7 +830,7 @@ Computers start stable. Storage-only servers are always stable and phones always
 unstable. In a console-managed pool, the console chooses which devices keep copies.
 Availability does not grant permission to read or edit files.
 
-With a stable NAS, a stable backup server and an unstable laptop, Replicate ×2
+With a stable NAS, a stable backup server and an unstable laptop, Replicate (2)
 needs a copy on each server. The laptop keeps new work while the servers are away.
 It caches opened files and can free space once both servers confirm their copies.
 Use `puddle keep` to retain files offline. Pins and files awaiting protection can
@@ -825,7 +838,9 @@ take the device over its limit. Stable computers default to 5G. An unstable comp
 without a saved limit frees space when its disk runs low. A limit given to
 `puddle start` overrides the saved limit until it stops.
 
-Upgrade every device before relying on this policy. Earlier builds can transfer files
+Upgrade every device before relying on this policy. Up to version 0.4.3 Extend meant one stable
+copy, which is now Replicate (1), and a pool set to that keeps it. Devices with those versions go on
+making one copy in a pool that extends. Earlier builds can transfer files
 but their copies do not satisfy the new target. Existing signed copy targets carry
 over. Old per-device replica counts are ignored. Computers with offloading or cache
 expiry enabled remain unstable and retain their previous cache behavior until you
@@ -1032,8 +1047,8 @@ file. What differs is how each is set up, which you also choose in the console:
   on. Files move from it to the servers: a server with room makes its own copy, and the computer
   gives up its copy only once enough **servers** have shown theirs, a few minutes after it stops
   counting it. Servers that are nearly full can leave files on computers. With fewer servers than
-  copies wanted, computers also move files among themselves. In Replicate it then keeps the file while it has
-  room, for quick access, and drops it when it needs the space; in Extend it drops it at once. Its
+  copies wanted, computers also move files among themselves. It then keeps the file while it has
+  room, for quick access, and drops it when it needs the space; with Replicate (1) it drops it at once. Its
   copies count toward the target meanwhile. Choose Portable for a computer that is often off or
   moves around. A device added as a computer stores copies like a server until you choose **Leave
   copies to servers** on its page, which appears once it has joined. A computer whose Puddle is too
@@ -1044,7 +1059,7 @@ file. What differs is how each is set up, which you also choose in the console:
   offline. It still does not count as a copy. It can go over the space limit. This is the same as
   `puddle keep .`, and `puddle keep --stop .` also turns it off.
 
-All but Portable follow the pool's Extend or Replicate setting. Each device can have a space limit.
+All but Portable make the copies that the pool asks for. Each device can have a space limit.
 Without one, a device that stores copies leaves 5% of the disk free (at least 2 GB, at most 20 GB),
 and a phone uses up to 5 GB. A device set up in the console before as **Computer** keeps its settings
 and shows as **Custom** until you choose another.

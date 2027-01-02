@@ -142,6 +142,9 @@ pub enum Body {
     Founding { #[serde(with = "as_json")] founding: Box<Founding> },
     /// An order signed by such a passkey, written by the member that carries it out.
     Ordered { #[serde(with = "as_json")] signed: Box<SignedOrder> },
+    /// Extend: while the named `SetCopies`, which asks for one copy, is the one that applies, no
+    /// device makes that copy by itself. An older puddle ignores this and makes it.
+    Extend { set: OpHash },
     /// From a newer puddle. It is kept and passed on, and changes nothing here. Always the
     /// last one: the position of the others is their number in the encoding.
     #[serde(skip)]
@@ -163,7 +166,7 @@ mod as_json {
 }
 
 /// How many kinds of operation this version reads.
-const KINDS: u32 = 16;
+const KINDS: u32 = 17;
 /// How many there were when unknown kinds were first accepted. Never change this.
 const FIRST_KINDS: u32 = 7;
 
@@ -289,6 +292,8 @@ pub struct View {
     /// The number, operation and value of the history setting, if an admin made one.
     keep: Option<(u32, OpHash, Keep)>,
     copies: Option<(u32, OpHash, Option<u8>)>,
+    /// Whether that setting is Extend, see `Body::Extend`.
+    extend: bool,
     /// Set for a pool made in the console.
     pub(crate) governed: Option<Governed>,
 }
@@ -447,6 +452,7 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
                 "not an order that is kept");
         }
         Body::Remove { .. }
+        | Body::Extend { .. }
         | Body::Grant { .. }
         | Body::RevokeEnrollment { .. }
         | Body::RenewEnrollment { .. }
@@ -1117,15 +1123,17 @@ impl Log {
         self.push(me, Body::KeepHistory { number, keep }, now).map(drop)
     }
 
-    /// Admin only. Set the pool's copy target, or restore the default.
+    /// Admin only. Set the pool's copy target, or restore the default. Zero is Extend.
     pub fn set_copies(&mut self, me: &SecretKey, copies: Option<u8>, now: u64) -> Result<()> {
-        ensure!(copies.is_none_or(|n| (1..=16).contains(&n)), "copies must be 1 to 16, or default");
+        ensure!(copies.is_none_or(|n| n <= 16), "copies must be 1 to 16, 0 to extend, or default");
         let view = self.view();
         ensure!(view.role(&me.public()) == Some(Role::Admin), "only an admin can change copies");
         ensure!(view.keyed.contains(&me.public()), NO_KEY_YET);
-        if view.copies() == copies { return Ok(()) }
+        if view.copies_set() == copies { return Ok(()) }
         let number = view.copies.map_or(0, |c| c.0).checked_add(1).ok_or_else(|| anyhow!("too many changes to this setting"))?;
-        self.push(me, Body::SetCopies { number, copies }, now).map(drop)
+        let set = self.push(me, Body::SetCopies { number, copies: copies.map(|n| n.max(1)) }, now)?;
+        if copies == Some(0) { self.push(me, Body::Extend { set: hash_of(&set) }, now)?; }
+        Ok(())
     }
 
     /// Lets `to` read the current key, for devices that joined after it was made.
@@ -1308,7 +1316,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
     // Also one that is both: older versions go on using a key it made until it is removed.
     let member = |id: &EndpointId| full.contains(id) && !removed.contains(id);
     let (mut epochs, mut old_epochs, mut grants) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut keeps, mut copies_set) = (Vec::new(), vec![(0, by, *copies)]);
+    let (mut keeps, mut copies_set, mut extends) = (Vec::new(), vec![(0, by, *copies)], BTreeSet::new());
     let mut names = BTreeMap::new();
     for s in list.iter().filter(|s| nodes.contains_key(&s.op.author)) {
         let author = s.op.author;
@@ -1320,6 +1328,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
             Body::Grant { key, to, sealed } if full.contains(&author) => grants.push(GrantRec { author, key: *key, to: *to, sealed: sealed.clone() }),
             Body::KeepHistory { number, keep } if member(&author) => keeps.push((*number, s.hash, *keep)),
             Body::SetCopies { number, copies } if member(&author) => copies_set.push((*number, s.hash, *copies)),
+            Body::Extend { set } if member(&author) => { extends.insert(*set); }
             Body::Add { device, .. } if device.id == author && device.seal == nodes[&author].device.seal => {
                 names.insert(author, device.name.clone());
             }
@@ -1360,6 +1369,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
         grants,
         keep,
         copies,
+        extend: copies.is_some_and(|c| extends.contains(&c.1)),
         governed: Some(Governed { founding: founding.clone(), settings, old_epochs, both }),
     }
 }
@@ -1443,6 +1453,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
     let mut grants = Vec::new();
     let mut keeps = Vec::new();
     let mut copies_ops = Vec::new();
+    let mut extend_ops = Vec::new();
 
     while let Some(x) = queue.pop_front() {
         let floor = nodes[&x].floor;
@@ -1545,6 +1556,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
                 }
                 Body::KeepHistory { number, keep } => keeps.push((x, (*number, s.hash, *keep))),
                 Body::SetCopies { number, copies } => copies_ops.push((x, (*number, s.hash, *copies))),
+                Body::Extend { set } => extend_ops.push((x, *set)),
                 Body::Enrollment { user, role, epoch } => {
                     match role {
                         Some(role) => {
@@ -1733,6 +1745,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         .filter(|(author, _)| keyed.contains(author))
         .map(|(_, c)| c)
         .max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
+    let extend = copies.is_some_and(|c| extend_ops.iter().any(|(author, set)| *set == c.1 && keyed.contains(author)));
 
     // An offline issuer can race the rotation. Only honor a keyed admin's
     // cutoff, within that admin's normal removal authority. Compare each
@@ -1775,7 +1788,7 @@ fn evaluate(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> View {
         }
         level = next;
     }
-    let mut view = View { pool, members, removed, undone: BTreeMap::new(), nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep, copies, governed: None };
+    let mut view = View { pool, members, removed, undone: BTreeMap::new(), nodes, enrolled, revocations, void_revocations, epoch_numbers, pending_removals, names, enrollments, invites, invite_uses, joined, epochs, grants, keyed, keep, copies, extend, governed: None };
     // Only from who could remove the device right now. So this gives nobody a power it lacks, and
     // a removed device cannot use it to keep the key from others.
     for (by, device) in void_removals {
@@ -1938,7 +1951,23 @@ impl View {
         self.copies.and_then(|c| c.2)
     }
 
-    /// One stable copy extends capacity. Two or more replicate the data.
+    /// As `Log::set_copies` takes it: zero is Extend.
+    pub fn copies_set(&self) -> Option<u8> {
+        if self.extends() { Some(0) } else { self.copies() }
+    }
+
+    /// Whether files stay on the devices where they were added, and no device makes copies by
+    /// itself. A device still drops a copy only if `replicas` others have it.
+    pub fn extends(&self) -> bool {
+        self.extend && self.copies() == Some(1)
+    }
+
+    /// What the console and the apps show: `replicas`, or zero for Extend.
+    pub fn copy_choice(&self) -> u8 {
+        if self.extends() { 0 } else { self.replicas() }
+    }
+
+    /// How many stable devices must have a copy.
     /// Keep the signed setting optional so older logs and resets need no migration.
     pub fn replicas(&self) -> u8 {
         self.copies().unwrap_or(2)
@@ -2946,8 +2975,7 @@ mod tests {
     fn operations_from_a_newer_puddle_are_passed_on_and_change_nothing() {
         // `KINDS` is one more than the number of the last kind.
         let x = who("x");
-        let signed = ordered(None, &x, Action::SetDevice { device: x.device.id, settings: settings(KeepMode::All) }, 7);
-        let last = Op { author: x.device.id, n: 1, prev: [0; 32], time: NOW, body: Body::Ordered { signed: Box::new(signed) } };
+        let last = Op { author: x.device.id, n: 1, prev: [0; 32], time: NOW, body: Body::Extend { set: [0; 32] } };
         assert_eq!(read_head(&postcard::to_stdvec(&last).unwrap()).unwrap().1, KINDS - 1);
 
         let (root, creator, mut log, _k1) = pool();
@@ -3051,6 +3079,51 @@ mod tests {
     }
 
     #[test]
+    fn extend_lasts_until_the_copies_are_set_again_and_an_older_puddle_makes_one_copy() {
+        let (_root, creator, mut log, _k1) = pool();
+        let other = join(&mut log, &creator.key, Role::Admin, "other");
+        let editor = join(&mut log, &creator.key, Role::Editor, "editor");
+        give_key(&mut log, &creator, &other);
+        log.set_copies(&creator.key, Some(1), NOW).unwrap();
+        assert_eq!((log.view().extends(), log.view().copy_choice()), (false, 1));
+        // Nobody else can turn it into Extend.
+        let set = log.view().copies.unwrap().1;
+        raw(&mut log, &editor.key, Body::Extend { set });
+        assert!(!log.view().extends());
+
+        log.set_copies(&creator.key, Some(0), NOW).unwrap();
+        let v = log.view();
+        assert_eq!((v.extends(), v.copy_choice(), v.copies_set(), v.replicas()), (true, 0, Some(0), 1));
+        let n = log.ops().len();
+        log.set_copies(&creator.key, Some(0), NOW).unwrap();
+        assert_eq!(log.ops().len(), n, "nothing to change");
+        // It knows the number, but not the operation after it.
+        let mut old = log.clone();
+        for s in old.ops.values_mut() {
+            if matches!(s.op.body, Body::Extend { .. }) { s.op.body = Body::Unknown }
+        }
+        let v = old.view();
+        assert_eq!((v.extends(), v.replicas()), (false, 1));
+
+        // Two changes made apart: one wins on every device, whatever arrives first.
+        let (mut a, mut b) = (log.clone(), log.clone());
+        a.set_copies(&creator.key, Some(1), NOW).unwrap();
+        b.set_copies(&other.key, Some(3), NOW).unwrap();
+        b.set_copies(&other.key, Some(0), NOW).unwrap();
+        let (from_a, from_b) = (a.ops(), b.ops());
+        a.merge(from_b);
+        b.merge(from_a);
+        assert_eq!((a.view().copy_choice(), b.view().copy_choice()), (0, 0));
+        for n in [1, 2] {
+            a.set_copies(&creator.key, Some(n), NOW).unwrap();
+            assert_eq!((a.view().extends(), a.view().copy_choice()), (false, n));
+            a.set_copies(&creator.key, Some(0), NOW).unwrap();
+        }
+        a.set_copies(&creator.key, None, NOW).unwrap();
+        assert_eq!((a.view().extends(), a.view().copy_choice()), (false, 2));
+    }
+
+    #[test]
     fn only_admins_set_how_long_history_is_kept() {
         let (_root, creator, mut log, _k1) = pool();
         let ed = join(&mut log, &creator.key, Role::Editor, "ed");
@@ -3107,7 +3180,6 @@ mod tests {
         give_key(&mut log, &creator, &other);
         assert_eq!(log.view().copies(), None);
         assert!(log.set_copies(&editor.key, Some(2), NOW).is_err());
-        assert!(log.set_copies(&creator.key, Some(0), NOW).is_err());
         assert!(log.set_copies(&creator.key, Some(17), NOW).is_err());
         log.set_copies(&creator.key, Some(2), NOW).unwrap();
         let (mut a, mut b) = (log.clone(), log.clone());

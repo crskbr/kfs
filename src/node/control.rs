@@ -363,12 +363,13 @@ impl Core {
             }
             Request::SetCopies { copies, acknowledge_risk } => {
                 self.change_members(|log, _| {
-                    let target = copies.unwrap_or(2);
-                    ensure!(acknowledge_risk || target >= log.view().replicas() && target != 1,
+                    ensure!(acknowledge_risk || copies.unwrap_or(2) >= log.view().copy_choice(),
                         "reducing redundancy can lose data if a device fails; pass --acknowledge-risk");
                     log.set_copies(&self.key, copies, now_ms())
                 })?;
                 return Ok(json!(match copies {
+                    Some(0) => "Files now stay on the devices where they are added, and no device copies them by itself".into(),
+                    Some(1) => "Stable devices now aim for one copy of each blob".into(),
                     Some(n) => format!("Stable devices now aim for {n} copies of each blob"),
                     None => "The pool now aims for two stable copies".into(),
                 }));
@@ -805,7 +806,7 @@ impl Core {
         let mine = |device: &EndpointId| *device == self.ep.id();
         let saved = || crate::settings::load(&self.set.home);
         Ok(match &order.action {
-            Action::SetCopies { copies, .. } => m.view.replicas() == *copies,
+            Action::SetCopies { copies, .. } => m.view.copy_choice() == *copies,
             Action::SetHistory { days, .. } => m.view.keep() == keep_of(*days),
             Action::SetCacheDays { device, days } => mine(device) && saved()?.cache_days == Some(*days),
             Action::SetOffline { device, on } => mine(device) && self.whole_pool_marked() == *on,
@@ -868,11 +869,12 @@ impl Core {
                 let view = log.view();
                 let governed = view.governed.as_ref().context("not a console pool")?;
                 governed.founding.approves(&signed)?;
-                ensure!(view.replicas() == previous, "copy target changed; check the pool and try again");
+                ensure!(view.copy_choice() == previous, "copy target changed; check the pool and try again");
                 crate::orders::consume_order(&self.set.home, order)?;
                 log.set_copies(&self.key, Some(copies), now_ms())
             })?;
-            return Ok(format!("Changed the pool copy target to {copies}"));
+            return Ok(if copies == 0 { "Changed the pool to keep files where they are added".into() }
+                else { format!("Changed the pool copy target to {copies}") });
         }
         // As for the copy target: peers receive an ordinary KeepHistory operation.
         if let Action::SetHistory { previous, days } = order.action {

@@ -948,6 +948,10 @@ pub struct ReportedSettings {
     /// out an order to change that. None on a phone and a backup server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<bool>,
+    /// Whether the pool keeps files where they were added, with `copies` 1. Also says that this
+    /// device can carry out an order to change that. None on a backup server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extend: Option<bool>,
 }
 
 /// Per-pool summary published by each running pool to the supervisor's registry.
