@@ -18,6 +18,38 @@ fn sync(file: &fs::File) -> Res<()> {
     rustix::fs::fsync(file).map_err(|e| error(e.into()))
 }
 
+/// A file that is still being shared can be in the way in the work folder, whose disk takes
+/// names that differ only in case for one. An attempt then gives `None`, and is made again
+/// for a little. Nothing is held between attempts: others go on changing names meanwhile.
+pub(super) async fn naming<T, F: Future<Output = Res<Option<T>>>>(mut once: impl FnMut() -> F) -> Res<T> {
+    for _ in 0..25 {
+        if let Some(done) = once().await? {
+            return Ok(done);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(NFS3ERR_EXIST)
+}
+
+/// How often a rename fetches the file before it fails.
+pub(super) const FETCHES: usize = 5;
+
+/// What one attempt to rename came to.
+pub(super) enum Moved {
+    Done,
+    /// See `naming`.
+    InTheWay,
+    /// The file at this path leaves the pool, so its contents have to be here first.
+    Fetch(String, FileBody, u64),
+}
+
+fn in_the_way<T>(made: Res<T>) -> Res<Option<T>> {
+    match made {
+        Err(NFS3ERR_JUKEBOX) => Ok(None),
+        made => made.map(Some),
+    }
+}
+
 impl Puddle {
     /// Allows one change. Sharing and switching snapshots wait until it is made.
     pub(super) async fn mutation(&self) -> Res<RwLockReadGuard<'_, ()>> {
@@ -43,9 +75,24 @@ impl Puddle {
         if name.contains('/') || !crate::index::path_ok(name) {
             return Err(NFS3ERR_INVAL);
         }
-        let path = join(&self.folder(dir.as_u64())?, name);
-        if !crate::index::path_ok(&path) {
+        let folder = self.folder(dir.as_u64())?;
+        if !crate::index::path_ok(&join(&folder, name)) {
             return Err(NFS3ERR_NAMETOOLONG);
+        }
+        self.named(&folder, name)
+    }
+
+    /// The path that a name in a folder stands for. Programs on a Mac write an accented
+    /// letter as they like, so a name that is not there means the one that differs only
+    /// in that. A pool can hold both, and then each means itself.
+    pub(super) fn named(&self, folder: &str, name: &str) -> Res<String> {
+        let path = join(folder, name);
+        if cfg!(target_os = "macos") && !name.is_ascii() && !crate::node::storage::hidden(&path) && self.look(&path)?.is_none() {
+            let nfc = crate::layout::nfc(name);
+            let mut same = self.children(folder)?.into_keys().filter(|n| crate::layout::nfc(n) == nfc);
+            if let (Some(one), None) = (same.next(), same.next()) {
+                return Ok(join(folder, &one));
+            }
         }
         Ok(path)
     }
@@ -67,11 +114,69 @@ impl Puddle {
             };
             // Fetching can take long, and must not hold up everything else.
             drop(guard);
-            if let Err(e) = self.files.stage(&path, body, mtime, empty, WAIT).await {
-                if !matches!(e, FileError::Unavailable) {
-                    tracing::warn!("opening {path:?} for editing: {e:#}");
+            self.stage(&path, body, mtime, empty, false).await?;
+        }
+        Err(NFS3ERR_IO)
+    }
+
+    async fn stage(&self, path: &str, body: FileBody, mtime: u64, empty: bool, apart: bool) -> Res<()> {
+        self.files.stage(path, body, mtime, empty, apart, WAIT).await.map_err(|e| {
+            if !matches!(e, FileError::Unavailable) {
+                tracing::warn!("opening {path:?} for editing: {e:#}");
+            }
+            e.into()
+        })
+    }
+
+    /// The same for a file that was opened when the pool showed `body`. If another version is
+    /// shown by now, that one is left alone: the change goes to a copy of what was opened,
+    /// which is then shared as an edit made apart.
+    pub(super) async fn edit_opened(&self, id: u64, body: &FileBody, mtime: u64, empty: bool) -> Res<(PathBuf, RwLockReadGuard<'_, ()>)> {
+        let plain = Some(body.plain);
+        for _ in 0..8 {
+            let guard = self.mutation().await?;
+            let at = self.ids.lock().unwrap().path(id).map(|(path, _)| path);
+            let (path, apart) = match at {
+                Some(path) => match self.look(&path)? {
+                    Some(Item::Local { path: file, meta }) if meta.is_file() && self.core.seen(&path).1 == plain => {
+                        return Ok((file, guard));
+                    }
+                    Some(Item::Remote { body: shown, .. }) if shown.plain == body.plain => (path, false),
+                    _ => {
+                        self.retire_one(id, &path);
+                        continue;
+                    }
+                },
+                // One that was deleted or replaced here is nobody's any more.
+                None => match self.apart(&self.left(id).ok_or(NFS3ERR_STALE)?, &body.plain)? {
+                    (path, Some(file)) => {
+                        self.adopt(id, &path);
+                        return Ok((file, guard));
+                    }
+                    (path, None) => (path, true),
+                },
+            };
+            // Fetching can take long, and must not hold up everything else.
+            drop(guard);
+            self.stage(&path, body.clone(), mtime, empty, apart).await?;
+        }
+        Err(NFS3ERR_IO)
+    }
+
+    /// Where the copy of an opened version goes once the pool shows another one at its path,
+    /// and the copy if it is there already. It takes the path itself unless something else is
+    /// being edited there: the two versions then become a conflict like any other.
+    fn apart(&self, path: &str, plain: &crate::crypto::Key) -> Res<(String, Option<PathBuf>)> {
+        let names = std::iter::once(path.to_string()).chain((0..100).map(|n| crate::index::conflict_name(path, plain, n)));
+        for name in names {
+            match self.look(&name)? {
+                Some(Item::Local { path: file, meta }) if meta.is_file() && self.core.seen(&name).1 == Some(*plain) => {
+                    return Ok((name, Some(file)));
                 }
-                return Err(e.into());
+                Some(Item::Local { .. } | Item::Dir { .. }) => {}
+                Some(Item::Remote { body, .. }) if name != path && body.plain != *plain => {}
+                _ if !crate::index::path_ok(&name) => {}
+                _ => return Ok((name, None)),
             }
         }
         Err(NFS3ERR_IO)
@@ -86,6 +191,66 @@ impl Puddle {
         let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
         let id = self.id_of(&path, &item);
         Ok((Handle::new(id), self.attr(id, &item)))
+    }
+
+    /// One attempt to make a file or a folder. See `naming`.
+    pub(super) async fn make(&self, dir: &Handle, name: &filename3<'_>, folder: bool, attr: &sattr3) -> Res<Option<(Handle, fattr3)>> {
+        let _guard = self.namespace_change().await?;
+        in_the_way(self.add(dir, name, folder, attr))
+    }
+
+    /// One attempt to make a link. See `naming`.
+    pub(super) async fn link(&self, dir: &Handle, name: &filename3<'_>, target: &nfspath3<'_>) -> Res<Option<(Handle, fattr3)>> {
+        let target = std::str::from_utf8(target.0.as_ref()).map_err(|_| NFS3ERR_INVAL)?;
+        if target.len() as u64 > crate::index::LINK_MAX {
+            return Err(NFS3ERR_NAMETOOLONG);
+        }
+        let place = || {
+            let path = self.child(dir, name)?;
+            if self.look(&path)?.is_some() { Err(NFS3ERR_EXIST) } else { Ok(path) }
+        };
+        let path = {
+            let _guard = self.mutation().await?;
+            place()?
+        };
+        // Encrypting takes a moment, and must not hold up everything else.
+        let (body, _keep) = self.files.seal_link(&path, target).await?.unzip();
+        let _guard = self.namespace_change().await?;
+        if place()? != path {
+            return Err(NFS3ERR_STALE);
+        }
+        match self.files.add_link(&path, target, body) {
+            Err(FileError::Unavailable) => return Ok(None),
+            made => made?,
+        }
+        self.ids.lock().unwrap().remove(&path);
+        let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
+        let id = self.id_of(&path, &item);
+        Ok(Some((Handle::new(id), self.attr(id, &item))))
+    }
+
+    /// One attempt to rename. It does not fetch what it needs: that can take long, and the
+    /// caller may hold what others wait for.
+    pub(super) async fn move_once(&self, from: &Handle, name: &filename3<'_>, to: &Handle, new: &filename3<'_>) -> Res<Moved> {
+        let _guard = self.namespace_change().await?;
+        let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
+        match self.files.move_item(&src, &dst) {
+            Err(FileError::Unavailable) => Ok(Moved::InTheWay),
+            Err(e) => Err(e.into()),
+            Ok(Some((body, mtime))) => Ok(Moved::Fetch(src, body, mtime)),
+            Ok(None) => {
+                if src != dst {
+                    self.ids.lock().unwrap().rename(&src, &dst);
+                }
+                Ok(Moved::Done)
+            }
+        }
+    }
+
+    /// Fetch what `move_once` asked for. The caller holds nothing: this waits for a download,
+    /// and for a file of another spelling that is still being shared.
+    pub(super) async fn fetch_to_move(&self, path: &str, body: FileBody, mtime: u64) -> Res<()> {
+        Ok(self.files.stage(path, body, mtime, false, false, WAIT).await?)
     }
 
     pub(super) fn delete(&self, path: &str) -> Res<()> {
@@ -150,18 +315,16 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn create(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        let _guard = self.namespace_change().await?;
-        self.add(dir, name, false, &attr)
+        naming(|| self.make(dir, name, false, &attr)).await
     }
 
     async fn create_exclusive(&self, dir: &Handle, name: &filename3<'_>, _: createverf3) -> Res<Handle> {
-        let _guard = self.namespace_change().await?;
-        self.add(dir, name, false, &sattr3::default()).map(|v| v.0)
+        let attr = sattr3::default();
+        naming(|| self.make(dir, name, false, &attr)).await.map(|made| made.0)
     }
 
     async fn mkdir(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        let _guard = self.namespace_change().await?;
-        self.add(dir, name, true, &attr)
+        naming(|| self.make(dir, name, true, &attr)).await
     }
 
     async fn remove(&self, dir: &Handle, name: &filename3<'_>) -> Res<()> {
@@ -170,20 +333,21 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn rename<'a>(&self, from: &Handle, name: &filename3<'a>, to: &Handle, new: &filename3<'a>) -> Res<()> {
-        loop {
-            let guard = self.namespace_change().await?;
-            let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
-            if let Some((body, mtime)) = self.files.move_item(&src, &dst)? {
-                // It leaves the pool, so its contents have to be here first.
-                drop(guard);
-                self.files.stage(&src, body, mtime, false, WAIT).await?;
-                continue;
+        naming(|| async {
+            let mut fetched = 0;
+            loop {
+                match self.move_once(from, name, to, new).await? {
+                    Moved::Done => return Ok(Some(())),
+                    Moved::InTheWay => return Ok(None),
+                    // Making way for it took it out again.
+                    Moved::Fetch(..) if fetched == FETCHES => return Err(NFS3ERR_IO),
+                    Moved::Fetch(path, body, mtime) => {
+                        self.fetch_to_move(&path, body, mtime).await?;
+                        fetched += 1;
+                    }
+                }
             }
-            if src != dst {
-                self.ids.lock().unwrap().rename(&src, &dst);
-            }
-            return Ok(());
-        }
+        }).await
     }
 
     async fn symlink<'a>(
@@ -193,28 +357,6 @@ impl NfsFileSystem for Puddle {
         target: &nfspath3<'a>,
         _: &sattr3,
     ) -> Res<(Handle, fattr3)> {
-        let target = std::str::from_utf8(target.0.as_ref()).map_err(|_| NFS3ERR_INVAL)?;
-        if target.len() as u64 > crate::index::LINK_MAX {
-            return Err(NFS3ERR_NAMETOOLONG);
-        }
-        let place = || {
-            let path = self.child(dir, name)?;
-            if self.look(&path)?.is_some() { Err(NFS3ERR_EXIST) } else { Ok(path) }
-        };
-        let path = {
-            let _guard = self.mutation().await?;
-            place()?
-        };
-        // Encrypting takes a moment, and must not hold up everything else.
-        let (body, _keep) = self.files.seal_link(&path, target).await?.unzip();
-        let _guard = self.namespace_change().await?;
-        if place()? != path {
-            return Err(NFS3ERR_STALE);
-        }
-        self.files.add_link(&path, target, body)?;
-        self.ids.lock().unwrap().remove(&path);
-        let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
-        let id = self.id_of(&path, &item);
-        Ok((Handle::new(id), self.attr(id, &item)))
+        naming(|| self.link(dir, name, target)).await
     }
 }

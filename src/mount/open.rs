@@ -3,7 +3,7 @@
 //! macOS. They keep working after they are renamed, replaced or deleted, and readers keep
 //! seeing the version they opened.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -12,6 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tokio::sync::RwLockReadGuard;
 use nfs3_server::{
     nfs3_types::nfs3::{fattr3, nfsstat3, nfstime3, sattr3, set_mode3, set_mtime, set_size3},
     vfs::{FileHandleU64, NfsFileSystem, NfsReadFileSystem},
@@ -21,8 +22,13 @@ use nfsstat3::*;
 use super::{Item, Puddle, Res, Type, error, read_at};
 use crate::index::FileBody;
 
+/// How many closed files keep the version they were opened at. A kernel that never says
+/// what it forgot must not make them more.
+const KEPT: usize = 256;
+
 struct Open {
     what: Opened,
+    /// None once it is closed and only kept: see `Files::kept`.
     count: usize,
     /// What it held has been noted, so further writes need not ask.
     noted: bool,
@@ -48,6 +54,11 @@ pub(super) struct Files {
     pub fs: Puddle,
     /// Open files by inode.
     open: Mutex<HashMap<u64, Open>>,
+    /// Files that were closed after the pool came to show another version under their name,
+    /// oldest first. A kernel can still read and write one for a program that mapped it, and
+    /// that must go on meaning the version that was opened. They stay in `open` until the
+    /// kernel forgets them. Taken after `open`.
+    kept: Mutex<VecDeque<u64>>,
 }
 
 pub(super) fn id(ino: u64) -> FileHandleU64 {
@@ -56,7 +67,7 @@ pub(super) fn id(ino: u64) -> FileHandleU64 {
 
 impl Files {
     pub fn new(fs: Puddle) -> Self {
-        Self { fs, open: Default::default() }
+        Self { fs, open: Default::default(), kept: Default::default() }
     }
 
     pub fn opened(&self, ino: u64) -> Option<Opened> {
@@ -86,10 +97,10 @@ impl Files {
         }
     }
 
-    fn open_local(&self, path: &Path) -> Res<Opened> {
+    fn open_local(&self, path: &Path) -> Res<Arc<File>> {
         let file = File::options().read(true).write(true).open(path).map_err(error)?;
         self.pin(&file, true);
-        Ok(Opened::Local(Arc::new(file)))
+        Ok(Arc::new(file))
     }
 
     pub async fn open(&self, ino: u64) -> Res<()> {
@@ -103,8 +114,11 @@ impl Files {
         let what = match self.fs.node(ino)?.1 {
             Item::Dir { .. } => return Err(NFS3ERR_ISDIR),
             item if item.kind() == Type::Link => return Err(NFS3ERR_INVAL),
-            Item::Local { path, .. } => self.open_local(&path)?,
-            Item::Remote { body, mtime } => Opened::Remote(body, mtime),
+            Item::Local { path, .. } => Opened::Local(self.open_local(&path)?),
+            Item::Remote { body, mtime } => {
+                self.fs.freeze(ino, body.plain);
+                Opened::Remote(body, mtime)
+            }
         };
         open.insert(ino, Open { what, count: 1, noted: false });
         Ok(())
@@ -112,13 +126,43 @@ impl Files {
 
     pub fn release(&self, ino: u64) {
         let mut open = self.open.lock().unwrap();
-        if let Some(o) = open.get_mut(&ino) {
-            o.count -= 1;
-            if o.count == 0
-                && let Some(Open { what: Opened::Local(file), .. }) = open.remove(&ino)
-            {
-                self.pin(&file, false);
+        let Some(o) = open.get_mut(&ino).filter(|o| o.count > 0) else { return };
+        o.count -= 1;
+        if o.count > 0 {
+            return;
+        }
+        if matches!(o.what, Opened::Remote(..)) && self.fs.parted(ino) {
+            let mut kept = self.kept.lock().unwrap();
+            kept.retain(|k| *k != ino);
+            kept.push_back(ino);
+            while kept.len() > KEPT {
+                let old = kept.pop_front().unwrap_or(ino);
+                if open.get(&old).is_some_and(|o| o.count == 0) {
+                    open.remove(&old);
+                    self.fs.thaw(old);
+                }
             }
+            return;
+        }
+        match open.remove(&ino) {
+            Some(Open { what: Opened::Local(file), .. }) => self.pin(&file, false),
+            _ => self.fs.thaw(ino),
+        }
+    }
+
+    /// Whether the file is open, and not only kept after it was closed.
+    #[cfg(any(test, target_os = "macos"))]
+    pub fn is_open(&self, ino: u64) -> bool {
+        self.open.lock().unwrap().get(&ino).is_some_and(|o| o.count > 0)
+    }
+
+    /// The kernel has let go of a file, and will not ask for it by this id again.
+    pub fn forget(&self, ino: u64) {
+        let mut open = self.open.lock().unwrap();
+        if open.get(&ino).is_some_and(|o| o.count == 0) {
+            open.remove(&ino);
+            self.fs.thaw(ino);
+            self.kept.lock().unwrap().retain(|k| *k != ino);
         }
     }
 
@@ -155,21 +199,36 @@ impl Files {
         }
     }
 
-    /// The file to change, fetched into the work folder on the first change.
-    async fn editable(&self, ino: u64, empty: bool) -> Res<Arc<File>> {
+    /// The file to change, fetched into the work folder on the first change. The guard
+    /// keeps it there, and keeps sharing from getting in before the change.
+    async fn editable(&self, ino: u64, empty: bool) -> Res<(Arc<File>, RwLockReadGuard<'_, ()>)> {
         loop {
-            if let Some(Opened::Local(file)) = self.opened(ino) {
-                return Ok(file);
-            }
-            let (path, _guard) = match self.fs.edit(ino, empty).await {
+            let staged = match self.opened(ino) {
+                Some(Opened::Local(file)) => return Ok((file, self.fs.mutation().await?)),
+                // What it writes is a change to the version it opened.
+                Some(Opened::Remote(body, mtime)) => self.fs.edit_opened(ino, &body, mtime, empty).await,
+                None => self.fs.edit(ino, empty).await,
+            };
+            let (path, guard) = match staged {
                 Err(NFS3ERR_JUKEBOX) => continue,
                 r => r?,
             };
             let mut open = self.open.lock().unwrap();
+            // Closed already, and written for a program that had mapped it. From here on it is
+            // a file in the work folder like any other.
+            if open.get(&ino).is_some_and(|o| o.count == 0) {
+                open.remove(&ino);
+                self.fs.thaw(ino);
+            }
             match open.get_mut(&ino) {
-                Some(Open { what: Opened::Local(file), .. }) => return Ok(file.clone()),
-                Some(o) => o.what = self.open_local(&path)?,
-                None => return File::options().write(true).open(path).map(Arc::new).map_err(error),
+                Some(Open { what: Opened::Local(file), .. }) => return Ok((file.clone(), guard)),
+                Some(o) => {
+                    let file = self.open_local(&path)?;
+                    o.what = Opened::Local(file.clone());
+                    self.fs.thaw(ino);
+                    return Ok((file, guard));
+                }
+                None => return Ok((File::options().write(true).open(path).map(Arc::new).map_err(error)?, guard)),
             }
         }
     }
@@ -202,16 +261,14 @@ impl Files {
 
     pub async fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Res<()> {
         let asked = self.ask(ino)?;
-        let file = self.editable(ino, false).await?;
-        let _guard = self.fs.mutation().await?;
+        let (file, _guard) = self.editable(ino, false).await?;
         self.note(ino, asked);
         file.write_all_at(data, offset).map_err(error)
     }
 
     pub async fn resize(&self, ino: u64, size: u64) -> Res<()> {
         let asked = self.ask(ino)?;
-        let file = self.editable(ino, size == 0).await?;
-        let _guard = self.fs.mutation().await?;
+        let (file, _guard) = self.editable(ino, size == 0).await?;
         self.note(ino, asked);
         file.set_len(size).map_err(error)
     }
@@ -221,6 +278,13 @@ impl Files {
             self.resize(ino, size).await?;
         }
         let mtime = set.mtime;
+        if let Some(Opened::Remote(body, _)) = self.opened(ino)
+            && set.mode.is_some_and(|mode| (mode & 0o100 != 0) != body.exec)
+        {
+            // The only part of a mode that is shared. It is changed on the version that is open.
+            drop(self.editable(ino, false).await?);
+        }
+        let frozen = matches!(self.opened(ino), Some(Opened::Remote(..)));
         if let Some(Opened::Local(file)) = self.opened(ino) {
             // It may have been deleted, so use the open file rather than its path.
             if let Some(mode) = set.mode {
@@ -242,6 +306,10 @@ impl Files {
                 ..Default::default()
             };
             while let Err(e) = self.fs.setattr(&id(ino), change.clone()).await {
+                // A time alone is not worth a version, also where the name shows another by now.
+                if frozen && matches!(e, NFS3ERR_STALE) {
+                    break;
+                }
                 if !matches!(e, NFS3ERR_JUKEBOX) {
                     return Err(e);
                 }
@@ -284,19 +352,31 @@ mod tests {
         }
     }
 
-    async fn find(files: &Files, name: &str) -> Res<u64> {
-        let name = filename3::from(name.as_bytes().to_vec());
-        Ok(files.fs.lookup(&files.fs.root_dir(), &name).await?.as_u64())
+    fn name(name: &str) -> filename3<'static> {
+        filename3::from(name.as_bytes().to_vec())
+    }
+
+    async fn find(files: &Files, path: &str) -> Res<u64> {
+        let mut found = files.fs.root_dir();
+        for part in path.split('/') {
+            found = files.fs.lookup(&found, &name(part)).await?;
+        }
+        Ok(found.as_u64())
+    }
+
+    async fn create(files: &Files, path: &str) -> Res<u64> {
+        let (dir, new) = match path.rsplit_once('/') {
+            Some((dir, new)) => (id(find(files, dir).await?), new),
+            None => (files.fs.root_dir(), path),
+        };
+        Ok(files.fs.create(&dir, &name(new), sattr3::default()).await?.0.as_u64())
     }
 
     /// As a program does that opens a file, empties it and writes.
     async fn save(files: &Files, name: &str, text: &str) -> Res<()> {
         let ino = match find(files, name).await {
             Ok(ino) => ino,
-            Err(_) => {
-                let new = filename3::from(name.as_bytes().to_vec());
-                files.fs.create(&files.fs.root_dir(), &new, sattr3::default()).await?.0.as_u64()
-            }
+            Err(_) => create(files, name).await?,
         };
         files.open(ino).await?;
         let result = async {
@@ -316,6 +396,347 @@ mod tests {
     async fn text(files: &Files, name: &str) -> Option<String> {
         let ino = find(files, name).await.ok()?;
         Some(String::from_utf8(files.read(ino, 0, 100).await.ok()?.to_vec()).unwrap())
+    }
+
+    /// A pool of the files that are in `home/work`.
+    async fn pool(home: &Path) -> (Arc<crate::node::Core>, Files, impl Sized + use<>) {
+        let root = iroh::SecretKey::generate();
+        let cfg = Config::new(root.public(), "test".into(), "mac".into());
+        let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms()).unwrap();
+        cfg.init(&home.join("home"), &log).unwrap();
+        std::fs::create_dir(home.join("home/tmp")).unwrap();
+        let set = Settings::new(home.join("home"), home.join("work"), iroh::RelayMode::Disabled,
+            Discovery::default(), crate::settings::Saved::default());
+        let (tx, mut stop) = tokio::sync::watch::channel(false);
+        let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();
+        (core.clone(), Files::new(Puddle::new(core, 501, 20)), (tx, stop))
+    }
+
+    /// A pool in which these files are shared, and no longer in the work folder.
+    async fn shared(name: &str, texts: &[(&str, &str)]) -> (std::path::PathBuf, Arc<crate::node::Core>, Files, impl Sized + use<>) {
+        let home = std::env::temp_dir().join(format!("puddle-{name}-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        for (name, text) in texts {
+            std::fs::write(home.join("work").join(name), text).unwrap();
+        }
+        let (core, files, stop) = pool(&home).await;
+        eventually("all files are shared", async || {
+            core.with_tree(|t| t.file_count()) == texts.len() && core.unshared().await.unwrap() == 0 && core.saved().await
+        }).await;
+        for (name, _) in texts {
+            core.drop_staged(name).unwrap();
+        }
+        (home, core, files, stop)
+    }
+
+    /// What each name in the pool's folder holds.
+    async fn all(files: &Files) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for name in files.fs.children("").unwrap().into_keys() {
+            let text = text(files, &name).await.unwrap();
+            out.push((name, text));
+        }
+        out
+    }
+
+    /// The same, once all of `want` are among it. A copy that was shared as the losing side of
+    /// a conflict hides the other side at its name until the next scan clears it away.
+    async fn all_with(files: &Files, want: &[&str]) -> Vec<(String, String)> {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let found = all(files).await;
+            if want.iter().all(|want| found.iter().any(|(_, text)| text == want)) || Instant::now() > end {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_was_open_when_another_version_arrived_is_edited_apart() {
+        let texts = [("part", "one two"), ("whole", "one two"), ("log", "one\n"), ("both", "one two"), ("gone", "one two")];
+        let (home, core, files, _stop) = shared("apart", &texts).await;
+        let mut old = Vec::new();
+        for (name, text) in texts {
+            let ino = find(&files, name).await.unwrap();
+            files.open(ino).await.unwrap();
+            assert_eq!(files.read(ino, 0, 100).await.unwrap(), text);
+            old.push(ino);
+        }
+        for (name, _) in &texts[..4] {
+            core.arrive(name, core.shown(name).1, format!("theirs in {name}").as_bytes()).await;
+        }
+        core.delete("gone");
+
+        // Who opens it from now on gets what the pool shows, under an id of its own.
+        for ((name, was), ino) in texts[..4].iter().zip(&old) {
+            let new = find(&files, name).await.unwrap();
+            assert_ne!(new, *ino, "{name}");
+            files.open(new).await.unwrap();
+            assert_eq!(files.read(new, 0, 100).await.unwrap(), format!("theirs in {name}"));
+            files.release(new);
+            assert_eq!(files.read(*ino, 0, 100).await.unwrap(), *was, "{name} as it was opened");
+            assert_eq!(files.getattr(*ino).unwrap().size, was.len() as u64);
+        }
+        assert!(find(&files, "gone").await.is_err());
+
+        // A part of it, all of it, and an addition to its end.
+        files.write(old[0], 4, b"2").await.unwrap();
+        files.resize(old[1], 0).await.unwrap();
+        files.write(old[1], 0, b"mine").await.unwrap();
+        files.write(old[2], 4, b"two\n").await.unwrap();
+        // Here somebody else is already changing what arrived.
+        let new = find(&files, "both").await.unwrap();
+        files.open(new).await.unwrap();
+        files.write(new, 0, b"T").await.unwrap();
+        files.write(old[3], 0, b"O").await.unwrap();
+        files.release(new);
+        // The other device deleted it. The change brings it back.
+        files.write(old[4], 0, b"ONE").await.unwrap();
+        for ino in old {
+            files.release(ino);
+        }
+
+        let want = |name: &str, mine: &str| [format!("theirs in {name}"), mine.to_string()];
+        let check = |found: &[(String, String)], name: &str, mine: &str| {
+            let mut texts: Vec<_> = found.iter().filter(|(n, _)| n.starts_with(name)).map(|(_, t)| t.clone()).collect();
+            texts.sort();
+            let mut want = want(name, mine).to_vec();
+            want.sort();
+            assert_eq!(texts, want, "{name} in {found:?}");
+        };
+        // Until it is shared, a file being changed hides what arrived at its name.
+        eventually("the changes are shared", async || core.unshared().await.unwrap() == 0 && core.saved().await).await;
+        let found = all_with(&files, &["theirs in part", "theirs in whole", "theirs in log", "Theirs in both"]).await;
+        check(&found, "part", "one 2wo");
+        check(&found, "whole", "mine");
+        check(&found, "log", "one\ntwo\n");
+        assert!(found.contains(&("gone".into(), "ONE two".into())), "{found:?}");
+        let mut both: Vec<_> = found.iter().filter(|(n, _)| n.starts_with("both")).map(|(_, t)| t.as_str()).collect();
+        both.sort();
+        assert_eq!(both, ["One two", "Theirs in both"]);
+        assert_eq!(found.len(), 9, "{found:?}");
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_file_keeps_its_version_until_the_kernel_forgets_it() {
+        let texts = [("read", "one two"), ("mapped", "one two"), ("unseen", "one two"), ("same", "one two")];
+        let (home, core, files, _stop) = shared("kept", &texts).await;
+        let mut old = Vec::new();
+        for (name, _) in texts {
+            let ino = find(&files, name).await.unwrap();
+            files.open(ino).await.unwrap();
+            old.push(ino);
+        }
+        for (name, _) in &texts[..3] {
+            core.arrive(name, core.shown(name).1, format!("theirs in {name}").as_bytes()).await;
+        }
+        // Nobody looks at the third name before its file is closed.
+        for ((name, _), ino) in texts[..2].iter().zip(&old) {
+            assert_ne!(find(&files, name).await.unwrap(), *ino);
+        }
+        for ino in &old {
+            files.release(*ino);
+        }
+        // A kernel still reads and writes pages for a program that mapped the file.
+        for ino in &old[..3] {
+            assert_eq!(files.read(*ino, 0, 100).await.unwrap(), "one two");
+            assert_eq!(files.getattr(*ino).unwrap().size, 7);
+            assert!(!files.is_open(*ino));
+        }
+        assert_ne!(find(&files, "unseen").await.unwrap(), old[2]);
+        files.write(old[1], 4, b"2").await.unwrap();
+        files.write(old[2], 4, b"2").await.unwrap();
+        files.forget(old[0]);
+        assert!(matches!(files.read(old[0], 0, 100).await, Err(NFS3ERR_STALE)));
+        // Nothing is held for one that was closed as its name shows it, or written since.
+        assert!(old.iter().all(|ino| files.opened(*ino).is_none()));
+        assert!(files.fs.frozen.lock().unwrap().open.is_empty());
+
+        eventually("the changes are shared", async || core.unshared().await.unwrap() == 0 && core.saved().await).await;
+        let found = all_with(&files, &["theirs in read", "theirs in mapped", "theirs in unseen"]).await;
+        let of = |name: &str| {
+            let mut texts: Vec<_> = found.iter().filter(|(n, _)| n.starts_with(name)).map(|(_, t)| t.as_str()).collect();
+            texts.sort();
+            texts
+        };
+        assert_eq!(of("read"), ["theirs in read"]);
+        assert_eq!(of("mapped"), ["one 2wo", "theirs in mapped"]);
+        assert_eq!(of("unseen"), ["one 2wo", "theirs in unseen"]);
+        assert_eq!(of("same"), ["one two"]);
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    /// A pool as Linux can make it, on a disk that takes the names of each pair for one.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn names_that_the_disk_takes_for_one_stay_apart() {
+        let (nfc, nfd) = ("caf\u{e9}", "cafe\u{301}");
+        let (home, core, files, _stop) = shared("spelling", &[("README.md", "upper"), (nfc, "composed")]).await;
+        let quiet = async || core.unshared().await.unwrap() == 0 && core.saved().await;
+        // Written in the other way, a name means the file that is there.
+        let composed = find(&files, nfc).await.unwrap();
+        assert_eq!(find(&files, nfd).await, Ok(composed));
+        assert!(matches!(create(&files, nfd).await, Err(NFS3ERR_EXIST)));
+        core.arrive("Readme.md", None, b"lower").await;
+        core.arrive(nfd, None, b"decomposed").await;
+        core.arrive("Docs/f", None, b"in Docs").await;
+        // Left in the work folder by a folder of another spelling.
+        std::fs::create_dir(home.join("work/docs")).unwrap();
+        std::fs::write(home.join("work/docs/.DS_Store"), "").unwrap();
+        // A file cannot take the folder's place, and must not respell it on the way.
+        assert!(matches!(create(&files, "DOCS").await, Err(NFS3ERR_EXIST)));
+        let spelled = |name: &str| std::fs::read_dir(home.join("work")).unwrap().flatten().any(|e| e.file_name() == name);
+        assert!(spelled("docs"), "the folder was renamed for a file that was then refused");
+        let read = async |want: &[(&str, &str)]| {
+            for (name, want) in want {
+                assert_eq!(text(&files, name).await.as_deref(), Some(*want), "{name}");
+            }
+        };
+        read(&[("README.md", "upper"), ("Readme.md", "lower"), (nfc, "composed"), (nfd, "decomposed"), ("Docs/f", "in Docs")]).await;
+        assert_ne!(find(&files, nfd).await, Ok(composed));
+
+        // One is being changed. Saving the other must not go through its file.
+        let upper = find(&files, "README.md").await.unwrap();
+        files.open(upper).await.unwrap();
+        files.write(upper, 0, b"UPPER").await.unwrap();
+        save(&files, "new", "LOWER").await.unwrap();
+        {
+            let _gate = core.mount_gate.write().await;
+            assert!(matches!(files.fs.files.move_item("new", "Readme.md"), Err(crate::files::Error::Unavailable)));
+            assert!(matches!(files.fs.files.add("readme.md", false, false), Err(crate::files::Error::Unavailable)));
+        }
+        read(&[("README.md", "UPPER"), ("Readme.md", "lower"), ("new", "LOWER")]).await;
+        files.release(upper);
+        eventually("the change is shared", quiet).await;
+        rename(&files, "new", "Readme.md").await.unwrap();
+        read(&[("README.md", "UPPER"), ("Readme.md", "LOWER")]).await;
+        // And one that is changed in place.
+        eventually("the change is shared", quiet).await;
+        save(&files, "README.md", "upper again").await.unwrap();
+        eventually("the change is shared", quiet).await;
+        save(&files, nfd, "decomposed again").await.unwrap();
+        eventually("the change is shared", quiet).await;
+        save(&files, nfc, "composed again").await.unwrap();
+        // In a folder whose other spelling is in the work folder.
+        save(&files, "Docs/f", "in Docs again").await.unwrap();
+        save(&files, "Docs/new", "new in Docs").await.unwrap();
+        for _ in 0..2 {
+            read(&[
+                ("README.md", "upper again"), ("Readme.md", "LOWER"), (nfc, "composed again"), (nfd, "decomposed again"),
+                ("Docs/f", "in Docs again"), ("Docs/new", "new in Docs"),
+            ]).await;
+            assert!(find(&files, "docs/f").await.is_err() && find(&files, "docs/new").await.is_err());
+            eventually("the changes are shared", quiet).await;
+        }
+        // A folder of which all is shared gives way to a file, once nothing else is in it.
+        assert!(spelled("Docs"));
+        assert!(matches!(create(&files, "docs").await, Err(NFS3ERR_EXIST)));
+        std::fs::remove_file(home.join("work/Docs/.DS_Store")).unwrap();
+        save(&files, "docs", "a file").await.unwrap();
+        assert!(spelled("docs"));
+        read(&[("docs", "a file"), ("Docs/f", "in Docs again"), ("Docs/new", "new in Docs")]).await;
+        eventually("the change is shared", quiet).await;
+        assert_eq!(core.with_tree(|t| t.file_count()), 7);
+
+        // With the file where the disk would have the folder, what is in the folder is in
+        // the pool alone, and is deleted and cleared away there.
+        core.arrive("Docs/sub/y", None, b"y").await;
+        let dir = async |path: &str| id(find(&files, path).await.unwrap());
+        files.fs.remove(&dir("Docs/sub").await, &name("y")).await.unwrap();
+        files.fs.remove(&dir("Docs").await, &name("sub")).await.unwrap();
+        {
+            let _gate = core.mount_gate.write().await;
+            core.drop_staged("Docs/f").unwrap();
+        }
+        // The file cannot go into the folder, which on this disk is the file itself.
+        let root = files.fs.root_dir();
+        assert!(matches!(files.fs.rename(&root, &name("docs"), &dir("Docs").await, &name("x")).await, Err(NFS3ERR_NOTDIR)));
+        read(&[("docs", "a file"), ("Docs/f", "in Docs again")]).await;
+
+        // A file takes the name of its own folder, whose copy of it is in the way.
+        core.arrive("Pics/other", None, b"other").await;
+        save(&files, "Pics/x", "x").await.unwrap();
+        eventually("the change is shared", quiet).await;
+        assert!(home.join("work/Pics/x").exists());
+        files.fs.rename(&dir("Pics").await, &name("x"), &root, &name("pics")).await.unwrap();
+        read(&[("pics", "x"), ("Pics/other", "other")]).await;
+        assert!(find(&files, "Pics/x").await.is_err());
+        assert_eq!(core.with_tree(|t| t.file_count()), 9);
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_is_not_renamed_to_where_its_files_have_no_path() {
+        let (home, core, files, _stop) = shared("long", &[("other", "other")]).await;
+        // 19 bytes short of the longest path that a pool holds.
+        let rest = format!("/{0}/{0}/{0}/{0}", "n".repeat(250));
+        core.arrive(&format!("a{rest}"), None, b"deep").await;
+        core.arrive("a/near", None, b"near").await;
+        save(&files, "a/new", "new").await.unwrap();
+        assert!(matches!(rename(&files, "a", &"b".repeat(21)).await, Err(NFS3ERR_NAMETOOLONG)));
+        assert_eq!(text(&files, &format!("a{rest}")).await.as_deref(), Some("deep"));
+        assert_eq!(text(&files, "a/new").await.as_deref(), Some("new"));
+        let fits = "b".repeat(20);
+        rename(&files, "a", &fits).await.unwrap();
+        for (name, want) in [(rest.as_str(), "deep"), ("/near", "near"), ("/new", "new")] {
+            assert_eq!(text(&files, &format!("{fits}{name}")).await.as_deref(), Some(want));
+        }
+        assert_eq!(core.with_tree(|t| t.file_count()), 3);
+
+        // A Mac's disk counts the work folder's own path too. The pool could hold this one.
+        if cfg!(target_os = "macos") {
+            let deep = format!("/{0}/{0}/{0}", "n".repeat(250));
+            core.arrive(&format!("c{deep}/near"), None, b"near").await;
+            save(&files, &format!("c{deep}/new"), "new").await.unwrap();
+            let long = "d".repeat(200);
+            assert!(crate::index::path_ok(&format!("{long}{deep}/new")));
+            assert!(matches!(rename(&files, "c", &long).await, Err(NFS3ERR_NAMETOOLONG)));
+            assert_eq!(text(&files, &format!("c{deep}/new")).await.as_deref(), Some("new"));
+            eventually("the new file is shared", async || core.unshared().await.is_ok_and(|n| n == 0) && core.saved().await).await;
+            assert_eq!(core.with_tree(|t| t.file_count()), 6);
+        }
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_written_without_opening_it_stays_until_the_write_is_made() {
+        let texts = [("a", "old"), ("b", "old"), ("c", "old")];
+        let (home, core, files, _stop) = shared("unopened", &texts).await;
+        let files = Arc::new(files);
+        for (name, _) in texts {
+            let ino = find(&files, name).await.unwrap();
+            // Holds up the copy on its way into the work folder until the other is in line.
+            let held = core.mount_gate.read().await;
+            let writer = tokio::spawn({
+                let files = files.clone();
+                async move { files.write(ino, 0, b"new").await }
+            });
+            eventually("the copy waits", async || core.mount_gate.try_read().is_err()).await;
+            // As when the copy is cleared away: once before the write looks, once right after.
+            let clearer = tokio::spawn({
+                let core = core.clone();
+                async move {
+                    let gate = core.mount_gate.write().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(gate);
+                    let _gate = core.mount_gate.write().await;
+                    core.drop_staged(name).is_ok()
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+            writer.await.unwrap().unwrap();
+            assert!(!clearer.await.unwrap(), "{name} was cleared away under its writer");
+            assert_eq!(text(&files, name).await.as_deref(), Some("new"));
+        }
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -349,16 +770,7 @@ mod tests {
         for name in &names {
             std::fs::write(home.join("work").join(name), name).unwrap();
         }
-        let root = iroh::SecretKey::generate();
-        let cfg = Config::new(root.public(), "test".into(), "mac".into());
-        let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms()).unwrap();
-        cfg.init(&home.join("home"), &log).unwrap();
-        std::fs::create_dir(home.join("home/tmp")).unwrap();
-        let set = Settings::new(home.join("home"), home.join("work"), iroh::RelayMode::Disabled,
-            Discovery::default(), crate::settings::Saved::default());
-        let (_tx, mut stop) = tokio::sync::watch::channel(false);
-        let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();
-        let files = Files::new(Puddle::new(core.clone(), 501, 20));
+        let (core, files, _stop) = pool(&home).await;
         let shared = async || core.unshared().await.unwrap() == 0 && core.saved().await;
         eventually("all files are shared", async || core.with_tree(|t| t.file_count()) == POOL && shared().await).await;
         // Half of them are only in the pool by now, and half still in the work folder.

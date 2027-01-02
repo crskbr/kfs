@@ -25,6 +25,8 @@ pub(super) struct Spared {
     items: Items,
     /// Counts changes, so that only they are saved.
     revision: u64,
+    /// The revision that is saved.
+    saved: u64,
     /// Lists set aside because their key was missing.
     locked: Vec<(PathBuf, KeyId)>,
     /// Lists that were set aside and are in this one now. They go once it is saved.
@@ -130,6 +132,10 @@ fn name(path: &str, h: &Head, f: &FileBody) -> Key {
 impl Spared {
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.saved == self.revision
     }
 
     fn add(&mut self, path: &str, lost: Vec<Past>) {
@@ -350,8 +356,13 @@ impl Core {
     }
 
     /// The list is saved, with what was in those set aside.
-    pub(super) fn spared_saved(&self) {
-        for path in std::mem::take(&mut self.state.write().unwrap().spared.taken) {
+    pub(super) fn spared_saved(&self, revision: u64) {
+        let taken = {
+            let mut st = self.state.write().unwrap();
+            st.spared.saved = revision;
+            std::mem::take(&mut st.spared.taken)
+        };
+        for path in taken {
             if let Err(e) = std::fs::remove_file(&path) {
                 tracing::warn!("removing {}: {e}", path.display());
             }
@@ -666,8 +677,17 @@ mod tests {
             copy.exists()
         };
         assert!(attempt(false).await);
-        // As if a change had come in since. Nobody is told, so nothing is published.
+        // As if a change had come in since. Nobody is told, so nothing is published. On a busy
+        // pool there is always one, and the copy would never be written again.
         core.state.write().unwrap().generation += 1;
+        assert!(attempt(false).await);
+        // Only the note that they are saved is missing. Had they changed, the device could save
+        // them before the next line.
+        {
+            let mut st = core.state.write().unwrap();
+            st.generation += 1;
+            st.spared.saved = u64::MAX;
+        }
         assert!(!attempt(false).await);
         assert!(attempt(true).await, "there is no later time when it stops");
         solo.end().await;

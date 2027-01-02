@@ -430,7 +430,7 @@ impl Spare {
     }
 }
 
-fn without_file(dir: &std::path::Path, copies: Vec<(Hash, u64)>, sizes: bool) -> std::io::Result<Vec<Hash>> {
+pub(super) fn without_file(dir: &std::path::Path, copies: Vec<(Hash, u64)>, sizes: bool) -> std::io::Result<Vec<Hash>> {
     // A large blob has its hash tree in a second file, and the store cannot open it without.
     let needs_tree = |size: u64| bao_tree::BaoTree::new(size, IROH_BLOCK_SIZE).outboard_size() > IN_DATABASE;
     // For a few, looking for each is cheaper than reading a folder that may have a million.

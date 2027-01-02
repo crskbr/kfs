@@ -488,7 +488,10 @@ impl Core {
         crate::layout::validate(&name)?;
         ensure!(!name.eq_ignore_ascii_case("HEAD"), "HEAD is the name of the live pool");
         ensure!(!self.tags().contains_key(&name), "there already is a snapshot named {name:?}");
-        ensure!(self.unshared().await? == 0, "recent changes are still being shared; try again in a moment");
+        let unshared = self.unshared().await?;
+        let passed = self.passed.load(Ordering::Relaxed);
+        ensure!(passed == 0, "{passed} files or folders cannot be shared because of their names, so a snapshot would lack them; give them shorter, plain names");
+        ensure!(unshared == 0, "recent changes are still being shared; try again in a moment");
         let files: Vec<(String, FileBody, u64)> = {
             let tree = self.tree.read().unwrap();
             let mut all: Vec<_> = tree.files_under("").into_iter().map(|(p, f, m)| (p, f.clone(), m)).collect();

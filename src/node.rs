@@ -13,6 +13,7 @@ mod offline;
 pub mod overwrites;
 mod share;
 mod spared;
+mod spelling;
 mod stop;
 #[cfg(test)]
 mod stop_tests;
@@ -21,6 +22,7 @@ pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod testing;
 mod verify;
+mod worklist;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -556,6 +558,8 @@ pub struct Core {
     /// One lock per file being fetched for editing.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while `work.json` or its log is written.
+    worklog: Mutex<()>,
     /// Files in `work` that a program has open, by inode number.
     pub pins: Mutex<HashMap<u64, usize>>,
     /// Copies that failed recently, so one bad file cannot block the rest.
@@ -585,6 +589,8 @@ pub struct Core {
     pub changes: watch::Sender<u64>,
     /// Files on disk that are not published yet, as of the last scan.
     unindexed: AtomicUsize,
+    /// Paths in the work folder that the last scan passed over, for being too long.
+    passed: AtomicUsize,
     /// This pool is being left: announce that nothing is held here any more.
     leaving: AtomicBool,
     /// Why this device is not (yet) taking part, in words for the user.
@@ -1075,6 +1081,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         imports: tokio::sync::Semaphore::new(4),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         staging: Default::default(),
+        worklog: Default::default(),
         pins: Default::default(),
         skip: Default::default(),
         uncounted_since: Default::default(),
@@ -1088,6 +1095,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         published: Default::default(),
         changes: Default::default(),
         unindexed: AtomicUsize::new(0),
+        passed: AtomicUsize::new(0),
         suspect: Notify::new(),
         mending: Default::default(),
         evicting: Default::default(),
@@ -1118,6 +1126,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
             core.load_persisted_wanted().await;
             core.refresh_wanted().await;
             core.rebuild();
+            core.recover_staged();
             core.restore_checkout().await;
             if core.set.control {
                 core.start_control()?;
@@ -2087,7 +2096,7 @@ impl Core {
         if let Some((at, key, list)) = spared {
             spared::save(&self.set.home, at.1, &key, list.as_deref()).context("saving the versions replaced without a history")?;
             last.spared = Some(at);
-            self.spared_saved();
+            self.spared_saved(at.0);
         }
         if let Some((generation, id, key, parts, older)) = index {
             let seal = |parts: Vec<Option<Vec<u8>>>, label: &[u8]| {
@@ -2473,7 +2482,7 @@ impl Core {
     }
 
     /// Call after a change to what the mount shows, holding none of the locks above.
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
