@@ -339,7 +339,7 @@ async fn run(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut next_try = std::time::Instant::now();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let mut mount_error = String::new();
+    let mut mount_error: Option<String> = None;
     // A puddle that crashed leaves a dead mount, which mounting would have cleared away.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(dir) = mount.as_ref().filter(|_| own && !core.set.mount()) {
@@ -401,6 +401,11 @@ async fn run(
                     if !wanted && mounted.is_none() && let Some(dir) = &mount {
                         std::fs::remove_dir(dir).ok();
                     }
+                    // Switched on again, it is tried at once and its failure told again.
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if !wanted && mount_error.take().is_some() {
+                        next_try = std::time::Instant::now();
+                    }
                     // Only once there is something to show: a device that is still joining
                     // cannot read the pool, and a storage device never will.
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -410,7 +415,7 @@ async fn run(
                         match mount::mount(core.clone(), dir).await {
                             Ok(m) => {
                                 mounted = Some(m);
-                                mount_error.clear();
+                                mount_error = None;
                                 report(Event::Mounted { pool, id: pool_id, dir });
                             }
                             // On a Mac the app shows why the pool stopped, as when its extension is off.
@@ -418,9 +423,9 @@ async fn run(
                             // A server without what FUSE needs still stores copies, which others count on.
                             Err(e) => {
                                 let error = format!("{e:#}");
-                                if error != mount_error {
+                                if mount_error.as_ref() != Some(&error) {
                                     tracing::warn!(target: "puddle", "{pool:?} has no folder here: {error}");
-                                    mount_error = error;
+                                    mount_error = Some(error);
                                 }
                                 if own { std::fs::remove_dir(dir).ok(); }
                                 next_try = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -430,6 +435,8 @@ async fn run(
                     let status = node::Status {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         mount: mount.clone().filter(|_| mounted.is_some()),
+                        #[cfg(any(target_os = "macos", target_os = "linux"))]
+                        mount_error: mount_error.clone(),
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         mount_on: (own && core.readable()).then_some(wanted),
                         ..tokio::task::spawn_blocking({ let c = core.clone(); move || c.status() }).await?

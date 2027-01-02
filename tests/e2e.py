@@ -841,7 +841,8 @@ def mount_fails(t):
     (a.work / "file.bin").write_bytes(os.urandom(MB))
     until("the server stores the file", lambda: server.status()["cached"] >= sealed(MB))
     until("and says why there is no folder", lambda: "has no folder here" in server.log.read_text())
-    assert server.status()["mount"] is None
+    assert server.status()["mount"] is None and "is not empty" in server.status()["mount_error"]
+    assert (server.mnt / "in-the-way").exists()
     t.ok("a server that cannot mount still stores copies")
 
 def growing_storage(t):
@@ -2765,11 +2766,18 @@ def every_pool(t):
         until("second pool mounts", lambda: os.path.ismount(mnt / "second"))
         until("failure is reported", lambda: "is not empty" in log.read_text())
         info = {p["name"]: p for p in json.loads(b.cli("pools", "--json"))}
-        assert "is not empty" in info["blocked"]["error"] and info["blocked"]["status"] is None
+        assert "is not empty" in info["blocked"]["error"]
+        if sys.platform == "darwin":
+            assert info["blocked"]["status"] is None
+        else:
+            # Without its folder the pool still runs, and says why it has none.
+            assert info["blocked"]["status"]["mount"] is None
+            assert "running without its folder" in b.cli("pools")
         assert info["e2e"]["error"] is None and info["e2e"]["status"]["mount"] == str(mnt / "e2e")
         assert (mnt / "e2e/note").read_text() == "from alice"
         (mnt / "blocked/file").unlink()
         until("failed pool is retried", lambda: os.path.ismount(mnt / "blocked"), 45)
+        until("the failure is gone", lambda: all(p["error"] is None for p in json.loads(b.cli("pools", "--json"))))
         until("all pools in status", lambda: pools() == ["blocked", "e2e", "second"])
         if sys.platform == "darwin":
             assert not (old / "e2e").exists() and (old / "second/stray").exists()

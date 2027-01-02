@@ -180,8 +180,8 @@ this device. A pool in use is unmounted once no program has a file or folder in 
 Leave it running. Pools you create or join later are mounted within a few seconds.
 Stop everything with Ctrl-C. Only one `puddle start` can run for each Puddle home. If one pool
 cannot start, the others keep running, and Puddle retries it every 30 seconds. `puddle pools`
-shows why. On Linux, a pool whose folder cannot be mounted runs all the same: Puddle logs the reason
-and tries the folder again. Puddle keeps its data in `~/.puddle`. Use `--home DIR` for another place.
+shows why. On Linux, a pool whose folder cannot be mounted runs all the same, and Puddle tries
+the folder again. Puddle keeps its data in `~/.puddle`. Use `--home DIR` for another place.
 
 Only copy files into a running mount. Puddle will not mount over a folder that has files in
 it. On Linux, if Puddle stops, the mount shows an error until you restart it or run
