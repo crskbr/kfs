@@ -103,6 +103,15 @@ const PEERS_SAVED_AFTER: Duration = Duration::from_secs(3600);
 /// for offline. A member that dropped a copy just before then has announced so by the end
 /// of the second, or is offline to this device.
 const NOT_COUNTED_AFTER: Duration = Duration::from_secs(2 * wire::OFFLINE_AFTER.as_secs() + HEARTBEAT.as_secs());
+
+fn not_counted_after() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var("PUDDLE_TEST_NOT_COUNTED_SECS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_secs(secs);
+    }
+    NOT_COUNTED_AFTER
+}
+
 /// How much one member may make others fetch and keep, for its list of files and for each
 /// list of blobs. Enough for several million files.
 const MAX_INDEX: u64 = 4 << 30;
@@ -210,6 +219,17 @@ impl Settings {
     pub fn cache_days(&self) -> u32 {
         if self.transient || self.storage.load(Ordering::Relaxed) { return 0 }
         self.flags.cache_days.or(self.saved.read().unwrap().cache_days).filter(|&n| settings::valid_cache_days(n)).unwrap_or(0)
+    }
+
+    /// Whether this device takes a copy only when servers cannot. Means nothing while its
+    /// copies do not count. A phone never does.
+    pub fn fallback(&self) -> bool {
+        !self.transient && self.saved.read().unwrap().fallback.unwrap_or(false)
+    }
+
+    /// Whether a change of `fallback` may not have reached every member.
+    fn fallback_pending(&self) -> bool {
+        self.saved.read().unwrap().fallback_pending.unwrap_or(false)
     }
 
     /// Whether to tell other members not to count on the copies here.
@@ -588,6 +608,8 @@ pub struct Core {
     uncounted_since: Mutex<Option<Instant>>,
     /// Until when others may still take this device for one that keeps everything.
     keeper_until: Mutex<Instant>,
+    /// Which tier this run has announced, and since when.
+    told: Mutex<storage::Told>,
     /// Pace of the rounds that free space when the disk runs low in recent mode.
     pressure: Mutex<storage::Pressure>,
     stalls: Mutex<storage::Stalls>,
@@ -1113,6 +1135,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         uncounted_since: Default::default(),
         // It may have been told otherwise just before it stopped.
         keeper_until: Mutex::new(Instant::now() + NOT_COUNTED_AFTER),
+        told: Default::default(),
         pressure: Default::default(),
         stalls: Default::default(),
         inflight: Default::default(),
@@ -1592,7 +1615,7 @@ impl Core {
                 // Its member list was merged when it was loaded.
                 if live && let Err(e) = self.caught_up() { tracing::warn!("{e:#}"); }
                 let was_online = p.online();
-                let changed = p.ann.transient != a.transient || p.ann.stable != a.stable;
+                let changed = p.ann.transient != a.transient || p.ann.stable != a.stable || p.ann.fallback != a.fallback;
                 let chunks_changed = p.ann.knows_chunks() != a.knows_chunks();
                 p.ann = a.clone();
                 p.signed = s;
@@ -2287,6 +2310,7 @@ impl Core {
         ann.free = self.free();
         if !uncounted {
             ann.stable = true;
+            ann.fallback = Some(self.set.fallback());
             ann.capacity = Some(self.set.cache_limit().min(self.volume().1).max(1));
         }
         ann.cancelled = Some(self.cancelled());
@@ -2309,6 +2333,7 @@ impl Core {
         if uncounted {
             self.uncounted_since.lock().unwrap().get_or_insert_with(Instant::now);
         }
+        self.told.lock().unwrap().announced(ann.fallback, Instant::now());
 
         // Drop what this announcement no longer refers to, one announcement later, so
         // that peers still fetching the previous one can finish.
@@ -2329,11 +2354,34 @@ impl Core {
     /// Whether everyone has stopped counting on the copies here, so that this device may
     /// drop one because another member has it. A phone's copies never counted.
     fn may_rely_on_others(&self) -> bool {
-        #[cfg(debug_assertions)]
-        let after = std::env::var("PUDDLE_TEST_NOT_COUNTED_SECS").ok().and_then(|v| v.parse().ok()).map_or(NOT_COUNTED_AFTER, Duration::from_secs);
-        #[cfg(not(debug_assertions))]
-        let after = NOT_COUNTED_AFTER;
+        let after = not_counted_after();
         self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > after)
+    }
+
+    /// Whether every member has had time to hear which tier this device is in. Deletions go by
+    /// that order, so until then none of the copies the pool needs may be dropped here.
+    fn tier_settled(&self) -> bool {
+        let pending = self.set.fallback_pending();
+        let settled = self.told.lock().unwrap().settled(self.set.fallback(), pending, Instant::now(), not_counted_after());
+        if settled && pending {
+            let saved = settings::save(&self.set.home, settings::Saved { fallback_pending: Some(false), ..Default::default() });
+            match saved {
+                Ok(()) => self.set.reload(),
+                Err(e) => tracing::warn!("{e:#}"),
+            }
+        }
+        settled
+    }
+
+    /// Change the tier this device is in.
+    #[cfg(any(feature = "service", test))]
+    fn set_fallback(&self, on: bool) -> Result<()> {
+        let change = on != self.set.fallback();
+        // One write, so that the tier never changes without the note that others must hear of it.
+        settings::save(&self.set.home, settings::Saved { fallback: Some(on), fallback_pending: change.then_some(true), ..Default::default() })?;
+        self.set.reload();
+        self.publish.notify_one();
+        Ok(())
     }
 
     /// Whether the console told this device to stop keeping everything so recently that others
@@ -2954,6 +3002,7 @@ impl Core {
                 files: counts.peer_files.get(id).copied().unwrap_or(0),
                 downloaded: down.get(id).copied().unwrap_or(0),
                 keeper: m.view.keeps_copies(id),
+                fallback: st.peers.get(id).is_some_and(|p| p.ann.fallback == Some(true)),
                 transient: st.peers.get(id).map(|p| p.ann.transient),
                 stable: st.peers.get(id).map(|p| p.ann.stable && !p.ann.transient),
                 held_files: st.peers.get(id).and_then(|p| {
@@ -3009,6 +3058,7 @@ impl Core {
             offload: self.set.offload(),
             recent: self.set.recent(),
             cache_days: self.set.cache_days(),
+            fallback: !uncounted && self.set.fallback(),
             settings_damaged: self.set.bad.load(Ordering::Relaxed),
             history_days: m.view.keep().days(),
             deletes_paused,
@@ -3065,13 +3115,14 @@ impl Core {
             // A backup server takes no order but one for its own limit, and has no such settings.
             if backup {
                 return Some(crate::service::ReportedSettings { settings, can_set_copies: false, history_days: None, short_bytes: None,
-                    cache_days: None, offline: None })
+                    cache_days: None, offline: None, fallback: None })
             }
             Some(crate::service::ReportedSettings { settings, can_set_copies: true,
                 history_days: Some(keep.days().unwrap_or(0)),
                 short_bytes: counts.copy_progress.filter(|c| c.0 == target).map(|c| c.1),
                 cache_days: (!self.set.transient).then(|| self.set.cache_days()),
-                offline: (!self.set.transient).then(|| self.whole_pool_marked()) })
+                offline: (!self.set.transient).then(|| self.whole_pool_marked()),
+                fallback: (!self.set.transient).then(|| self.set.fallback()) })
         });
         let removals = {
             let m = self.members.read().unwrap();
@@ -3274,6 +3325,10 @@ pub struct Status {
     pub recent: bool,
     #[serde(default)]
     pub cache_days: u32,
+    /// This device holds copies for the pool only when servers cannot. False while its copies
+    /// do not count.
+    #[serde(default)]
+    pub fallback: bool,
     /// Whether `cache_limit` applies. In recent mode without a limit it does not.
     #[serde(default)]
     pub cache_limited: bool,
@@ -3348,6 +3403,9 @@ pub struct PeerStatus {
     pub downloaded: u64,
     #[serde(default)]
     pub keeper: bool,
+    /// As last announced: it holds copies only when servers cannot.
+    #[serde(default)]
+    pub fallback: bool,
     #[serde(default)]
     pub transient: Option<bool>,
     #[serde(default)]

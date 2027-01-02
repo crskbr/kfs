@@ -1892,7 +1892,8 @@ fn print_status(s: &node::Status) {
         let room = s.room_bytes.map(|n| format!(", room for {} more", human(n))).unwrap_or_default();
         println!("This device: {held}{} stored{room}", human(used));
     }
-    println!("Pool mode: {}. This device: {}", s.mode, s.availability);
+    let computer = if s.fallback { ", a computer that takes a copy only when servers cannot" } else { "" };
+    println!("Pool mode: {}. This device: {}{computer}", s.mode, s.availability);
     if let Some(c) = &s.copies {
         println!("Storage target: {} copies per blob, {} short ({} to copy). Online placement capacity: {} total, up to {} at target. Reported copies tolerate {} storage device losses",
             c.target, item_count(c.short_items, item), human(c.short_bytes), human(c.total_capacity), human(c.usable_capacity), c.loss_tolerance);
@@ -1905,7 +1906,9 @@ fn print_status(s: &node::Status) {
     for p in &s.peers {
         let state = if p.online { "online" } else { "offline" };
         let role = if s.governed {
-            if p.role == "storage" { "backup server, ".into() } else if p.keeper { "keeps everything, ".into() } else { String::new() }
+            if p.role == "storage" { "backup server, ".into() }
+            else if p.keeper && p.fallback { "computer, keeps what servers cannot, ".into() }
+            else if p.keeper { "keeps everything, ".into() } else { String::new() }
         } else {
             format!("{}, ", p.role)
         };

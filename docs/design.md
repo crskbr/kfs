@@ -276,7 +276,9 @@ missing chunk list: one file that no online device has must not hold up the othe
 The console can set or remove the mark on the whole pool (`set_offline`), for a portable computer
 that should have every file but goes away too often to count as a copy. Like the cache time it is a
 local setting and stays out of the member log, where older versions could not read it. A device
-reports `offline` if it knows this order, and the console offers it only then.
+reports `offline` if it knows this order, and the console offers it only then. Making a device a
+computer (`set_fallback`) works the same way: the device reports `fallback`. A device that has not
+joined cannot take it yet, so the console keeps the choice and offers the order once it reports.
 
 Marked copies go first in the same queue as replicas, even on unstable devices. They
 count against the cache like other copies but can exceed the limit. Background copies
@@ -903,6 +905,16 @@ In a manually created pool any stable computer can hold a copy, including a read
 Storage members are stable and phones are unstable. A computer in a pool made in the console
 also needs the owner's instruction to keep everything before its copies count toward
 placement. The permission to read or edit files is independent of placement.
+
+Such a device is a server or a computer. The owner makes it a computer with a passkey order,
+`set_fallback` (tag 15), which the device carries out itself and saves in its own
+`settings.json`, like `set_offline`; nothing goes in the member log. The order means nothing
+while the device does not keep everything, and a backup server takes no such order. A computer
+holds copies only while there are not enough servers that hold a blob or have room for it, so
+that files move to the servers. A home computer is a better holder than a laptop and a worse one
+than a server. Its copies count in status and toward the target like any other. Every stable
+device says which it is in its announcements. One that says nothing, an older build, is a server.
+
 An unstable device can supply a download, even the only copy, but never counts toward
 the target. It offers no free space and makes no automatic replicas. It can still cache
 what it reads and download explicitly kept paths. Replication and eviction use online
@@ -943,44 +955,70 @@ eligible. A missing holder must announce enough free space. This spreads equal-s
 roughly evenly and gives a larger box proportionally more blobs. A full box falls out of the
 missing candidates, so the next box takes its place. Free space is only a claim: a box that
 has completed nothing for 15 minutes while copies are owed is passed over until it does. A single blob owed for a day is copied by the next box in
-any case. The copy loop launches at most eight
+any case.
+
+A server counts only the copies on servers, ranks only servers, and so makes its own copy even
+if computers already bring the count to the target. A computer counts every copy, and ranks every
+eligible server ahead of itself, whatever their scores. The copy loop launches at most eight
 placement moves per two-second pass, with the existing transfer budget, and checks disk space
 again before each transfer. Joining, removal and a changed limit alter the candidate set.
 In Replicate, extra copies may remain while there is room. A blob that has its N copies
 moves only when that lets a nearly full device drop one. Extend also moves uploads off
 a writer with room to spare, and releases idle surplus copies even without space pressure.
-In both modes the new holder must rank ahead of the old one in the fixed order below.
+In both modes the new holder must rank ahead of the old one in the order of deletion below. A
+server takes blobs over only from servers, and a computer only from computers.
 A stable device repairs shortages before making these moves, so moving an extra copy
 cannot take space from a repair the device is ready to make.
 
 An offline stable member's last complete listing is reserved for 15 minutes after its last
 live announcement. The timer is monotonic, not the sender's clock; after restart an old
-listing gets a fresh 15-minute grace period. A removed member is excluded immediately. If
-no online stable device has a complete copy, the grace period is bypassed so an online
+listing gets a fresh 15-minute grace period. A server reserves only servers' listings. A removed
+member is excluded immediately. If no online stable device has a complete copy, the grace period is bypassed so an online
 computer can supply it. A partition can therefore produce extra copies. After reconnection,
 the normal surplus checks apply. An unavailable file still needs a source.
 
 Until a stable device knows the wanted list, for example after a restart, it treats every
 complete blob as wanted. A stable device drops a wanted surplus copy only if it
-still sees N other online, confirmed, complete stable holders ranking ahead in a fixed
-hash-and-ID order. Capacity can change while announcements are delayed, so the weighted
-placement order is unsuitable for deciding deletion. Every deletion therefore points to N holders
-strictly earlier in one order that never changes. Even if the devices have stale holdings or
-different capacity views and delete concurrently, the earliest N holders in that chain
-cannot all delete; following the chain ends at N retained holders. When N holders already
+still sees N other online, confirmed, complete stable holders ahead of it. Capacity can change
+while announcements are delayed, so the weighted placement order is unsuitable for deciding
+deletion. The order of deletion is instead by tier, servers before computers, and within a tier
+by a fixed hash-and-ID order. A server therefore never relies on a computer, and a computer drops
+its copy only once N holders ahead of it, servers or computers earlier in the fixed order, have
+theirs. Every deletion points to N holders strictly earlier in one order. Even if the devices
+have stale holdings or different capacity views and delete concurrently, the earliest N holders
+in that chain cannot all delete; following the chain ends at N retained holders.
+
+The tier order holds only while every device that deletes goes by the same one. Older builds go
+by the fixed order alone. So unless every other member that keeps copies has announced its tier,
+also one that is offline now, a holder counts as ahead only if it is ahead in both orders. What a
+device relies on is then part of the fixed order, which mixes safely with older builds, and part
+of the tier order, which mixes safely with devices that have heard from everyone. A member never
+heard from has not announced a tier. A device goes by the tier its peers announced and by its
+own setting, never by the member log or the console.
+
+A change of tier changes the order, which delayed announcements could turn into two devices each
+relying on the other. A device whose tier changed therefore drops nothing the pool needs until
+it has announced the new one for 80 seconds, the same wait as when a device stops counting. The
+pending change is saved with the setting, so a restart in between waits again. A computer also
+waits after every start, since an older build may have run there meanwhile and announced no tier.
+A view older than that belongs to a device that takes this one for offline, and the live proof
+that every deletion asks for covers what it believes others hold. Devices that never were
+computers are what others take them for and wait for nothing. Holding back like this, a pool
+with an older build or a member never heard from may leave more on computers than it needs.
+When N holders already
 exist in Replicate, a device makes a placement move only while another stable device has less than a tenth
 of its capacity free, or no room for one more blob of that size. The receiving device needs room
 for two blobs of that size, so one slot stays free after the move. A box that just freed a slot
 under pressure does not immediately copy the surplus again. An incomplete download may always
 be dropped. Before every individual
-deletion, it rereads membership and holdings, checks the setting and generation again, and
+deletion, it rereads membership, holdings, its own tier and the announced ones, checks the setting and generation again, and
 aborts on a change. A false or malicious claim of a complete copy remains outside this
 guarantee, as it did before. A copy used in the last minute, explicitly kept, staged,
 unpublished or needed by an unread listing keeps its existing protection. History and
 snapshots remain wanted until their normal expiry. Fixed-order caution can leave extra
 copies on a full box, so a pool may need more capacity than the theoretical minimum.
 
-An unstable device needs N distinct online stable holders before it drops a wanted
+An unstable device needs N distinct online stable holders, of either tier, before it drops a wanted
 copy. Status counts the actual complete holdings reported by online stable devices. Its shortfall sums missing copies times sealed
 blob size. A readable device counts affected current files and a storage device counts
 blobs. Loss tolerance is the smallest reported holder count for a wanted blob, minus one.
@@ -1154,6 +1192,13 @@ generated on this device carry that name in the existing ticket field.
   a transient device can carry a short, separately marked file count in place of the capacity
   suffix. Builds that predate the count ignore it and continue using the same blob listings.
   New builds show peer holdings as unknown when an older transient device omits the count.
+- The tier is announced in the byte that says whether a device is transient: 2 for a server
+  and 3 for a computer, which older builds read as not transient. It could not follow the other
+  fields, since 0.4.2 ignores the capacity of an announcement with anything after it. Up to 0.4.2
+  every device is a server to itself: it counts computers' copies as it does any other, so it may
+  leave a server without its own copy, and it drops by the fixed order alone. Updated devices
+  drop only what is ahead in both orders while such a member keeps copies. An older device also
+  refuses `set_fallback`, and the console gets it no such order, as it reports no `fallback`.
 - Protocol version 2 has its own protocol names and invite prefix (`puddle2`), so incompatible
   formats ignore each other instead of misreading each other.
 - Local preference and state files (`root.json`, `root-mount.json`,

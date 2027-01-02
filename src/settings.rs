@@ -33,6 +33,14 @@ pub struct Saved {
     /// ignore it and mount the pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mount: Option<bool>,
+    /// This device holds copies for the pool only when servers cannot, as the console set it.
+    /// Older puddle versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<bool>,
+    /// A change of `fallback` that other members may not all have heard. Kept, so that a restart
+    /// does not forget that nothing may be dropped yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_pending: Option<bool>,
 }
 
 pub fn valid_cache_days(days: u32) -> bool {
@@ -179,7 +187,7 @@ mod tests {
         std::fs::write(home.join("settings.json"), br#"{"cache": 10, "future": [1, 2]}"#).unwrap();
         save(&home, Saved { offload: Some(true), ..Default::default() }).unwrap();
         save(&home, Saved { mount: Some(false), ..Default::default() }).unwrap();
-        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), cache_days: None, offload: Some(true), recent: None, mount: Some(false) });
+        assert_eq!(load(&home).unwrap(), Saved { cache: Some(10), offload: Some(true), mount: Some(false), ..Default::default() });
         let raw: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
         assert_eq!(raw["future"], serde_json::json!([1, 2]));
         std::fs::remove_dir_all(&home).ok();

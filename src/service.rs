@@ -944,6 +944,10 @@ pub struct ReportedSettings {
     /// to change it. None on a phone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline: Option<bool>,
+    /// Whether this device holds copies only when servers cannot. Also says that it can carry
+    /// out an order to change that. None on a phone and a backup server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<bool>,
 }
 
 /// Per-pool summary published by each running pool to the supervisor's registry.

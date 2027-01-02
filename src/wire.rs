@@ -52,6 +52,10 @@ pub struct Announcement {
     /// May supply blobs, but its copies do not count towards replication.
     #[serde(skip)]
     pub transient: bool,
+    /// On a stable device: whether it only holds copies when servers cannot. None from an older
+    /// build, which keeps to the fixed order alone. It shares the byte of `transient`.
+    #[serde(skip)]
+    pub fallback: Option<bool>,
     /// Replaced versions that `index` leaves out (`Root`), encrypted with the same key.
     /// An older puddle ignores it and keeps to the newest versions, which `index` has.
     #[serde(skip)]
@@ -93,7 +97,7 @@ impl Puddle {
 
 impl Announcement {
     pub fn new(addr: EndpointAddr, seq: u64, log: Hash, holds: Hash) -> Self {
-        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, older: None, capacity: None, stable: false, held_files: None }
+        Self { version: CHUNKS_VERSION, addr, seq, log, holds, index: None, wanted: None, free: 0, cancelled: None, puddle: Some(Puddle::local()), transient: false, fallback: None, older: None, capacity: None, stable: false, held_files: None }
     }
 
     /// Whether the sender's build knows chunked files and includes their chunks in `wanted`.
@@ -119,7 +123,14 @@ impl Signed {
             body.extend(postcard::to_stdvec(cancelled).expect("announcement serializes"));
             if let Some(puddle) = &a.puddle {
                 body.extend(postcard::to_stdvec(puddle).expect("puddle version serializes"));
-                body.push(u8::from(a.transient));
+                // Older builds read only 1 as transient. A byte of its own would cost them the
+                // capacity, which has to end the announcement.
+                body.push(match a.fallback {
+                    _ if a.transient => 1,
+                    Some(false) => 2,
+                    Some(true) => 3,
+                    None => 0,
+                });
                 if let Some(older) = &a.older {
                     body.extend(postcard::to_stdvec(older).expect("hash serializes"));
                 }
@@ -153,6 +164,7 @@ impl Signed {
             if let Some((puddle, rest)) = Puddle::decode(tail) {
                 a.puddle = Some(puddle);
                 a.transient = rest.first() == Some(&1);
+                a.fallback = match rest.first() { Some(2) => Some(false), Some(3) => Some(true), _ => None };
                 let tail = rest.get(1..).unwrap_or_default();
                 let tail = if tail.len() >= 32 {
                     if let Ok((older, rest)) = postcard::take_from_bytes::<Hash>(tail) {
@@ -431,6 +443,47 @@ mod tests {
         assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
         ann.capacity = Some(0);
         assert_eq!(Signed::new(&ann, &box_key, &pool).open(&pool).unwrap().capacity, None);
+    }
+
+    #[test]
+    fn the_tier_shares_a_byte_that_older_builds_read_as_not_transient() {
+        let (key, pool) = (SecretKey::generate(), SecretKey::generate().public());
+        /// How 0.4.2 reads what follows the version of the build: transient, older history, capacity.
+        fn old(s: &Signed) -> (bool, Option<Hash>, Option<u64>, bool) {
+            let (_, rest) = postcard::take_from_bytes::<Announcement>(&s.body).unwrap();
+            let (_, tail) = postcard::take_from_bytes::<Vec<LinkId>>(rest).unwrap();
+            let (_, rest) = Puddle::decode(tail).unwrap();
+            let transient = rest.first() == Some(&1);
+            let (mut tail, mut older) = (rest.get(1..).unwrap_or_default(), None);
+            if tail.len() >= 32 {
+                let (hash, rest) = postcard::take_from_bytes::<Hash>(tail).unwrap();
+                (older, tail) = (Some(hash), rest);
+            }
+            let (mut capacity, mut stable) = (None, false);
+            if let Some((&tag @ (0xfd | 0xff), bytes)) = tail.split_first() {
+                capacity = postcard::take_from_bytes::<u64>(bytes).ok().filter(|(_, rest)| rest.is_empty()).map(|(n, _)| n);
+                stable = tag == 0xfd && !transient && capacity.is_some();
+            }
+            (transient, older, capacity, stable)
+        }
+        let mut ann = Announcement::new(EndpointAddr::new(key.public()), 1, Hash::new("l"), Hash::new("h"));
+        ann.cancelled = Some(vec![]);
+        (ann.stable, ann.capacity) = (true, Some(7 << 30));
+        for older in [None, Some(Hash::new("older"))] {
+            for tier in [None, Some(false), Some(true)] {
+                (ann.older, ann.fallback) = (older, tier);
+                let signed = Signed::new(&ann, &key, &pool);
+                let new = signed.open(&pool).unwrap();
+                assert_eq!((new.fallback, new.transient, new.stable, new.capacity, new.older), (tier, false, true, ann.capacity, older));
+                assert_eq!(old(&signed), (false, older, ann.capacity, true));
+            }
+        }
+        // A transient device says nothing about tiers, and stays transient to everyone.
+        (ann.transient, ann.stable, ann.capacity, ann.fallback) = (true, false, None, Some(true));
+        let signed = Signed::new(&ann, &key, &pool);
+        let new = signed.open(&pool).unwrap();
+        assert_eq!((new.fallback, new.transient), (None, true));
+        assert!(old(&signed).0);
     }
 
     #[test]
