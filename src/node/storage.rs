@@ -630,10 +630,7 @@ impl Core {
         let ring = self.members.read().unwrap().ring.clone();
         // Without it this device would forget its own latest changes, so do not go on.
         let (index, merged) = load_index(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
-        let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut staged = self.load_staged();
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
         }
@@ -691,18 +688,6 @@ impl Core {
         drop(st);
         if changed {
             self.save_staged();
-        }
-    }
-
-    fn persist_staged(&self, durable: bool) -> Result<()> {
-        let bytes = serde_json::to_vec(&self.state.read().unwrap().staged)?;
-        let path = self.set.home.join("work.json");
-        if durable { write_durable(&path, &bytes) } else { write_private(&path, &bytes) }
-    }
-
-    fn save_staged(&self) {
-        if let Err(e) = self.persist_staged(false) {
-            tracing::warn!("saving the list of files being edited: {e:#}");
         }
     }
 
@@ -1175,15 +1160,13 @@ impl Core {
                 return Ok(());
             }
             std::fs::create_dir_all(target.parent().context("no parent folder")?)?;
-            self.staged_new(path, base);
             // Persist the base before exposing the file. A crash here leaves it dirty.
-            if let Err(e) = self.persist_staged(false) {
+            if let Err(e) = self.note_staged(path, base) {
                 self.unstage(path);
                 return Err(e);
             }
             if let Err(e) = std::fs::hard_link(&tmp, &target) {
                 self.unstage(path);
-                self.save_staged();
                 return Err(e.into());
             }
             // Both link and unlink change ctime. Sample only after the last unlink.
@@ -1193,7 +1176,7 @@ impl Core {
                 if let Some(s) = self.state.write().unwrap().staged.get_mut(path) {
                     s.clean = Some(clean);
                 }
-                self.save_staged();
+                self.save_one(path);
             }
             Ok(())
         }
@@ -1309,15 +1292,32 @@ impl Core {
 
     /// Note that a new file in the work folder replaces what is shown at that path.
     pub fn staged_new(&self, path: &str, base: Option<Key>) {
+        if let Err(e) = self.note_staged(path, base) {
+            tracing::warn!("saving the list of files being edited: {e:#}");
+        }
+    }
+
+    /// The same, and tell whether it was saved. A file that a crash leaves without this note
+    /// counts as new, and what it replaced is kept beside it as a conflict.
+    fn note_staged(&self, path: &str, base: Option<Key>) -> Result<()> {
         let staged = Staged { base, clean: None, pending: None, interim: None, since: Instant::now(), generation: 0 };
-        self.state.write().unwrap().staged.insert(path.to_string(), staged);
+        let was = self.state.write().unwrap().staged.insert(path.to_string(), staged);
+        // A file that is not listed counts as new too.
+        if base.is_none() && was.is_none() {
+            return Ok(());
+        }
+        self.persist_one(path)
     }
 
     /// Forget a file that left the work folder by deletion or renaming.
     pub fn unstage(&self, path: &str) {
         let mut st = self.state.write().unwrap();
-        st.staged.remove(path);
+        let was = st.staged.remove(path).is_some();
         shrink_map(&mut st.staged);
+        drop(st);
+        if was {
+            self.save_one(path);
+        }
     }
 
     /// Files being edited moved along with their folder.
@@ -1990,14 +1990,14 @@ impl Core {
     }
 
     pub(super) async fn settle_on_stop(&self) {
-        if self.state.read().unwrap().staged.is_empty() {
-            return;
+        if !self.state.read().unwrap().staged.is_empty() {
+            // Use a fresh scan, never paths taken straight from work.json.
+            match scan(&self.set.work) {
+                Ok(found) => self.settle(&found, true).await,
+                Err(e) => tracing::warn!("checking readable copies: {e:#}"),
+            }
         }
-        // Use a fresh scan, never paths taken straight from work.json.
-        match scan(&self.set.work) {
-            Ok(found) => self.settle(&found, true).await,
-            Err(e) => tracing::warn!("checking readable copies: {e:#}"),
-        }
+        self.close_staged();
     }
 
     /// Remove readable copies that are published and no longer in use.
@@ -2027,6 +2027,8 @@ impl Core {
         // No change can be made through the mount while this is held.
         let _gate = self.mount_gate.write().await;
         let mut removed = false;
+        // Which current versions this device has in full. Rarely needed.
+        let mut elsewhere = None;
         for (path, meta) in done {
             use std::os::unix::fs::MetadataExt;
             let full = self.set.work.join(&path);
@@ -2036,13 +2038,29 @@ impl Core {
             }
             // The encrypted copy must be complete before the readable one goes.
             let base = self.state.read().unwrap().staged.get(&path).and_then(|s| s.base);
+            let record = self.shown(&path).0;
             let stored = {
                 let st = self.state.read().unwrap();
-                st.index.records.get(&path).is_some_and(|r| {
-                    r.heads.iter().map(|h| &h.body).any(|b| {
+                match st.index.records.get(&record) {
+                    Some(r) => r.heads.iter().map(|h| &h.body).any(|b| {
                         matches!(b, Body::File(f) if Some(f.plain) == base && st.has_file(f))
-                    }) || !r.heads.iter().any(|h| matches!(&h.body, Body::File(f) if Some(f.plain) == base))
-                })
+                    }) || !r.heads.iter().any(|h| matches!(&h.body, Body::File(f) if Some(f.plain) == base)),
+                    // Nothing was ever shared under this name: a crash undid the renaming of
+                    // its folder, or it was a conflict name. The version is in the pool under
+                    // another name, or no longer current.
+                    None => {
+                        let held = elsewhere.get_or_insert_with(|| {
+                            let mut held: HashMap<Key, bool> = HashMap::new();
+                            for h in st.index.records.values().flat_map(|r| &r.heads) {
+                                if let Body::File(f) = &h.body {
+                                    *held.entry(f.plain).or_default() |= st.has_file(f);
+                                }
+                            }
+                            held
+                        });
+                        base.is_some_and(|b| held.get(&b).copied().unwrap_or(true))
+                    }
+                }
             };
             if !stored {
                 continue;

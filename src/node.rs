@@ -18,6 +18,7 @@ mod stop_tests;
 pub mod storage;
 pub(crate) mod tasks;
 mod verify;
+mod worklist;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -525,6 +526,8 @@ pub struct Core {
     /// One lock per file being fetched for editing.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     staging: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while `work.json` or its log is written.
+    worklog: Mutex<()>,
     /// Files in `work` that a program has open, by inode number.
     pub pins: Mutex<HashMap<u64, usize>>,
     /// Copies that failed recently, so one bad file cannot block the rest.
@@ -1003,6 +1006,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         imports: tokio::sync::Semaphore::new(4),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         staging: Default::default(),
+        worklog: Default::default(),
         pins: Default::default(),
         skip: Default::default(),
         uncounted_since: Default::default(),
