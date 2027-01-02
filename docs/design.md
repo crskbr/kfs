@@ -1216,7 +1216,7 @@ generated on this device carry that name in the existing ticket field.
   availability. They can download from peers without the stable marker but do not rely on them to
   satisfy the target or release a wanted copy. Upgrade all holders before relying on the
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
-- Up to 0.4.3 a `SetCopies` of zero is kept but ignored, so such a device goes by the target before
+- Up to 0.4.2 a `SetCopies` of zero is kept but ignored, so such a device goes by the target before
   it and keeps at least as many copies as asked for. It cannot join a pool made in the console with Extend.
 - A device that does not know `accept_pool` could not read a list of orders with one in it.
   Devices therefore report `can_accept_pools`, and the console refuses the order for others. The same

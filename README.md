@@ -847,7 +847,7 @@ take the device over its limit. Stable computers default to 5G. An unstable comp
 without a saved limit frees space when its disk runs low. A limit given to
 `puddle start` overrides the saved limit until it stops.
 
-Upgrade every device before relying on this policy. Up to version 0.4.3 Extend meant one stable
+Upgrade every device before relying on this policy. Up to version 0.4.2 Extend meant one stable
 copy, which is now Replicate (1), and a pool set to that keeps it. Devices with those versions ignore
 Extend. Earlier builds can transfer files
 but their copies do not satisfy the new target. Existing signed copy targets carry
