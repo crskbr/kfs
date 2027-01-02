@@ -73,6 +73,12 @@ members that are online agree on the time, unless it is the only member. The new
 announcement of a device wins, so one whose clock was ahead continues from its own last
 announcement, which other members send back to it.
 
+A device counts as online only after a live announcement with a higher number than any before.
+The same signed bytes prove nothing, since anyone can repeat them: a lost device could seem to
+still hold its copies. So a device that was first heard of second-hand shows as online from its
+next heartbeat, within about ten seconds. A member can still hold back an announcement that
+others did not hear and pass it on later, which makes its author look online for that moment once.
+
 Each device saves its index as blobs. Before replacing `index.json`, it commits the local
 file blobs, index buckets, root and their tags to the store in its power-loss mode. The
 index pointer, keys and member log are each written to a private file and synced before

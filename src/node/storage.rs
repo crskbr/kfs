@@ -563,7 +563,7 @@ impl State {
         }
     }
 
-    fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
+    pub(super) fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
         self.copies(self.peers.values().filter(|p| {
             p.online() && p.ann.stable && p.ann.capacity.is_some() && !self.pending.contains_key(&p.ann.addr.id)
                 && keepers.contains(&p.ann.addr.id)

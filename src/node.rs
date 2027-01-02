@@ -1369,17 +1369,9 @@ impl Core {
         {
             let mut st = self.state.write().unwrap();
             let newest = st.peers.get(&id).map_or(0, |p| p.ann.seq);
+            // Anyone can repeat an old announcement, so it does not show that its author is
+            // online, not even if it came second-hand first. The next heartbeat will.
             if a.seq <= newest.max(st.pending.get(&id).copied().unwrap_or(0)) {
-                // It may have come second-hand first.
-                if live
-                    && a.seq == newest
-                    && let Some(p) = st.peers.get_mut(&id)
-                {
-                    if !p.online() && self.set.uncounted() {
-                        self.publish.notify_one();
-                    }
-                    p.last_seen = heard;
-                }
                 return;
             }
             if let Some(p) = st.peers.get_mut(&id)
@@ -2196,7 +2188,7 @@ impl Core {
         out
     }
 
-    fn rebuild(&self) {
+    pub(crate) fn rebuild(&self) {
         // Hold the tree for the whole rebuild: a change made through the mount patches
         // both the index and the tree, and must not fall in between.
         let mut tree = self.tree.write().unwrap();
@@ -2987,6 +2979,36 @@ mod tests {
         p.partial.insert(h);
         p.complete.clear();
         assert!(st.list_blob(&h, false), "a partial copy cannot take over");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repeated_announcement_does_not_bring_a_device_back() {
+        let solo = testing::Solo::new("replay").await;
+        let core = &solo.core;
+        let (key, photo) = (SecretKey::generate(), Hash::new("photo"));
+        let id = key.public();
+        // Last heard from a month ago, then lost.
+        let mut ann = Announcement::new(EndpointAddr::new(id), now_ms() - 30 * 86_400_000, Hash::new("log"), Hash::new("holds"));
+        (ann.stable, ann.capacity, ann.cancelled) = (true, Some(1 << 30), Some(vec![]));
+        let old = Signed::new(&ann, &key, &core.pool);
+        core.state.write().unwrap().peers
+            .insert(id, Peer { ann: ann.clone(), signed: old.clone(), last_seen: None, ..holder(photo, false) });
+        let counts = || {
+            let st = core.state.read().unwrap();
+            (st.peers[&id].online(), st.backed_up_by_n(&photo, &HashSet::from([id]), 1))
+        };
+        // Any other member sends the same signed bytes again, marked as live.
+        core.accept(old, true, vec![]);
+        assert_eq!(counts(), (false, false), "(online, counts as a copy)");
+        ann.seq += 1;
+        core.accept(Signed::new(&ann, &key, &core.pool), false, vec![]);
+        assert_eq!(counts(), (false, false), "second-hand");
+        core.accept(Signed::new(&ann, &key, &core.pool), true, vec![]);
+        assert_eq!(counts(), (false, false), "the same one again");
+        ann.seq += 1;
+        core.accept(Signed::new(&ann, &key, &core.pool), true, vec![]);
+        assert_eq!(counts(), (true, true));
+        solo.end().await;
     }
 
     #[test]
