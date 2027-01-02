@@ -3124,13 +3124,16 @@ impl Core {
             drop
         };
         // While a copy is not listed nobody can fetch it here, so the others show theirs first.
-        for (i, batch) in asked.chunks(PROVE_AT_ONCE).enumerate().filter(|_| ask) {
-            let shown = if i * PROVE_AT_ONCE < WITHDRAW_AT_ONCE {
-                self.prove(batch, storage_member, fallback, &storage_set, copies_target as usize).await
-            } else { Proven::default() };
-            withheld.retain(|h| !batch.contains(h) || shown.get(h).is_some_and(|s| s.len() >= copies_target as usize));
+        // Whatever this pass would not drop is listed again before that, as asking can take a while.
+        if ask && !asked.is_empty() {
+            for h in &asked { withheld.remove(h); }
+            self.withhold(withheld.clone());
+            asked.truncate(WITHDRAW_AT_ONCE);
+            for batch in asked.chunks(PROVE_AT_ONCE) {
+                let shown = self.prove(batch, storage_member, fallback, &storage_set, copies_target as usize).await;
+                withheld.extend(shown.into_iter().filter(|(_, by)| by.len() >= copies_target as usize).map(|(h, _)| h));
+            }
         }
-        // Whatever this pass would not drop is listed again.
         self.withhold(withheld);
         let mut proven = Proven::default();
         for (i, &(h, used)) in drop.iter().enumerate() {

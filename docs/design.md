@@ -1025,7 +1025,8 @@ listing is never relied on. Either the wait or the order is enough to keep compu
 each other, whatever the number of servers is believed to be. The order is what lets one of two drop: in any order each
 could stop listing its copy for the other, find the other's gone and list its own again.
 
-The wait covers one device that relied on the computer, and only an older build does. A chain of three, each dropping a copy
+The wait covers one device that relied on the computer, and nobody relies on that one in turn
+unless it is a server with an older build. A chain of three, each dropping a copy
 while relying on a proof from the one before that had just dropped its own, and each not hearing
 of that drop for most of 30 seconds, could outlast it. Announcements normally arrive within
 seconds, and this is accepted.
