@@ -371,6 +371,10 @@ final class Pools: Sendable {
             // Leaving it out of the pool would delete it for everyone. It keeps its old name
             // and place, which iOS then shows again.
             return try save(nil, nil)
+        } catch EngineError.NotFound where source != nil {
+            // iOS would now delete the only copy of this edit.
+            return try shown(catalog.saveEdit(id: id, base: base, parent: (try? Self.id(item.parentItemIdentifier)) ?? "root",
+                                              name: item.filename, modifiedMs: Self.modified(item), source: source!))
         } catch EngineError.NotFound where parent != nil {
             // Either the item is gone, or the folder it should go to.
             _ = try self.item(item.itemIdentifier)

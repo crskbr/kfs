@@ -35,7 +35,7 @@ struct Browser: View {
                 Section {
                     PoolStateView(row: row)
                     if row.missingKeys {
-                        ForgetButton(pool: row.id)
+                        ForgetButton(pool: row.id, pending: row.pending)
                     }
                     if row.leaving { LeaveButton(row: row) }
                     if let paused = row.status?.deletesPaused, row.canEdit {
@@ -44,7 +44,7 @@ struct Browser: View {
                 }
                 if !row.pending.isEmpty && model.transfer == nil {
                     Section("Waiting to add") {
-                        if row.pending.count > 1 {
+                        if row.pending.count > 1 && !row.missingKeys {
                             Button("Try all again", systemImage: "arrow.clockwise") {
                                 Task { await model.retry(row.pending, pool: row.id) }
                             }.disabled(!model.ready)
@@ -54,11 +54,12 @@ struct Browser: View {
                                 Task { await model.retry([pending], pool: row.id) }
                             } label: {
                                 VStack(alignment: .leading) {
-                                    Label("Try again · \(pending.name)", systemImage: "arrow.clockwise")
+                                    if row.missingKeys { Label(pending.name, systemImage: "doc") }
+                                    else { Label("Try again · \(pending.name)", systemImage: "arrow.clockwise") }
                                     if let reason = pending.problem { Text(reason).font(.caption).foregroundStyle(.secondary) }
                                 }
                             }
-                            .disabled(model.transfer != nil || !model.ready)
+                            .disabled(model.transfer != nil || !model.ready || row.missingKeys)
                             .swipeActions(allowsFullSwipe: false) {
                                 Button("Don’t add", systemImage: "xmark", role: .destructive) { discard = pending }
                             }

@@ -4,7 +4,7 @@
 //! Names, sizes and keys are sealed; only random IDs and counters are readable.
 use super::*;
 use puddle::embedded::{FileBody, Place, open_bytes, seal_bytes};
-use journal::{Change, Journal, Over, Overlay};
+use journal::{Before, Change, Journal, New, Over, Overlay, Spot};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::{collections::hash_map::Entry as Slot, fs};
 
@@ -55,18 +55,42 @@ fn key_id(pool: &str) -> String { format!("files-{pool}") }
 #[derive(uniffi::Record, Debug, PartialEq, Clone)]
 pub struct FilesPool { pub id: String, pub name: String }
 
-/// The pools turned on for the Files app. Starts nothing.
+/// The pools turned on for the Files app. Starts nothing. Fails if there is one that cannot be
+/// read: iOS may hold edits for it, and drops them with a place that is removed.
 #[uniffi::export]
 pub fn files_pools(base: String) -> Result<Vec<FilesPool>> {
     guarded(|| {
-        let base = Path::new(&base);
-        let mut out = Vec::new();
-        for (name, leaving) in embedded::pools(base)? {
-            let Ok(id) = embedded::pool_id(base, &name) else { continue };
-            if !leaving && enabled(base, &id) { out.push(FilesPool { id, name }) }
-        }
-        Ok(out)
+        let (pools, all) = known(Path::new(&base))?;
+        if all { Ok(pools) } else { Err(EngineError::other("A pool in the Files app cannot be read")) }
     })
+}
+
+/// The same without those that cannot be read, which must not get in the way of the others.
+#[uniffi::export]
+pub fn readable_files_pools(base: String) -> Result<Vec<FilesPool>> {
+    guarded(|| Ok(known(Path::new(&base))?.0))
+}
+
+/// The second value is false if a pool that is turned on is missing.
+fn known(base: &Path) -> Result<(Vec<FilesPool>, bool)> {
+    let io = |_| EngineError::other("The list of pools is not available");
+    let mut on = std::collections::HashSet::new();
+    match fs::read_dir(base.join("files")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        dirs => for dir in dirs.map_err(io)? {
+            let dir = dir.map_err(io)?;
+            if dir.path().join("on").try_exists().map_err(io)? { on.insert(dir.file_name().to_string_lossy().into_owned()); }
+        }
+    }
+    let (mut out, mut unread) = (Vec::new(), false);
+    for (name, leaving) in embedded::pools(base)? {
+        match embedded::pool_id(base, &name) {
+            Ok(id) => if on.remove(&id) && !leaving { out.push(FilesPool { id, name }) },
+            Err(_) => unread |= !leaving,
+        }
+    }
+    // Which pool a place was for is known only from the pool itself.
+    Ok((out, !unread || on.is_empty()))
 }
 
 pub(crate) fn enabled(base: &Path, pool: &str) -> bool { folder(base, pool).join("on").exists() }
@@ -219,12 +243,16 @@ impl Writer {
 
     fn path(&self) -> PathBuf { self.dir.join("catalog.sqlite") }
 
-    /// Where an item was at the last update, or was moved to since.
-    pub fn path_of(&self, id: &Id, moved: &Placed) -> Option<String> {
+    /// Of the list as it is now.
+    pub fn generation(&self) -> Option<Id> { self.mirror.as_ref().map(|m| m.generation) }
+
+    /// Where an item was at the last update, or was moved to since. `old` has what an earlier
+    /// list knew.
+    pub fn path_of(&self, id: &Id, moved: &Placed, old: &HashMap<Id, Spot>) -> Option<String> {
         let (mut names, mut at) = (Vec::new(), *id);
         while at != ROOT {
             if names.len() > DEEP { return None }
-            let (parent, name) = self.place_of(&at, moved)?;
+            let (parent, name) = self.place_of(&at, moved, old)?;
             names.push(name);
             at = parent;
         }
@@ -232,8 +260,14 @@ impl Writer {
         Some(names.join("/"))
     }
 
-    pub fn place_of(&self, id: &Id, moved: &Placed) -> Option<(Id, String)> {
+    pub fn place_of(&self, id: &Id, moved: &Placed, old: &HashMap<Id, Spot>) -> Option<(Id, String)> {
         moved.get(id).cloned().or_else(|| self.mirror.as_ref()?.nodes.get(id).map(|n| (n.parent, n.detail.name.clone())))
+            .or_else(|| old.get(id).map(|s| (s.parent, s.name.clone())))
+    }
+
+    pub fn spot(&self, id: &Id) -> Option<Spot> {
+        let node = self.mirror.as_ref()?.nodes.get(id)?;
+        Some(Spot { id: *id, parent: node.parent, name: node.detail.name.clone(), version: self.contents_of(id) })
     }
 
     pub fn contents_of(&self, id: &Id) -> Option<Key> {
@@ -677,13 +711,34 @@ impl Catalog {
         Ok(found)
     }
 
-    fn add(&self, journal: &Journal, id: Id, change: Change) -> Result<FilesItem> {
-        let contents = if let Change::Create { contents, .. } = &change { contents.clone() } else { None };
-        if let Err(e) = journal.add(id, change) {
-            if let Some(c) = contents { journal.drop_contents(&c) }
+    /// Add changes to one item. Returns it as it is then.
+    fn add(&self, journal: &Journal, id: Id, changes: Vec<Change>) -> Result<FilesItem> {
+        let contents: Vec<_> = changes.iter().filter_map(|c| c.contents().cloned()).collect();
+        if let Err(e) = journal.add_all(self.before(changes.into_iter().map(|c| (id, c)).collect())) {
+            for c in contents { journal.drop_contents(&c) }
             return Err(e);
         }
         self.item(id_text(&id))
+    }
+
+    /// With where the items are in the list, in case it is lost before the changes are made.
+    fn before(&self, changes: Vec<(Id, Change)>) -> Vec<New> {
+        let spots = |tx: &Transaction, now: &Head, id: &Id, change: &Change| -> Try<Before> {
+            let mut out = Before { list: now.generation, spots: vec![] };
+            for mut at in [Some(*id), change.parent().copied()].into_iter().flatten() {
+                while at != ROOT && out.spots.len() <= 2 * DEEP && !out.spots.iter().any(|s| s.id == at) {
+                    let Some(row) = self.row(tx, now, &at)? else { break };
+                    let d = row.detail.ok_or(Fault::Damaged)?;
+                    out.spots.push(Spot { id: at, parent: row.parent, name: d.name, version: d.file.map(|f| f.plain) });
+                    at = row.parent;
+                }
+            }
+            Ok(out)
+        };
+        let found = self.read(|tx, now| changes.iter().map(|(id, change)| spots(tx, now, id, change)).collect::<Try<Vec<_>>>());
+        // The change matters more than this.
+        let mut found = found.unwrap_or_default().into_iter();
+        changes.into_iter().map(|(id, change)| (id, change, found.next().unwrap_or_default())).collect()
     }
 
     /// The journal, if this device may edit.
@@ -799,7 +854,7 @@ impl Catalog {
                 journal.drop_contents(&c);
                 return if there.content == c.plain { Ok(there) } else { Err(EngineError::Exists) };
             }
-            self.add(&journal, id, Change::Create { parent, name, mtime: modified_ms, contents })
+            self.add(&journal, id, vec![Change::Create { parent, name, mtime: modified_ms, contents }])
         })
     }
 
@@ -817,22 +872,42 @@ impl Catalog {
             if place != (id_from(&now.parent)?, now.name.clone()) {
                 self.check_place(&overlay, Some(&key), place.0, &place.1)?;
                 if self.named(&overlay, place.0, &place.1)?.is_some_and(|other| other.id != id) { return Err(EngineError::Exists) }
-                changes.push((key, Change::Move { parent: place.0, name: place.1.clone() }));
+                changes.push(Change::Move { parent: place.0, name: place.1.clone() });
             }
-            let mut kept = None;
             if let Some(source) = source {
                 let contents = journal.keep(Path::new(&source))?;
                 if contents.plain[..] == now.content[..] { journal.drop_contents(&contents) }
-                else {
-                    kept = Some(contents.clone());
-                    changes.push((key, Change::Write { base: base.try_into().ok(), parent: place.0, name: place.1, mtime: modified_ms, contents }));
-                }
+                else { changes.push(Change::Write { base: base.try_into().ok(), parent: place.0, name: place.1, mtime: modified_ms, contents }) }
             }
-            if let Err(e) = if changes.is_empty() { Ok(()) } else { journal.add_all(changes) } {
-                if let Some(c) = kept { journal.drop_contents(&c) }
-                return Err(e);
+            if changes.is_empty() { self.item(id) } else { self.add(&journal, key, changes) }
+        })
+    }
+
+    /// For contents that `change` answered with `NotFound`: another device deleted, renamed or
+    /// moved the file, or the folder it should go to. iOS deletes its copy when it hears that, so
+    /// the edit is kept first. If the file is gone it becomes a new one, in the place iOS has
+    /// for it, or in the top folder if that is gone as well.
+    pub fn save_edit(&self, id: String, base: Vec<u8>, parent: String, name: String, modified_ms: u64, source: String) -> Result<FilesItem> {
+        match self.item(id.clone()) {
+            Err(EngineError::NotFound) => {}
+            Err(e) => return Err(e),
+            Ok(_) => {
+                let save = |name| self.change(id.clone(), base.clone(), None, name, modified_ms, Some(source.clone()));
+                return match save(Some(name)) { Err(EngineError::Exists | EngineError::BadName) => save(None), r => r };
             }
-            self.item(id)
+        }
+        guarded(|| {
+            let (journal, overlay, key, name) = (self.editing()?, self.overlay()?, id_from(&id)?, embedded::nfc(&name));
+            if key == ROOT { return Err(EngineError::IsFolder) }
+            let parent = id_from(&parent).ok().filter(|p| self.check_place(&overlay, Some(&key), *p, &name).is_ok()).unwrap_or(ROOT);
+            self.check_place(&overlay, Some(&key), parent, &name)?;
+            let (mut free, mut n) = (name.clone(), 1);
+            while self.named(&overlay, parent, &free)?.is_some() {
+                n += 1;
+                free = journal::numbered(&name, n);
+            }
+            let contents = journal.keep(Path::new(&source))?;
+            self.add(&journal, key, vec![Change::Write { base: base.try_into().ok(), parent, name: free, mtime: modified_ms, contents }])
         })
     }
 
@@ -857,9 +932,9 @@ impl Catalog {
                 at += 1;
             }
             // What is in a folder goes before it.
-            journal.add_all(all.into_iter().rev().map(|i| {
+            journal.add_all(self.before(all.into_iter().rev().map(|i| {
                 Ok((id_from(&i.id)?, Change::Delete { base: if i.folder { None } else { i.content.try_into().ok() } }))
-            }).collect::<Result<_>>()?)
+            }).collect::<Result<_>>()?))
         })
     }
 

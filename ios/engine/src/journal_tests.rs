@@ -210,12 +210,54 @@ fn both_versions_survive() {
 fn a_crash_at_any_step_loses_and_repeats_nothing() {
     let next = std::sync::atomic::AtomicUsize::new(0);
     // As many as there are steps, a few at the same time.
-    thread::scope(|scope| for _ in 0..6 { scope.spawn(|| while !crash_after(next.fetch_add(1, SeqCst)) {}); });
+    thread::scope(|scope| for _ in 0..6 { scope.spawn(|| while !crash_after(next.fetch_add(1, SeqCst), false) {}); });
     assert!(next.into_inner() > 20);
 }
 
+/// The same when the list is gone as well, which has to be made again with other IDs.
+#[test]
+fn a_crash_that_loses_the_list_loses_and_repeats_nothing() {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    thread::scope(|scope| for _ in 0..6 { scope.spawn(|| while !crash_after(next.fetch_add(1, SeqCst), true) {}); });
+    assert!(next.into_inner() > 20);
+}
+
+/// As after a start of the app, up to a crash after so many steps.
+fn run_once(app: &App, p: &Pool, crash: Option<usize>) -> Result<(bool, bool)> {
+    CRASH.set(crash);
+    let id = puddle::embedded::pool_id(app.dir.path(), "test").unwrap();
+    let keys = Arc::new(Keys(Box::new(app.memory.clone())));
+    let journal = Journal::create(app.dir.path(), &id, &keys).unwrap();
+    let applier = Applier::new(journal, Arc::default());
+    let mut writer = Writer::new(app.dir.path(), &id, keys, &Renames::default());
+    let slot = p.session.read().unwrap();
+    let done = applier.run(p, slot.as_ref().unwrap(), &mut writer, &|| false);
+    CRASH.set(None);
+    done
+}
+
+/// Two files swap their names, and the list is lost when the last of the three steps is left.
+#[test]
+fn changes_left_for_later_know_what_moved_before_them() {
+    let (app, c) = ready(&[("a", b"a"), ("b", b"b")]);
+    let (a, b) = (shown(&c)["a"].0.clone(), shown(&c)["b"].0.clone());
+    for n in 0..BATCH - 2 { app.create_in(&c, "root", &format!("n{n}"), None).unwrap(); }
+    let name = |id: &str, name: &str| c.change(id.into(), vec![], None, Some(name.into()), 0, None).unwrap();
+    name(&a, "t"); name(&b, "a"); name(&a, "b");
+    fs::remove_file(app.folder().join("on")).unwrap();
+    let p = app.start();
+    assert_eq!(run_once(&app, &p, None), Ok((true, true)));
+    assert_eq!(app.waiting(), 1);
+    lose_list(&app);
+    run_once(&app, &p, None).unwrap();
+    let tree = pool_tree(&p);
+    assert_eq!((app.waiting(), tree.len()), (0, BATCH));
+    assert_eq!((tree["a"].as_deref(), tree["b"].as_deref()), (Some(&b"b"[..]), Some(&b"a"[..])));
+    app.stop();
+}
+
 /// True if it was done before that.
-fn crash_after(crash: usize) -> bool {
+fn crash_after(crash: usize, lose: bool) -> bool {
     let (app, c) = ready(&[("a", b"a"), ("b", b"b"), ("d/x", b"x"), ("e/y", b"y")]);
     let at = |path: &str| c.item(shown(&c)[path].0.clone()).unwrap();
     // Two files swap their names, through a third.
@@ -233,19 +275,9 @@ fn crash_after(crash: usize) -> bool {
 
     fs::remove_file(app.folder().join("on")).unwrap();
     let p = app.start();
-    let id = puddle::embedded::pool_id(app.dir.path(), "test").unwrap();
-    let run = |crash| {
-        CRASH.set(crash);
-        let keys = Arc::new(Keys(Box::new(app.memory.clone())));
-        let journal = Journal::create(app.dir.path(), &id, &keys).unwrap();
-        let applier = Applier::new(journal, Arc::default());
-        let mut writer = Writer::new(app.dir.path(), &id, keys, &Renames::default());
-        let slot = p.session.read().unwrap();
-        let done = applier.run(&p, slot.as_ref().unwrap(), &mut writer, &|| false);
-        CRASH.set(None);
-        done.is_ok()
-    };
+    let run = |crash| run_once(&app, &p, crash).is_ok();
     let finished = run(Some(crash));
+    if !finished && lose { lose_list(&app) }
     if !finished { assert!(run(None), "after {crash}") }
     assert_eq!(app.waiting(), 0);
     let tree = pool_tree(&p);
@@ -254,6 +286,7 @@ fn crash_after(crash: usize) -> bool {
     assert_eq!(tree, want, "after {crash}");
     let after = shown(&c);
     assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    if lose { app.stop(); return finished }
     // The same items, apart from the one that was being made.
     let other = before.iter().filter(|(path, item)| after[*path] != **item).count();
     assert!(other <= usize::from(!finished), "after {crash}");
@@ -362,7 +395,7 @@ fn nothing_is_added_to_a_list_that_was_turned_off() {
     app.settled();
     let journal = c.held();
     on(false).unwrap();
-    let add = || journal.add(random(), Change::Create { parent: ROOT, name: "d".into(), mtime: 0, contents: None });
+    let add = || journal.add_all(vec![(random(), Change::Create { parent: ROOT, name: "d".into(), mtime: 0, contents: None }, Before::default())]);
     assert_eq!(add(), Err(EngineError::Unavailable));
     on(true).unwrap();
     until(|| app.try_catalog().is_ok_and(|c| c.about().is_ok() && shown(&c).len() == 3));
@@ -415,7 +448,7 @@ fn waiting_changes_can_be_saved_or_dropped() {
     }
     let out = app.dir.path().join("out");
     fs::create_dir(&out).unwrap();
-    assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(), 2);
+    assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(), FilesSaved { saved: 2, ..Default::default() });
     assert_eq!((fs::read(out.join("a.txt")).unwrap(), fs::read(out.join("a 2.txt")).unwrap()), (b"edit".to_vec(), b"new".to_vec()));
     app.engine.drop_files_waiting("test".into()).unwrap();
     assert_eq!((app.waiting(), shown(&c).len()), (0, 1));
@@ -429,6 +462,187 @@ fn waiting_changes_can_be_saved_or_dropped() {
     assert!(new.deleted.contains(&d.id) && new.deleted.len() == 2);
     app.stop();
     app.engine.set_files_enabled("test".into(), false).unwrap();
+    assert!(!app.dir.path().join("files").read_dir().unwrap().any(|_| true));
+}
+
+fn lose_list(app: &App) {
+    for end in ["", "-wal", "-shm"] { let _ = fs::remove_file(app.folder().join(format!("catalog.sqlite{end}"))); }
+}
+
+/// What another device does while the phone has the list turned off, so that it gets new IDs.
+fn elsewhere(app: &App, work: impl FnOnce(&Pool)) {
+    let on = app.folder().join("on");
+    fs::remove_file(&on).unwrap();
+    let p = app.start();
+    work(&p);
+    app.stop();
+    fs::write(on, b"").unwrap();
+}
+
+fn files(all: &[(&str, &[u8])]) -> Tree { all.iter().map(|(k, v)| (k.to_string(), Some(v.to_vec()))).collect() }
+
+#[test]
+fn an_edit_of_a_file_that_left_its_place_is_kept() {
+    let (app, c) = ready(&[("a", b"a"), ("b", b"b"), ("d/x", b"x"), ("e/y", b"y"), ("z", b"z")]);
+    let at = |path: &str| c.item(shown(&c)[path].0.clone()).unwrap();
+    let (a, b, x, y, z) = (at("a"), at("b"), at("d/x"), at("e/y"), at("z"));
+    elsewhere(&app, |p| {
+        let delete = |path: &str| { let v = p.stat(path.into()).unwrap().version; p.delete(path.into(), v).unwrap() };
+        p.rename("a".into(), "renamed".into()).unwrap();
+        app.put(p, "a", b"new a");
+        delete("b");
+        p.rename("d/x".into(), "x2".into()).unwrap();
+        p.delete("d".into(), None).unwrap();
+        p.rename("e/y".into(), "y2".into()).unwrap();
+        p.delete("e".into(), None).unwrap();
+    });
+    let p = app.start();
+    until(|| c.find("root".into(), "renamed".into()).is_ok_and(|i| i.is_some()));
+    // `a` has kept its ID, as the list goes by names. The others are gone.
+    app.write(&c, &a, b"edit a");
+    let edit = |i: &FilesItem, parent: &str, bytes: &[u8]| {
+        let source = app.source(bytes);
+        assert_eq!(c.change(i.id.clone(), i.content.clone(), None, None, 5, Some(source.clone())), Err(EngineError::NotFound));
+        c.save_edit(i.id.clone(), i.content.clone(), parent.into(), i.name.clone(), 5, source).unwrap()
+    };
+    app.stop();
+    let new = edit(&b, "root", b"edit b");
+    assert_eq!((&new.id, &*new.name), (&b.id, "b"));
+    edit(&x, &x.parent, b"edit x");
+    edit(&y, &z.id, b"edit y");
+    // Asked again after a kill, and edited once more.
+    assert_eq!(c.save_edit(b.id.clone(), b.content, "root".into(), "b".into(), 5, app.source(b"edit b")).unwrap(), new);
+    app.write(&c, &new, b"edit b2");
+    // Only the folder it was moved to is gone.
+    let moved = c.save_edit(z.id.clone(), z.content, x.parent, "z".into(), 5, app.source(b"edit z")).unwrap();
+    assert_eq!((moved.id, &*moved.parent), (z.id, "root"));
+    drop(p);
+    let p = app.start();
+    app.settled();
+    let tree = pool_tree(&p);
+    let all: std::collections::BTreeSet<&[u8]> = tree.values().flatten().map(|v| &v[..]).collect();
+    for want in [&b"a"[..], b"new a", b"edit a", b"edit b2", b"x", b"edit x", b"y", b"edit y", b"edit z"] {
+        assert!(all.contains(want) || want == b"new a" && p.history("a".into(), 0, 9).unwrap().len() > 1, "{tree:?}");
+    }
+    assert_eq!(tree["x"].as_deref(), Some(&b"edit x"[..]));
+    app.stop();
+}
+
+/// Every kind of change, made before the list was lost in some way.
+#[test]
+fn changes_survive_the_loss_of_the_list() {
+    for way in 0..3 {
+        let (app, c) = ready(&[("d/edit", b"0"), ("d/name", b"1"), ("d/gone", b"2"), ("other/x", b"3")]);
+        let at = |path: &str| c.item(shown(&c)[path].0.clone()).unwrap();
+        app.write(&c, &at("d/edit"), b"edited");
+        let (name, gone) = (at("d/name"), at("d/gone"));
+        c.change(name.id, name.content, Some(at("other").id), Some("renamed".into()), 0, None).unwrap();
+        c.remove(gone.id, gone.content, false).unwrap();
+        app.create_in(&c, &at("d").id, "new", Some(b"new")).unwrap();
+        match way {
+            0 => lose_list(&app),
+            1 => { lose_list(&app); fs::write(app.folder().join("catalog.sqlite"), vec![0xa5; 9000]).unwrap() }
+            _ => { let id = app.memory.all().into_keys().find(|id| id.starts_with("files-")).unwrap(); app.memory.delete(id).unwrap() }
+        }
+        let p = app.start();
+        app.settled();
+        let mut want = files(&[("d/edit", b"edited"), ("d/new", b"new"), ("other/renamed", b"1"), ("other/x", b"3")]);
+        want.extend([("d".into(), None), ("other".into(), None)]);
+        assert_eq!(pool_tree(&p), want, "way {way}");
+        assert_eq!(p.stat("d/edit".into()).unwrap().modified_ms, 1_700_000_001_000);
+        app.stop();
+    }
+}
+
+/// v0.4.1 and older write only the change, and ignore what follows it.
+#[test]
+fn journals_of_older_versions_are_read() {
+    let (app, c) = ready(&[("a", b"a"), ("b", b"b")]);
+    let at = |path: &str| c.item(shown(&c)[path].0.clone()).unwrap();
+    app.write(&c, &at("a"), b"edit");
+    c.change(at("b").id, vec![], None, Some("c".into()), 0, None).unwrap();
+    let journal = c.held();
+    let db = journal.connected().unwrap();
+    for op in journal.ops().unwrap() {
+        assert!(!op.before.spots.is_empty());
+        let sealed: Vec<u8> = db.query_row("SELECT sealed FROM ops WHERE seq=?", [op.seq], |r| r.get(0)).unwrap();
+        let bytes = open_bytes(&journal.key, &context(op.seq, &op.id), &sealed).unwrap();
+        assert_eq!(postcard::from_bytes::<Change>(&bytes).unwrap(), op.change);
+        let old = seal_bytes(&journal.key, &context(op.seq, &op.id), &postcard::to_stdvec(&op.change).unwrap());
+        db.execute("UPDATE ops SET sealed=? WHERE seq=?", params![old, op.seq]).unwrap();
+    }
+    assert!(journal.ops().unwrap().iter().all(|op| op.before == Before::default()));
+    drop(db);
+    let p = app.start();
+    app.settled();
+    assert_eq!(pool_tree(&p), files(&[("a", b"edit"), ("c", b"b")]));
+    app.stop();
+}
+
+#[test]
+fn saving_goes_on_after_a_damaged_file() {
+    let (app, c) = ready(&[]);
+    for name in ["1", "2", "3", "4"] { app.create_in(&c, "root", name, Some(name.as_bytes())).unwrap(); }
+    let journal = c.held();
+    let file = |n: usize| journal.file(&journal.ops().unwrap()[n].change.contents().unwrap().file);
+    let mut bytes = fs::read(file(0)).unwrap();
+    bytes[0] ^= 1;
+    fs::write(file(0), bytes).unwrap();
+    fs::remove_file(file(2)).unwrap();
+    let out = app.dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(),
+        FilesSaved { saved: 2, failed: 2, problem: Some(EngineError::Damaged) });
+    assert_eq!((fs::read(out.join("2")).unwrap(), fs::read(out.join("4")).unwrap()), (b"2".to_vec(), b"4".to_vec()));
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
+}
+
+#[test]
+fn a_damaged_change_is_reported_and_can_be_given_up() {
+    let (app, c) = ready(&[("a", b"a")]);
+    let a = c.item(shown(&c)["a"].0.clone()).unwrap();
+    app.write(&c, &a, b"lost");
+    app.create_in(&c, "root", "b", Some(b"kept")).unwrap();
+    db::open(&app.folder().join("journal.sqlite"), false).unwrap()
+        .execute("UPDATE ops SET sealed=x'00' WHERE seq=(SELECT min(seq) FROM ops)", []).unwrap();
+    let p = app.start();
+    let waiting = || app.engine.files_waiting("test".into()).unwrap();
+    until(|| waiting().problem.is_some());
+    assert_eq!(waiting(), FilesWaiting { changes: 2, problem: Some(EngineError::ChangeDamaged) });
+    let out = app.dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(),
+        FilesSaved { saved: 1, failed: 1, problem: Some(EngineError::ChangeDamaged) });
+    assert_eq!(fs::read(out.join("b")).unwrap(), b"kept");
+    // Later changes go through again, and iOS shows the file as it is in the pool.
+    let before = c.anchor().unwrap();
+    app.engine.drop_files_waiting("test".into()).unwrap();
+    until(|| c.changes(before.clone(), 500).is_ok_and(|n| n.unwrap().updated.iter().any(|i| i.id == a.id && i.content == a.content)));
+    app.create_in(&c, "root", "later", Some(b"later")).unwrap();
+    app.settled();
+    assert_eq!(pool_tree(&p), files(&[("a", b"a"), ("later", b"later")]));
+    app.stop();
+}
+
+/// The list and the journal have keys of their own, which may be there without the pool's.
+#[test]
+fn forgetting_a_pool_saves_what_waits_in_its_journal() {
+    let (app, c) = ready(&[("a", b"a")]);
+    let a = c.item(shown(&c)["a"].0.clone()).unwrap();
+    app.write(&c, &a, b"edit");
+    app.create_in(&c, "root", "b", Some(b"new")).unwrap();
+    let out = app.dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let forget = || app.engine.forget("test".into(), text(&out));
+    assert_eq!(forget(), Err(EngineError::NotRunning));
+    assert_eq!((app.waiting(), fs::read_dir(&out).unwrap().count()), (2, 0));
+    assert_eq!(c.item(a.id).unwrap().size, 4);
+
+    let pool = app.memory.all().into_keys().find(|id| !id.starts_with("files-") && !id.starts_with("journal-")).unwrap();
+    app.memory.delete(pool).unwrap();
+    let folder = PathBuf::from(forget().unwrap().unwrap());
+    assert_eq!((fs::read(folder.join("a")).unwrap(), fs::read(folder.join("b")).unwrap()), (b"edit".to_vec(), b"new".to_vec()));
+    assert!(app.engine.pools().unwrap().is_empty() && app.memory.all().is_empty());
     assert!(!app.dir.path().join("files").read_dir().unwrap().any(|_| true));
 }
 

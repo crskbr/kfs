@@ -109,13 +109,29 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(message(EngineError.UnsafeLeave(onlyHere: 0, lastCopies: 0, unindexed: 0, recovery: true)).contains("recovery code"))
         let errors: [EngineError] = [.NotFound, .Exists, .IsFolder, .NotFolder, .NotEmpty, .ReadOnly,
             .DeletesPaused, .Unavailable, .NoSpace, .BadName, .AlreadyRunning, .NotRunning, .BadInvite,
-            .ExpiredInvite, .StorageInvite, .KeysMissing, .Cancelled, .Failed, .Unsaved(files: 2, names: ["photo"]),
+            .ExpiredInvite, .StorageInvite, .KeysMissing, .Cancelled, .Failed, .Waiting, .ChangeDamaged, .Unsaved(files: 2, names: ["photo"]),
             .UnsafeLeave(onlyHere: 1, lastCopies: 2, unindexed: 3, recovery: true), .Other(message: "private")]
         for error in errors {
             let text = message(error)
             XCTAssertFalse(text.isEmpty || text.contains("private") || text.contains("EngineError") || text.contains("puddle"))
         }
         XCTAssertEqual(Set(errors.map(message)).count, errors.count)
+    }
+
+    func testSavedMessages() {
+        let text = { message(FilesSaved(saved: $0, failed: $1, problem: $2), on: "iPhone") }
+        XCTAssertEqual(text(0, 0, nil), "There are no new contents to save.")
+        XCTAssertEqual(text(2, 1, .Damaged), "Saved 2 files. Find them in Files under On My iPhone → Puddle. Couldn’t save 1 change. The copy on this iPhone is damaged.")
+        XCTAssertTrue(text(0, 2, .NoSpace).contains("free space"))
+    }
+
+    /// Requests of v0.4.1 have no pool, and that version has to read new ones.
+    func testRequestsOfOlderVersions() throws {
+        struct Old: Codable { let id: UUID, device, folder, name: String; var destination, problem: String? }
+        let old = Old(id: UUID(), device: "d", folder: "", name: "n", destination: nil, problem: nil)
+        XCTAssertNil(try JSONDecoder().decode(Pending.self, from: JSONEncoder().encode(old)).pool)
+        let new = Pending(id: UUID(), device: "d", folder: "", name: "n", pool: "p")
+        XCTAssertEqual(try JSONDecoder().decode(Old.self, from: JSONEncoder().encode(new)).id, new.id)
     }
 
     func testKeepBoth() throws {

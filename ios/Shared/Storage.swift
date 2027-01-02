@@ -8,8 +8,10 @@ struct Storage: Sendable {
     let previews: URL
     let uploads: URL
     /// Where the Files extension looks, or nil for a test's own folder.
-    var files: String? { root == Self.group ? pools.path : nil }
+    var files: String? { root == Self.group || inFiles ? pools.path : nil }
     private let root: URL
+    /// For a test of what depends on it.
+    private let inFiles: Bool
     private static var group: URL? { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) }
     static var picked: URL { URL.temporaryDirectory.appending(component: "Picked") }
 
@@ -19,8 +21,9 @@ struct Storage: Sendable {
         return try Storage(root: root, temporary: .temporaryDirectory)
     }
 
-    init(root: URL, temporary: URL) throws {
+    init(root: URL, temporary: URL, inFiles: Bool = false) throws {
         self.root = root
+        self.inFiles = inFiles
         pools = root.appending(component: "Pools")
         inbox = root.appending(component: "Imports")
         staging = root.appending(component: "Staging")

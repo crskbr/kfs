@@ -33,6 +33,7 @@ func message(_ error: Error) -> String {
     case .Damaged: return "This file is damaged and can’t be opened."
     case .Cancelled: return "Cancelled."
     case .Waiting: return "Changes made in the Files app are not in the pool yet. Keep Puddle open until they finish. If they’re stuck, save copies in the pool’s details before discarding changes."
+    case .ChangeDamaged: return "A change made in the Files app is damaged, and the others wait behind it. Save copies of the files, then discard the changes."
     case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
     case let .Unsaved(files, names):
         let listed = names.map { "“\($0)”" }.joined(separator: ", ")
@@ -47,6 +48,20 @@ func message(_ error: Error) -> String {
         return (warnings + ["Other devices may lose access. Leave anyway?"]).joined(separator: "\n")
     case .Other: return "Couldn’t finish. Please try again."
     }
+}
+
+func message(_ result: FilesSaved, on device: String) -> String {
+    var lines: [String] = []
+    if result.saved > 0 {
+        lines.append("Saved \(fileCount(result.saved)). Find \(result.saved == 1 ? "it" : "them") in Files under On My \(device) → Puddle.")
+    }
+    if result.failed > 0 {
+        lines.append("Couldn’t save \(result.failed == 1 ? "1 change" : "\(result.failed) changes").")
+        if result.problem == .NoSpace { lines.append(message(EngineError.NoSpace)) }
+        else if result.problem != .Damaged && result.problem != .ChangeDamaged { lines.append("Please try again.") }
+        else { lines.append("The copy on this \(device) is damaged.") }
+    }
+    return lines.isEmpty ? "There are no new contents to save." : lines.joined(separator: " ")
 }
 
 struct Invite {

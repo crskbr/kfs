@@ -674,6 +674,27 @@ fn a_damaged_copy_is_fetched_again_when_it_is_opened() {
 }
 
 #[test]
+fn a_pool_that_cannot_be_read_keeps_its_place_in_the_files_app() {
+    let app = App::new();
+    app.create();
+    app.engine.create("other".into(), "one".into()).unwrap();
+    app.engine.create("hidden".into(), "one".into()).unwrap();
+    for name in ["test", "other"] { app.engine.set_files_enabled(name.into(), true).unwrap() }
+    let base = text(app.dir.path());
+    assert_eq!(files_pools(base.clone()).unwrap().len(), 2);
+    let names = |pools: Vec<FilesPool>| pools.into_iter().map(|p| p.name).collect::<Vec<_>>();
+    let config = |name: &str| app.dir.path().join("pools").join(name).join("config.json");
+    let good = fs::read(config("test")).unwrap();
+    fs::write(config("test"), b"{").unwrap();
+    assert!(files_pools(base.clone()).is_err());
+    assert_eq!(names(readable_files_pools(base.clone()).unwrap()), ["other"]);
+    fs::write(config("test"), good).unwrap();
+    // One that was never there is in nobody's way.
+    fs::write(config("hidden"), b"{").unwrap();
+    assert_eq!(names(files_pools(base).unwrap()), ["other", "test"]);
+}
+
+#[test]
 fn light_fetch_cancels_and_continues() {
     let data = noise(24 << 20);
     let (mac, phone, bodies) = phone_and_files(&[("large", &data)]);
