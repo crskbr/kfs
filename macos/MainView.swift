@@ -616,8 +616,9 @@ struct DevicesSheet: View {
     }
 
     private func deviceLine(_ name: String, thisDevice: Bool = false, withheld: Bool = false, undone: Bool = false, availability: Availability?, puddle: PuddleStatus?, role: String?, online: Bool, connection: String? = nil, files: Int?, remove: (() -> Void)?) -> some View {
-        // Devices are equals in a pool made in the console.
-        var facts = pool.status?.governed == true && role != nil ? [] : [roleTitle(role)]
+        // Devices are equals in a pool made in the console, apart from one without the key.
+        var facts = [roleTitle(role)]
+        if pool.status?.governed == true, role != nil { facts = role == DeviceRole.storage.rawValue ? ["Backup server"] : [] }
         if let availability, pool.status?.governed != true { facts.append(availability.rawValue.capitalized) }
         if role != nil { facts.append(online ? "Online" : "Offline") }
         switch connection {

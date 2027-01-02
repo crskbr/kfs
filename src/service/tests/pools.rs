@@ -501,38 +501,63 @@ async fn a_device_that_takes_no_welcome_does_not_keep_it_from_the_others() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Four devices that run the whole time without a pool. One order makes a pool on the first
-/// and puts the next two in it, another adds the fourth, and a third removes a device.
+/// Devices `d0`, `d1` and so on that run without a pool, each linked with its name as the token.
+struct Fleet {
+    state: Arc<Mutex<Fake>>,
+    bases: Vec<PathBuf>,
+    running: Vec<tokio::task::JoinHandle<Result<()>>>,
+    stop: watch::Sender<bool>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Fleet {
+    async fn start(count: usize) -> Self {
+        let state = Arc::new(Mutex::new(Fake::default()));
+        let st = state.clone();
+        let (url, server) = start_server(move |req| {
+            let reply = answer(&st, &req);
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                reply
+            }
+        }).await;
+        let bases: Vec<PathBuf> = (0..count).map(|n| linked(&format!("d{n}"), &url)).collect();
+        for (n, base) in bases.iter().enumerate() {
+            let token = format!("d{n}");
+            assert_eq!(load(base).unwrap().unwrap().token.as_deref(), Some(token.as_str()));
+            state.lock().unwrap().machines.insert(token, join_key(base).device().public().to_string());
+        }
+        let (stop, stopped) = watch::channel(false);
+        let running = bases.iter().map(|base| {
+            let options = crate::StartOptions { transient: false, control: true, mount: None, relay: iroh::RelayMode::Disabled,
+                discovery: Default::default(), settings: Default::default() };
+            tokio::spawn(crate::supervisor::run(base.clone(), options, None, None, stopped.clone(), |_| {}))
+        }).collect();
+        Self { state, bases, running, stop, server }
+    }
+
+    async fn end(self) {
+        self.stop.send(true).unwrap();
+        for r in self.running { r.await.unwrap().unwrap(); }
+        self.server.abort();
+        for base in self.bases { std::fs::remove_dir_all(base).unwrap(); }
+    }
+}
+
+async fn until(what: &str, f: &dyn Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !f() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One order makes a pool on the first of four devices and puts the next two in it, another adds
+/// the fourth, and a third removes a device.
 #[tokio::test(flavor = "multi_thread")]
 async fn running_devices_get_a_pool_from_the_console() {
-    let state = Arc::new(Mutex::new(Fake::default()));
-    let st = state.clone();
-    let (url, server) = start_server(move |req| {
-        let reply = answer(&st, &req);
-        async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            reply
-        }
-    }).await;
-    let bases: Vec<PathBuf> = ["d0", "d1", "d2", "d3"].iter().map(|n| linked(n, &url)).collect();
-    for (n, base) in bases.iter().enumerate() {
-        let token = format!("d{n}");
-        assert_eq!(load(base).unwrap().unwrap().token.as_deref(), Some(token.as_str()));
-        state.lock().unwrap().machines.insert(token, join_key(base).device().public().to_string());
-    }
-    let (stop, stopped) = watch::channel(false);
-    let running: Vec<_> = bases.iter().map(|base| {
-        let options = crate::StartOptions { transient: false, control: true, mount: None, relay: iroh::RelayMode::Disabled,
-            discovery: Default::default(), settings: Default::default() };
-        tokio::spawn(crate::supervisor::run(base.clone(), options, None, None, stopped.clone(), |_| {}))
-    }).collect();
-    let until = async |what: &str, f: &dyn Fn() -> bool| {
-        let end = Instant::now() + Duration::from_secs(60);
-        while !f() {
-            assert!(Instant::now() < end, "timed out: {what}");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
+    let fleet = Fleet::start(4).await;
+    let (state, bases) = (&fleet.state, &fleet.bases);
     let home = |n: usize| layout::private_homes(&bases[n]).unwrap().first().cloned();
     let status = |n: usize| home(n).and_then(|h| crate::node::control::latest_status(&h).ok());
 
@@ -619,10 +644,173 @@ async fn running_devices_get_a_pool_from_the_console() {
         let st = state.lock().unwrap();
         ["d1", "d2", "d3"].iter().all(|n| st.reports[*n]["pools"][0]["removals"] == removal)
     }).await;
-    stop.send(true).unwrap();
-    for r in running { r.await.unwrap().unwrap(); }
-    server.abort();
-    for base in bases { std::fs::remove_dir_all(base).unwrap(); }
+    fleet.end().await;
+}
+
+fn backups(devices: &[&Path]) -> Action {
+    Action::AddBackups { members: members(&devices.iter().map(|d| (*d, KeepMode::All)).collect::<Vec<_>>()) }
+}
+
+/// The files below a folder that hold one of these.
+fn holding(dir: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
+    let (mut out, mut todo) = (vec![], vec![dir.to_owned()]);
+    let holds = |data: &[u8]| needles.iter().any(|n| data.windows(n.len()).any(|w| w[0] == n[0] && w == n));
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let (path, kind) = (entry.path(), entry.file_type().unwrap());
+            if kind.is_dir() { todo.push(path) }
+            else if kind.is_file() && std::fs::read(&path).is_ok_and(|data| holds(&data)) { out.push(path) }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_backup_server_joins_without_the_key_and_only_as_ordered() {
+    let url = "https://console.example";
+    let (a, b, s, x) = (linked("backup-a", url), linked("backup-b", url), linked("backup-s", url), linked("backup-x", url));
+    let (cfg, mut log) = opened(&pools::make(&a, create(&[(&a, KeepMode::Used)])).unwrap());
+    let me = cfg.key().public();
+    let run = |log: &mut Log, action| {
+        let ring = log.view().unlock(&me, &cfg.seal());
+        let signed = order(Some(cfg.pool), me, action);
+        log.carry_out(&cfg.key(), signed.clone(), &ring, now_ms()).unwrap();
+        signed.order.id
+    };
+    let id = run(&mut log, backups(&[&s]));
+    let sealed = pools::welcomes(&cfg.key(), cfg.pool, &log, &id, vec![]).unwrap().remove(0).1;
+    // A phone is no place for the copies of others, and is never one.
+    let link = load(&s).unwrap().unwrap();
+    let keys: Arc<dyn crate::KeyStore> = Arc::new(Keychain::default());
+    assert!(pools::join_with(&s, &link, &id, &sealed, Some(keys)).unwrap_err().is::<pools::Unusable>());
+    assert!(layout::private_homes(&s).unwrap().is_empty());
+    for _ in 0..2 { pools::join(&s, &id, &sealed).unwrap(); }
+    let home = layout::private_homes(&s).unwrap().remove(0);
+    let (joined, theirs) = opened(&home);
+    let (view, mine) = (theirs.view(), joined.key().public());
+    assert_eq!((view.role(&mine), view.name(&mine).as_deref()), (Some(crate::members::Role::Storage), Some("backup-s")));
+    assert!(view.unlock(&mine, &joined.seal()).is_empty() && theirs.every_key(&mine, &joined.seal()).is_empty());
+    let saved = crate::settings::load(&home).unwrap();
+    assert_eq!((saved.cache, saved.mount), (None, Some(false)));
+    // It has a join key of its own for the next pool, or another order could make it a member
+    // with the key under the same one.
+    assert_ne!(join_key(&s).device().public(), mine);
+
+    // A pool of another organization cannot have one here, whatever was accepted.
+    let mut shared = load(&x).unwrap().unwrap();
+    let org = "02".repeat(16);
+    shared.pinned.as_mut().unwrap().org_id = org;
+    shared.accepted = vec![AcceptedPool { pool_id: service_pool_id(&cfg.pool), until_ms: now_ms() + 600_000,
+        settings: DeviceSettings { keep: KeepMode::All, limit: None, mount: false } }];
+    write_durable(&file_path(&x), &serde_json::to_vec(&shared).unwrap()).unwrap();
+    let id = run(&mut log, backups(&[&x]));
+    let sealed = pools::welcomes(&cfg.key(), cfg.pool, &log, &id, vec![]).unwrap().remove(0).1;
+    let refused = pools::join(&x, &id, &sealed).unwrap_err();
+    assert!(format!("{refused:#}").contains("its own organization"), "{refused:#}");
+
+    // Ordered as both before it joined: it does not join at all.
+    let id = run(&mut log, backups(&[&b]));
+    let add = order(Some(cfg.pool), me, Action::AddDevices { members: members(&[(&b, KeepMode::Used)]) });
+    log.write_down(&cfg.key(), add);
+    assert!(pools::welcomes(&cfg.key(), cfg.pool, &log, &id, vec![]).unwrap().is_empty());
+    for base in [a, b, s, x] { std::fs::remove_dir_all(base).unwrap(); }
+}
+
+/// The whole way, with the disk of the backup server searched for the key, names and contents.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_server_holds_every_file_and_can_read_none() {
+    let fleet = Fleet::start(3).await;
+    let (state, bases) = (&fleet.state, &fleet.bases);
+    let home = |n: usize| layout::private_homes(&bases[n]).unwrap().first().cloned();
+    let status = |n: usize| home(n).and_then(|h| crate::node::control::latest_status(&h).ok());
+    let give = |n: usize, id: &str, signed| { state.lock().unwrap().orders.insert(format!("d{n}"), vec![(id.repeat(16), signed)]); };
+    let result = |id: &str| state.lock().unwrap().results.iter().find(|r| r.0 == id.repeat(16)).map(|r| r.1.clone());
+
+    let made = create(&[(&bases[0], KeepMode::Used), (&bases[1], KeepMode::Recent)]);
+    give(0, "a1", made);
+    until("two devices see each other", &|| (0..2).all(|n| status(n).is_some_and(|s| s.peers.iter().any(|p| p.online)))).await;
+    let (cfg, _) = opened(&home(0).unwrap());
+    let pool = Some(cfg.pool);
+    let text = |n: u8| format!("CONFIDENTIAL-ZQ7-{n} ").repeat(40_000).into_bytes();
+    let names = ["quarterly-memo-zq7.txt", "zz-secret-folder/inner-kx9.bin", "after-the-removal-zq8.txt"];
+    let work = layout::work(&home(0).unwrap()).unwrap();
+    std::fs::create_dir(work.join("zz-secret-folder")).unwrap();
+    for n in 0..2 { std::fs::write(work.join(names[n]), text(n as u8)).unwrap(); }
+
+    // By the device that did not make the pool, and for one that runs already.
+    let second = opened(&home(1).unwrap()).0.key().public();
+    give(1, "a2", order(pool, second, backups(&[&bases[2]])));
+    until("the backup server holds both files", &|| status(2).is_some_and(|s| s.role.as_deref() == Some("storage") && s.governed
+        && s.inventory.is_some_and(|i| i.held == 2))).await;
+    until("its copies count", &|| status(0).is_some_and(|s| s.copies.is_some_and(|c| c.target == 1 && c.short_items == 0)
+        && s.peers.iter().any(|p| p.name == "d2" && p.role == "storage" && p.keeper && p.stable == Some(true)))).await;
+    let server = opened(&home(2).unwrap()).0.key().public();
+    until("it reports what it is", &|| state.lock().unwrap().reports.get("d2").is_some_and(|r| {
+        let p = &r["pools"][0];
+        r["kind"] == "storage" && r["admin"] == false && r["can_add_backups"] == true && p["role"] == "storage" && p["complete"] == true
+            && p["capacity"].is_u64() && p["settings"]["keep"] == "all" && p["settings"]["mount"] == false
+            && p["settings"]["can_set_copies"] == false && p["settings"].get("history_days").is_none() && p["settings"].get("offline").is_none()
+    })).await;
+
+    // Its space limit is all that it takes from the console.
+    let settings = |keep, limit, mount| Action::SetDevice { device: server, settings: DeviceSettings { keep, limit, mount } };
+    give(2, "b1", order(pool, server, settings(KeepMode::All, Some(7_000_000_000), false)));
+    until("the limit applies", &|| status(2).is_some_and(|s| s.cache_limited && s.cache_limit == 7_000_000_000)).await;
+    until("and is reported", &|| state.lock().unwrap().reports["d2"]["pools"][0]["settings"]["limit"] == 7_000_000_000u64).await;
+    let refused = [("b2", settings(KeepMode::Used, None, true)), ("b3", Action::RemoveDevice { device: second }),
+        ("b4", Action::SetCopies { previous: 1, copies: 2 }), ("b5", Action::SetHistory { previous: 90, days: 1 }),
+        ("b6", Action::SetOffline { device: server, on: true })].map(|(id, action)| (id.repeat(16), order(pool, server, action)));
+    let ids: Vec<_> = refused.iter().map(|r| r.0.clone()).collect();
+    state.lock().unwrap().orders.insert("d2".into(), refused.into());
+    until("it refuses anything else", &|| ids.iter().all(|id| state.lock().unwrap().results.contains(&(id.clone(), "refused".into())))).await;
+
+    // The next key does not reach it either, and it goes on holding what is added under it.
+    let first = cfg.key().public();
+    let old = opened(&home(0).unwrap()).1.view().epoch();
+    give(0, "a3", order(pool, first, Action::RemoveDevice { device: second }));
+    until("the key has changed", &|| opened(&home(0).unwrap()).1.view().epoch() != old && !opened(&home(0).unwrap()).1.view().needs_rotation()).await;
+    std::fs::write(work.join(names[2]), text(2)).unwrap();
+    until("the backup server holds the new file", &|| status(2).is_some_and(|s| s.inventory.is_some_and(|i| i.held == 3))
+        && status(0).is_some_and(|s| s.copies.is_some_and(|c| c.short_items == 0))).await;
+
+    let (_, log) = opened(&home(0).unwrap());
+    let ring = log.view().unlock(&first, &cfg.seal());
+    assert!(ring.len() == 2 && ring.contains_key(&log.view().epoch().unwrap().1));
+    let mut secret: Vec<Vec<u8>> = names.iter().map(|n| n.rsplit('/').next().unwrap().as_bytes().to_vec()).collect();
+    secret.push(b"zz-secret-folder".to_vec());
+    secret.extend((0..3).map(|n| text(n)[..19].to_vec()));
+    assert!(!holding(&work, &secret).is_empty(), "the search finds nothing at all");
+    for key in ring.values() {
+        secret.extend([key.to_vec(), data_encoding::HEXLOWER.encode(key).into_bytes(), BASE64URL_NOPAD.encode(key)[..40].into()]);
+    }
+    assert_eq!(holding(&bases[2], &secret), Vec::<PathBuf>::new());
+    let (theirs, log) = opened(&home(2).unwrap());
+    assert!(log.view().unlock(&server, &theirs.seal()).is_empty() && log.every_key(&server, &theirs.seal()).is_empty());
+
+    // With the recovery code it is enough to get the pool back: it has the keys sealed to that code.
+    let root = {
+        let backup = state.lock().unwrap().backups.values().next().unwrap().clone();
+        let aad = crate::orders::service_pool_id(&cfg.pool) + &owner().credential_id;
+        let sealed = BASE64URL_NOPAD.decode(backup["items"][0]["sealed"].as_str().unwrap().as_bytes()).unwrap();
+        let plain: serde_json::Value = serde_json::from_slice(&open_p256(&BACKUP, pools::BACKUP_INFO, &sealed, aad.as_bytes()).unwrap()).unwrap();
+        SecretKey::from_bytes(&crate::crypto::recovery_decode(plain["code"].as_str().unwrap()).unwrap())
+    };
+    let at = crate::node::control::request(&home(2).unwrap(), &crate::node::control::Request::Address).await.unwrap();
+    let mut saved = Config::new(cfg.pool, "saved".into(), "saved".into());
+    saved.peers = crate::config::Ticket::decode(at.as_str().unwrap()).unwrap().peers;
+    saved.peers.retain(|p| p.id == server);
+    assert_eq!(saved.peers.len(), 1);
+    let fresh = bases[2].join("recovered");
+    crate::node::recover(&saved, &fresh, &root, iroh::RelayMode::Disabled, Default::default()).await.unwrap();
+    assert_eq!(opened(&fresh).1.view().unlock(&saved.key().public(), &saved.seal()), ring);
+
+    // Removing it changes no key.
+    let epoch = opened(&home(0).unwrap()).1.view().epoch();
+    give(0, "a4", order(pool, first, Action::RemoveDevice { device: server }));
+    until("it is out", &|| result("a4").as_deref() == Some("done")).await;
+    let view = opened(&home(0).unwrap()).1.view();
+    assert!(view.removed.contains(&server) && view.epoch() == epoch);
+    fleet.end().await;
 }
 
 #[derive(Default)]

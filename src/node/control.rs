@@ -718,6 +718,9 @@ impl Core {
 
         let _order_gate = self.order_gate.lock().unwrap();
 
+        if self.role() == Some(Role::Storage) && self.members.read().unwrap().view.is_governed() {
+            return self.set_backup(order, assertion);
+        }
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         if self.members.read().unwrap().view.governed.is_some() {
             return self.carry_out(order, assertion);
@@ -761,7 +764,7 @@ impl Core {
             Action::SetOffline { .. } => bail!("offline orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
             Action::AcceptPool { .. } => bail!("accept order is for the device, not a pool"),
-            Action::SetCopies { .. } | Action::SetHistory { .. } | Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
+            Action::SetCopies { .. } | Action::SetHistory { .. } | Action::AddDevices { .. } | Action::AddBackups { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
         };
         ensure!(self.role() == Some(Role::Admin), "this device is no longer a pool admin");
         order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
@@ -817,9 +820,30 @@ impl Core {
             Action::RemoveDevice { device } => m.view.removed.contains(device),
             Action::RemovePerson { person } => !m.view.issuer_counts().contains_key(person)
                 && !m.view.enrolled.values().any(|(user, _)| user == person),
+            // On a backup server the limit is only a local setting, see `set_backup`.
+            Action::SetDevice { device, settings } if m.role == Some(Role::Storage) => mine(device) && saved()?.cache == settings.limit,
             // These are in the member log, which says so.
-            Action::AddDevices { .. } | Action::SetDevice { .. } | Action::CreatePool { .. } | Action::AcceptPool { .. } => false,
+            Action::AddDevices { .. } | Action::AddBackups { .. } | Action::SetDevice { .. } | Action::CreatePool { .. } | Action::AcceptPool { .. } => false,
         })
+    }
+
+    /// The one order that a backup server takes: another space limit for itself. What it writes in
+    /// the member log does not count, so this stays a local setting.
+    #[cfg(feature = "service")]
+    fn set_backup(&self, order: &crate::orders::Order, assertion: &crate::orders::Assertion) -> Result<String> {
+        use crate::orders::{Action, SignedOrder};
+        let Action::SetDevice { settings, .. } = &order.action else { bail!("a backup server does not have the pool's key, so it cannot carry this out") };
+        let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
+        self.members.read().unwrap().view.governed.as_ref().context("not a console pool")?.founding.approves(&signed)?;
+        if self.still_holds(order)? { return Ok(DONE_BEFORE.into()) }
+        order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+        ensure!(settings.is_backup(), "this device is a backup server without the pool's key; to change that, remove it and add it again");
+        // Used up last: stopped in between, it can be carried out again and changes nothing more.
+        crate::orders::check_unused(&self.set.home, order)?;
+        crate::settings::apply(&self.set.home, settings, false)?;
+        crate::orders::consume_order(&self.set.home, order)?;
+        self.set.reload();
+        Ok("Changed this backup server's space limit".into())
     }
 
     /// In a pool made in the console every member checks the order for itself, since it goes into
@@ -896,7 +920,7 @@ impl Core {
             crate::orders::consume_order(&self.set.home, order)?;
             return Ok(if *on { "Set to download every file to this device" } else { "No longer set to download every file to this device" }.into());
         }
-        ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
+        ensure!(matches!(order.action, Action::AddDevices { .. } | Action::AddBackups { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
             "not for a pool made in the console");
         // Once it is written down it stands, also after it expired: stopped halfway, the rest
         // still has to be done.
@@ -907,7 +931,7 @@ impl Core {
             // The service did not hear that this was done.
             return Ok(DONE_BEFORE.into());
         }
-        if let Action::AddDevices { .. } = &order.action {
+        if let Action::AddDevices { .. } | Action::AddBackups { .. } = &order.action {
             crate::service::pools::mark_due(&self.set.home, &order.id)?;
         }
         let signed = SignedOrder { order: order.clone(), assertion: assertion.clone() };
@@ -921,6 +945,7 @@ impl Core {
         crate::orders::consume_order(&self.set.home, order)?;
         Ok(match &order.action {
             Action::AddDevices { members } => format!("Added {} devices", members.len()),
+            Action::AddBackups { members } => format!("Added {} backup servers", members.len()),
             Action::RemoveDevice { device } => format!("Removed device {}", device.fmt_short()),
             _ => "Changed this device's settings".into(),
         })
@@ -1277,6 +1302,53 @@ mod tests {
         std::fs::remove_file(home.join("orders-used.bin")).unwrap();
         consume_order(&home, &late.order).unwrap();
         assert_eq!(core.run_order(&late.order, &late.assertion).unwrap(), "This was done before");
+        end(core).await;
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Its member log never says so, as what it writes there does not count.
+    #[tokio::test]
+    async fn a_backup_server_takes_an_order_for_its_space_limit_and_no_other() {
+        let home = scratch();
+        let root = SecretKey::generate();
+        let config = |name: &str| Config::new(root.public(), "p".into(), name.into());
+        let (a, b) = (config("a"), config("backup"));
+        let (by, me, now) = (a.key().public(), b.key().public(), now_ms());
+        let settings = |keep, limit, mount| DeviceSettings { keep, limit, mount };
+        let member = |c: &Config, settings| OrderMember { device: c.key().public(), seal_key: Hex32(c.seal().public()), settings };
+        let create = sign(None, by, Action::CreatePool { name: "p".into(), copies: None,
+            members: vec![member(&a, settings(KeepMode::Used, None, false))] }, now);
+        let (mut log, _) = Log::found(&root, &a.as_device(), Founding { passkeys: vec![passkey(7).0], create }, now).unwrap();
+        let add = sign(Some(root.public()), by, Action::AddBackups { members: vec![member(&b, settings(KeepMode::All, None, false))] }, now);
+        let ring = log.view().unlock(&by, &a.seal());
+        log.carry_out(&a.key(), add, &ring, now).unwrap();
+        b.init(&home, &log).unwrap();
+        let core = running(&home).await;
+        assert!(core.role() == Some(Role::Storage) && core.pool_key().is_none());
+        let limit = |bytes, at| sign(Some(root.public()), me, Action::SetDevice { device: me, settings: settings(KeepMode::All, bytes, false) }, now + at);
+        let (first, second) = (limit(Some(5 << 30), 0), limit(None, 1));
+        let mut forged = first.clone();
+        forged.order.action = Action::SetDevice { device: me, settings: settings(KeepMode::All, Some(1), false) };
+        assert!(core.run_order(&forged.order, &forged.assertion).is_err());
+        core.run_order(&first.order, &first.assertion).unwrap();
+        assert_eq!(core.status().cache_limit, 5 << 30);
+        assert_eq!(core.run_order(&first.order, &first.assertion).unwrap(), DONE_BEFORE);
+        core.run_order(&second.order, &second.assertion).unwrap();
+        assert!(core.set.whole_disk() && core.service_snapshot().settings.unwrap().settings.limit.is_none());
+        assert!(core.run_order(&first.order, &first.assertion).is_err(), "an old order must not undo a newer one");
+        // Nothing that makes it more than that, and nothing that needs the key.
+        let saved = std::fs::read(home.join("settings.json")).unwrap();
+        for action in [Action::SetDevice { device: me, settings: settings(KeepMode::All, None, true) },
+            Action::SetDevice { device: me, settings: settings(KeepMode::Used, None, false) },
+            Action::SetCacheDays { device: me, days: 1 }, Action::SetOffline { device: me, on: true },
+            Action::SetCopies { previous: 2, copies: 1 }, Action::SetHistory { previous: 90, days: 1 }, Action::RemoveDevice { device: by },
+            Action::AddDevices { members: vec![member(&config("x"), settings(KeepMode::Used, None, false))] }]
+        {
+            let s = sign(Some(root.public()), me, action, now + 2);
+            assert!(core.run_order(&s.order, &s.assertion).is_err(), "{:?}", s.order.action);
+        }
+        assert_eq!(std::fs::read(home.join("settings.json")).unwrap(), saved);
+        assert_eq!(core.members.read().unwrap().log.ops().len(), log.ops().len());
         end(core).await;
         std::fs::remove_dir_all(home).unwrap();
     }

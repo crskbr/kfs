@@ -1844,7 +1844,7 @@ fn connection_note(p: &node::PeerStatus) -> &'static str {
 fn print_status(s: &node::Status) {
     let storage = s.role.as_deref() == Some("storage");
     let item = if storage { "blob" } else { "file" };
-    let role = if s.governed && !storage && s.role.is_some() { "member" } else { s.role.as_deref().unwrap_or("not a member yet") };
+    let role = if s.governed && storage { "backup server" } else if s.governed && s.role.is_some() { "member" } else { s.role.as_deref().unwrap_or("not a member yet") };
     let scope = if storage { " wanted" } else { "" };
     println!("Pool {:?}: {}{scope}, this device is {role}{}", s.pool, item_count(s.files, item), puddle_note(&s.puddle));
     if let Some(w) = &s.waiting {
@@ -1899,7 +1899,7 @@ fn print_status(s: &node::Status) {
     for p in &s.peers {
         let state = if p.online { "online" } else { "offline" };
         let role = if s.governed {
-            if p.keeper { "keeps everything, ".into() } else { String::new() }
+            if p.role == "storage" { "backup server, ".into() } else if p.keeper { "keeps everything, ".into() } else { String::new() }
         } else {
             format!("{}, ", p.role)
         };

@@ -6,8 +6,9 @@
 #   docker compose up -d
 #   docker compose exec puddle puddle up      # sign in to the console
 #
-# Then add it to a pool in the console as a storage server. To sign in without a browser, put a
-# sign-in key from the console in a file named .env next to this one, as PUDDLE_KEY=<key>.
+# Then add it to a pool in the console: as a backup server, which cannot read any file, or as a
+# storage server, which has the pool's key. To sign in without a browser, put a sign-in key from
+# the console in a file named .env next to this one, as PUDDLE_KEY=<key>.
 #
 # Without the console: make an invite on an admin device with `puddle invite --role storage` and
 # put it in .env as PUDDLE_JOIN=<invite>, with the space it may use for each pool as
@@ -41,6 +42,7 @@ services:
 
     # To also show pools as folders, for other containers to use, create /srv/puddle owned by
     # PUID:PGID, remove --no-mount above, uncomment the lines below and choose "Always-on server" in the console.
+    # A backup server never shows a folder.
     # With invites, use an editor or reader invite instead.
     # See "Give another Docker container access to a pool" in the README.
     #  - /srv/puddle:/data/puddle:rshared

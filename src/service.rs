@@ -1002,6 +1002,9 @@ pub struct ReportRequest {
     /// This version understands `accept_pool`. An older one cannot read a list with that order.
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_accept_pools: bool,
+    /// The same for `add_backups`. It also knows the backup servers in a pool, and can remove one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_add_backups: bool,
 }
 
 impl ReportRequest {
@@ -1117,6 +1120,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         join: None,
         pinned: Vec::new(),
         can_accept_pools: true,
+        can_add_backups: true,
     }
 }
 

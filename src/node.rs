@@ -3041,6 +3041,7 @@ impl Core {
         let person = self.members.read().unwrap().view.enrolled.get(&self.ep.id()).map(|&(person, _)| person);
         // Read before the lock below is held: taking it twice can deadlock with a writer.
         let (target, keep) = (self.copies_target(), self.keep_history());
+        let backup = role == Some(Role::Storage);
         let reported = self.members.read().unwrap().view.governed.as_ref().and_then(|g| {
             let mut settings = g.settings.get(&self.ep.id())?.clone();
             settings.limit = self.set.cache_set();
@@ -3048,6 +3049,11 @@ impl Core {
             // A phone does not keep everything, even if told to.
             if self.set.transient || settings.keep != crate::orders::KeepMode::All {
                 settings.keep = if self.set.recent() { crate::orders::KeepMode::Recent } else { crate::orders::KeepMode::Used };
+            }
+            // A backup server takes no order but one for its own limit, and has no such settings.
+            if backup {
+                return Some(crate::service::ReportedSettings { settings, can_set_copies: false, history_days: None, short_bytes: None,
+                    cache_days: None, offline: None })
             }
             Some(crate::service::ReportedSettings { settings, can_set_copies: true,
                 history_days: Some(keep.days().unwrap_or(0)),
