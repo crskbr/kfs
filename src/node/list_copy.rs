@@ -557,7 +557,7 @@ mod tests {
         assert!(keep_unknown(&home, now, 0).is_none());
         assert_ne!(mark_restored(&home).unwrap(), slot);
         assert!(keep_unknown(&home, now, 0).unwrap() > now + KEEP_UNKNOWN / 2);
-        for (at, kept) in [(now_ms() - KEEP_UNKNOWN - 1, false), (u64::MAX, true)] {
+        for (at, kept) in [(now - KEEP_UNKNOWN - 1, false), (u64::MAX, true)] {
             std::fs::write(restored_path(&home), serde_json::to_vec(&at).unwrap()).unwrap();
             assert_eq!(keep_unknown(&home, now, 0).unwrap() > now, kept);
         }
