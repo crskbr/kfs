@@ -73,9 +73,9 @@ lists that is still in the store, which has the long history too. Changes of the
 then be missing until another device sends them. So for 30 days the device drops no blob that the
 list does not name, and it counts its writes under a new name, since it may have used the next
 numbers already. The storage devices still have the list that this device announced last. So it
-announces nothing until it has read that, for at most ten minutes, or until the others had 15 seconds
-to name one and did not.
-It asks for it with an announcement numbered 0, which older versions ignore. Those send the last
+announces nothing until it has read the newest one that they name, for at most ten minutes, or until
+the device that came last had 15 seconds to name one and did not. A restart goes on with this.
+It asks with an announcement numbered 0, which older versions ignore. Those send the last
 one only when a device connects. A missing `index.json` is a loss too, and not a new pool, if either is there.
 
 The index has the newest 30 replaced versions of each file. The others are in a second listing, which `history.json` points to. It is split by

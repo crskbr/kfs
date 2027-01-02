@@ -143,10 +143,22 @@ def list_restored(t):
     until("the box has the late file", lambda: a.status()["copies"]["short_bytes"] == 0 and box.status()["files"] == 21, 60)
     a.stop(signal.SIGKILL)
     shutil.rmtree(a.home / "blobs")
+    # The first start finds nobody who could know the list, and ends before anybody does. The box is
+    # only held, since without discovery a restart would part them for good.
+    box.proc.send_signal(signal.SIGSTOP)
+    try:
+        a.start()
+        until("alice has the old list", lambda: a.status()["files"] == 20, 30)
+        (a.work / "meanwhile.bin").write_bytes(late[:1000])
+        until("the new file is listed", lambda: a.status()["files"] == 21, 30)
+        time.sleep(5)
+        a.stop()
+    finally:
+        box.proc.send_signal(signal.SIGCONT)
     a.start()
-    until("the late file is back", lambda: a.status()["files"] == 21, 90)
-    until("alice has copies again", lambda: a.status()["copies"]["short_bytes"] == 0 and verified(a)["verified"] == 21, 120)
-    assert verified(box)["verified"] == 21, "the box dropped files that the restored list did not name"
+    until("the late file is back", lambda: a.status()["files"] == 22, 90)
+    until("alice has copies again", lambda: a.status()["copies"]["short_bytes"] == 0 and verified(a)["verified"] == 22, 120)
+    assert verified(box)["verified"] == 22, "the box dropped files that the restored list did not name"
     t.ok("the list that the box had kept brought back the files that the copy did not have")
 
 
