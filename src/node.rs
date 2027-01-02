@@ -607,10 +607,15 @@ fn write_slot(home: &std::path::Path) -> Result<u64> {
 
 /// What the clocks of other members say about the time, for a device whose own may be
 /// wrong. `heard` holds the time in each one's last announcement. It cannot be earlier
-/// than what most of them said, but one that is wrong must not decide.
+/// than what most of them said, but one that is wrong must not decide. Where there is only
+/// one, it is believed up to a year ahead, or in full if this clock was clearly never set.
 fn at_least(now: u64, mut heard: Vec<u64>) -> u64 {
+    const YEAR: u64 = 365 * 24 * 3600 * 1000;
+    /// The start of 2025.
+    const SET: u64 = 1_735_689_600_000;
     heard.sort_by_key(|t| std::cmp::Reverse(*t));
-    now.max(heard.get(1).or(heard.first()).copied().unwrap_or(0))
+    let heard = heard.get(1).or(heard.first()).copied().unwrap_or(0);
+    now.max(if now < SET { heard } else { heard.min(now.saturating_add(YEAR)) })
 }
 
 /// The time by which old versions expire, or None while nobody can confirm it. `online`
@@ -619,7 +624,7 @@ fn agreed(now: u64, mut online: Vec<u64>, alone: bool) -> Option<u64> {
     online.sort();
     match online.len() {
         0 => alone.then_some(now),
-        n => Some(now.min(online[(n - 1) / 2] + 2 * HEARTBEAT.as_millis() as u64)),
+        n => Some(now.min(online[(n - 1) / 2].saturating_add(2 * HEARTBEAT.as_millis() as u64))),
     }
 }
 
@@ -1504,7 +1509,10 @@ impl Core {
             if result.is_ok() {
                 old.extend(st.kept.insert(id, keep.clone()).unwrap_or_default());
             } else {
-                st.tried.insert(id, keep.clone());
+                // Nothing to remember, also of the many devices that are not members.
+                if !keep.is_empty() {
+                    st.tried.insert(id, keep.clone());
+                }
                 if let Some(kept) = st.kept.get(&id) {
                     old.retain(|h| !kept.contains(h));
                 }
@@ -3033,6 +3041,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn announcements_of_strangers_leave_nothing_behind() {
+        let solo = testing::Solo::new("strangers").await;
+        for _ in 0..20 {
+            let key = SecretKey::generate();
+            let ann = Announcement::new(EndpointAddr::new(key.public()), now_ms(), Hash::new("log"), Hash::new("holds"));
+            assert!(solo.core.load_peer(&ann, false, vec![]).await.is_err());
+        }
+        let st = solo.core.state.read().unwrap();
+        assert!(st.tried.is_empty() && st.peers.is_empty() && st.kept.is_empty());
+        drop(st);
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_list_over_the_limits_does_not_stop_the_pool_or_leaving() {
         let solo = testing::Solo::new("heads").await;
         solo.share("good", b"good").await;
@@ -3081,6 +3103,10 @@ mod tests {
         assert_eq!(at_least(now, vec![now + year, now - 1, now - 2]), now);
         assert_eq!(at_least(5_000, vec![now]), now);
         assert_eq!(at_least(now, vec![]), now);
+        // The only other member may be wrong too.
+        assert_eq!(at_least(now, vec![now + 5]), now + 5);
+        assert_eq!(at_least(now, vec![u64::MAX]), now + year);
+        assert_eq!(agreed(now, vec![u64::MAX], false), Some(now));
         // Expiry: only when others agree that it is this late.
         assert!(agreed(now + year, vec![now, now - 1], false).unwrap() < now + year);
         assert!(agreed(now, vec![now + year, now], false).unwrap() <= now);

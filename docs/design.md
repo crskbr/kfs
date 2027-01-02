@@ -80,7 +80,8 @@ this device's list. Older builds ignore the file and keep nothing. Two cases are
   until older entries expire, and this device goes on showing the version it had.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
-the time that other members' announcements show. A device drops old versions only while
+the time that other members' announcements show. The time of the only other member is believed up to a year ahead, or in
+full on a device whose own clock says it is before 2025. A device drops old versions only while
 members that are online agree on the time, unless it is the only member. The newest
 announcement of a device wins, so one whose clock was ahead continues from its own last
 announcement, which other members send back to it.
