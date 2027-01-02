@@ -487,6 +487,9 @@ struct CachedCounts {
     at: Instant,
 }
 
+#[cfg(test)]
+thread_local! { static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub struct Core {
     pub(crate) tasks: tasks::Tasks,
     /// Self-reference for spawning background read-ahead from `&self`. Never holds a strong count.
@@ -2423,6 +2426,8 @@ impl Core {
     }
 
     fn rebuild(&self) {
+        #[cfg(test)]
+        REBUILDS.with(|n| n.set(n.get() + 1));
         // Hold the tree for the whole rebuild: a change made through the mount patches
         // both the index and the tree, and must not fall in between.
         let mut tree = self.tree.write().unwrap();
@@ -3435,6 +3440,32 @@ mod tests {
         storage.saved.write().unwrap().cache = Some(1 << 20);
         assert_eq!((storage.cache_limit(), storage.cache_limited()), (1 << 20, true));
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[tokio::test]
+    async fn ordinary_moves_match_rebuilding_without_a_pass_per_move() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-moves-{:016x}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
+        let set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        let h = Hash::new("file");
+        core.state.write().unwrap().blobs.insert(h, storage::Item { bytes: 1, complete: true, used: Instant::now() });
+        core.put_link("f0", FileBody::new(h, 1, [1; 32], [2; 32], false));
+        let before = REBUILDS.with(|n| n.get());
+        for i in 0..64 {
+            core.rename(&format!("f{i}"), &format!("f{}", i + 1));
+            let tree = core.tree.read().unwrap();
+            let st = core.state.read().unwrap();
+            let full = Tree::build(&st.index.records, &Core::missing(&st), &tree, now_ms());
+            assert_eq!(tree.nodes, full.nodes);
+            assert_eq!(tree.unavailable, full.unavailable);
+            assert_eq!(tree.conflicts, full.conflicts);
+        }
+        assert_eq!(REBUILDS.with(|n| n.get()), before);
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
     }
 
     #[tokio::test]

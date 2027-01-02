@@ -1493,6 +1493,30 @@ impl Core {
                 index.write_over(&to, over, me, Body::File(f.clone()), *mtime, now);
             }
         });
+        // The usual move of a single, available file to a free name cannot
+        // rearrange conflict names. Use the committed head (including its mtime).
+        if let [(path, _, _)] = files.as_slice() && path == from && dirs.is_empty()
+            && sources[0].0 == from && targets[0] == (to.to_owned(), None)
+        {
+            let mut tree = self.tree.write().unwrap();
+            let st = self.state.read().unwrap();
+            let heads = |p: &str| st.index.records.get(p).map(|r| r.heads.as_slice());
+            if tree.conflicts.is_empty() && tree.unavailable == 0
+                && tree.find(to).is_none()
+                && tree.find(from).is_some_and(|n| matches!(n.kind, crate::index::Kind::File(_)))
+                && matches!(heads(from), Some([h]) if matches!(h.body, Body::Deleted))
+                && let Some([head]) = heads(to)
+                && let Body::File(f) = &head.body
+                && st.file_available(f)
+            {
+                let now = now_ms();
+                tree.remove(from, now);
+                tree.put_file(to, f.clone(), head.mtime, now);
+                drop((st, tree));
+                self.changed();
+                return;
+            }
+        }
         self.rebuild();
     }
 
