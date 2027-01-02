@@ -246,6 +246,9 @@ struct State {
     /// On a storage device: editors heard from in an earlier run whose `wanted` list is not
     /// loaded yet, with that announcement. It is None if `peers.bin` could not be read.
     awaited: HashMap<EndpointId, Option<Signed>>,
+    /// What earlier runs heard from each device. Its lists may be gone from the store, but the
+    /// next start still needs its address.
+    heard_before: Vec<Signed>,
     /// False while some listing or snapshot could not be read, so `wanted` has gaps.
     wanted_known: bool,
     /// The index version used for wanted and mine.
@@ -1082,6 +1085,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     }
     joins.serve(&core);
     shares.serve(&core);
+    core.state.write().unwrap().heard_before.clone_from(&known);
     for s in known {
         core.accept(s, false, vec![]);
     }
@@ -1387,7 +1391,7 @@ impl Core {
             }
             if self.copied.recovering() {
                 let c = self.clone();
-                tokio::spawn(self.tasks.track(async move { c.recover_own(a, via).await }));
+                tokio::spawn(self.tasks.until_stop(async move { c.recover_own(a, via).await }));
             }
             return;
         }
@@ -1403,6 +1407,7 @@ impl Core {
                 && let Some(known) = st.peers.get(&id).map(|p| p.signed.clone())
             {
                 drop(st);
+                if !self.copied.may_tell(id) { return }
                 // It lost its own list and asks for what it said last.
                 let c = self.clone();
                 tokio::spawn(self.tasks.track(async move { c.relay(known).await }));
@@ -1860,6 +1865,8 @@ impl Core {
 
     async fn publish_once(&self, last: &mut Published, deadline: Option<Instant>) -> Result<()> {
         self.refresh_blobs().await?;
+        // Before the list is read for this pass, which then has all that was recovered.
+        let recovering = self.copied.recovering();
         let lost = std::mem::take(&mut *self.relist.lock().unwrap());
         if !lost.is_empty() {
             // Written again below, with the same contents.
@@ -1972,7 +1979,7 @@ impl Core {
         // wanted list than the last one: union the last published list with everything known
         // now so new files still reach storage, or publish none if the last list is unavailable.
         if self.edits() {
-            self.recall_wanted(last);
+            let recalled = self.recall_wanted(last);
             let wanted = {
                 let st = self.state.read().unwrap();
                 let state_ver = TrackedRead::version(&st);
@@ -1989,7 +1996,7 @@ impl Core {
                     let has_new = st.wanted.iter().any(|(h, s)| prev.blobs.get(h) != Some(s));
                     // An old version may have been restored.
                     let back = prev.past.iter().flatten().any(|h| st.wanted.contains_key(h) && !st.past.contains(h));
-                    if has_new || back {
+                    if has_new || back || recalled {
                         let mut union = prev.blobs.clone();
                         union.extend(st.wanted.iter().map(|(h, s)| (*h, *s)));
                         // An unread list may name any of them, so do not call any of them old.
@@ -2015,12 +2022,13 @@ impl Core {
 
         // Others forget this device's last list when they hear of a new one, and it may have
         // more than the one that was restored here.
-        if self.copied.recovering() {
+        if recovering {
             // Number 0 is older than any, so this only asks for the newest. Older versions ignore
             // it, and send what they know when this device connects.
             self.relay(Signed::new(&Announcement::new(self.addr(), 0, log, log), &self.key, &self.pool)).await;
             return Ok(());
         }
+        self.recovered();
         let holds = last.holds.as_ref().expect("just stored").2;
         let mut ann = Announcement::new(self.addr(), self.tick(), log, holds);
         if self.edits() {
@@ -2250,7 +2258,11 @@ impl Core {
                 .filter_map(|(id, s)| Some((s.clone()?, id.to_string())));
             // Each heartbeat has a new time, and the free space hardly ever stays the same.
             let says = |p: &Peer| format!("{:?}", Announcement { seq: 0, free: 0, ..p.ann.clone() });
-            let mut all: Vec<_> = st.peers.values().map(|p| (p.signed.clone(), says(p))).chain(awaited).collect();
+            let unread = st.heard_before.iter().filter_map(|s| {
+                let id = s.open(&self.pool).ok()?.addr.id;
+                (!st.peers.contains_key(&id) && !st.awaited.contains_key(&id) && self.gate.allows(&id)).then(|| (s.clone(), id.to_string()))
+            });
+            let mut all: Vec<_> = st.peers.values().map(|p| (p.signed.clone(), says(p))).chain(awaited).chain(unread).collect();
             all.sort_by(|a, b| a.1.cmp(&b.1));
             all.into_iter().unzip()
         };
@@ -3429,6 +3441,36 @@ mod tests {
         assert_eq!(saved().seq, 5);
         core.state.write().unwrap().peers.clear();
         core.save_changed_peers();
+        assert!(saved_peers(&home).unwrap().is_empty(), "a removed device stays in the list");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_device_whose_lists_are_gone_is_still_known_after_restarts() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-heard-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
+        let open = async || {
+            let set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled, Discovery::default(), Default::default());
+            let (_tx, mut stop) = watch::channel(false);
+            start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+        };
+        let core = open().await?;
+        let bob = Config::new(core.pool, "test".into(), "bob".into());
+        core.change_members(|log, _| log.add(&core.key, bob.as_device(), Role::Editor, now_ms()))?;
+        let pool = core.pool;
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        let ann = Announcement::new(EndpointAddr::new(bob.key().public()), now_ms(), Hash::new("log"), Hash::new("holds"));
+        std::fs::write(home.join("peers.bin"), postcard::to_stdvec(&vec![Signed::new(&ann, &bob.key(), &pool)])?)?;
+        for _ in 0..2 {
+            let core = open().await?;
+            core.stop(Instant::now() + Duration::from_secs(2)).await;
+            assert_eq!(saved_peers(&home).unwrap().len(), 1, "its address is lost");
+        }
+        let core = open().await?;
+        core.change_members(|log, ring| log.remove(&core.key, bob.key().public(), ring, now_ms()))?;
+        core.save_peers();
         assert!(saved_peers(&home).unwrap().is_empty(), "a removed device stays in the list");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home).ok();

@@ -15,6 +15,10 @@ const KEEP_UNKNOWN: u64 = 30 * 24 * 60 * 60 * 1000;
 const LAST_LIST_ASK: Duration = Duration::from_secs(15);
 /// And how long for that list itself, which may be large.
 const LAST_LIST_READ: Duration = Duration::from_secs(10 * 60);
+/// How many of its own announcements a device looks into after a restore.
+const MAX_NAMED: usize = 8;
+/// How often to tell a device what it announced last.
+const TELL_AGAIN: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -30,6 +34,11 @@ fn copy_path(home: &std::path::Path) -> PathBuf {
 
 fn restored_path(home: &std::path::Path) -> PathBuf {
     home.join("filelist-restored.json")
+}
+
+/// There until this device has the list that it announced last, or gave up waiting for it.
+fn recovering_path(home: &std::path::Path) -> PathBuf {
+    home.join("filelist-recovering")
 }
 
 fn save(home: &std::path::Path, key: KeyId, pool_key: &Key, parts: Vec<Option<Vec<u8>>>, older: Option<Vec<Option<Vec<u8>>>>) -> Result<()> {
@@ -162,9 +171,16 @@ pub(super) async fn load_list(store: &Store, home: &std::path::Path, ring: &Ring
 /// Remember that the list came from the copy. Returns the new name for counting writes: numbers
 /// used since the copy was made must not be used again.
 pub(super) fn mark_restored(home: &std::path::Path) -> Result<u64> {
+    write_durable(&recovering_path(home), b"")?;
     write_durable(&restored_path(home), &serde_json::to_vec(&now_ms())?)?;
     std::fs::remove_file(home.join("life.json")).ok();
     write_slot(home)
+}
+
+/// Whether a restore was not finished, also by a run before this one.
+pub(super) fn unfinished(home: &std::path::Path) -> bool {
+    // An error is no proof that it was.
+    recovering_path(home).try_exists().unwrap_or(true)
 }
 
 /// Until when blobs here that the list does not name may belong to changes that it is missing.
@@ -195,16 +211,34 @@ pub(super) struct Copied {
     reading: tokio::sync::Mutex<()>,
     /// What this device announced last as wanted, for the next announcement.
     wanted: Mutex<Option<(Hash, HashMap<Hash, u64>)>>,
+    /// When others were told what they announced last.
+    told: Mutex<HashMap<EndpointId, Instant>>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Recover {
-    /// When another device was first there to ask.
-    met: Option<Instant>,
+    /// When a device was first there to ask, and when one came last.
+    met: Option<(Instant, Instant)>,
     /// When one first named a list.
     heard: Option<Instant>,
-    /// The time in the newest own announcement that was read.
+    /// Own announcements by time, and who has them.
+    named: BTreeMap<u64, (Announcement, HashSet<EndpointId>)>,
+    /// The time in the newest one that was read.
     read: Option<u64>,
+}
+
+impl Recover {
+    fn name(&mut self, a: Announcement, via: Vec<EndpointId>) {
+        self.heard.get_or_insert_with(Instant::now);
+        self.named.entry(a.seq).or_insert_with(|| (a, HashSet::new())).1.extend(via);
+        while self.named.len() > MAX_NAMED { self.named.pop_first(); }
+    }
+
+    /// The announcements newer than what was read, the newest first.
+    fn unread(&self) -> Vec<(Announcement, Vec<EndpointId>)> {
+        self.named.iter().rev().filter(|(seq, _)| self.read.is_none_or(|read| **seq > read))
+            .map(|(_, (a, via))| (a.clone(), via.iter().copied().collect())).collect()
+    }
 }
 
 impl Copied {
@@ -214,7 +248,8 @@ impl Copied {
 
     pub(super) fn met(&self) {
         if let Some(r) = self.recover.lock().unwrap().as_mut() {
-            r.met.get_or_insert_with(Instant::now);
+            let now = Instant::now();
+            r.met.get_or_insert((now, now)).1 = now;
         }
     }
 
@@ -222,13 +257,21 @@ impl Copied {
     /// it there is no hurry. One that is there says at once what it knows of this device.
     pub(super) fn recovering(&self) -> bool {
         let mut recover = self.recover.lock().unwrap();
-        if recover.is_some_and(|r| match r.heard {
+        if recover.as_ref().is_some_and(|r| match r.heard {
             Some(at) => at.elapsed() > LAST_LIST_READ,
-            None => r.met.is_some_and(|at| at.elapsed() > LAST_LIST_ASK),
+            // The one that came last may be the one that has it.
+            None => r.met.is_some_and(|(first, last)| last.elapsed() > LAST_LIST_ASK || first.elapsed() > LAST_LIST_READ),
         }) {
             *recover = None;
         }
         recover.is_some()
+    }
+
+    /// Whether to tell this device again what it announced last.
+    pub(super) fn may_tell(&self, id: EndpointId) -> bool {
+        let mut told = self.told.lock().unwrap();
+        told.retain(|_, at| at.elapsed() < TELL_AGAIN);
+        told.insert(id, Instant::now()).is_none()
     }
 }
 
@@ -243,34 +286,43 @@ impl Core {
         self.copied.database.get().is_some_and(|was| was.is_some() && *was != database(&self.set.home))
     }
 
-    /// Read the lists this device announced last from the members that still have them.
+    /// Read the lists this device announced last from the members that still have them, the newest
+    /// first. Whoever names an older one, by mistake or not, does not end the wait for the newest.
     pub(super) async fn recover_own(self: &Arc<Self>, a: Announcement, via: Vec<EndpointId>) {
-        let reading = self.copied.reading.lock().await;
-        if self.copied.recover.lock().unwrap().is_none_or(|r| r.read.is_some_and(|read| read >= a.seq)) {
-            return;
+        if a.index.is_none() { return }
+        {
+            let mut recover = self.copied.recover.lock().unwrap();
+            let Some(r) = recover.as_mut() else { return };
+            r.name(a, via);
         }
-        if a.index.is_some() && let Some(r) = self.copied.recover.lock().unwrap().as_mut() {
-            r.heard.get_or_insert_with(Instant::now);
-        }
-        let result = self.read_own(&a, &via).await;
-        drop(reading);
-        match result {
-            Ok(()) => {
-                let first = {
-                    let mut recover = self.copied.recover.lock().unwrap();
-                    let Some(r) = recover.as_mut() else { return };
-                    r.read.replace(a.seq.max(r.read.unwrap_or(0))).is_none()
-                };
-                if first {
-                    tracing::info!("read the file list that this device announced last from another device");
-                    // Another device may have a newer one.
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    *self.copied.recover.lock().unwrap() = None;
-                    self.publish.notify_one();
+        let Ok(_one) = self.copied.reading.try_lock() else { return };
+        let mut settled = false;
+        while self.copied.recovering() {
+            let unread: Vec<_> = {
+                let mut recover = self.copied.recover.lock().unwrap();
+                let Some(r) = recover.as_ref() else { return };
+                let unread = r.unread();
+                if unread.is_empty() && settled {
+                    *recover = None;
+                    break;
+                }
+                unread
+            };
+            // Another device may name a newer one.
+            settled = unread.is_empty();
+            for (a, via) in unread {
+                match self.read_own(&a, &via).await {
+                    Ok(()) => {
+                        if let Some(r) = self.copied.recover.lock().unwrap().as_mut() { r.read = Some(a.seq); }
+                        tracing::info!("read a file list that this device announced before, from another device");
+                        break;
+                    }
+                    Err(e) => tracing::debug!("a list that this device announced is unavailable: {e:#}"),
                 }
             }
-            Err(e) => tracing::debug!("the list that this device announced last is unavailable: {e:#}"),
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
+        self.publish.notify_one();
     }
 
     async fn read_own(self: &Arc<Self>, a: &Announcement, via: &[EndpointId]) -> Result<()> {
@@ -297,9 +349,19 @@ impl Core {
         Ok(())
     }
 
+    /// The restored list is saved with all that could be read, so a restart need not ask again.
+    pub(super) fn recovered(&self) {
+        if let Err(e) = std::fs::remove_file(recovering_path(&self.set.home))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("removing the mark of an unfinished restore: {e}");
+        }
+    }
+
     /// Have the next list of what is wanted take in what this device said before it lost its own.
-    pub(super) fn recall_wanted(&self, last: &mut Published) {
-        let Some((hash, blobs)) = self.copied.wanted.lock().unwrap().take() else { return };
+    /// Returns whether there was anything, which then has to be stored here.
+    pub(super) fn recall_wanted(&self, last: &mut Published) -> bool {
+        let Some((hash, blobs)) = self.copied.wanted.lock().unwrap().take() else { return false };
         match &mut last.wanted {
             Some(w) => {
                 w.blobs.extend(blobs);
@@ -308,6 +370,7 @@ impl Core {
             None => last.wanted = Some(Wanted { blobs, past: None, hash }),
         }
         last.wanted_state = None;
+        true
     }
 
     async fn own_parts(&self, root: Hash, via: &[EndpointId]) -> Result<Vec<(Hash, Vec<u8>)>> {
@@ -379,6 +442,42 @@ mod tests {
         let hash = store.blobs().add_bytes(postcard::to_stdvec(&root).unwrap()).with_named_tag("own/root").await.unwrap().hash;
         save_index(store, home, id, hash, None).await.unwrap();
         parts
+    }
+
+    #[test]
+    fn an_old_announcement_does_not_stand_in_for_the_newest() {
+        let key = SecretKey::generate();
+        let named = |seq| Announcement::new(EndpointAddr::new(key.public()), seq, Hash::new(b"log"), Hash::new(b"holds"));
+        let seqs = |r: &Recover| r.unread().iter().map(|(a, _)| a.seq).collect::<Vec<_>>();
+        let (one, two) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let mut r = Recover::default();
+        r.name(named(5), vec![one]);
+        r.read = Some(5);
+        r.name(named(3), vec![one]);
+        assert!(seqs(&r).is_empty());
+        r.name(named(9), vec![one]);
+        r.name(named(7), vec![one]);
+        r.name(named(9), vec![two]);
+        assert_eq!(seqs(&r), [9, 7]);
+        assert_eq!(r.unread()[0].1.len(), 2, "both are asked");
+        for seq in 10..40 { r.name(named(seq), vec![one]); }
+        assert_eq!(seqs(&r), (40 - MAX_NAMED as u64..40).rev().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_wait_starts_again_with_each_device_until_one_names_a_list() {
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        let wait = |met, heard| {
+            let c = Copied::default();
+            *c.recover.lock().unwrap() = Some(Recover { met, heard, ..Default::default() });
+            c.recovering()
+        };
+        assert!(wait(None, None), "nobody is there to hear it");
+        assert!(wait(Some((ago(60), ago(3))), None), "the last one may have it");
+        assert!(!wait(Some((ago(60), ago(16))), None));
+        assert!(!wait(Some((ago(601), ago(3))), None), "not for good");
+        assert!(wait(Some((ago(60), ago(60))), Some(ago(50))));
+        assert!(!wait(Some((ago(700), ago(700))), Some(ago(601))));
     }
 
     #[tokio::test(flavor = "multi_thread")]

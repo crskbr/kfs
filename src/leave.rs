@@ -42,6 +42,7 @@ pub const OWN_FILES: &[&str] = &[
     "spared.bin",
     "filelist.bin",
     "filelist-restored.json",
+    "filelist-recovering",
     "wanted.json",
     "departed.bin",
     "work.json",
