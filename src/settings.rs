@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::write_private;
+use crate::config::write_durable;
 
 pub const DEFAULT_CACHE: u64 = 5 << 30;
 
@@ -125,7 +125,7 @@ pub(crate) fn for_phone(new: &crate::orders::DeviceSettings) -> crate::orders::D
 
 /// Apply a whole `puddle set` command in one rename, including a cache reset.
 pub fn update(home: &Path, changes: Saved, reset_cache: bool) -> Result<()> {
-    // Lock the directory because write_private replaces the settings file.
+    // Lock the directory because write_durable replaces the settings file.
     let dir = std::fs::File::open(home)?;
     dir.lock()?;
     let mut map = read_map(home)?;
@@ -137,7 +137,8 @@ pub fn update(home: &Path, changes: Saved, reset_cache: bool) -> Result<()> {
     if reset_cache {
         map.remove("cache");
     }
-    write_private(&path(home), &serde_json::to_vec_pretty(&map)?)
+    // A power cut must not leave it empty, which would lose the cache limit and the mount setting.
+    write_durable(&path(home), &serde_json::to_vec_pretty(&map)?)
 }
 
 #[cfg(test)]

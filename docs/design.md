@@ -636,7 +636,16 @@ blob of its own.
 - **Departed editors.** A storage device keeps a departed editor's `wanted` list for 30 days.
   After that it keeps it while a remaining editor does not know chunks or has not published
   `wanted`. The list is in `departed.bin`, with the time of the last departure and a checksum.
-  Editors need that time to merge the departed editor's last index and fetch its chunk lists.
+  Editors that already merged the departed editor's last index need that time to publish what
+  they need of it.
+- **What a departed editor had not passed on is lost.** Only devices with the pool key can merge
+  its index, and none accepts the list of a device that is no longer a member: it could have
+  changed it after it was removed, and nothing signed before the removal says which list was
+  its last. Every device lets go of the listings it kept for a removed member. So `puddle leave`
+  refuses until other editors' published lists hold every current version and conflict in this
+  device's list. History is not compared, since each device prunes it by its own clock. An older
+  build's list is read the same way. `puddle remove` can only warn, when the removed device was
+  not online or its last list was not read. A removal in the console does not warn.
   If `departed.bin` is damaged, the device keeps every copy. It saves the time it found the
   damage, and the same rule clears the flag and removes the file. Nothing is evicted until then.
 - **After a restart.** A storage device drops nothing as unneeded until it has the `wanted` list
@@ -707,7 +716,10 @@ An unstable device can supply a download, even the only copy, but never counts t
 the target. It offers no free space and makes no automatic replicas. It can still cache
 what it reads and download explicitly kept paths. Replication and eviction use online
 members. The checks before leaving also remember offline copies for 30 days on ordinary
-devices.
+devices. A device that slept takes every peer for offline until it hears from it again: the
+clock that times heartbeats stands still during sleep, so the wall clock is compared with it. Like eviction, leaving does not trust the list of what the pool needs while it is
+incomplete or older than the latest change to the index: every blob without another counted
+copy then stands in the way.
 
 Status reports current files for a readable pool, and wanted encrypted blobs on a storage
 device. The online protection check needs the configured number of stable holders of every

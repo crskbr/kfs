@@ -30,6 +30,10 @@ pub fn private_home(base: &Path, name: &str) -> Result<PathBuf> {
     if base.join("config.json").try_exists()? && nfc(&pool_name(base)?) == nfc(name) {
         return Ok(base.to_owned());
     }
+    // Being left, and without its config already.
+    if crate::leave::unfinished_name(base).is_some_and(|n| nfc(&n) == nfc(name)) {
+        return Ok(base.to_owned());
+    }
     Ok(base.join("pools").join(name))
 }
 

@@ -650,6 +650,10 @@ A removed device gets no further changes and keeps every file it already had. It
 it was removed when it next tries to reach the pool. It can save its files with
 `puddle leave`.
 
+Changes that a removed device made and no device with the pool key had received are lost to
+the pool, even if a storage device has their contents. Let a computer that still works sync
+before you remove it.
+
 If `puddle status` or the Mac app says that a device was removed but **is still a member**, remove
 it again. This can happen after you use the recovery code on two devices that cannot reach each
 other, or restore an admin device from a backup. Use the recovery code on one device at a time.
@@ -771,6 +775,12 @@ files. It refuses, and says how many are affected, while any of these is true:
 - Some of your files have no other copy that counts towards replication.
 - Some data kept on behalf of the pool has no other counted copy.
 - Some files are still being indexed.
+- Your latest changes have not reached another device that can edit the pool. Bring one online
+  and wait. A reader or a storage device cannot pass them on, so if there is no other editor,
+  only `--force` leaves.
+- Puddle does not yet know what the pool still needs, and some data here is on no other device
+  it has seen. This passes by itself shortly after a start or a change. It lasts while a list
+  from another device is missing: keep Puddle running and bring the other devices online.
 
 `--force` skips the check. Leaving while Puddle is not running also needs it.
 
@@ -831,6 +841,7 @@ approval requests, print its public address with:
 Verify that address independently before giving it to a joining device.
 
 In the container `HOME` is `/data`, so data lives in `/data/.puddle`.
+After a change of `PUID`, the next start hands that folder to the new user.
 
 Published images are `ghcr.io/puddlefs/puddle:latest`, the last numbered release, and `:edge`,
 which follows `main`. To sign a container in to the console on first start, put

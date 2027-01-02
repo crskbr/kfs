@@ -321,7 +321,7 @@ impl Session {
     pub fn role(&self) -> Option<Role> { self.core.role() }
     pub fn address(&self) -> String { self.core.ticket(None).encode() }
     pub fn invite(&self, role: Role, uses: u32, days: u32) -> Result<String> { self.core.invite(role, uses, days) }
-    pub fn remove(&self, device: &str, recovery: Option<String>) -> Result<String> { self.core.remove_member(device, recovery) }
+    pub fn remove(&self, device: &str, recovery: Option<String>) -> Result<String> { self.core.remove_member(device, recovery).map(|(name, _)| name) }
     pub fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
         self.core.history(&self.core.spelled(path), offset, limit)
     }
@@ -342,10 +342,13 @@ impl Session {
         if !force {
             let mut status = self.core.fresh_status();
             status.unindexed = self.core.unshared().await?;
+            status.unmerged = self.core.unmerged().await;
             let recovery = self.core.set.home.join("recovery.key").try_exists()?;
             if recovery || leave::risks(&status).is_some() {
+                // Blobs the pool may still need count as last copies, and changes no other
+                // device has as only here.
                 return Err(Problem::UnsafeLeave {
-                    only_here: status.only_here, last_copies: status.last_copies, unindexed: status.unindexed, recovery,
+                    only_here: status.only_here.max(status.unmerged), last_copies: status.last_copies.max(status.unsure), unindexed: status.unindexed, recovery,
                 }.into());
             }
         }
