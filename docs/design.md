@@ -131,7 +131,8 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   have a program there change any file of the user. Puddle refuses to make one, and to say where
   it leads if another device made it or it was moved. ".." may only come first in a target, as
   after another link it goes up from an unknown place. Links in a trash stay on the device and
-  may lead anywhere, so a shared one may not lead to a name that stays on the device.
+  may lead anywhere, so a shared one may not lead to a name that stays on the device. A member can
+  still share a link under such a name, so only a link found on this disk may lead out.
 - A new link goes straight into the index and never into `work`, where Puddle itself could follow
   it. When a device leaves the pool, links are saved as links.
 - Changed contents are found by a scan every two seconds, and published once the file has

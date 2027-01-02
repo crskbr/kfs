@@ -38,7 +38,7 @@ use nfs3_server::{
 use nfsstat3::*;
 
 use crate::{
-    files::{Error as FileError, Files, Item, Type, mtime_ms},
+    files::{Error as FileError, Files, Item, Type, mtime_ms, shared_link_ok},
     index::{FileBody, ROOT, ino},
     node::Core,
 };
@@ -380,20 +380,22 @@ impl NfsReadFileSystem for Puddle {
         if item.kind() != Type::Link {
             return Err(NFS3ERR_INVAL);
         }
-        let target = match item {
+        let (target, shared) = match item {
             Item::Remote { body, .. } => {
                 drop(gate);
                 // Listing a folder reads all links in it, so do not wait in vain for each.
                 if !self.core.reachable(&body.hash) {
                     return Err(NFS3ERR_IO);
                 }
-                self.fetch(&body, 0..body.len()).await?.to_vec()
+                (self.fetch(&body, 0..body.len()).await?.to_vec(), true)
             }
-            Item::Local { path, .. } => fs::read_link(path).map_err(error)?.into_os_string().into_encoded_bytes(),
+            Item::Local { path, .. } => (fs::read_link(path).map_err(error)?.into_os_string().into_encoded_bytes(), false),
             Item::Dir { .. } => return Err(NFS3ERR_INVAL),
         };
-        // It may come from another device, or have been moved since.
-        if !std::str::from_utf8(&target).is_ok_and(|t| self.files.link_ok(&path, t)) {
+        // It may come from another device, or have been moved since. Only one that is on this
+        // disk was made here: another device can share a link under a private name.
+        let ok = |t: &str| if shared { shared_link_ok(&path, t) } else { self.files.link_ok(&path, t) };
+        if !std::str::from_utf8(&target).is_ok_and(ok) {
             return Err(NFS3ERR_ACCES);
         }
         Ok(nfspath3::from(target))
