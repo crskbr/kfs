@@ -82,6 +82,8 @@ const SIZES_EVERY: Duration = Duration::from_secs(30 * 60);
 const MEND_AT_ONCE: usize = 8;
 /// Good copies that may gather on the disk before they are put in place.
 const MEND_BYTES: u64 = 256 << 20;
+/// How long to wait for the store to let go of a damaged file that was replaced.
+const LET_GO: Duration = Duration::from_secs(5);
 /// The first wait before trying again to replace damaged copies. It doubles up to the usual pause.
 const MEND_AGAIN: Duration = Duration::from_secs(5);
 
@@ -454,6 +456,14 @@ impl Spare {
         let tag = store.blobs().add_path_with_opts(opts).temp_tag().await?;
         std::fs::remove_file(&file).ok();
         ensure!(tag.hash() == hash, "the good copy changed on this disk");
+        // While anything uses a blob, the store reads it from the file it has open, and that is
+        // still the damaged one. It opens the good one once they are done.
+        let end = Instant::now() + LET_GO;
+        let mut pause = Duration::from_millis(10);
+        while !matches!(check(store, hash).await, Ok(Check::Verified)) && Instant::now() < end {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(250));
+        }
         Ok(())
     }
 
@@ -738,8 +748,16 @@ mod tests {
         assert_eq!(report["issues"], json!([{ "hash": victim.to_hex().to_string(), "status": "corrupt" }]));
         assert_eq!(box_node.status().damaged, 1);
 
-        // Repair the corrupt chunk on box from alice.
+        // Repair the corrupt chunk on box from alice. While somebody reads the old copy, the store
+        // keeps that file open and would read the damage from it.
+        let mut reading = box_node.store.blobs().export_ranges(victim, 0..).stream();
+        reading.next().await.context("nothing to read")?;
+        let done = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(reading);
+        });
         let repaired = box_node.verify(true).await;
+        done.await?;
         assert_eq!(repaired["ok"], true, "{repaired}");
         assert_eq!(repaired["repaired"], 1, "{repaired}");
         assert_eq!(repaired["verified"], expected_blobs, "{repaired}");
