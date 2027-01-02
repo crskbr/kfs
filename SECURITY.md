@@ -16,7 +16,7 @@ To report a problem, open an issue that asks for a private contact. Leave the de
 | Someone with a personal credential or its backup | Ask an admin to approve one device, or enroll automatically through each admin that enabled that identity | Join a pool solely by claiming the same name |
 | Someone with an unused invite | Join with the role in the invite until it expires | Choose another role |
 | Someone with a link to a file | Download that version of that file until the link expires or is cancelled. See its name, the pool's id and the addresses of up to four devices | Read, list or test for anything else |
-| Storage device that joined with an invite (a storage box in a pool made in the console is a device of that pool, below) | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, including the size of each chunk of a large file, when they change, device names, roles, Puddle versions and builds, advertised availability, capacity, holdings and the number of current files cached by a transient device. For a large file whose link it serves, see which chunks make it up | Read file names, folders or contents, or hold a key |
+| Storage device that joined with an invite (a backup server in a pool made in the console is a device of that pool, below) | Keep encrypted files, serve them to members and to people with a link, and let in devices that have an invite. See blob sizes, including the size of each chunk of a large file, when they change, device names, roles, Puddle versions and builds, advertised availability, capacity, holdings and the number of current files cached by a transient device. For a large file whose link it serves, see which chunks make it up | Read file names, folders or contents, or hold a key |
 | Reader | Read everything in the pool | Change files |
 | Editor | Also change, delete and restore any file, and make links to files | Invite or remove others |
 | Admin | Also invite, set how long history is kept and the pool copy target, remove devices that are not admins, and remove admins it brought in | Remove other admins |
@@ -78,7 +78,7 @@ Declining a request leaves separate automatic permissions intact.
 
 ## What a storage device learns
 
-This is about the storage role. In a pool made in the console every device has the key, also a storage box.
+This is about the storage role. In a pool made in the console every device has the key, also a backup server.
 
 A storage device sees encrypted blobs, never a pool key. The member log also reveals
 public IDs used for enrollment or directory entries, the issuing admins, the granted roles and which
