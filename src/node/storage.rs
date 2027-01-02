@@ -463,6 +463,11 @@ fn leave_order(recent: bool, current: bool, used: Instant) -> (bool, Instant) {
     (recent && current, used)
 }
 
+// With no shortfall every eligible eviction is independent of its position.
+fn order_for_space<T, K: Ord>(items: &mut [T], need: u64, key: impl FnMut(&T) -> K) {
+    if need > 0 { items.sort_by_key(key); }
+}
+
 const LOW_DISK_MIN: u64 = 2 << 30;
 const LOW_DISK_MAX: u64 = 20 << 30;
 /// Copies removed are not counted as free until the blob store collects them.
@@ -2455,7 +2460,7 @@ impl Core {
                         && !flight.contains_key(*h) && b.used.elapsed() > quiet
                 })
                 .collect();
-            idle.sort_by_key(|(h, b)| leave_order(recent, heads.contains(*h), b.used));
+            order_for_space(&mut idle, need, |(h, b)| leave_order(recent, heads.contains(*h), b.used));
             let keep_unknown = st.keep_unknown.is_some_and(|until| now_ms() < until);
             let mut freed = 0u64;
             let mut room = self.room.lock().unwrap();
@@ -2630,8 +2635,9 @@ impl Core {
         let (mut blocked, mut bytes) = (0, 0u64);
         let mut moves = Vec::new();
         // Old versions only get the space that current files leave.
-        let current = st.wanted.iter().filter(|(h, _)| !st.past.contains(*h)).map(|e| (false, e));
-        let past = st.wanted.iter().filter(|(h, _)| st.past.contains(*h)).map(|e| (true, e));
+        let wanted = (!online.is_empty()).then_some(&st.wanted);
+        let current = wanted.into_iter().flatten().filter(|(h, _)| !st.past.contains(*h)).map(|e| (false, e));
+        let past = wanted.into_iter().flatten().filter(|(h, _)| st.past.contains(*h)).map(|e| (true, e));
         for (old, (hash, &size)) in current.chain(past) {
             if batch.len() >= BATCH || old && blocked > 0 {
                 break;
@@ -3840,6 +3846,18 @@ mod tests {
         let mut p = Pressure::default();
         p.dropped(t0, 4 * GIB, 0);
         assert_eq!(p.need(t0 + Duration::from_secs(1), 4 * GIB, 100 * GIB), GIB);
+    }
+
+    #[test]
+    fn idle_eviction_skips_ordering_and_preserves_all_candidates() {
+        let mut idle: Vec<_> = (0..10_000).rev().collect();
+        let mut checks = 0;
+        order_for_space(&mut idle, 0, |&n| { checks += 1; n });
+        assert_eq!(checks, 0);
+        let mut full = idle.clone();
+        full.sort();
+        order_for_space(&mut idle, 1, |&n| n);
+        assert_eq!(idle, full);
     }
 
     #[test]
