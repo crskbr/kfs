@@ -2581,13 +2581,13 @@ async fn export_one(store: &Store, home: &Path, dest: &Path, part: &Path, path: 
             export_chunked(store, f, &list, part, mtime).await?;
         } else {
             store.blobs().export(f.hash, &sealed).finish().await?;
-            let (path, f, sealed, to) = (path.to_string(), f.clone(), sealed.clone(), part.to_owned());
+            let (dest, target, f, sealed, to) = (dest.to_owned(), target.clone(), f.clone(), sealed.clone(), part.to_owned());
             tokio::task::spawn_blocking(move || {
                 crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
                 // One that leads out of the pool is saved as a file that says where to.
                 if f.is_link()
                     && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
-                    && crate::index::link_stays(&path, &goal)
+                    && saved_link_stays(&dest, &target, &goal)
                 {
                     std::fs::remove_file(&to)?;
                     return Ok(std::os::unix::fs::symlink(goal, &to)?);
@@ -2607,6 +2607,12 @@ async fn export_one(store: &Store, home: &Path, dest: &Path, part: &Path, path: 
     }
     written?;
     Ok(target != dest.join(path))
+}
+
+/// Whether a link saved as `target` leads to something in `dest`. A file whose name is taken can
+/// end up in a folder further up than its path in the pool.
+fn saved_link_stays(dest: &Path, target: &Path, goal: &str) -> bool {
+    target.strip_prefix(dest).ok().and_then(Path::to_str).is_some_and(|path| crate::index::link_stays(path, goal))
 }
 
 /// Set permissions, mtime and flush a decrypted file before renaming it into place.
@@ -2751,6 +2757,17 @@ mod tests {
         assert!(done.contains("Deleted without saving: ") && done.contains("\"m-damaged\" ("), "{done}");
         assert!(!cfg.exists() && !blob.exists() && !saved.join("m-damaged").exists() && saved.join("0-good").exists());
         for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[test]
+    fn a_link_saved_further_up_does_not_lead_out_of_the_folder() {
+        let (dest, dir) = (Path::new("/home/a/test (left puddle)"), vec!["d".repeat(250); 4].join("/"));
+        let (path, goal) = (format!("{dir}/link"), "../../../../notes");
+        assert!(crate::index::link_stays(&path, goal) && saved_link_stays(dest, &dest.join(&path), goal));
+        let moved = crate::index::conflict_name(&path, &[1; 32], 0);
+        assert!(!moved.contains('/'), "{moved}");
+        assert!(!saved_link_stays(dest, &dest.join(&moved), goal));
+        assert!(saved_link_stays(dest, &dest.join(&moved), "notes"));
     }
 
     #[test]
