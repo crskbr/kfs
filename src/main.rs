@@ -1824,7 +1824,7 @@ fn backup_line(s: &node::Status, item: &str) -> Option<String> {
     let inventory = s.inventory.as_ref()?;
     let n = inventory.needs_backup;
     if s.mode == "extend" {
-        return (n > 0).then(|| format!("{} only on devices whose copies do not count", item_count(n, item)));
+        return (n > 0).then(|| format!("{} not on a stable device that is online", item_count(n, item)));
     }
     if s.replicas == 1 || s.replicas > 2 {
         if n > 0 { return Some(format!("{} below the stable copy target", item_count(n, item))) }

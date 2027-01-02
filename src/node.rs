@@ -1287,7 +1287,7 @@ impl Core {
     }
 
     /// Whether files stay where they were added. Then no device makes copies by itself.
-    fn extends(&self) -> bool {
+    pub(crate) fn extends(&self) -> bool {
         self.members.read().unwrap().view.extends()
     }
 

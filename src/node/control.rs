@@ -362,11 +362,7 @@ impl Core {
                 return Ok(json!(format!("Every device in the pool now keeps old versions {keep}")));
             }
             Request::SetCopies { copies, acknowledge_risk } => {
-                self.change_members(|log, _| {
-                    ensure!(acknowledge_risk || copies.unwrap_or(2) >= log.view().copy_choice(),
-                        "reducing redundancy can lose data if a device fails; pass --acknowledge-risk");
-                    log.set_copies(&self.key, copies, now_ms())
-                })?;
+                self.set_copies(copies, acknowledge_risk)?;
                 return Ok(json!(match copies {
                     Some(0) => "Files now stay on the devices where they are added, and no device copies them by itself".into(),
                     Some(1) => "Stable devices now aim for one copy of each blob".into(),
@@ -977,6 +973,14 @@ impl Core {
         let held = self.held_back(&self.members.read().unwrap().view);
         self.caught_up()?;
         Ok(held)
+    }
+
+    pub(crate) fn set_copies(&self, copies: Option<u8>, acknowledge_risk: bool) -> Result<()> {
+        self.change_members(|log, _| {
+            ensure!(acknowledge_risk || copies.unwrap_or(2) >= log.view().copy_choice(),
+                "reducing redundancy can lose data if a device fails; pass --acknowledge-risk");
+            log.set_copies(&self.key, copies, now_ms())
+        }).map(drop)
     }
 
     /// How many files have a change here, or a version, that no other member with the key has

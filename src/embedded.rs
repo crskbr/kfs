@@ -229,7 +229,7 @@ pub struct Place<'a> {
     pub name: &'a str,
     pub mtime: u64,
     pub file: Option<&'a FileBody>,
-    /// Written here, and no lasting device is known to have all of it.
+    /// Written here, and no lasting device is known to have all of it. Never set with Extend.
     pub only_here: bool,
 }
 
@@ -312,7 +312,8 @@ impl Session {
     pub async fn body(&self, path: &str) -> Result<FileBody, crate::files::Error> { self.files().file_body(path).await }
     /// Look at the pool's files and folders. Holds up changes meanwhile.
     pub fn view<T>(&self, look: impl FnOnce(&View) -> T) -> T {
-        let only_here = self.core.only_here();
+        // With Extend a file may stay on this device for good, so it does not wait for another.
+        let only_here = if self.core.extends() { HashSet::new() } else { self.core.only_here() };
         self.core.with_tree(|tree| look(&View { tree, only_here }))
     }
 
@@ -333,6 +334,10 @@ impl Session {
     pub async fn keep(&self, path: &str, stop: bool) -> Result<()> { self.core.mark(path, stop).await.map(drop) }
     /// Remove copies from this device once an ordinary member has them.
     pub fn set_offload(&self, on: bool) -> Result<()> { self.core.set_offload(on) }
+    /// How many stable copies the pool aims for. Zero is Extend.
+    pub fn set_copies(&self, copies: Option<u8>, acknowledge_risk: bool) -> Result<()> {
+        self.core.set_copies(copies, acknowledge_risk)
+    }
     pub fn deletes(&self) -> (bool, usize) { self.core.deletion_state() }
     pub async fn undo(&self) -> Result<(usize, usize)> { self.core.undo_recent().await }
     pub fn allow(&self) -> Result<()> { self.core.allow_deletes() }

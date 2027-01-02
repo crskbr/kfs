@@ -55,7 +55,13 @@ impl Transfer {
 impl Pool {
     pub fn status(&self) -> Result<PoolStatus> {
         self.call(|session| {
-            let s = session.status();
+            let mut s = session.status();
+            // The app waits for these files to reach a lasting device. With Extend they stay here.
+            // Leaving the pool counts them for itself and still warns.
+            if s.mode == "extend" {
+                (s.only_here, s.only_here_bytes) = (0, 0);
+                if let Some(i) = &mut s.inventory { i.needs_backup = 0 }
+            }
             Ok(PoolStatus {
                 name: s.pool, device: s.device, id: s.id, role: session.role().map(Into::into),
                 waiting: s.waiting.is_some(), files: s.files as u64, conflicts: s.conflicts as u64,
