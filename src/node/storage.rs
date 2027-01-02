@@ -11,7 +11,7 @@ use super::*;
 use crate::{
     chunks::{self, ChunkList},
     index::FileBody,
-    swarm::{self, PIECE},
+    swarm::{self, PIECE, WrongSize},
 };
 
 /// Memory budget for cached decoded chunk lists used by reads.
@@ -375,6 +375,14 @@ impl Drop for Flight {
     }
 }
 
+/// Adds blobs to those the pool needs. Of several sizes for one, the smallest counts, as in
+/// `Index::wanted`.
+fn need(wanted: &mut HashMap<Hash, u64>, blobs: impl IntoIterator<Item = (Hash, u64)>) {
+    for (hash, size) in blobs {
+        wanted.entry(hash).and_modify(|n| *n = (*n).min(size)).or_insert(size);
+    }
+}
+
 pub(super) fn remaining(st: &State, hash: &Hash, size: u64) -> u64 {
     size.saturating_sub(st.blobs.get(hash).map_or(0, |b| b.bytes))
 }
@@ -481,7 +489,22 @@ impl Pressure {
     }
 }
 
+/// Chunks that the lists in memory may name in all, at 40 bytes each. They are enough for
+/// 32 TB in the smallest chunks.
+const CHUNK_ENTRIES: usize = 32 << 20;
+
 impl State {
+    /// Notes the chunks of a file, if there is room for that many.
+    fn add_chunks(&mut self, list: Hash, chunks: impl FnOnce() -> Vec<(Hash, u64)>) -> Result<()> {
+        if self.chunks.contains_key(&list) { return Ok(()) }
+        let chunks = chunks();
+        let total = self.chunk_entries + chunks.len();
+        ensure!(total <= CHUNK_ENTRIES, "the files of this pool have too many chunks to keep track of all");
+        self.chunk_entries = total;
+        self.chunks.insert(list, chunks);
+        Ok(())
+    }
+
     fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
         self.copies(self.peers.values().filter(|p| p.online()
             && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
@@ -574,6 +597,13 @@ impl State {
 impl Core {
     pub(crate) fn disk_available(&self) -> u64 {
         rustix::fs::statvfs(&self.set.home).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize))
+    }
+
+    /// Fails if a file to open cannot fit on the disk. It may use the space that copies leave free.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn can_store(&self, bytes: u64) -> Result<()> {
+        ensure!(bytes <= self.disk_available(), "not enough disk space");
+        Ok(())
     }
 
     /// Free and total bytes of the volume holding the pool. Zeros if it cannot say. Tests
@@ -713,11 +743,14 @@ impl Core {
         ensure!(f.is_chunked() && f.blob_size() <= chunks::LIST_MAX, "invalid chunked file");
         let complete = self.state.read().unwrap().blobs.get(&f.hash).is_some_and(|b| b.complete);
         if !complete {
+            let space = || disk_budget(self.disk_available()) > 0;
+            ensure!(disk_budget(self.disk_available()) > f.sealed(), "not enough disk space");
             self.keep(f.hash).await?;
-            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
+            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), space);
             self.tasks.until_stop(fetch).await.context("stopping")??;
+            let bytes = self.swarm.have(f.hash).await?.total_bytes();
             let mut st = self.state.write().unwrap();
-            st.blobs.insert(f.hash, Item { bytes: f.sealed(), complete: true, used: Instant::now() });
+            st.blobs.insert(f.hash, Item { bytes, complete: true, used: Instant::now() });
             st.damaged.remove(&f.hash);
             self.publish.notify_one();
         }
@@ -881,7 +914,11 @@ impl Core {
         let storage = m.role == Some(Role::Storage);
         let mut st = self.state.write().unwrap();
         for (h, compact) in newly_loaded {
-            st.chunks.insert(h, compact);
+            if let Err(e) = st.add_chunks(h, || compact) {
+                tracing::warn!("{e:#}");
+                self.list_skip.lock().unwrap().insert(h, Instant::now());
+                known = false;
+            }
         }
         let mut clear_departed = false;
         let mut wanted: HashMap<Hash, u64> = HashMap::new();
@@ -894,18 +931,18 @@ impl Core {
                 clear_departed = true;
             }
             // Every editor lists what the pool needs. Keep what any active or departed editor asks for.
-            wanted.extend(st.peers.values().flat_map(|p| p.wanted.iter().map(|(h, s)| (*h, *s))));
-            wanted.extend(st.departed_wanted.iter().map(|(h, s)| (*h, *s)));
+            need(&mut wanted, st.peers.values().flat_map(|p| p.wanted.iter().map(|(h, s)| (*h, *s))));
+            need(&mut wanted, st.departed_wanted.iter().map(|(h, s)| (*h, *s)));
             let State { awaited, peers, .. } = &mut *st;
             awaited.retain(|id, _| peers.get(id).is_none_or(|p| p.ann.wanted.is_none()));
             // A list missing since the last start may name blobs that no other list does.
             known = !wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty();
         } else {
-            wanted.extend(st.index.wanted());
-            wanted.extend(st.spared.files().chain(st.spared.tags().map(|(_, f)| f)).map(|f| (f.hash, f.sealed())));
+            need(&mut wanted, st.index.wanted());
+            need(&mut wanted, st.spared.files().chain(st.spared.tags().map(|(_, f)| f)).map(|f| (f.hash, f.sealed())));
             st.snapshots.retain(|h, _| live_manifests.contains(h));
             shrink_map(&mut st.snapshots);
-            wanted.extend(st.snapshots.values().flat_map(|s| s.blobs.iter().copied()));
+            need(&mut wanted, st.snapshots.values().flat_map(|s| s.blobs.iter().copied()));
             // Compute the live list set under the write lock after pruning deleted snapshots.
             let mut live_lists = HashSet::new();
             for (path, rec) in &st.index.records {
@@ -928,10 +965,15 @@ impl Core {
             }
             st.chunks.retain(|h, _| live_lists.contains(h));
             shrink_map(&mut st.chunks);
+            st.chunk_entries = st.chunks.values().map(Vec::len).sum();
             if live_lists.iter().any(|h| !st.chunks.contains_key(h)) {
                 known = false;
             }
-            wanted.extend(st.chunks.values().flatten().copied());
+            need(&mut wanted, st.chunks.values().flatten().copied());
+        }
+        // A copy that is here in full settles the size.
+        for (hash, size) in &mut wanted {
+            if let Some(b) = st.blobs.get(hash).filter(|b| b.complete) { *size = b.bytes }
         }
         wanted.retain(|_, size| *size <= MAX_FILE);
         let past: HashSet<Hash> = if storage {
@@ -1011,8 +1053,8 @@ impl Core {
         };
         let list = Arc::new(chunks::decode(&plain, f.len())?);
         self.chunk_lists.lock().unwrap().insert(f.hash, list.clone());
-        let mut st = self.state.write().unwrap();
-        st.chunks.entry(f.hash).or_insert_with(|| list.compact());
+        // Without room for it the file can still be read.
+        self.state.write().unwrap().add_chunks(f.hash, || list.compact()).ok();
         Ok(list)
     }
 
@@ -1208,8 +1250,9 @@ impl Core {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
         if !f.is_chunked() {
+            self.can_store(remaining(&self.state.read().unwrap(), &f.hash, f.sealed()))?;
             self.keep(f.hash).await?;
-            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
+            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || self.can_store(PIECE).is_ok());
             self.tasks.until_stop(fetch).await.context("stopping")??;
             let sealed = self.temp("sealed");
             let result = async {
@@ -1246,10 +1289,11 @@ impl Core {
             }
         }
         if !missing.is_empty() {
+            self.can_store(missing.iter().fold(0, |n, (_, size)| n.saturating_add(*size)))?;
             let mut fetches = n0_future::stream::iter(missing)
                 .map(|(hash, sealed_size)| async move {
                     self.keep(hash).await?;
-                    let fetch = self.swarm.fetch_all(hash, sealed_size, || true);
+                    let fetch = self.swarm.fetch_all(hash, sealed_size, || self.can_store(PIECE).is_ok());
                     self.tasks.until_stop(fetch).await.context("stopping")??;
                     anyhow::Ok(())
                 })
@@ -1972,6 +2016,7 @@ impl Core {
             st.blobs.insert(body.hash, Item { bytes: list_size, complete: true, used: now });
             st.damaged.remove(&body.hash);
             chunks_meta.shrink_to_fit();
+            st.chunk_entries += chunks_meta.len();
             st.chunks.insert(body.hash, chunks_meta);
         }
         Ok((body, SealGuard(tags)))
@@ -2169,7 +2214,7 @@ impl Core {
                 let this = self.clone();
                 running.spawn(self.tasks.until_stop(async move {
                     let _flight = flight;
-                    this.copy(hash, size).await;
+                    this.copy(Candidate { hash, size, marked }).await;
                 }));
             }
             tokio::select! {
@@ -2180,10 +2225,15 @@ impl Core {
     }
 
     /// Copy one wanted blob and announce it.
-    async fn copy(self: &Arc<Self>, hash: Hash, size: u64) {
+    async fn copy(self: &Arc<Self>, c: Candidate) {
+        let Candidate { hash, size, .. } = c;
         let res = async {
             self.keep(hash).await?;
-            self.swarm.fetch_all(hash, size, || disk_budget(self.disk_available()) > 0).await
+            let space = || disk_budget(self.disk_available()) > 0;
+            let first = self.swarm.fetch_all(hash, size, space).await;
+            let Some(&WrongSize(real)) = first.as_ref().err().and_then(|e| e.downcast_ref()) else { return first };
+            self.reserve(c, real)?;
+            self.swarm.fetch_all(hash, real, space).await
         };
         match res.await {
             Ok(()) => tracing::info!(hash = %hash.fmt_short(), size, "replicated"),
@@ -2201,6 +2251,20 @@ impl Core {
         // Record the bytes now, so the next batch does not count this space as free.
         self.refresh_blobs().await.ok();
         self.publish.notify_one();
+    }
+
+    /// Corrects the space set aside for a copy that is being made, if there is room.
+    fn reserve(&self, c: Candidate, real: u64) -> Result<()> {
+        let st = self.state.read().unwrap();
+        let mut flight = self.inflight.lock().unwrap();
+        let before = flight.insert(c.hash, real);
+        let disk = disk_budget(self.disk_available());
+        let room = if c.marked { disk } else { disk.min(self.copy_room(&st)) };
+        if real > MAX_FILE || owed(&st, &flight) > room {
+            if let Some(size) = before { flight.insert(c.hash, size); }
+            anyhow::bail!("its size is {real} bytes, for which there is no room");
+        }
+        Ok(())
     }
 
     pub(super) async fn evict_loop(&self) {
@@ -2757,6 +2821,43 @@ mod tests {
         assert!(done.contains("Deleted without saving: ") && done.contains("\"m-damaged\" ("), "{done}");
         assert!(!cfg.exists() && !blob.exists() && !saved.join("m-damaged").exists() && saved.join("0-good").exists());
         for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_size_of_a_needed_blob_comes_from_the_copy_here_or_else_the_smallest_claim() {
+        let solo = Solo::new("sizes").await;
+        let f = solo.share("photo", &[1; 5000]).await;
+        // Other members list the same blobs with wrong sizes.
+        let claim = |f: &FileBody, size| foreign(Body::File(FileBody::new(f.hash, size, f.key, f.plain, false)));
+        let away = FileBody::new(Hash::new("away"), 700, [1; 32], [2; 32], false);
+        for (path, rec) in [("a", claim(&f, 3)), ("b", claim(&away, 700)), ("z", claim(&f, 1 << 49)), ("y", claim(&away, 1 << 49))] {
+            solo.receive(path, rec);
+        }
+        solo.core.refresh_wanted().await;
+        {
+            let st = solo.core.state.read().unwrap();
+            assert_eq!((st.wanted[&f.hash], st.wanted[&away.hash]), (f.sealed(), away.sealed()));
+        }
+        // A copy that turns out larger than claimed is made only if there is room.
+        let c = Candidate { hash: away.hash, size: 700, marked: true };
+        let _flight = Flight::new(solo.core.clone(), c.hash, c.size);
+        assert!(solo.core.reserve(c, 1 << 49).is_err());
+        assert_eq!(solo.core.inflight.lock().unwrap()[&c.hash], 700);
+        solo.core.reserve(c, 800).unwrap();
+        assert_eq!(solo.core.inflight.lock().unwrap()[&c.hash], 800);
+        drop(_flight);
+        solo.end().await;
+    }
+
+    #[test]
+    fn the_chunks_kept_track_of_have_a_limit() {
+        let mut st = State { chunk_entries: CHUNK_ENTRIES - 1, ..Default::default() };
+        let chunk = |s: &str| (Hash::new(s), 1);
+        assert!(st.add_chunks(Hash::new("long"), || vec![chunk("a"), chunk("b")]).is_err());
+        st.add_chunks(Hash::new("short"), || vec![chunk("a")]).unwrap();
+        st.add_chunks(Hash::new("short"), || unreachable!()).unwrap();
+        assert!(st.add_chunks(Hash::new("next"), || vec![chunk("c")]).is_err());
+        assert_eq!(st.chunks.len(), 1);
     }
 
     #[test]

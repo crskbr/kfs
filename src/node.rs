@@ -260,6 +260,8 @@ struct State {
     snapshots: HashMap<Hash, Snapshot>,
     /// Unique `(chunk hash, sealed size)` pairs named by each chunk list read so far.
     chunks: HashMap<Hash, Vec<(Hash, u64)>>,
+    /// How many they name in all.
+    chunk_entries: usize,
     /// Wanted blobs of editors who left or were removed, kept on storage devices for at
     /// least 30 days and while any remaining editor might not understand chunked files.
     departed_wanted: HashMap<Hash, u64>,
@@ -3487,7 +3489,7 @@ mod tests {
         for h in [list_h, chunk1, chunk2] {
             core.store.tags().set(storage::blob_tag(&h), raw(h)).await?;
             core.state.write().unwrap().blobs.insert(h, storage::Item {
-                bytes: 100, complete: true, used: Instant::now() - Duration::from_secs(600),
+                bytes: alice_wanted[&h], complete: true, used: Instant::now() - Duration::from_secs(600),
             });
         }
         {

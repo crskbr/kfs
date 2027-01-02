@@ -618,6 +618,9 @@ blob of its own.
   old versions need. A device copies those only once every current file it should hold fits.
   Old versions still have the pool's copy target. A device that cannot free enough space
   without losing a required copy reports the shortage in `puddle status` and its log.
+- **Limits.** Anyone who can edit may list files with any number of chunks, so a device keeps track of
+  32 million chunks at most, about 1.3 GB in memory and enough for 32 TB in the smallest ones. With more it says so in its
+  log, evicts nothing as unneeded, and keeps the last published `wanted` list with what it knows added.
 - **Copies.** A large file counts as held on a device only with its list and every chunk.
 - **Links.** A link to a large file holds the list's key and two grants with the same id,
   maker and expiry. The first names the list. The second names a commitment: a BLAKE3 hash of
@@ -698,6 +701,11 @@ console told to keep every file, with no limit set, has only its volume as a lim
 the stable marker still supplies downloads but does not count toward the target. Free space is
 announced separately and can change often. Both the size of a wanted blob and a peer's claim
 to free space are untrusted. The existing limits and local disk check still apply.
+
+Only a blob itself proves its size, by its last chunk. Of several claimed sizes the smallest
+is used, and a complete copy on the device that makes the list corrects it. If a copy turns out to have another size, the device
+checks that there is room for that one and goes on. Above 256 MB it asks for the last chunk first. Older builds
+copy a blob only if the size in the list is right.
 
 For each blob, stable devices use a rendezvous score `-ln(U) / capacity`, where U is made
 from the blob hash and device ID. The N lowest eligible scores win. A complete holder is

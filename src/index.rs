@@ -751,7 +751,9 @@ impl Index {
         Ok(items)
     }
 
-    /// Encrypted hash and size of every file this index refers to, current or history.
+    /// Encrypted hash and size of every file this index refers to, current or history. If they
+    /// give several sizes for one hash, at most one is right. The smallest is used: with one
+    /// that is too large, no device would seem to have room for it.
     pub fn wanted(&self) -> BTreeMap<Hash, u64> {
         let mut out = BTreeMap::new();
         for rec in self.records.values() {
@@ -760,7 +762,7 @@ impl Index {
                 _ => None,
             });
             for f in heads.chain(rec.past.iter().map(|p| &p.body)) {
-                out.insert(f.hash, f.sealed());
+                out.entry(f.hash).and_modify(|n: &mut u64| *n = (*n).min(f.sealed())).or_insert(f.sealed());
             }
         }
         out
@@ -1781,6 +1783,17 @@ mod tests {
     fn all_accepted(i: &Index) {
         let sent: usize = i.parts().iter().flatten().map(|b| Index::decode(b).unwrap().len()).sum();
         assert_eq!(sent, i.records.len());
+    }
+
+    #[test]
+    fn a_wrong_size_does_not_hide_the_right_one() {
+        let Body::File(good) = fbody("good") else { unreachable!() };
+        for path in ["a", "z"] {
+            let mut i = Index::default();
+            i.write("m", id(1), Body::File(good.clone()), 1, 1);
+            i.merge(path, &heads([Vv::from([(7, 1)])], Body::File(FileBody { blob_size: 1 << 40, ..good.clone() })));
+            assert_eq!(i.wanted()[&good.hash], good.sealed());
+        }
     }
 
     #[test]
