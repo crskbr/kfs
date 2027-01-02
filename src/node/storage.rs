@@ -120,7 +120,9 @@ type Failed = HashMap<String, (Meta, Instant, Duration)>;
 /// Copies in flight share this many units, one unit per piece (see `units`).
 const BUDGET: u64 = 32;
 /// Candidates looked up in one pass over the wanted list.
-const BATCH: usize = 64;
+const BATCH: usize = 1024;
+/// And their bytes in all: what waits behind hours of copying is out of date when its turn comes.
+const BATCH_BYTES: u64 = 1 << 30;
 /// Moves caused by a changed placement are paced by the two-second storage loop.
 const PLACEMENT_BATCH: usize = 8;
 const STORAGE_OFFLINE_WAIT: Duration = Duration::from_secs(15 * 60);
@@ -225,6 +227,124 @@ pub struct Item {
     pub bytes: u64,
     pub complete: bool,
     pub used: Instant,
+}
+
+/// Count shared chunks once when rebuilding wanted, including chunks that
+/// occur repeatedly in the same list. List contents are immutable after insertion.
+#[derive(Default)]
+pub(super) struct ChunkRefs {
+    lists: HashMap<Hash, Vec<(Hash, u64)>>,
+    /// How many chunks the lists name in all.
+    entries: usize,
+    /// The size of each chunk and how many entries name it. Empty if `walk` is set.
+    refs: HashMap<Hash, (u64, usize)>,
+    /// Read the lists themselves: they disagree about a size, or are too long to count twice.
+    walk: bool,
+}
+
+/// Entries up to which `ChunkRefs` also counts each chunk, at up to 100 bytes of memory.
+const REFS_MAX: usize = 4 << 20;
+
+impl std::ops::Deref for ChunkRefs {
+    type Target = HashMap<Hash, Vec<(Hash, u64)>>;
+    fn deref(&self) -> &Self::Target { &self.lists }
+}
+
+impl ChunkRefs {
+    fn count(&mut self, chunks: &[(Hash, u64)]) {
+        self.walk |= self.entries > REFS_MAX;
+        for &(hash, size) in chunks {
+            if self.walk { break }
+            let (known, n) = self.refs.entry(hash).or_insert((size, 0));
+            self.walk = *known != size;
+            *n += 1;
+        }
+        if self.walk { self.refs = HashMap::new(); }
+    }
+
+    fn uncount(&mut self, chunks: &[(Hash, u64)]) {
+        self.entries -= chunks.len();
+        if self.walk { return }
+        for (hash, _) in chunks {
+            let count = &mut self.refs.get_mut(hash).expect("counted chunk").1;
+            *count -= 1;
+            if *count == 0 { self.refs.remove(hash); }
+        }
+    }
+
+    /// Without regard to the limit: see `State::add_chunks`.
+    pub(super) fn insert(&mut self, list: Hash, chunks: Vec<(Hash, u64)>) {
+        self.remove(&list);
+        self.entries += chunks.len();
+        self.count(&chunks);
+        self.lists.insert(list, chunks);
+    }
+
+    fn remove(&mut self, list: &Hash) {
+        if let Some(old) = self.lists.remove(list) { self.uncount(&old); }
+    }
+
+    fn keep_lists(&mut self, live: &HashSet<Hash>) {
+        let gone: Vec<Hash> = self.lists.keys().filter(|h| !live.contains(*h)).copied().collect();
+        gone.iter().for_each(|h| self.remove(h));
+        shrink_map(&mut self.lists);
+        if self.walk && !gone.is_empty() && self.entries <= REFS_MAX / 2 {
+            // The lists that differed may be gone.
+            self.walk = false;
+            let lists = std::mem::take(&mut self.lists);
+            lists.values().for_each(|chunks| self.count(chunks));
+            self.lists = lists;
+        }
+        shrink_map(&mut self.refs);
+    }
+
+    /// Adds the chunks to those the pool needs, as `need` does with every entry. Returns how
+    /// many it looked at.
+    fn add_wanted(&self, wanted: &mut HashMap<Hash, u64>) -> usize {
+        if self.walk {
+            need(wanted, self.lists.values().flatten().copied());
+            return self.entries;
+        }
+        need(wanted, self.refs.iter().map(|(&h, &(size, _))| (h, size)));
+        self.refs.len()
+    }
+}
+
+/// Keep the accounting beside the map. Only timestamps may change in place.
+#[derive(Default)]
+pub(super) struct Blobs {
+    items: HashMap<Hash, Item>,
+    incomplete: HashSet<Hash>,
+    pub(super) bytes: u128,
+}
+
+impl std::ops::Deref for Blobs {
+    type Target = HashMap<Hash, Item>;
+    fn deref(&self) -> &Self::Target { &self.items }
+}
+
+impl Blobs {
+    pub(super) fn insert(&mut self, hash: Hash, item: Item) {
+        if item.complete { self.incomplete.remove(&hash); } else { self.incomplete.insert(hash); }
+        self.bytes += u128::from(item.bytes);
+        if let Some(old) = self.items.insert(hash, item) { self.bytes -= u128::from(old.bytes); }
+    }
+
+    pub(super) fn remove(&mut self, hash: &Hash) -> Option<Item> {
+        let old = self.items.remove(hash)?;
+        self.incomplete.remove(hash);
+        self.bytes -= u128::from(old.bytes);
+        Some(old)
+    }
+
+    pub(super) fn touch(&mut self, hash: &Hash, now: Instant) -> bool {
+        let Some(item) = self.items.get_mut(hash) else { return false };
+        item.used = now;
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut Item> { self.items.values_mut() }
 }
 
 // Copy tools can restore mtime after rewriting a file. Include inode and change
@@ -457,7 +577,23 @@ struct Candidate {
     hash: Hash,
     size: u64,
     marked: bool,
+    /// Taken over to spread the copies, although there are enough.
+    moving: bool,
 }
+
+/// The copies to make next. Worked out again when what the pool needs may have changed, and
+/// only then, because that looks at every blob.
+#[derive(Default)]
+struct Queue {
+    items: std::collections::VecDeque<Candidate>,
+    /// The index generation, the wanted blobs and the marks that it was worked out for, and
+    /// when. A storage device has no index, and learns what is wanted from the editors.
+    made_for: (u64, u64, Option<Instant>),
+    filled: Option<Instant>,
+}
+
+/// How often a queue that is not empty is worked out again at most.
+const REFILL: Duration = Duration::from_secs(2);
 
 impl Flight {
     fn new(core: Arc<Core>, hash: Hash, size: u64) -> Self {
@@ -522,6 +658,17 @@ fn quiet_for() -> Duration {
 /// first, then the least recently used copy. Other modes are least recently used first.
 fn leave_order(recent: bool, current: bool, used: Instant) -> (bool, Instant) {
     (recent && current, used)
+}
+
+#[cfg(test)]
+thread_local! { static SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// With no shortfall every eligible eviction is independent of its position.
+fn order_for_space<T, K: Ord>(items: &mut [T], need: u64, key: impl FnMut(&T) -> K) {
+    if need == 0 { return }
+    #[cfg(test)]
+    SORTS.with(|n| n.set(n.get() + 1));
+    items.sort_by_key(key);
 }
 
 const LOW_DISK_MIN: u64 = 2 << 30;
@@ -591,19 +738,28 @@ impl Pressure {
 const CHUNK_ENTRIES: usize = 32 << 20;
 
 impl State {
+    /// Whether a readable copy may go, as far as the work list says. `seen` is what the list
+    /// said when the copy was chosen: its version, generation and time.
+    fn may_settle(&self, path: &str, meta: Meta, seen: (Option<Key>, u64, Instant), shown: Option<Key>, stopping: bool) -> bool {
+        self.staged.get(path).is_some_and(|s| {
+            s.clean == Some(meta) && (s.base, s.generation, s.since) == seen
+                && s.generation <= self.published && s.pending.is_none()
+                && (stopping || s.since.elapsed() > SETTLE || shown != s.base)
+        })
+    }
+
     /// Notes the chunks of several files. Those of `current` ones come first, and take the place
     /// of others if there is no room. Returns the files without room, and why.
     fn add_all_chunks(&mut self, mut lists: Vec<(Hash, Vec<(Hash, u64)>)>, current: &HashSet<Hash>) -> Vec<(Hash, anyhow::Error)> {
         lists.sort_by_key(|(list, _)| !current.contains(list));
         let mut refused = Vec::new();
         for (list, chunks) in lists {
-            let over = self.chunk_entries + chunks.len() > CHUNK_ENTRIES;
+            let over = self.chunks.entries + chunks.len() > CHUNK_ENTRIES;
             if over && current.contains(&list) && !self.chunks.contains_key(&list) {
                 let mut others: Vec<_> = self.chunks.iter().filter(|(h, _)| !current.contains(*h)).map(|(h, c)| (c.len(), *h)).collect();
                 others.sort_unstable();
-                while self.chunk_entries + chunks.len() > CHUNK_ENTRIES && let Some((n, h)) = others.pop() {
+                while self.chunks.entries + chunks.len() > CHUNK_ENTRIES && let Some((_, h)) = others.pop() {
                     self.chunks.remove(&h);
-                    self.chunk_entries -= n;
                 }
             }
             if let Err(e) = self.add_chunks(list, || chunks) { refused.push((list, e)) }
@@ -615,9 +771,8 @@ impl State {
     fn add_chunks(&mut self, list: Hash, chunks: impl FnOnce() -> Vec<(Hash, u64)>) -> Result<()> {
         if self.chunks.contains_key(&list) { return Ok(()) }
         let chunks = chunks();
-        let total = self.chunk_entries + chunks.len();
+        let total = self.chunks.entries + chunks.len();
         ensure!(total <= CHUNK_ENTRIES, "the files of this pool have too many chunks to keep track of all");
-        self.chunk_entries = total;
         self.chunks.insert(list, chunks);
         Ok(())
     }
@@ -757,7 +912,7 @@ impl Core {
 
     /// Restore what this device already stores.
     pub(super) async fn load_storage(&self) -> Result<()> {
-        let mut blobs = HashMap::new();
+        let mut blobs = Blobs::default();
         for hash in self.tagged("blob/").await {
             // What the database says. Opening each blob instead would fail on the first whose
             // file is gone, and one lost file must not keep the pool from starting.
@@ -887,6 +1042,8 @@ impl Core {
     /// Work out which blobs the pool needs, and which of them came from here.
     /// Returns true if any snapshot manifest or chunk list was newly loaded.
     pub(super) async fn refresh_wanted(&self) -> bool {
+        #[cfg(test)]
+        self.refreshes.fetch_add(1, Ordering::Relaxed);
         /// Chunk lists fetched from peers in one pass, so `rebuild` is never starved.
         const LIST_BATCH: usize = 32;
         const LIST_PATIENCE: Duration = Duration::from_secs(5);
@@ -1082,13 +1239,11 @@ impl Core {
                     live_lists.insert(f.hash);
                 }
             }
-            st.chunks.retain(|h, _| live_lists.contains(h));
-            shrink_map(&mut st.chunks);
-            st.chunk_entries = st.chunks.values().map(Vec::len).sum();
+            st.chunks.keep_lists(&live_lists);
             if live_lists.iter().any(|h| !st.chunks.contains_key(h)) {
                 known = false;
             }
-            need(&mut wanted, st.chunks.values().flatten().copied());
+            st.chunks.add_wanted(&mut wanted);
         }
         // A copy that is here in full settles the size.
         for (hash, size) in &mut wanted {
@@ -1114,6 +1269,9 @@ impl Core {
             }
             wanted.keys().filter(|h| !current.contains(*h)).copied().collect()
         };
+        if st.past != past || st.wanted != wanted {
+            st.wanted_revision += 1;
+        }
         st.past = past;
         let me = self.ep.id();
         let mut mine = HashSet::new();
@@ -1140,14 +1298,16 @@ impl Core {
     /// Register a blob before its first byte arrives, so garbage collection leaves it
     /// alone and others learn we have parts of it.
     pub(super) async fn keep(&self, hash: Hash) -> Result<()> {
-        if let Some(b) = self.state.write().unwrap().blobs.get_mut(&hash) {
-            b.used = Instant::now();
+        if self.state.write().unwrap().blobs.touch(&hash, Instant::now()) {
             return Ok(());
         }
         let _gate = self.cache_gate.lock().await;
         self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
         let item = Item { bytes: 0, complete: false, used: Instant::now() };
-        self.state.write().unwrap().blobs.entry(hash).or_insert(item);
+        {
+            let mut st = self.state.write().unwrap();
+            if !st.blobs.contains_key(&hash) { st.blobs.insert(hash, item); }
+        }
         self.publish.notify_one();
         Ok(())
     }
@@ -1544,7 +1704,8 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn put_dirs(index: &mut Index, path: &str, me: EndpointId, now: u64) {
+    pub(super) fn put_dirs(index: &mut Index, path: &str, me: EndpointId, now: u64) -> bool {
+        let mut changed = false;
         for (i, _) in path.match_indices('/') {
             let dir = &path[..i];
             let known = index
@@ -1552,9 +1713,10 @@ impl Core {
                 .get(dir)
                 .is_some_and(|r| r.heads.iter().any(|h| matches!(h.body, Body::Dir)));
             if !known {
-                index.write_over(dir, None, me, Body::Dir, now, now);
+                changed |= index.write_over(dir, None, me, Body::Dir, now, now);
             }
         }
+        changed
     }
 
     pub fn make_dir(&self, path: &str) {
@@ -1594,14 +1756,18 @@ impl Core {
         self.unstage(path);
         self.record_delete(&record, plain);
         self.tree.write().unwrap().remove(path, now_ms());
+        // Another version may have replaced the one deleted here. Only a rebuild shows it.
+        let left = self.state.read().unwrap().index.records.get(&record)
+            .is_some_and(|r| r.heads.iter().any(|h| h.body != Body::Deleted));
+        if left { self.dirty.notify_one(); }
         self.changed();
     }
 
     fn record_delete(&self, record: &str, plain: Option<Key>) {
-        self.edit(|index, me, now| {
+        self.edit_if(|index, me, now| {
             // The folder stays when its last file goes.
-            Self::put_dirs(index, record, me, now);
-            index.write_over(record, plain, me, Body::Deleted, now, now);
+            let dirs = Self::put_dirs(index, record, me, now);
+            index.write_over(record, plain, me, Body::Deleted, now, now) || dirs
         });
     }
 
@@ -1652,6 +1818,30 @@ impl Core {
                 index.write_over(&to, over, me, Body::File(f.clone()), *mtime, now);
             }
         });
+        // The usual move of a single, available file to a free name cannot
+        // rearrange conflict names. Use the committed head (including its mtime).
+        if let [(path, _, _)] = files.as_slice() && path == from && dirs.is_empty()
+            && sources[0].0 == from && targets[0] == (to.to_owned(), None)
+        {
+            let mut tree = self.tree.write().unwrap();
+            let st = self.state.read().unwrap();
+            let heads = |p: &str| st.index.records.get(p).map(|r| r.heads.as_slice());
+            if tree.conflicts.is_empty() && tree.unavailable == 0
+                && tree.find(to).is_none()
+                && tree.find(from).is_some_and(|n| matches!(n.kind, crate::index::Kind::File(_)))
+                && matches!(heads(from), Some([h]) if matches!(h.body, Body::Deleted))
+                && let Some([head]) = heads(to)
+                && let Body::File(f) = &head.body
+                && st.file_available(f)
+            {
+                let now = now_ms();
+                tree.remove(from, now);
+                tree.put_file(to, f.clone(), head.mtime, now);
+                drop((st, tree));
+                self.changed();
+                return;
+            }
+        }
         self.rebuild();
     }
 
@@ -1866,9 +2056,7 @@ impl Core {
     /// Lets the cache pass run as if `hash` was not used for a while.
     #[cfg(test)]
     pub(super) async fn evict_unused(&self, hash: &Hash) {
-        if let Some(b) = self.state.write().unwrap().blobs.get_mut(hash) {
-            b.used = Instant::now() - RECENT - Duration::from_secs(10);
-        }
+        self.state.write().unwrap().blobs.touch(hash, Instant::now() - RECENT - Duration::from_secs(10));
         self.evict_with(&HashSet::new, (500 << 30, 1000 << 30)).await.unwrap();
     }
 
@@ -1886,7 +2074,7 @@ impl Core {
         let (f, _keep) = self.seal(&tmp).await.unwrap();
         std::fs::remove_file(&tmp).unwrap();
         let author = SecretKey::generate().public();
-        self.edit(|index, _, now| index.write_over(path, over, author, Body::File(f.clone()), now, now));
+        self.edit_if(|index, _, now| index.write_over(path, over, author, Body::File(f.clone()), now, now));
         self.rebuild();
         f.plain
     }
@@ -2089,7 +2277,7 @@ impl Core {
         let mtime = (meta.1 / 1_000_000) as u64;
         let (record, _) = self.shown(path);
         let (base, interim) = self.state.read().unwrap().staged.get(path).map_or((None, None), |s| (s.base, s.interim));
-        self.edit(|index, me, now| {
+        self.change(|index, me, now| {
             Self::put_dirs(index, path, me, now);
             if record == path && let Some(over) = base.filter(|_| base == interim) {
                 index.write_over_interim(path, over, me, Body::File(f.clone()), mtime, now);
@@ -2100,7 +2288,11 @@ impl Core {
                 index.write_over(&record, base, me, Body::Deleted, now, now);
                 index.write_over(path, None, me, Body::File(f.clone()), mtime, now);
             }
+            true
         });
+        // A crash leaves the file where it is, and it is shared again. What became of the
+        // conflict copy is only in the list.
+        if record == path { self.publish.notify_one() } else { self.publish_soon() }
         let mut st = self.state.write().unwrap();
         let generation = st.generation;
         let mut blobs = Vec::new();
@@ -2296,7 +2488,6 @@ impl Core {
             st.blobs.insert(body.hash, Item { bytes: list_size, complete: true, used: now });
             st.damaged.remove(&body.hash);
             chunks_meta.shrink_to_fit();
-            st.chunk_entries += chunks_meta.len();
             st.chunks.insert(body.hash, chunks_meta);
         }
         Ok((body, SealGuard(tags)))
@@ -2313,12 +2504,16 @@ impl Core {
         self.close_staged();
     }
 
+    fn yield_settle_gate(processed: usize) -> bool {
+        processed != 0 && processed % 100 == 0
+    }
+
     /// Remove readable copies that are published and no longer in use.
     async fn settle(&self, found: &HashMap<String, Meta>, stopping: bool) {
         // Files where another version is shown to everybody else: one from another device,
         // or the other side of a conflict. Those give way at once.
         let shown: Vec<Option<Key>> = found.keys().map(|p| self.shown(p).1).collect();
-        let done: Vec<(String, Meta)> = {
+        let done: Vec<_> = {
             let st = self.state.read().unwrap();
             found
                 .iter()
@@ -2331,23 +2526,33 @@ impl Core {
                             && (stopping || s.since.elapsed() > SETTLE || *shown != s.base)
                     })
                 })
-                .map(|((p, m), _)| (p.clone(), *m))
+                .map(|((p, m), _)| {
+                    let s = &st.staged[p];
+                    (p.clone(), *m, s.base, s.generation, s.since)
+                })
                 .collect()
         };
         if done.is_empty() {
             return;
         }
         // What is listed as complete may have lost its file, and this is the only other copy.
-        let copies = self.encrypted(done.iter().map(|(path, _)| path));
+        let copies = self.encrypted(done.iter().map(|(path, ..)| path));
         for hash in self.without_file(copies.into_iter().collect(), true).await {
             self.suspect(hash);
         }
         // No change can be made through the mount while this is held.
-        let _gate = self.mount_gate.write().await;
+        let mut gate = self.mount_gate.write().await;
         let mut removed = false;
         // Which versions the pool has in full, under any name. Rarely needed.
         let mut elsewhere = None;
-        for (path, meta) in done {
+        for (i, (path, meta, base, generation, since)) in done.into_iter().enumerate() {
+            if Self::yield_settle_gate(i) {
+                drop(gate);
+                tokio::task::yield_now().await;
+                gate = self.mount_gate.write().await;
+                // Changes may have been made meanwhile.
+                elsewhere = None;
+            }
             use std::os::unix::fs::MetadataExt;
             let full = self.set.work.join(&path);
             let Ok(now) = std::fs::symlink_metadata(&full) else { continue };
@@ -2355,6 +2560,10 @@ impl Core {
                 continue;
             }
             // The encrypted copy must be complete before the readable one goes.
+            let shown = self.shown(&path).1;
+            if !self.state.read().unwrap().may_settle(&path, meta, (base, generation, since), shown, stopping) {
+                continue;
+            }
             match self.copy_kept(&path, &mut elsewhere) {
                 Some(true) => {}
                 Some(false) => continue,
@@ -2387,25 +2596,15 @@ impl Core {
 
     /// Refresh how much of each incomplete blob has arrived.
     pub(super) async fn refresh_blobs(&self) -> Result<()> {
-        let open: Vec<Hash> = {
-            let st = self.state.read().unwrap();
-            let ver = TrackedRead::version(&st);
-            if self.all_complete_at.load(Ordering::Relaxed) == ver {
-                return Ok(());
-            }
-            let open: Vec<Hash> = st.blobs.iter().filter(|(_, c)| !c.complete).map(|(h, _)| *h).collect();
-            if open.is_empty() {
-                self.all_complete_at.store(ver, Ordering::Relaxed);
-                return Ok(());
-            }
-            open
-        };
+        let open: Vec<Hash> = self.state.read().unwrap().blobs.incomplete.iter().copied().collect();
         for h in open {
             let b = self.store.blobs().observe(h).await?;
             // The look was taken before the await. A copy that finished meanwhile stays complete.
-            if let Some(c) = self.state.write().unwrap().blobs.get_mut(&h).filter(|c| !c.complete) {
+            let mut st = self.state.write().unwrap();
+            if let Some(mut c) = st.blobs.get(&h).filter(|c| !c.complete).cloned() {
                 c.bytes = b.total_bytes();
                 c.complete = b.is_complete();
+                st.blobs.insert(h, c.clone());
                 if c.complete {
                     self.dirty.notify_one();
                 }
@@ -2416,16 +2615,7 @@ impl Core {
 
     /// A device that may evict its own uploads budgets for them too, even while they stay.
     pub(super) fn cache_used(&self, st: &TrackedRead<'_, State>) -> u64 {
-        let ver = TrackedRead::version(st);
-        let mut cache = self.cached_used.lock().unwrap();
-        if let Some((v, bytes)) = *cache
-            && v == ver
-        {
-            return bytes;
-        }
-        let bytes = st.cache_used();
-        *cache = Some((ver, bytes));
-        bytes
+        st.cache_used()
     }
 
     // Leave room for the database, filesystem overhead and other applications.
@@ -2475,34 +2665,15 @@ impl Core {
     /// at once; the wait only happens when nothing is wanted.
     pub(super) async fn storage_loop(self: Arc<Self>) {
         let mut running = JoinSet::new();
-        let mut queue: std::collections::VecDeque<Candidate> = Default::default();
+        let mut queue = Queue::default();
         loop {
-            if queue.is_empty() {
-                queue = self.next_replicas(Instant::now()).into();
-            }
-            while let Some(&Candidate { hash, size, marked }) = queue.front() {
-                let in_use: u64 = self.inflight.lock().unwrap().values().map(|&s| units(s)).sum();
-                if in_use + units(size) > BUDGET {
-                    break;
-                }
-                queue.pop_front();
-                // Space can change while a batch waits for its turn.
-                {
-                    let st = self.state.read().unwrap();
-                    if marked {
-                        let marks = self.marks.read().unwrap();
-                        if !marks.current(st.generation) || !marks.blobs.contains(&hash) { continue }
-                    }
-                    let flight = self.inflight.lock().unwrap();
-                    if remaining(&st, &hash, size) > self.disk_room(&st, &flight) {
-                        continue;
-                    }
-                }
-                let flight = Flight::new(self.clone(), hash, size);
+            self.refill(&mut queue, Instant::now());
+            while let Some(c) = self.next_copy(&mut queue) {
+                let flight = Flight::new(self.clone(), c.hash, c.size);
                 let this = self.clone();
                 running.spawn(self.tasks.until_stop(async move {
                     let _flight = flight;
-                    this.copy(Candidate { hash, size, marked }).await;
+                    this.copy(c).await;
                 }));
             }
             tokio::select! {
@@ -2510,6 +2681,48 @@ impl Core {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
         }
+    }
+
+    /// Work out the copies to make if none are left, or if the files or marks changed.
+    fn refill(&self, queue: &mut Queue, now: Instant) {
+        let made_for = {
+            let st = self.state.read().unwrap();
+            (st.generation, st.wanted_revision, self.marks.read().unwrap().refreshed)
+        };
+        if queue.items.is_empty()
+            || queue.made_for != made_for && queue.filled.is_none_or(|t| now.saturating_duration_since(t) >= REFILL)
+        {
+            *queue = Queue { items: self.next_replicas(now).into(), made_for, filled: Some(now) };
+        }
+    }
+
+    /// The next copy to make, if there is a free place for it. Space, demand and the number of
+    /// copies can change while one waits for its turn, so those no longer needed are dropped.
+    fn next_copy(&self, queue: &mut Queue) -> Option<Candidate> {
+        loop {
+            let c = *queue.items.front()?;
+            let in_use: u64 = self.inflight.lock().unwrap().values().map(|&s| units(s)).sum();
+            if in_use + units(c.size) > BUDGET { return None }
+            queue.items.pop_front();
+            if self.still_needed(c) { return Some(c) }
+        }
+    }
+
+    fn still_needed(&self, Candidate { hash, size, marked, moving }: Candidate) -> bool {
+        if !marked && !self.keeps_copies() { return false }
+        let (storage, target) = (self.storage_ids(), self.copies_target() as usize);
+        let st = self.state.read().unwrap();
+        if st.wanted.get(&hash) != Some(&size) || st.blobs.get(&hash).is_some_and(|b| b.complete) { return false }
+        if marked {
+            let marks = self.marks.read().unwrap();
+            if !marks.current(st.generation) || !marks.blobs.contains(&hash) { return false }
+        } else if st.storage_holders(&hash, &storage) >= target + usize::from(moving) {
+            return false;
+        }
+        let flight = self.inflight.lock().unwrap();
+        let need = remaining(&st, &hash, size);
+        !flight.contains_key(&hash) && need <= self.disk_room(&st, &flight)
+            && (marked || need <= self.copy_room(&st).saturating_sub(owed(&st, &flight)))
     }
 
     /// Copy one wanted blob and announce it.
@@ -2701,7 +2914,7 @@ impl Core {
                         && !flight.contains_key(*h) && b.used.elapsed() > quiet
                 })
                 .collect();
-            idle.sort_by_key(|(h, b)| leave_order(recent, heads.contains(*h), b.used));
+            order_for_space(&mut idle, need, |(h, b)| leave_order(recent, heads.contains(*h), b.used));
             let keep_unknown = st.keep_unknown.is_some_and(|until| now_ms() < until);
             let mut freed = 0u64;
             let mut room = self.room.lock().unwrap();
@@ -2776,7 +2989,7 @@ impl Core {
                 st.damaged.remove(&h);
             }
             self.store.tags().delete(blob_tag(&h)).await?;
-            self.publish.notify_one();
+            self.publish_soon();
             self.dirty.notify_one();
         }
         Ok(())
@@ -2819,7 +3032,7 @@ impl Core {
         proven
     }
 
-    /// Pick blobs with too few copies that this device should hold, up to `BATCH`.
+    /// Pick blobs with too few copies that this device should hold, up to `BATCH` and `BATCH_BYTES`.
     /// Rendezvous hashing makes peers agree on who takes which one without talking.
     /// The space each pick needs is reserved, so the batch as a whole fits.
     fn next_replicas(&self, now: Instant) -> Vec<Candidate> {
@@ -2855,7 +3068,7 @@ impl Core {
         let stalled = stalls.stalled(now, &held);
         let everyone: HashSet<EndpointId> = held.keys().copied().collect();
         let mut owed_blobs = HashSet::new();
-        let mut batch = Vec::new();
+        let (mut batch, mut taken) = (Vec::new(), 0u64);
         // Explicit requests go first, even when automatic replication is off.
         for hash in marked {
             let Some(&size) = st.wanted.get(hash) else { continue };
@@ -2868,8 +3081,9 @@ impl Core {
             }
             disk -= needed;
             free = free.saturating_sub(needed);
-            batch.push(Candidate { hash: *hash, size, marked: true });
-            if batch.len() == BATCH { return batch }
+            batch.push(Candidate { hash: *hash, size, marked: true, moving: false });
+            taken = taken.saturating_add(needed);
+            if batch.len() == BATCH || taken >= BATCH_BYTES { return batch }
         }
         if !automatic { return batch }
         free = free.min(disk);
@@ -2877,15 +3091,16 @@ impl Core {
         let (mut blocked, mut bytes) = (0, 0u64);
         let mut moves = Vec::new();
         // Old versions only get the space that current files leave.
-        let (old, current): (Vec<_>, Vec<_>) = st.wanted.iter().partition(|(h, _)| st.past.contains(*h));
-        let currents = current.len();
-        for (i, (hash, &size)) in current.into_iter().chain(old).enumerate() {
-            if batch.len() >= BATCH || i >= currents && blocked > 0 {
+        let wanted = (!online.is_empty()).then_some(&st.wanted);
+        let current = wanted.into_iter().flatten().filter(|(h, _)| !st.past.contains(*h)).map(|e| (false, e));
+        let past = wanted.into_iter().flatten().filter(|(h, _)| st.past.contains(*h)).map(|e| (true, e));
+        for (old, (hash, &size)) in current.chain(past) {
+            if batch.len() >= BATCH || old && blocked > 0 {
                 break;
             }
             if marked.contains(hash) || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || flight.contains_key(hash)
-                || size > free && (i >= currents || size > limit)
+                || size > free && (old || size > limit)
                 || skip.contains(hash)
             {
                 continue;
@@ -2903,8 +3118,9 @@ impl Core {
                 (blocked, bytes) = (blocked + 1, bytes.saturating_add(size));
             } else if chosen {
                 free -= size;
-                batch.push(Candidate { hash: *hash, size, marked: false });
-                if batch.len() >= PLACEMENT_BATCH { break }
+                batch.push(Candidate { hash: *hash, size, marked: false, moving: false });
+                taken = taken.saturating_add(size);
+                if batch.len() >= BATCH || taken >= BATCH_BYTES { break }
             }
         }
         stalls.passed(now, &held, owed_blobs, batch.is_empty());
@@ -2914,7 +3130,7 @@ impl Core {
             for (hash, size) in moves {
                 if room_to_move(free, size) {
                     free -= size;
-                    batch.push(Candidate { hash, size, marked: false });
+                    batch.push(Candidate { hash, size, marked: false, moving: true });
                 }
             }
         }
@@ -3291,7 +3507,7 @@ mod tests {
             assert_eq!((st.wanted[&f.hash], st.wanted[&away.hash]), (f.sealed(), away.sealed()));
         }
         // A copy that turns out larger than claimed is made only if there is room.
-        let c = Candidate { hash: away.hash, size: 700, marked: true };
+        let c = Candidate { hash: away.hash, size: 700, marked: true, moving: false };
         let _flight = Flight::new(solo.core.clone(), c.hash, c.size);
         assert!(solo.core.reserve(c, 1 << 49).is_err());
         assert_eq!(solo.core.inflight.lock().unwrap()[&c.hash], 700);
@@ -3303,7 +3519,7 @@ mod tests {
 
     #[test]
     fn the_chunks_kept_track_of_have_a_limit() {
-        let mut st = State { chunk_entries: CHUNK_ENTRIES - 1, ..Default::default() };
+        let mut st = State { chunks: ChunkRefs { entries: CHUNK_ENTRIES - 1, ..Default::default() }, ..Default::default() };
         let chunk = |s: &str| (Hash::new(s), 1);
         assert!(st.add_chunks(Hash::new("long"), || vec![chunk("a"), chunk("b")]).is_err());
         st.add_chunks(Hash::new("short"), || vec![chunk("a")]).unwrap();
@@ -3317,7 +3533,7 @@ mod tests {
         let [old, older, new, next] = ["old", "older", "new", "next"].map(Hash::new);
         let chunks = |h: Hash, n| (h, vec![(h, 1); n]);
         let (current, rest) = (HashSet::from([new, next]), CHUNK_ENTRIES - 4);
-        let mut st = State { chunk_entries: rest, ..Default::default() };
+        let mut st = State { chunks: ChunkRefs { entries: rest, ..Default::default() }, ..Default::default() };
         // Loaded with the old versions first.
         assert!(st.add_all_chunks(vec![chunks(older, 1), chunks(old, 3)], &current).is_empty());
         assert!(st.add_all_chunks(vec![chunks(new, 2)], &current).is_empty());
@@ -3325,7 +3541,7 @@ mod tests {
         let refused = st.add_all_chunks(vec![chunks(old, 2), chunks(next, 2)], &current);
         assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<_>>(), [old]);
         assert_eq!(st.chunks.keys().copied().collect::<HashSet<_>>(), current);
-        assert_eq!(st.chunk_entries, CHUNK_ENTRIES);
+        assert_eq!(st.chunks.entries, CHUNK_ENTRIES);
     }
 
     #[test]
@@ -3502,8 +3718,177 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_shows_the_version_that_replaced_the_deleted_one() {
+        use std::os::unix::fs::MetadataExt;
+        let solo = Solo::new("delete-over").await;
+        let (core, work) = (solo.core.clone(), solo.core.set.work.join("f"));
+        let old = solo.share("f", b"one").await.plain;
+        // Open in a program, so that it still shows the version it started from.
+        let ino = std::fs::metadata(&work).unwrap().ino();
+        core.pins.lock().unwrap().insert(ino, 1);
+        let new = core.arrive("f", Some(old), b"two").await;
+        solo.quiet().await;
+        assert_eq!((core.seen("f").1, core.shown("f").1), (Some(old), Some(new)));
+        let generation = core.state.read().unwrap().generation;
+        std::fs::remove_file(&work).unwrap();
+        core.delete("f");
+        assert_eq!(core.state.read().unwrap().generation, generation, "there is nothing left to delete");
+        let end = Instant::now() + Duration::from_secs(20);
+        while core.shown("f").1 != Some(new) {
+            assert!(Instant::now() < end, "the newer version stays hidden");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settling_lets_changes_in_and_looks_again_after_them() {
+        let solo = Solo::new("settle-gate").await;
+        let core = solo.core.clone();
+        for i in 0..150 { std::fs::write(core.set.work.join(format!("f{i}")), format!("{i}")).unwrap(); }
+        core.import_now().await;
+        solo.published().await;
+        let found = scan(&core.set.work).unwrap().0;
+        assert_eq!(core.state.read().unwrap().staged.len(), 150);
+        // Waits for the gate like a change through the mount, and gets it in between.
+        let c = core.clone();
+        let change = tokio::spawn(async move {
+            loop {
+                let _gate = c.mount_gate.write().await;
+                let left: Vec<String> = c.state.read().unwrap().staged.keys().cloned().collect();
+                if left.len() == 150 {
+                    drop(_gate);
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                if left.len() < 4 { return left }
+                let base = c.state.read().unwrap().staged[&left[0]].base;
+                // About to be written to; shared again, but not announced; and another version.
+                c.staged_new(&left[0], base);
+                let mut st = c.state.write().unwrap();
+                let published = st.published;
+                st.staged.get_mut(&left[1]).unwrap().generation = published + 100;
+                st.staged.get_mut(&left[2]).unwrap().base = Some([9; 32]);
+                return left;
+            }
+        });
+        core.settle(&found, true).await;
+        let left = change.await.unwrap();
+        assert_eq!(left.len(), 50, "the gate was let go of after a hundred files");
+        for (i, path) in left.iter().enumerate() {
+            assert_eq!(core.set.work.join(path).exists(), i < 3, "{i}");
+        }
+        solo.end().await;
+    }
+
     #[tokio::test]
-    async fn storage_repairs_copy_shortfalls_before_moving_other_blobs() -> Result<()> {
+    async fn eviction_sorts_only_when_space_is_short() {
+        let solo = Solo::new("evict-sort").await;
+        let core = &solo.core;
+        solo.share("f", b"contents").await;
+        core.refresh_wanted().await;
+        core.rebuild();
+        let sorts = || SORTS.with(|n| n.get());
+        let before = sorts();
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await.unwrap();
+        assert_eq!(sorts(), before);
+        settings::save(&solo.home, settings::Saved { cache: Some(1), ..Default::default() }).unwrap();
+        core.set.reload();
+        core.evict_with(&HashSet::new, HEALTHY_DISK).await.unwrap();
+        assert!(sorts() > before, "over the limit, the order matters");
+        solo.end().await;
+    }
+
+    #[test]
+    fn settling_yields_between_complete_batches() {
+        let files: Vec<_> = (0..10_001).collect();
+        let mut batches = vec![Vec::new()];
+        for &i in &files {
+            if Core::yield_settle_gate(i) { batches.push(Vec::new()); }
+            batches.last_mut().unwrap().push(i);
+        }
+        assert_eq!(batches.len(), 101);
+        assert_eq!(batches.concat(), files);
+    }
+
+    #[test]
+    fn historical_lists_visit_shared_chunks_once() {
+        let mut lists = ChunkRefs::default();
+        let shared = Hash::new("shared");
+        let mut live = HashSet::new();
+        for i in 0..100u64 {
+            let h = Hash::new(i.to_le_bytes());
+            lists.insert(h, vec![(shared, 10); 100]);
+            if i % 2 == 0 { live.insert(h); }
+        }
+        let check = |lists: &ChunkRefs| {
+            let mut wanted = HashMap::new();
+            let visits = lists.add_wanted(&mut wanted);
+            let mut every = HashMap::new();
+            need(&mut every, lists.values().flatten().copied());
+            assert_eq!(wanted, every);
+            visits
+        };
+        assert_eq!(check(&lists), 1);
+        lists.keep_lists(&live);
+        assert_eq!(check(&lists), 1);
+        lists.insert(*live.iter().next().unwrap(), vec![(shared, 9)]);
+        assert!(check(&lists) > 1);
+        lists.keep_lists(&HashSet::new());
+        assert_eq!(check(&lists), 0);
+    }
+
+    #[test]
+    fn chunk_lists_settle_sizes_and_count_entries_like_every_entry_would() {
+        let [a, b, c, x, y] = ["a", "b", "c", "x", "y"].map(Hash::new);
+        let mut lists = ChunkRefs::default();
+        let check = |lists: &ChunkRefs, entries| {
+            let (mut wanted, mut every) = (HashMap::from([(x, 7)]), HashMap::from([(x, 7)]));
+            lists.add_wanted(&mut wanted);
+            need(&mut every, lists.values().flatten().copied());
+            assert_eq!(wanted, every);
+            assert_eq!(lists.entries, entries);
+            assert_eq!(lists.values().map(Vec::len).sum::<usize>(), entries);
+            wanted
+        };
+        lists.insert(a, vec![(x, 9), (y, 5)]);
+        assert_eq!(check(&lists, 2)[&x], 7, "the smallest size counts, also of another source");
+        lists.insert(b, vec![(x, 3)]);
+        assert!(lists.walk && check(&lists, 3)[&x] == 3);
+        lists.insert(b, vec![(x, 9), (y, 5), (c, 1)]);
+        check(&lists, 5);
+        // Once the lists agree again, each chunk is looked at once.
+        lists.insert(c, vec![]);
+        lists.keep_lists(&HashSet::from([a, b]));
+        assert!(!lists.walk && lists.refs.len() == 3);
+        check(&lists, 5);
+        lists.keep_lists(&HashSet::from([a]));
+        assert_eq!((check(&lists, 2).len(), lists.refs.len()), (2, 2));
+        // Too many to count twice.
+        lists.entries += REFS_MAX;
+        lists.insert(b, vec![(c, 1)]);
+        lists.entries -= REFS_MAX;
+        assert!(lists.walk && lists.refs.is_empty());
+        check(&lists, 3);
+    }
+
+    #[test]
+    fn completion_checks_visit_only_unfinished_blobs() {
+        let mut blobs = Blobs::default();
+        for i in 0..10_000u64 {
+            let h = Hash::new(i.to_le_bytes());
+            blobs.insert(h, Item { bytes: i, complete: false, used: Instant::now() });
+            if i % 100 == 0 { blobs.remove(&h); }
+            else if i % 100 != 1 { blobs.insert(h, Item { bytes: i + 1, complete: true, used: Instant::now() }); }
+        }
+        assert_eq!(blobs.incomplete.iter().count(), 100);
+        assert_eq!(blobs.incomplete, blobs.iter().filter(|(_, b)| !b.complete).map(|(h, _)| *h).collect());
+        assert_eq!(blobs.bytes, blobs.values().map(|b| u128::from(b.bytes)).sum::<u128>());
+    }
+
+    /// A storage device in a pool with two others, `donor` and `other`, that wants two copies.
+    async fn three_boxes(cache: u64) -> Result<(PathBuf, Arc<Core>, watch::Sender<bool>, EndpointId, EndpointId)> {
         let home = std::env::temp_dir().join(format!("puddle-repair-placement-{:016x}", rand::random::<u64>()));
         let root = SecretKey::generate();
         let admin = Config::new(root.public(), "Archive".into(), "admin".into());
@@ -3518,10 +3903,87 @@ mod tests {
         me.init(&home, &log)?;
         let work = crate::layout::work(&home)?;
         let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(),
-            settings::Saved { cache: Some(697), ..Default::default() });
-        let (_tx, mut stop) = watch::channel(false);
+            settings::Saved { cache: Some(cache), ..Default::default() });
+        let (tx, mut stop) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
-        let (me, donor, other) = (core.ep.id(), donor.key().public(), other.key().public());
+        Ok((home, core, tx, donor.key().public(), other.key().public()))
+    }
+
+    #[tokio::test]
+    async fn waiting_copies_are_checked_again_and_replaced_when_the_files_change() -> Result<()> {
+        const BIG: u64 = 256 << 20;
+        let (home, core, _tx, donor, other) = three_boxes(64 << 30).await?;
+        let now = core.started + Duration::from_secs(8);
+        let hashes: Vec<_> = (0..6).map(|i| Hash::new(format!("short {i}"))).collect();
+        {
+            let mut st = core.state.write().unwrap();
+            st.wanted.extend(hashes[..5].iter().map(|&h| (h, 100)));
+            for id in [donor, other] {
+                let mut p = holder(hashes[0], false);
+                (p.ann.addr.id, p.ann.capacity, p.ann.free) = (id, Some(64 << 30), 0);
+                p.complete = if id == other { hashes.iter().copied().collect() } else { HashSet::new() };
+                st.peers.insert(id, p);
+            }
+        }
+        let mut queue = Queue::default();
+        core.refill(&mut queue, now);
+        let waiting: Vec<_> = queue.items.iter().map(|c| c.hash).collect();
+        assert_eq!(waiting.len(), 5);
+        // Another device made the first copy meanwhile, the second is not wanted any more, and
+        // the third is here.
+        {
+            let mut st = core.state.write().unwrap();
+            st.peers.get_mut(&donor).unwrap().complete.insert(waiting[0]);
+            st.wanted.remove(&waiting[1]);
+            st.blobs.insert(waiting[2], Item { bytes: 100, complete: true, used: now });
+        }
+        assert_eq!(core.next_copy(&mut queue).map(|c| c.hash), Some(waiting[3]));
+
+        // Another file is wanted. That is noticed once the list changes, but not too often.
+        {
+            let mut st = core.state.write().unwrap();
+            st.wanted.insert(hashes[5], 100);
+        }
+        let has = |queue: &Queue| queue.items.iter().any(|c| c.hash == hashes[5]);
+        core.refill(&mut queue, now + REFILL);
+        assert!(!has(&queue));
+        core.state.write().unwrap().generation += 1;
+        core.refill(&mut queue, now + REFILL / 2);
+        assert!(!has(&queue));
+        core.refill(&mut queue, now + REFILL);
+        assert!(has(&queue));
+        // The same when only what is wanted changed, as on a storage device.
+        core.state.write().unwrap().wanted.remove(&hashes[5]);
+        core.state.write().unwrap().wanted_revision += 1;
+        core.refill(&mut queue, now + REFILL * 2);
+        assert!(!has(&queue));
+        core.state.write().unwrap().wanted.insert(hashes[5], 100);
+        core.state.write().unwrap().wanted_revision += 1;
+        core.refill(&mut queue, now + REFILL * 3);
+        assert!(has(&queue));
+        // And after a change of the marks.
+        core.state.write().unwrap().wanted.remove(&hashes[5]);
+        core.marks.write().unwrap().refreshed = Some(now);
+        core.refill(&mut queue, now + REFILL * 4);
+        assert!(!has(&queue) && !queue.items.is_empty());
+
+        // A batch is limited in bytes too.
+        {
+            let mut st = core.state.write().unwrap();
+            let big: Vec<_> = (0..20).map(|i| Hash::new(format!("big {i}"))).collect();
+            st.wanted = big.iter().map(|&h| (h, BIG)).collect();
+            st.peers.get_mut(&other).unwrap().complete.extend(big);
+        }
+        assert_eq!(core.next_replicas(now).len() as u64, BATCH_BYTES / BIG);
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn storage_repairs_copy_shortfalls_before_moving_other_blobs() -> Result<()> {
+        let (home, core, _tx, donor, other) = three_boxes(697).await?;
+        let me = core.ep.id();
         let short = Hash::new("missing its second storage copy");
         let moveable = (0u64..).map(|n| Hash::new(n.to_le_bytes()))
             .find(|h| fixed_ahead(h, me, donor) && fixed_ahead(h, other, donor)).unwrap();
@@ -3550,6 +4012,17 @@ mod tests {
             }
         }
         let moves: Vec<_> = core.next_replicas(now).into_iter().map(|c| c.hash).collect();
+
+        // A single pass finds every repair that fits, even beyond the move limit.
+        let missing: HashSet<_> = (0..200).map(|i| Hash::new(format!("repair {i}"))).collect();
+        {
+            let mut st = core.state.write().unwrap();
+            st.wanted.extend(missing.iter().map(|&h| (h, 1)));
+            st.peers.get_mut(&other).unwrap().complete.extend(missing.iter().copied());
+            st.peers.get_mut(&donor).unwrap().ann.free = 0;
+        }
+        let batch: HashSet<_> = core.next_replicas(now).into_iter().map(|c| c.hash).collect();
+        assert_eq!(batch, missing);
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         assert_eq!((repairs, moves), (vec![short], vec![moveable]));
@@ -3950,7 +4423,7 @@ mod tests {
         let h = {
             let mut st = core.state.write().unwrap();
             let h = *st.mine.iter().next().unwrap();
-            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT;
+            st.blobs.items.get_mut(&h).unwrap().used = Instant::now() - RECENT;
             let other = holder(h, true);
             st.peers.insert(other.ann.addr.id, other);
             h
@@ -4103,7 +4576,7 @@ mod tests {
             let Body::File(f) = &st.index.records["file"].heads[0].body else { panic!("not a file") };
             let h = f.hash;
             st.mine.clear();
-            st.blobs.get_mut(&h).unwrap().used = Instant::now() - RECENT * 2;
+            st.blobs.items.get_mut(&h).unwrap().used = Instant::now() - RECENT * 2;
             h
         };
         // Not members here, so they are soon forgotten again.
@@ -4189,7 +4662,7 @@ mod tests {
         core.state.write().unwrap().peers.insert(server_id, server);
         let storage = HashSet::from([server_id]);
         *core.uncounted_since.lock().unwrap() = Some(Instant::now() - NOT_COUNTED_AFTER);
-        let used_ago = |h: Hash, secs: u64| core.state.write().unwrap().blobs.get_mut(&h).unwrap().used = Instant::now() - Duration::from_secs(secs);
+        let used_ago = |h: Hash, secs: u64| core.state.write().unwrap().blobs.items.get_mut(&h).unwrap().used = Instant::now() - Duration::from_secs(secs);
         used_ago(old, 600);
         used_ago(recent, 120);
         used_ago(kept, 600);
@@ -4370,6 +4843,18 @@ mod tests {
         let mut p = Pressure::default();
         p.dropped(t0, 4 * GIB, 0);
         assert_eq!(p.need(t0 + Duration::from_secs(1), 4 * GIB, 100 * GIB), GIB);
+    }
+
+    #[test]
+    fn idle_eviction_skips_ordering_and_preserves_all_candidates() {
+        let mut idle: Vec<_> = (0..10_000).rev().collect();
+        let mut checks = 0;
+        order_for_space(&mut idle, 0, |&n| { checks += 1; n });
+        assert_eq!(checks, 0);
+        let mut full = idle.clone();
+        full.sort();
+        order_for_space(&mut idle, 1, |&n| n);
+        assert_eq!(idle, full);
     }
 
     #[test]

@@ -93,6 +93,8 @@ const RESTORED: &str = "this copy of the pool was restored from a backup, so it 
 /// Exists while the above holds.
 const RESTORED_FILE: &str = "restored.json";
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How long a bulk import may put off the next announcement.
+const GATHER_MAX: Duration = Duration::from_secs(10);
 /// How old the times in `peers.bin` may get. After a crash, a device whose clock is wrong
 /// goes by them until it hears from someone.
 const PEERS_SAVED_AFTER: Duration = Duration::from_secs(3600);
@@ -271,10 +273,12 @@ struct State {
     wanted_empty: bool,
     /// The index version used for wanted and mine.
     wanted_generation: u64,
+    /// Counts the changes of `wanted` and `past`.
+    wanted_revision: u64,
     /// Blobs of files this device added or changed last.
     mine: HashSet<Hash>,
     /// File blobs stored here, whole or in part.
-    blobs: HashMap<Hash, storage::Item>,
+    blobs: storage::Blobs,
     /// Complete copies here that turned out to be unreadable or changed. Nobody is told
     /// that they are complete, or others could drop a good copy because of one.
     damaged: HashSet<Hash>,
@@ -282,9 +286,7 @@ struct State {
     /// Blobs named by each snapshot manifest read so far.
     snapshots: HashMap<Hash, Snapshot>,
     /// Unique `(chunk hash, sealed size)` pairs named by each chunk list read so far.
-    chunks: HashMap<Hash, Vec<(Hash, u64)>>,
-    /// How many they name in all.
-    chunk_entries: usize,
+    chunks: storage::ChunkRefs,
     /// Wanted blobs of editors who left or were removed, kept on storage devices for at
     /// least 30 days and while any remaining editor might not understand chunked files.
     departed_wanted: HashMap<Hash, u64>,
@@ -340,7 +342,7 @@ impl State {
     }
 
     fn cache_used(&self) -> u64 {
-        self.blobs.values().map(|b| b.bytes).sum()
+        self.blobs.bytes.min(u128::from(u64::MAX)) as u64
     }
 
     /// Whether `pred` holds for every blob of `f` (its list and every chunk when chunked).
@@ -463,10 +465,12 @@ struct StatusKey {
     transient: bool,
     uncounted: bool,
     counted: Vec<EndpointId>,
+    boxes: Vec<(EndpointId, u64)>,
 }
 
 #[derive(Clone)]
 struct StatusCounts {
+    copies: Option<CopiesStatus>,
     files: usize,
     shared: usize,
     only_here: usize,
@@ -494,6 +498,9 @@ struct CachedCounts {
     counts: Arc<StatusCounts>,
     at: Instant,
 }
+
+#[cfg(test)]
+thread_local! { static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 pub struct Core {
     pub(crate) tasks: tasks::Tasks,
@@ -532,8 +539,6 @@ pub struct Core {
     pub(crate) latest: Mutex<Option<serde_json::Value>>,
     /// Cached blob/file counts for `status()`, taken only as a leaf lock after `state`.
     status_counts: Mutex<Option<CachedCounts>>,
-    /// Cached `cache_used` result: `(state_version, bytes)`. Leaf lock only.
-    cached_used: Mutex<Option<(u64, u64)>>,
     room: Mutex<storage::Room>,
     /// Decoded chunk lists for reading, bounded LRU by memory. Leaf lock only.
     chunk_lists: Mutex<storage::ListCache>,
@@ -541,8 +546,6 @@ pub struct Core {
     chunk_reads: Mutex<HashMap<Hash, (u64, u64)>>,
     /// Chunk lists that recently failed to fetch or decode, so one bad list does not spin. Leaf lock only.
     list_skip: Mutex<HashMap<Hash, Instant>>,
-    /// State version at which `refresh_blobs` saw no incomplete blobs. 0 means unknown.
-    all_complete_at: AtomicU64,
     /// The snapshot being shown instead of the live pool.
     checkout: RwLock<Option<control::Checkout>>,
     /// Files deleted here lately. Taken before the tree, and let go of before the rest.
@@ -587,6 +590,16 @@ pub struct Core {
     published: watch::Sender<u64>,
     /// Counts changes to what the mount shows, for a mount that has to tell the system.
     pub changes: watch::Sender<u64>,
+    /// How often `publish_loop` announced something.
+    #[cfg(test)]
+    announced: AtomicUsize,
+    /// How often what the pool needs was worked out.
+    #[cfg(test)]
+    refreshes: AtomicUsize,
+    /// Something other than a new or changed file waits to be announced, see `gather`.
+    prompt: AtomicBool,
+    /// Ends the wait in `gather` at once.
+    urgent: Notify,
     /// Files on disk that are not published yet, as of the last scan.
     unindexed: AtomicUsize,
     /// Paths in the work folder that the last scan passed over, for being too long.
@@ -1064,12 +1077,10 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         saved_peers: Default::default(),
         latest: Default::default(),
         status_counts: Default::default(),
-        cached_used: Default::default(),
         room: Default::default(),
         chunk_lists: Mutex::new(storage::ListCache::new()),
         chunk_reads: Default::default(),
         list_skip: Default::default(),
-        all_complete_at: AtomicU64::new(0),
         cache_gate: Default::default(),
         marks: Default::default(),
         tree: Tracked::new(Tree::empty()),
@@ -1094,6 +1105,12 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         publish: Notify::new(),
         published: Default::default(),
         changes: Default::default(),
+        #[cfg(test)]
+        announced: AtomicUsize::new(0),
+        #[cfg(test)]
+        refreshes: AtomicUsize::new(0),
+        prompt: AtomicBool::new(false),
+        urgent: Notify::new(),
         unindexed: AtomicUsize::new(0),
         passed: AtomicUsize::new(0),
         suspect: Notify::new(),
@@ -1419,7 +1436,7 @@ impl Core {
             }.into());
         }
         self.dirty.notify_one();
-        self.publish.notify_one();
+        self.publish_now();
         self.changed();
     }
 
@@ -1534,12 +1551,15 @@ impl Core {
         // Fetching the listings can take a while, so note the time now.
         let heard = live.then(Instant::now);
         {
-            let mut st = self.state.write().unwrap();
+            // Heartbeats change timestamps and sequence numbers. The status and
+            // publication keys track live holders separately from listing changes.
+            let mut guard = self.state.0.write().unwrap();
+            let (st, version) = &mut *guard;
             let newest = st.peers.get(&id).map_or(0, |p| p.ann.seq);
             if a.seq == 0 && via == [id]
                 && let Some(known) = st.peers.get(&id).map(|p| p.signed.clone())
             {
-                drop(st);
+                drop(guard);
                 if !self.copied.may_tell(id) { return }
                 // It lost its own list and asks for what it said last.
                 let c = self.clone();
@@ -1573,9 +1593,13 @@ impl Core {
                 if self.set.uncounted() && (changed || confirmed || live && !was_online) {
                     self.publish.notify_one();
                 }
+                if changed || confirmed || chunks_changed {
+                    *version = version.wrapping_add(1).max(1);
+                }
                 self.lookup.add_endpoint_info(a.addr);
                 return;
             }
+            *version = version.wrapping_add(1).max(1);
             // A new holds root may withdraw the very copy a phone relies on.
             // Invalidate before starting I/O, including when all load slots are busy.
             // Ordinary pools keep using the last loaded listing as before.
@@ -1604,7 +1628,10 @@ impl Core {
             let seq = a.seq;
             let res = this.load_peer(&a, live, via).await;
             let (mut relay, mut save) = (None, false);
+            let mut refresh = true;
+            let trusted = this.role().is_some_and(Role::trusted);
             {
+                let tree = this.tree.read().unwrap();
                 let mut st = this.state.write().unwrap();
                 match st.loads.get_mut(&id) {
                     Some(n) if *n > 1 => *n -= 1,
@@ -1622,6 +1649,17 @@ impl Core {
                             let seen = old.as_ref().and_then(|p| p.last_seen);
                             if !live {
                                 relay = Some(s.clone());
+                            }
+                            // More holders cannot change an already available, conflict-free tree.
+                            // Storage devices still need to merge their peers' wanted lists.
+                            if trusted && st.wanted_known && st.wanted_generation == st.generation
+                                && tree.unavailable == 0 && tree.conflicts.is_empty()
+                                && let Some(p) = &old
+                                && p.online() && p.ann.log == a.log && p.ann.index == a.index
+                                && p.ann.older == a.older && p.ann.wanted == a.wanted
+                                && p.ann.knows_chunks() == a.knows_chunks() && p.complete.is_subset(&holds.0)
+                            {
+                                refresh = false;
                             }
                             let first = old.is_none();
                             if wanted.is_some() {
@@ -1655,7 +1693,7 @@ impl Core {
             if save {
                 this.save_peers();
             }
-            this.dirty.notify_one();
+            if refresh { this.dirty.notify_one(); }
             if let Some(s) = relay {
                 this.relay(s).await;
             }
@@ -1964,6 +2002,52 @@ impl Core {
         }
     }
 
+    /// Announce a change that only this device knows of and could not find again after a
+    /// crash, or that others act on, without waiting for a bulk import. Call it after the change.
+    fn publish_soon(&self) {
+        self.prompt.store(true, Ordering::Release);
+        self.publish.notify_one();
+    }
+
+    /// The same for what ends the longer wait at once: a change of the members, and leaving.
+    fn publish_now(&self) {
+        self.urgent.notify_one();
+        self.publish.notify_one();
+    }
+
+    /// Whether to go on waiting for more new files before announcing them. A quiet interval
+    /// ends a burst, and a continuous import is announced every ten seconds.
+    fn batching_import(waited: Duration, unindexed: usize, previous: u64, generation: u64) -> bool {
+        waited < GATHER_MAX && unindexed >= 128 && generation != previous
+    }
+
+    /// Waits a moment, so that changes made together are announced together, and longer while
+    /// many files are being added. Those are still in the work folder after a crash. A rename
+    /// or a deletion is nowhere else, so it ends the longer wait.
+    async fn gather(&self) {
+        const TICK: Duration = Duration::from_millis(500);
+        let (begun, mut previous) = (Instant::now(), self.state.read().unwrap().generation);
+        // Never shorter than this: a member list just fetched from another device would be
+        // stored a second time before the store is done with the first.
+        self.tasks.until_stop(tokio::time::sleep(TICK)).await;
+        loop {
+            let generation = self.state.read().unwrap().generation;
+            if self.tasks.stopping() || self.leaving.load(Ordering::Relaxed) || self.prompt.load(Ordering::Acquire)
+                || !Self::batching_import(begun.elapsed(), self.unindexed.load(Ordering::Relaxed), previous, generation)
+            {
+                break;
+            }
+            previous = generation;
+            let tick = TICK.min(GATHER_MAX.saturating_sub(begun.elapsed()));
+            tokio::select! {
+                _ = self.urgent.notified() => break,
+                _ = self.tasks.until_stop(tokio::time::sleep(tick)) => {}
+            }
+        }
+        // Before the list is read. What is set from here on may be in it, or is announced next.
+        self.prompt.store(false, Ordering::Release);
+    }
+
     async fn publish_loop(&self) {
         let mut last = self.last.lock().await;
         last.own = self.tagged("own/").await;
@@ -1977,11 +2061,11 @@ impl Core {
             } else if let Err(e) = self.copy_list(false).await {
                 tracing::warn!("saving the copy of the file list: {e:#}");
             }
+            #[cfg(test)]
+            self.announced.fetch_add(1, Ordering::Relaxed);
             tokio::select! {
                 _ = self.tasks.cancelled() => break,
-                _ = self.publish.notified() => {
-                    self.tasks.until_stop(tokio::time::sleep(Duration::from_millis(500))).await;
-                }
+                _ = self.publish.notified() => self.gather().await,
                 _ = tokio::time::sleep(HEARTBEAT) => {}
             }
         }
@@ -2258,6 +2342,7 @@ impl Core {
     /// here for weeks.
     pub async fn farewell(&self) {
         self.leaving.store(true, Ordering::Relaxed);
+        self.publish_now();
         if let Err(e) = self.change_members(|log, ring| log.remove(&self.key, self.ep.id(), ring, now_ms())) {
             tracing::warn!("leaving the member list: {e:#}");
         }
@@ -2296,14 +2381,24 @@ impl Core {
 
     /// Change the index because of something the user did here.
     fn edit(&self, f: impl FnOnce(&mut Index, EndpointId, u64)) {
+        self.edit_if(|index, me, now| { f(index, me, now); true });
+    }
+
+    /// The same for one that may turn out to change nothing, which `f` tells.
+    fn edit_if(&self, f: impl FnOnce(&mut Index, EndpointId, u64) -> bool) {
+        if self.change(f) { self.publish_soon(); }
+    }
+
+    /// The same without announcing it. Returns whether there is something to announce.
+    fn change(&self, f: impl FnOnce(&mut Index, EndpointId, u64) -> bool) -> bool {
         let now = self.edit_time();
         let mut st = self.state.write().unwrap();
         st.index.slot = Some(self.slot.load(Ordering::Relaxed));
-        f(&mut st.index, self.ep.id(), now);
+        if !f(&mut st.index, self.ep.id(), now) { return false }
         st.generation += 1;
         drop(st);
         self.dirty.notify_one();
-        self.publish.notify_one();
+        true
     }
 
     async fn tree_loop(&self) {
@@ -2334,12 +2429,13 @@ impl Core {
                 (!st.wanted_known, expired)
             };
             if forced || now_online != online || generation != now_generation || incomplete || departed_expired {
+                let began = Instant::now();
                 let loaded = self.refresh_wanted().await;
                 if forced || now_online != online || generation != now_generation || loaded {
                     self.rebuild();
                 }
                 (online, generation) = (now_online, now_generation);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep((began.elapsed() * 3).clamp(Duration::from_millis(200), Duration::from_secs(3))).await;
             }
             self.release_removed().await;
             // At the start, every hour, and at once when the setting changes.
@@ -2468,6 +2564,8 @@ impl Core {
     }
 
     pub(crate) fn rebuild(&self) {
+        #[cfg(test)]
+        REBUILDS.with(|n| n.set(n.get() + 1));
         // Hold the tree for the whole rebuild: a change made through the mount patches
         // both the index and the tree, and must not fall in between.
         let mut tree = self.tree.write().unwrap();
@@ -2542,17 +2640,17 @@ impl Core {
         let m = self.members.read().unwrap();
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
-        let copies = (m.role != Some(Role::Storage) || st.wanted_known).then(|| {
+        let here = !self.set.uncounted();
+        let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
+            if m.view.is_governed() && !m.view.keeps_copies(&id) { return None }
+            if id == self.ep.id() && here {
+                return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
+            }
+            let peer = st.peers.get(&id)?;
+            (peer.online() && peer.ann.stable && !peer.ann.transient).then_some((id, peer.ann.capacity?))
+        }).collect();
+        let compute_copies = || (m.role != Some(Role::Storage) || st.wanted_known).then(|| {
             let target = m.view.replicas();
-            let here = !self.set.uncounted();
-            let boxes: Vec<(EndpointId, u64)> = m.view.members.keys().filter_map(|&id| {
-                if m.view.is_governed() && !m.view.keeps_copies(&id) { return None }
-                if id == self.ep.id() && here {
-                    return Some((id, self.set.cache_limit().min(self.volume().1).max(1)))
-                }
-                let peer = st.peers.get(&id)?;
-                (peer.online() && peer.ann.stable && !peer.ann.transient).then_some((id, peer.ann.capacity?))
-            }).collect();
             let total_capacity = boxes.iter().fold(0u64, |sum, (_, c)| sum.saturating_add(*c));
             let usable_capacity = usable_capacity(boxes.iter().map(|(_, c)| *c).collect(), target as usize);
             let mut counts = HashMap::with_capacity(st.wanted.len());
@@ -2615,6 +2713,7 @@ impl Core {
             transient,
             uncounted,
             counted,
+            boxes: boxes.clone(),
         };
         let counts = {
             let mut cache = self.status_counts.lock().unwrap();
@@ -2795,6 +2894,7 @@ impl Core {
                             (0, holds_bytes, false)
                         }
                     };
+                    let copies = compute_copies();
                     let counts = Arc::new(StatusCounts {
                         files,
                         shared,
@@ -2811,6 +2911,7 @@ impl Core {
                         pool_size,
                         #[cfg(feature = "service")]
                         copy_progress: copies.as_ref().map(|c| (c.target, c.short_bytes)),
+                        copies,
                         #[cfg(feature = "service")]
                         holds_bytes,
                         used_bytes,
@@ -2891,7 +2992,7 @@ impl Core {
             replicas: m.view.replicas() as usize,
             mode: if m.view.replicas() == 1 { "extend" } else { "replicate" }.into(),
             availability: if uncounted { "unstable" } else { "stable" }.into(),
-            copies,
+            copies: counts.copies.clone(),
             no_room: self.room.lock().unwrap().blobs,
             offload: self.set.offload(),
             recent: self.set.recent(),
@@ -3001,7 +3102,7 @@ impl Core {
             st.wanted = wanted.iter().copied().collect();
             st.past.clear();
             st.wanted_known = known;
-            st.blobs.clear();
+            st.blobs = Default::default();
             for &h in held {
                 let bytes = st.wanted.get(&h).copied().unwrap_or(0);
                 st.blobs.insert(h, storage::Item { bytes, complete: true, used: Instant::now() });
@@ -3178,7 +3279,7 @@ pub struct Inventory {
     pub needs_backup: usize,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CopiesStatus {
     pub target: u8,
     pub short_bytes: u64,
@@ -3263,6 +3364,124 @@ fn holder(hash: Hash, transient: bool) -> Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_new_files_wait_during_a_bulk_import() {
+        let solo = testing::Solo::new("gather").await;
+        let core = solo.core.clone();
+        let until = async |what: &str, secs, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        // As while many files are being shared: others wait, and the list goes on changing. Said
+        // again and again, because each scan of the work folder finds that there are none. In a
+        // thread of its own, which goes on when the machine is busy.
+        let (c, (done, ended)) = (core.clone(), std::sync::mpsc::channel::<()>());
+        let adding = std::thread::spawn(move || {
+            while ended.recv_timeout(Duration::from_millis(5)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                c.unindexed.store(1000, Ordering::Relaxed);
+                c.change(|index, me, now| { index.write("new", me, Body::Dir, now, now); true });
+                c.publish.notify_one();
+            }
+        });
+        let (now, published) = (|| core.state.read().unwrap().generation, || core.state.read().unwrap().published);
+        let announced = || core.announced.load(Ordering::Relaxed);
+        // The next wait begins right after an announcement. On a busy machine the list may not
+        // change for a moment, which ends one early.
+        let begin = async || {
+            for _ in 0..5 {
+                let before = announced();
+                until("a long import is announced too", 30, &|| announced() != before).await;
+                let at = announced();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if announced() == at { return }
+            }
+            panic!("new files do not wait");
+        };
+        // Otherwise it would take another eight seconds.
+        begin().await;
+        core.edit(|index, me, now| index.write("gone", me, Body::Deleted, now, now));
+        let deleted = now();
+        until("a deletion does not wait", 5, &|| published() >= deleted).await;
+        begin().await;
+        let log = core.members.read().unwrap().log.clone();
+        core.merge_members(&log).unwrap();
+        let changed = now();
+        until("a change of the members does not wait", 5, &|| published() >= changed).await;
+        begin().await;
+        let before = announced();
+        core.farewell().await;
+        until("leaving does not wait", 5, &|| announced() != before).await;
+        drop(done);
+        adding.join().unwrap();
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn more_holders_alone_do_not_make_this_device_work_everything_out_again() {
+        let solo = testing::Solo::new("holders").await;
+        let core = solo.core.clone();
+        solo.share("f", b"contents").await;
+        let bob = Config::new(core.pool, "test".into(), "bob".into());
+        core.change_members(|log, _| log.add(&core.key, bob.as_device(), Role::Storage, now_ms())).unwrap();
+        let id = bob.key().public();
+        // His listings are in the store already, so nothing has to be fetched.
+        let log = core.members.read().unwrap().log.encode();
+        let hear = async |names: &[&str]| {
+            let mut own = HashSet::new();
+            let complete: BTreeMap<Hash, ()> = names.iter().map(|n| (Hash::new(n), ())).collect();
+            let root = core.store_root(wire::split(&complete), &mut own).await.unwrap().0;
+            let holds = core.store_own(postcard::to_stdvec(&Holds { complete: root, partial: vec![] }).unwrap(), &mut own).await.unwrap();
+            let log = core.store_own(log.clone(), &mut own).await.unwrap();
+            let mut ann = Announcement::new(EndpointAddr::new(id), core.tick(), log, holds);
+            (ann.stable, ann.capacity, ann.cancelled) = (true, Some(1 << 30), Some(vec![]));
+            let seq = ann.seq;
+            core.accept(Signed::new(&ann, &bob.key(), &core.pool), true, vec![]);
+            let end = Instant::now() + Duration::from_secs(20);
+            while core.state.read().unwrap().peers.get(&id).is_none_or(|p| p.ann.seq != seq || p.complete.len() != names.len()) {
+                assert!(Instant::now() < end, "the listing was not loaded");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let refreshes = || core.refreshes.load(Ordering::Relaxed);
+        hear(&["a"]).await;
+        solo.quiet().await;
+        let before = refreshes();
+        hear(&["a", "b"]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(refreshes(), before);
+        // A copy that went away can make a file unavailable.
+        hear(&["b"]).await;
+        let end = Instant::now() + Duration::from_secs(20);
+        while refreshes() == before {
+            assert!(Instant::now() < end, "a lost copy was not noticed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        solo.end().await;
+    }
+
+    #[test]
+    fn bulk_publications_are_bounded_and_flush_the_last_generation() {
+        let mut published = Vec::new();
+        let (mut waited, mut previous) = (Duration::ZERO, 0);
+        for generation in (1..=43).chain([43]) {
+            waited += Duration::from_millis(500);
+            if !Core::batching_import(waited, 1000, previous, generation) {
+                published.push(generation);
+                waited = Duration::ZERO;
+            }
+            previous = generation;
+        }
+        assert_eq!(published, [20, 40, 43]);
+        let short = Duration::from_millis(500);
+        assert!(Core::batching_import(short, 1000, 0, 1));
+        assert!(!Core::batching_import(short, 1, 0, 1));
+        // On a busy machine one interval can take much longer than it should.
+        assert!(!Core::batching_import(GATHER_MAX, 1000, 0, 1));
+    }
 
     #[test]
     fn unequal_boxes_cannot_hold_two_copies_of_one_blob() {
@@ -3564,6 +3783,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ordinary_moves_match_rebuilding_without_a_pass_per_move() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-moves-{:016x}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("mac".into()), None)?;
+        let set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        let h = Hash::new("file");
+        core.state.write().unwrap().blobs.insert(h, storage::Item { bytes: 1, complete: true, used: Instant::now() });
+        core.put_link("f0", FileBody::new(h, 1, [1; 32], [2; 32], false));
+        let generation = core.state.read().unwrap().generation;
+        for i in 0..100 { core.delete(&format!("temp{i}")); }
+        assert_eq!(core.state.read().unwrap().generation, generation);
+        let before = REBUILDS.with(|n| n.get());
+        for i in 0..64 {
+            core.rename(&format!("f{i}"), &format!("f{}", i + 1));
+            let tree = core.tree.read().unwrap();
+            let st = core.state.read().unwrap();
+            let full = Tree::build(&st.index.records, &Core::missing(&st), &tree, now_ms());
+            assert_eq!(tree.nodes, full.nodes);
+            assert_eq!(tree.unavailable, full.unavailable);
+            assert_eq!(tree.conflicts, full.conflicts);
+        }
+        assert_eq!(REBUILDS.with(|n| n.get()), before);
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(home)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn status_counts_update_on_state_write_and_peer_timeout() -> Result<()> {
         let home = std::env::temp_dir().join(format!("puddle-status-cache-{:016x}", rand::random::<u64>()));
         crate::create_pool(&home, None, "test", Some("phone".into()), None)?;
@@ -3575,12 +3823,17 @@ mod tests {
 
         let h1 = Hash::new("first");
         let h2 = Hash::new("second");
+        let signer = SecretKey::generate();
         let peer_id = {
             let mut st = core.state.write().unwrap();
             st.blobs.insert(h1, storage::Item { bytes: 100, complete: true, used: Instant::now() });
             st.wanted.insert(h1, 100);
             st.mine.insert(h1);
             let mut p = holder(h1, false);
+            p.ann.addr.id = signer.public();
+            p.ann.cancelled = Some(vec![]);
+            p.ann.capacity = Some(1 << 30);
+            p.signed = Signed::new(&p.ann, &signer, &core.pool);
             // Still online now, but crosses OFFLINE_AFTER soon without any write to State.
             p.last_seen = Some(Instant::now() - wire::OFFLINE_AFTER + Duration::from_secs(2));
             let id = p.ann.addr.id;
@@ -3593,7 +3846,17 @@ mod tests {
         assert_eq!((s1.only_here, s1.only_here_bytes, s1.cached), (0, 0, 100));
         let version = || TrackedRead::version(&core.state.read().unwrap());
         let (before, cached_at) = (version(), core.status_counts.lock().unwrap().as_ref().unwrap().at);
+        let cached = core.status_counts.lock().unwrap().as_ref().unwrap().counts.clone();
+        let echo = core.state.read().unwrap().peers[&peer_id].signed.clone();
+        core.accept(echo, false, vec![peer_id]);
+        let mut heartbeat = core.state.read().unwrap().peers[&peer_id].ann.clone();
+        heartbeat.seq += 1;
+        core.accept(Signed::new(&heartbeat, &signer, &core.pool), false, vec![peer_id]);
+        assert_eq!(core.state.read().unwrap().peers[&peer_id].ann.seq, heartbeat.seq);
+        assert_eq!(version(), before);
         let s2 = core.status();
+        assert!(Arc::ptr_eq(&cached, &core.status_counts.lock().unwrap().as_ref().unwrap().counts) || version() != before);
+        assert_eq!(s2.copies, cached.copies);
         assert_eq!(s2.only_here, 0);
         let still_at = core.status_counts.lock().unwrap().as_ref().unwrap().at;
         // The pool's own loops run too, and may have written in between.
@@ -3601,7 +3864,7 @@ mod tests {
 
         // Fresh status bypasses the cache.
         std::thread::sleep(Duration::from_millis(5));
-        let _ = core.fresh_status();
+        assert_eq!(core.fresh_status().copies, s2.copies);
         assert!(core.status_counts.lock().unwrap().as_ref().unwrap().at > cached_at);
 
         // Any write to State invalidates immediately.

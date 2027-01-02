@@ -45,6 +45,8 @@ pub(super) struct Marks {
     generation: Option<u64>,
     complete: bool,
     pub(super) blobs: HashSet<Hash>,
+    /// When `blobs` was last worked out.
+    pub(super) refreshed: Option<Instant>,
 }
 
 impl Marks {
@@ -67,6 +69,7 @@ impl Marks {
         self.blobs = blobs;
         self.generation = Some(st.generation);
         self.complete = complete;
+        self.refreshed = Some(Instant::now());
     }
 }
 
