@@ -346,6 +346,10 @@ impl Core {
             }
             #[cfg(feature = "service")]
             Request::RunOrder { order, assertion } => {
+                // The marks may not change while copies are being removed.
+                let _cache = if matches!(order.action, crate::orders::Action::SetOffline { .. }) {
+                    Some(self.cache_gate.lock().await)
+                } else { None };
                 return Ok(json!(self.run_order(&order, &assertion)?));
             }
             #[cfg(all(feature = "service", feature = "cli"))]
@@ -754,6 +758,7 @@ impl Core {
             }
             Action::SetStorageLimit { .. } | Action::SetOffload { .. } => bail!("not supported: order targets another device"),
             Action::SetCacheDays { .. } => bail!("cache time orders require a pool made in the console"),
+            Action::SetOffline { .. } => bail!("offline orders require a pool made in the console"),
             Action::CreatePool { .. } => bail!("create order must run before a pool exists"),
             Action::AcceptPool { .. } => bail!("accept order is for the device, not a pool"),
             Action::SetCopies { .. } | Action::SetHistory { .. } | Action::AddDevices { .. } | Action::SetDevice { .. } => bail!("only for a pool made in the console"),
@@ -798,6 +803,7 @@ impl Core {
             Action::SetCopies { copies, .. } => m.view.replicas() == *copies,
             Action::SetHistory { days, .. } => m.view.keep() == keep_of(*days),
             Action::SetCacheDays { device, days } => mine(device) && saved()?.cache_days == Some(*days),
+            Action::SetOffline { device, on } => mine(device) && self.whole_pool_marked() == *on,
             Action::SetStorageLimit { device, bytes } => mine(device) && saved()?.cache == Some(*bytes),
             Action::SetOffload { device, mode } => {
                 let want = match mode {
@@ -872,6 +878,21 @@ impl Core {
             crate::settings::save(&self.set.home, crate::settings::Saved { cache_days: Some(*days), ..Default::default() })?;
             self.set.reload();
             return Ok("Changed how long unused files stay here".into());
+        }
+        // Also a local setting, the same one as `puddle keep .`.
+        if let Action::SetOffline { on, .. } = &order.action {
+            ensure!(!self.set.transient, "a phone does not download every file");
+            ensure!(!on || self.checkout().is_none(), "run `puddle checkout HEAD` to keep files from the live pool");
+            order.check_scope(&self.pool, &self.ep.id(), now_ms())?;
+            {
+                let members = self.members.read().unwrap();
+                let governed = members.view.governed.as_ref().context("not a console pool")?;
+                ensure!(members.view.role(&self.ep.id()) == Some(Role::Admin), "no longer a member");
+                governed.founding.approves(&SignedOrder { order: order.clone(), assertion: assertion.clone() })?;
+            }
+            crate::orders::consume_order(&self.set.home, order)?;
+            self.mark_whole_pool(*on)?;
+            return Ok(if *on { "Downloads every file to this device" } else { "No longer downloads every file to this device" }.into());
         }
         ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
             "not for a pool made in the console");
@@ -1174,6 +1195,24 @@ mod tests {
         assert_eq!(serde_json::from_value::<crate::service::ReportRequest>(json).unwrap(), report);
         assert!(!core.members.read().unwrap().log.has_order(&timed.order));
         assert_eq!(core.run_order(&timed.order, &timed.assertion).unwrap(), "This was done before");
+        // Every file here, by the same mark as `puddle keep .`, and still not counted as a copy.
+        let offline = |on, at| sign(Some(root.public()), me, Action::SetOffline { device: me, on }, at);
+        let on = offline(true, now_ms());
+        let mut altered = on.order.clone();
+        altered.action = Action::SetOffline { device: me, on: false };
+        assert!(core.run_order(&altered, &on.assertion).is_err());
+        assert_eq!(core.service_snapshot().settings.unwrap().offline, Some(false));
+        core.run_order(&on.order, &on.assertion).unwrap();
+        assert_eq!(core.service_snapshot().settings.unwrap().offline, Some(true));
+        assert_eq!(std::fs::read(home.join("keep.json")).unwrap(), br#"[""]"#);
+        assert!(!core.members.read().unwrap().view.keeps_copies(&me) && core.set.uncounted());
+        assert!(!core.members.read().unwrap().log.has_order(&on.order));
+        assert_eq!(core.run_order(&on.order, &on.assertion).unwrap(), "This was done before");
+        core.mark("", true).await.unwrap();
+        assert!(core.run_order(&on.order, &on.assertion).is_err(), "undone here since, so an old order must not bring it back");
+        let off = offline(false, now_ms() + 1);
+        core.run_order(&off.order, &off.assertion).unwrap();
+        assert_eq!(core.service_snapshot().settings.unwrap().offline, Some(false));
         assert!(pools::due(&home).is_empty());
         core.run_order(&add.order, &add.assertion).unwrap();
         assert_eq!(pools::due(&home), [add.order.id]);

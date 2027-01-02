@@ -147,5 +147,24 @@
       "pool_id": "9e29d1d14f56b58adfcf76dd032ae560b1fb5727476ef44a310f0183a21655c4",
       "version": 1
     }
+  },
+  {
+    "challenge_base64url": "BT9BLacKE3j2NUkjDwBMJv4M-zonDHIRzXTYpf7l3Ik",
+    "encoding_hex": "707564646c652d636f6e736f6c652d6f72646572000002000100100101010101010101010101010101010100209e29d1d14f56b58adfcf76dd032ae560b1fb5727476ef44a310f0183a21655c400208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b39400220d8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b3940100200e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e00080000018bcfe5680000080000018bcfe65260",
+    "name": "set_offline",
+    "order": {
+      "action": {
+        "device": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+        "kind": "set_offline",
+        "on": true
+      },
+      "executor": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "expires_ms": 1700000060000,
+      "id": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+      "issued_ms": 1700000000000,
+      "org_id": "01010101010101010101010101010101",
+      "pool_id": "9e29d1d14f56b58adfcf76dd032ae560b1fb5727476ef44a310f0183a21655c4",
+      "version": 1
+    }
   }
 ]

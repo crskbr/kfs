@@ -1017,6 +1017,9 @@ how each is set up, which you also choose in the console:
   that is often off.
 - **Portable** shows the folder and keeps recently used files until it needs space and enough other
   devices report copies. Its own copies do not count. Phones are always Portable.
+  On a computer, turn on **Download every file** on the device's page to have the whole pool there
+  offline. It still does not count as a copy. It can go over the space limit. This is the same as
+  `puddle keep .`, and `puddle keep --stop .` also turns it off.
 
 The first three follow the pool's Extend or Replicate setting. Each device can have a space limit.
 Without one, a device that stores copies leaves 5% of the disk free (at least 2 GB, at most 20 GB),

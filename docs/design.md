@@ -272,6 +272,11 @@ the same name is kept. The live tree gives the current blobs under each marked p
 including visible conflict copies. Names are compared in NFC. Eviction waits for this
 set to catch up after a change. History and snapshots get no extra protection.
 
+The console can set or remove the mark on the whole pool (`set_offline`), for a portable computer
+that should have every file but goes away too often to count as a copy. Like the cache time it is a
+local setting and stays out of the member log, where older versions could not read it. A device
+reports `offline` if it knows this order, and the console offers it only then.
+
 Marked copies go first in the same queue as replicas, even on unstable devices. They
 count against the cache like other copies but can exceed the limit. Background copies
 reserve their missing bytes and leave 256 MiB plus room for overhead on disk. The space
