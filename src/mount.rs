@@ -53,11 +53,16 @@ const FLUSH_AFTER: Duration = Duration::from_secs(1);
 
 type Res<T> = Result<T, nfsstat3>;
 
-/// Which path each file id stands for. An id normally follows from the path, so it
-/// stays the same when the contents change. It moves along when the file is renamed,
-/// and is never used again for another file once its file is gone.
+/// Which path each file id stands for. An id normally follows from the path, so that it is
+/// the same after the next mount: backup programs and git take a file with another id for a
+/// changed one and read all of it. It moves along when the file is renamed, and is never used
+/// again in this mount once its file is gone. A file that comes to such a path gets a number
+/// from a counter.
 struct Ids {
-    paths: HashMap<u64, Option<Place>>,
+    counter: std::ops::Range<u64>,
+    /// Ids that followed from a path and are gone. Those of the counter need no record.
+    retired: std::collections::HashSet<u64>,
+    paths: HashMap<u64, Place>,
     /// Sorted, so that everything below a folder is found without a full search.
     ids: BTreeMap<Place, u64>,
     /// Last content and submillisecond timestamp reported to the system.
@@ -72,7 +77,9 @@ impl Ids {
     fn new() -> Self {
         let root = (String::new(), Type::Dir);
         Self {
-            paths: HashMap::from([(ROOT, Some(root.clone()))]),
+            counter: { let start = rand::random::<u64>() >> 2 | 16; start..start },
+            retired: Default::default(),
+            paths: HashMap::from([(ROOT, root.clone())]),
             ids: BTreeMap::from([(root, ROOT)]),
             versions: HashMap::new(),
         }
@@ -84,10 +91,15 @@ impl Ids {
             return *id;
         }
         let mut id = ino(match kind { Type::Dir => "d", Type::File => "f", Type::Link => "l" }, path);
-        while self.paths.contains_key(&id) {
-            id = rand::random::<u64>().max(16);
+        let taken = |ids: &Self, id| ids.paths.contains_key(&id) || ids.retired.contains(&id);
+        if taken(self, id) || self.counter.contains(&id) {
+            loop {
+                id = self.counter.end;
+                self.counter.end = id.checked_add(1).expect("exhausted file IDs");
+                if !taken(self, id) { break }
+            }
         }
-        self.paths.insert(id, Some(key.clone()));
+        self.paths.insert(id, key.clone());
         self.ids.insert(key, id);
         id
     }
@@ -105,7 +117,7 @@ impl Ids {
     }
 
     fn path(&self, id: u64) -> Option<Place> {
-        self.paths.get(&id).cloned().flatten()
+        self.paths.get(&id).cloned()
     }
 
     /// Everything at or below a path that is known by an id.
@@ -119,17 +131,24 @@ impl Ids {
     fn remove(&mut self, path: &str) {
         for key in self.below(path) {
             if let Some(id) = self.ids.remove(&key) {
-                self.paths.insert(id, None);
-                self.versions.remove(&id);
+                self.forget(id);
             }
+        }
+    }
+
+    fn forget(&mut self, id: u64) {
+        self.paths.remove(&id);
+        self.versions.remove(&id);
+        if !self.counter.contains(&id) {
+            self.retired.insert(id);
         }
     }
 
     /// Take one id off its path. Whatever has it open goes on using it.
     fn detach(&mut self, id: u64) {
-        if let Some(Some(key)) = self.paths.insert(id, None) {
+        if let Some(key) = self.paths.remove(&id) {
             self.ids.remove(&key);
-            self.versions.remove(&id);
+            self.forget(id);
         }
     }
 
@@ -139,7 +158,7 @@ impl Ids {
         let old = self.ids.get(&key).copied().filter(|old| *old != id);
         self.remove(path);
         self.detach(id);
-        self.paths.insert(id, Some(key.clone()));
+        self.paths.insert(id, key.clone());
         self.ids.insert(key, id);
         old
     }
@@ -149,7 +168,7 @@ impl Ids {
         for key in self.below(from) {
             if let Some(id) = self.ids.remove(&key) {
                 let new = (format!("{to}{}", &key.0[from.len()..]), key.1);
-                self.paths.insert(id, Some(new.clone()));
+                self.paths.insert(id, new.clone());
                 self.ids.insert(new, id);
             }
         }
@@ -697,6 +716,35 @@ mod tests {
         assert_ne!(next, ids.sub_ms(id, &[1; 32]));
         ids.remove("b");
         assert!(ids.versions.is_empty());
+        for _ in 0..10_000 {
+            assert_ne!(ids.id(Type::File, "a"), id);
+            ids.remove("a");
+        }
+        assert_eq!(ids.paths.len(), 1);
+        assert_eq!(ids.paths.len(), ids.ids.len());
+        assert_eq!(ids.path(id), None);
+    }
+
+    #[test]
+    fn ids_are_the_same_after_another_mount() {
+        let (mut one, mut two) = (Ids::new(), Ids::new());
+        for (kind, path) in [(Type::Dir, "d"), (Type::File, "d/a"), (Type::Link, "d/a")] {
+            assert_eq!(one.id(kind, path), two.id(kind, path), "{path} would be read again by every backup");
+        }
+        // A file that was closed at last, or that another replaced while it was open.
+        let old = one.id(Type::File, "d/a");
+        one.detach(old);
+        let new = one.id(Type::File, "d/a");
+        assert_ne!(new, old);
+        one.attach(old, "d/a");
+        assert_eq!((one.id(Type::File, "d/a"), one.path(new)), (old, None));
+        // Saving over and over by way of the same temporary name takes no more memory.
+        let before = one.retired.len();
+        for _ in 0..100 {
+            one.id(Type::File, "d/tmp");
+            one.remove("d/tmp");
+        }
+        assert_eq!(one.retired.len(), before + 1);
     }
 
     #[test]

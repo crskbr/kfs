@@ -618,9 +618,9 @@ impl Index {
 
     /// Publishes a new version that replaces only what the user saw: the version whose
     /// plaintext is `over`, if any. Versions made elsewhere meanwhile stay, as conflicts.
-    pub fn write_over(&mut self, path: &str, over: Option<Key>, me: EndpointId, body: Body, mtime: u64, now: u64) {
+    pub fn write_over(&mut self, path: &str, over: Option<Key>, me: EndpointId, body: Body, mtime: u64, now: u64) -> bool {
         if !valid_name(path) {
-            return;
+            return false;
         }
         let old = self.records.get(path).map_or(&[][..], |r| &r.heads);
         let replaces = |h: &Head| match &h.body {
@@ -630,9 +630,10 @@ impl Index {
         let (gone, stay): (Vec<Head>, Vec<Head>) = old.iter().cloned().partition(replaces);
         let same = !gone.is_empty() && gone.iter().all(|h| same_body(&h.body, &body));
         if same || (gone.is_empty() && body == Body::Deleted) {
-            return;
+            return false;
         }
         self.put(path, gone, stay, me, body, mtime, now);
+        true
     }
 
     /// Writes `body` in place of the versions in `gone`, next to those in `stay`. Together they

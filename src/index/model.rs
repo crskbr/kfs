@@ -149,7 +149,7 @@ impl World {
         let old = self.devices[n].old;
         self.edit(n, |index, me, now| match old {
             true => write_over_before(index, path, over, me, body, now),
-            false => index.write_over(path, over, me, body, now, now),
+            false => { index.write_over(path, over, me, body, now, now); }
         });
     }
 
