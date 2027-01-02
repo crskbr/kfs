@@ -123,6 +123,10 @@ final class RulesTests: XCTestCase {
         XCTAssertEqual(text(0, 0, nil), "There are no new contents to save.")
         XCTAssertEqual(text(2, 1, .Damaged), "Saved 2 files. Find them in Files under On My iPhone → Puddle. Couldn’t save 1 change. The copy on this iPhone is damaged.")
         XCTAssertTrue(text(0, 2, .NoSpace).contains("free space"))
+        let gone = { message(Forgotten(folder: $0, lost: $1), on: "iPhone") }
+        XCTAssertNil(gone(nil, 0))
+        XCTAssertEqual(gone("x", 2), "Find your saved files in Files under On My iPhone → Puddle. 2 changes from the Files app couldn’t be read, so they weren’t saved.")
+        XCTAssertEqual(gone(nil, 1), "1 change from the Files app couldn’t be read, so it wasn’t saved.")
     }
 
     /// Requests of v0.4.1 have no pool, and that version has to read new ones.

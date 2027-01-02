@@ -8,6 +8,7 @@ func message(_ error: Error) -> String {
         switch storage {
         case .container: return "Can’t protect your files. Unlock this device and try again."
         case .keychain: return "Can’t access your keys. Unlock this device and try again."
+        case .handOver: return "Puddle couldn’t check whether iOS still has changes from the Files app, so nothing was changed. Try again in a moment."
         case .pending: return "Finish adding your files before leaving this pool."
         }
     }
@@ -33,7 +34,7 @@ func message(_ error: Error) -> String {
     case .Damaged: return "This file is damaged and can’t be opened."
     case .Cancelled: return "Cancelled."
     case .Waiting: return "Changes made in the Files app are not in the pool yet. Keep Puddle open until they finish. If they’re stuck, save copies in the pool’s details before discarding changes."
-    case .ChangeDamaged: return "A change made in the Files app is damaged, and the others wait behind it. Save copies of the files, then discard the changes."
+    case .ChangeDamaged: return "Some changes made in the Files app are damaged and can’t be added to the pool. Save copies of the files that wait, then discard the changes."
     case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
     case let .Unsaved(files, names):
         let listed = names.map { "“\($0)”" }.joined(separator: ", ")
@@ -62,6 +63,17 @@ func message(_ result: FilesSaved, on device: String) -> String {
         else { lines.append("The copy on this \(device) is damaged.") }
     }
     return lines.isEmpty ? "There are no new contents to save." : lines.joined(separator: " ")
+}
+
+/// After removing a pool without its keys. Nil if there is nothing to say.
+func message(_ result: Forgotten, on device: String) -> String? {
+    var lines: [String] = []
+    if result.folder != nil { lines.append("Find your saved files in Files under On My \(device) → Puddle.") }
+    if result.lost > 0 {
+        lines.append(result.lost == 1 ? "1 change from the Files app couldn’t be read, so it wasn’t saved."
+            : "\(result.lost) changes from the Files app couldn’t be read, so they weren’t saved.")
+    }
+    return lines.isEmpty ? nil : lines.joined(separator: " ")
 }
 
 struct Invite {

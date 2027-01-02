@@ -512,7 +512,7 @@ fn forgets_a_pool_only_without_its_keys() {
     fs::write(app.home().join("work/draft"), b"not shared yet").unwrap();
     app.memory.records.lock().unwrap().clear();
     assert!(matches!(app.engine.start("test".into(), None), Err(KeysMissing)));
-    let folder = forget().unwrap().unwrap();
+    let folder = forget().unwrap().folder.unwrap();
     assert_eq!(fs::read(Path::new(&folder).join("draft")).unwrap(), b"not shared yet");
     assert!(app.engine.pools().unwrap().is_empty());
     assert!(!app.home().exists());

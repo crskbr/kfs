@@ -640,10 +640,170 @@ fn forgetting_a_pool_saves_what_waits_in_its_journal() {
 
     let pool = app.memory.all().into_keys().find(|id| !id.starts_with("files-") && !id.starts_with("journal-")).unwrap();
     app.memory.delete(pool).unwrap();
-    let folder = PathBuf::from(forget().unwrap().unwrap());
+    let folder = PathBuf::from(forget().unwrap().folder.unwrap());
     assert_eq!((fs::read(folder.join("a")).unwrap(), fs::read(folder.join("b")).unwrap()), (b"edit".to_vec(), b"new".to_vec()));
     assert!(app.engine.pools().unwrap().is_empty() && app.memory.all().is_empty());
     assert!(!app.dir.path().join("files").read_dir().unwrap().any(|_| true));
+}
+
+/// iOS asks again with the old ID when it did not hear the answer, and the list may be new by then.
+#[test]
+fn an_edit_asked_for_again_after_the_list_is_lost_is_made_once() {
+    let (app, c) = ready(&[("b", b"b")]);
+    let b = c.item(shown(&c)["b"].0.clone()).unwrap();
+    elsewhere(&app, |p| { let v = p.stat("b".into()).unwrap().version; p.delete("b".into(), v).unwrap(); });
+    app.start();
+    until(|| c.find("root".into(), "b".into()).is_ok_and(|i| i.is_none()));
+    app.stop();
+    let edit = || c.save_edit(b.id.clone(), b.content.clone(), "root".into(), "b".into(), 5, app.source(b"edit")).unwrap();
+    edit();
+    app.start();
+    app.settled();
+    app.stop();
+    lose_list(&app);
+    let p = app.start();
+    app.settled();
+    until(|| c.find("root".into(), "b".into()).is_ok_and(|i| i.is_some()));
+    let now = edit();
+    assert_ne!(now.id, b.id);
+    assert_eq!(app.waiting(), 0);
+    // The same when it had to take another name.
+    let other = |bytes: &[u8]| c.save_edit("22".repeat(16), vec![], "root".into(), "b".into(), 5, app.source(bytes)).unwrap();
+    other(b"other");
+    app.settled();
+    until(|| c.find("root".into(), "b 2".into()).is_ok_and(|i| i.is_some()));
+    assert_eq!(c.save_edit("11".repeat(16), vec![], "root".into(), "b".into(), 5, app.source(b"other")).unwrap().name, "b 2");
+    app.settled();
+    assert_eq!(pool_tree(&p), files(&[("b", b"edit"), ("b 2", b"other")]));
+    app.stop();
+}
+
+#[test]
+fn an_edit_below_a_folder_that_is_gone_is_kept_while_its_change_is_held() {
+    let (app, c) = ready(&[("d/x", b"x")]);
+    let d = c.item(shown(&c)["d"].0.clone()).unwrap();
+    let new = app.create_in(&c, "root", "n", Some(b"new")).unwrap();
+    let new = c.change(new.id, new.content, Some(d.id.clone()), None, 0, None).unwrap();
+    // Contents that cannot be read hold up the first change, and with it the move.
+    let journal = c.held();
+    let file = journal.file(&journal.ops().unwrap()[0].change.contents().unwrap().file);
+    let good = fs::read(&file).unwrap();
+    fs::write(&file, b"bad").unwrap();
+    elsewhere(&app, |p| {
+        let v = p.stat("d/x".into()).unwrap().version;
+        p.delete("d/x".into(), v).unwrap();
+        p.delete("d".into(), None).unwrap();
+    });
+    app.start();
+    until(|| matches!(c.item(d.id.clone()), Err(EngineError::NotFound)));
+    until(|| app.engine.files_waiting("test".into()).unwrap().problem.is_some());
+    app.stop();
+    let source = app.source(b"edit");
+    assert_eq!(c.change(new.id.clone(), new.content.clone(), None, Some("m".into()), 5, Some(source.clone())), Err(EngineError::NotFound));
+    let kept = c.save_edit(new.id.clone(), new.content, d.id, "m".into(), 5, source).unwrap();
+    assert_eq!((kept.id, &*kept.parent, &*kept.name, kept.size), (new.id, "root", "m", 4));
+    fs::write(&file, good).unwrap();
+    let p = app.start();
+    app.settled();
+    assert_eq!(pool_tree(&p), files(&[("m", b"edit")]));
+    app.stop();
+}
+
+/// Overwrites some pages of the journal.
+fn damage_journal(app: &App, pages: std::ops::Range<usize>) {
+    let path = app.folder().join("journal.sqlite");
+    let db = db::open(&path, false).unwrap();
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+    drop(db);
+    let mut bytes = fs::read(&path).unwrap();
+    let end = bytes.len().min(pages.end * 4096);
+    assert!(pages.start * 4096 < end);
+    bytes[pages.start * 4096..end].fill(0xa5);
+    fs::write(&path, bytes).unwrap();
+}
+
+#[test]
+fn a_damaged_journal_is_set_aside_and_new_changes_go_on() {
+    for running in [false, true] {
+        let (app, c) = ready(&[("a", b"a")]);
+        let a = c.item(shown(&c)["a"].0.clone()).unwrap();
+        if running { app.start(); }
+        else {
+            app.write(&c, &a, b"edit");
+            app.create_in(&c, "root", "b", Some(b"new")).unwrap();
+        }
+        damage_journal(&app, 0..99);
+        let asides = || fs::read_dir(app.folder()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("damaged-")).count();
+        let waiting = || app.engine.files_waiting("test".into()).unwrap();
+        // Also before the pool runs.
+        let lost = if running { 1 } else { 2 };
+        assert_eq!(waiting(), FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged) });
+        assert!(asides() > 0);
+        let p = if running { app.engine.sessions.lock().unwrap()["test"].clone() } else { app.start() };
+        app.create_in(&c, "root", "later", Some(b"later")).unwrap();
+        until(|| p.stat("later".into()).is_ok());
+        until(|| waiting() == FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged) });
+        if !running { assert_eq!(fs::read_dir(app.folder().join("changes")).unwrap().count(), 2) }
+        assert_eq!(app.engine.set_files_enabled("test".into(), false), Err(EngineError::Waiting));
+        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), true, false), Err(EngineError::Waiting));
+        let out = app.dir.path().join("out");
+        fs::create_dir(&out).unwrap();
+        assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(),
+            FilesSaved { saved: 0, failed: lost, problem: Some(EngineError::ChangeDamaged) });
+        assert!(asides() > 0);
+        // iOS has to list everything anew, since nobody knows what it still shows.
+        let before = c.anchor().unwrap();
+        app.engine.drop_files_waiting("test".into()).unwrap();
+        assert_eq!((waiting(), asides()), (FilesWaiting { changes: 0, problem: None }, 0));
+        until(|| c.changes(before.clone(), 500).is_ok_and(|n| n.is_none()) && c.find("root".into(), "later".into()).is_ok_and(|i| i.is_some()));
+        assert_eq!(pool_tree(&p), files(&[("a", b"a"), ("later", b"later")]));
+        app.stop();
+        app.engine.set_files_enabled("test".into(), false).unwrap();
+    }
+}
+
+#[test]
+fn what_can_be_read_of_a_damaged_journal_is_saved() {
+    let (app, c) = ready(&[]);
+    let names: Vec<String> = (0..60).map(|i| format!("{i:02}-{}", "x".repeat(200))).collect();
+    for name in &names { app.create_in(&c, "root", name, Some(name.as_bytes())).unwrap(); }
+    // Somewhere in the middle of the changes.
+    damage_journal(&app, 7..8);
+    let out = app.dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let saved = app.engine.save_files_waiting("test".into(), text(&out)).unwrap();
+    assert_eq!((saved.saved + saved.failed, saved.problem), (60, Some(EngineError::ChangeDamaged)));
+    assert!(saved.failed > 0 && saved.failed < 20, "{}", saved.failed);
+    let there: Vec<_> = names.iter().map(|n| out.join(n).exists()).collect();
+    assert!(there[0] && there[59], "{there:?}");
+
+    // Removing the pool saves the same, and says what it could not.
+    let pool = app.memory.all().into_keys().find(|id| !id.starts_with("files-") && !id.starts_with("journal-")).unwrap();
+    app.memory.delete(pool).unwrap();
+    assert!(app.engine.files_take_edits("test".into()).unwrap());
+    let done = app.engine.forget("test".into(), text(&out)).unwrap();
+    assert_eq!(done.lost, saved.failed);
+    assert_eq!(fs::read_dir(done.folder.unwrap()).unwrap().count() as u64, saved.saved);
+    assert!(!app.dir.path().join("files").read_dir().unwrap().any(|_| true));
+}
+
+#[test]
+fn forgetting_a_pool_says_what_could_not_be_saved() {
+    for way in 0..3 {
+        let (app, c) = ready(&[]);
+        for name in ["1", "2", "3"] { app.create_in(&c, "root", name, Some(name.as_bytes())).unwrap(); }
+        let keys: Vec<_> = app.memory.all().into_keys().collect();
+        for id in keys.iter().filter(|id| way == 2 || !id.starts_with("files-") && !id.starts_with("journal-")) { app.memory.delete(id.clone()).unwrap(); }
+        if way == 1 {
+            db::open(&app.folder().join("journal.sqlite"), false).unwrap()
+                .execute("UPDATE ops SET sealed=x'00' WHERE seq=(SELECT min(seq) FROM ops)", []).unwrap();
+        }
+        assert_eq!(app.engine.files_take_edits("test".into()).unwrap(), way < 2);
+        app.engine.check_forget("test".into()).unwrap();
+        assert_eq!(app.engine.pools().unwrap().len(), 1);
+        let done = app.engine.forget("test".into(), text(app.dir.path())).unwrap();
+        assert_eq!((done.lost, done.folder.is_some()), [(0, true), (1, true), (3, false)][way], "way {way}");
+    }
 }
 
 #[test]

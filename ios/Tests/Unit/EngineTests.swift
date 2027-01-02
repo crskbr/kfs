@@ -310,15 +310,69 @@ private final class MemoryKeys: KeyStore, Sendable {
         // Without telling iOS, which is not part of this.
         try await owner.performEnrollment { try $0.setFilesEnabled(name: "test", on: true) }
         do { try await owner.setFiles("test", false); XCTFail("turned off with edits left in iOS") }
-        catch let error as EngineError { XCTAssertEqual(error, .Waiting) }
+        catch let error as StorageError { XCTAssertEqual(error, .handOver) }
         XCTAssertEqual(asked.withLock { $0 }, 1)
         let rows = try await owner.refresh()
         XCTAssertEqual(rows.first?.inFiles, true)
         XCTAssertEqual(try filesPools(base: root.appending(component: "Pools").path).map(\.name), ["test"])
         do { _ = try await owner.leave("test", force: true); XCTFail("left with edits in iOS") }
-        catch let error as EngineError { XCTAssertEqual(error, .Waiting) }
+        catch let error as StorageError { XCTAssertEqual(error, .handOver) }
         owner.allow(false)
         try await owner.stop()
+    }
+
+    func testForgetChangesNothingWhenRefused() async throws {
+        let root = URL.temporaryDirectory.appending(component: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keys = MemoryKeys()
+        let asked = Mutex(0)
+        let owner = EngineOwner(handOver: { _, _ in asked.withLock { $0 += 1 }; return false }) {
+            (try Storage(root: root, temporary: root, inFiles: true), keys, "none")
+        }
+        owner.allow(true)
+        try await owner.open(observer: Observer {})
+        _ = try await owner.create("test", device: "Simulator")
+        try await owner.performEnrollment { try $0.setFilesEnabled(name: "test", on: true) }
+        let rows = try await owner.refresh()
+        let device = try XCTUnwrap(rows.first?.status?.importID)
+        let storage = try Storage(root: root, temporary: root)
+        let file = root.appending(component: "sample")
+        try Data("waiting".utf8).write(to: file)
+        let item = try Pending.stage(file, device: device, pool: "test", folder: "", storage: storage)
+        try await owner.stop()
+        let before = try documents()
+        func refused(_ problem: String) async throws {
+            let (left, now) = (try Pending.all(storage), try documents())
+            XCTAssertEqual(left, [item], problem)
+            XCTAssertEqual(now, before, problem)
+            let pools = try await owner.refresh()
+            XCTAssertEqual(pools.map(\.id), ["test"], problem)
+            try await owner.stop()
+        }
+        // The keys are there. iOS is not even asked.
+        do { _ = try await owner.forget("test", pending: [item]); XCTFail("forgot a pool that has its keys") }
+        catch let error as EngineError { XCTAssertEqual(error, .NotRunning) }
+        XCTAssertEqual(asked.withLock { $0 }, 0)
+        try await refused("keys")
+        // Only the pool's own key is gone, so iOS may have edits that can still be saved.
+        keys.data.withLock { all in all = all.filter { $0.key.hasPrefix("files-") || $0.key.hasPrefix("journal-") } }
+        XCTAssertEqual(keys.data.withLock { $0.count }, 2)
+        do { _ = try await owner.forget("test", pending: [item]); XCTFail("dropped edits that iOS has") }
+        catch let error as StorageError { XCTAssertEqual(error, .handOver) }
+        XCTAssertEqual(asked.withLock { $0 }, 1)
+        try await refused("edits")
+        // The user may insist.
+        let result = try await owner.forget("test", pending: [item], dropEdits: true)
+        let folder = URL(filePath: try XCTUnwrap(result.folder))
+        defer { try? FileManager.default.removeItem(at: folder) }
+        XCTAssertEqual(try String(contentsOf: folder.appending(component: "sample"), encoding: .utf8), "waiting")
+        XCTAssertEqual(try Pending.all(storage), [])
+        owner.allow(false)
+        try await owner.stop()
+    }
+
+    private func documents() throws -> Set<String> {
+        try Set(FileManager.default.contentsOfDirectory(atPath: URL.documentsDirectory.path))
     }
 
     func testDiscardForgetAndDamagedRequest() async throws {
@@ -371,9 +425,10 @@ private final class MemoryKeys: KeyStore, Sendable {
         XCTAssertEqual(unsaved.count, 2)
         let before = try Set(FileManager.default.contentsOfDirectory(atPath: URL.documentsDirectory.path))
         let saved = try await owner.forget("test", pending: unsaved)
-        XCTAssertTrue(saved)
+        XCTAssertEqual(saved.lost, 0)
         let new = try Set(FileManager.default.contentsOfDirectory(atPath: URL.documentsDirectory.path)).subtracting(before)
         let folder = URL.documentsDirectory.appending(component: try XCTUnwrap(new.first))
+        XCTAssertEqual(saved.folder, folder.path)
         defer { try? FileManager.default.removeItem(at: folder) }
         let contents = try ["sample", "sample (2)"].map { try String(contentsOf: folder.appending(component: $0), encoding: .utf8) }
         XCTAssertEqual(Set(contents), ["waiting 0", "waiting 1"])

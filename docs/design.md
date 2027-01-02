@@ -327,7 +327,10 @@ iPhone or iPad the app and the extension share the work:
   again once the pool has saved it: after a crash the app checks what is in the pool instead of
   making it twice. Each change also holds where its items were, as a list that is made again gives
   them other IDs. A change that cannot be read holds up the later ones until the user discards
-  the changes, and the others can be saved as files first.
+  the changes, and the others can be saved as files first. A journal that is damaged as a whole is set
+  aside as `damaged-….sqlite`, and a new one takes its place, so that later changes go on. The app
+  says so until the user discards it, and what can still be read of it can be saved first. iOS then
+  lists the pool anew, as nobody knows which items the lost changes were about.
 - **An edit from the Files app never replaces what it did not start from.** If a file has
   changed in the pool meanwhile, both versions stay. If the name of a new file is taken it
   gets a number, and if its folder is gone it goes to the top folder. An edit of a file that
@@ -696,7 +699,9 @@ admin device to lose or to steal.
   make this device the latest author without it ever having read the file.
 - **Every copy is checked about once a month,** at 20 MB/s at most, and at once when reading it
   fails. `checked.json` holds how far the check got. Phones skip the monthly check, but
-  replace a copy that could not be read while the user waits for it. The Files extension does too. A damaged
+  replace a copy that could not be read: at once while the user waits for it, and otherwise in the
+  background, where tries without a good copy get rarer, down to one in ten minutes. The Files
+  extension replaces the copy it is reading. A damaged
   copy is announced as a partial one, so nobody drops a good copy because of it. The
   replacement is fetched into a separate store and checked there, then takes the place of the
   damaged copy in one rename. Until there is one, the damaged copy stays: most of it may still

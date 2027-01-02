@@ -101,6 +101,20 @@ pub(crate) fn enable(base: &Path, pool: &str) -> Result<()> {
     make().map_err(|_| EngineError::other("Cannot turn on the Files app"))
 }
 
+/// Whether the extension has what it needs to open the list.
+pub(crate) fn has_key(pool: &str, keys: &Keys) -> Result<bool> { Ok(keys.0.load(key_id(pool))?.is_some_and(|k| k.len() == 32)) }
+
+/// The app makes it again. iOS then lists everything anew.
+pub(crate) fn drop_list(base: &Path, pool: &str) -> Result<()> {
+    for end in ["", "-wal", "-shm"] {
+        match fs::remove_file(folder(base, pool).join(format!("catalog.sqlite{end}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(EngineError::other("Cannot make the list again")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Drops changes that still wait. The caller has made sure of them.
 pub(crate) fn disable(base: &Path, pool: &str, keys: &Keys) -> Result<()> {
     let dir = folder(base, pool);
@@ -886,28 +900,44 @@ impl Catalog {
     /// For contents that `change` answered with `NotFound`: another device deleted, renamed or
     /// moved the file, or the folder it should go to. iOS deletes its copy when it hears that, so
     /// the edit is kept first. If the file is gone it becomes a new one, in the place iOS has
-    /// for it, or in the top folder if that is gone as well.
+    /// for it, or in the top folder if that is gone as well. If iOS asks again after the list was
+    /// made again, the result is the file that the edit has become.
     pub fn save_edit(&self, id: String, base: Vec<u8>, parent: String, name: String, modified_ms: u64, source: String) -> Result<FilesItem> {
-        match self.item(id.clone()) {
-            Err(EngineError::NotFound) => {}
+        let held = match self.item(id.clone()) {
+            Err(EngineError::NotFound) => false,
             Err(e) => return Err(e),
             Ok(_) => {
                 let save = |name| self.change(id.clone(), base.clone(), None, name, modified_ms, Some(source.clone()));
-                return match save(Some(name)) { Err(EngineError::Exists | EngineError::BadName) => save(None), r => r };
+                match match save(Some(name.clone())) { Err(EngineError::Exists | EngineError::BadName) => save(None), r => r } {
+                    // A change that waits has put it in a folder that is gone.
+                    Err(EngineError::NotFound) => true,
+                    r => return r,
+                }
             }
-        }
+        };
         guarded(|| {
             let (journal, overlay, key, name) = (self.editing()?, self.overlay()?, id_from(&id)?, embedded::nfc(&name));
             if key == ROOT { return Err(EngineError::IsFolder) }
             let parent = id_from(&parent).ok().filter(|p| self.check_place(&overlay, Some(&key), *p, &name).is_ok()).unwrap_or(ROOT);
             self.check_place(&overlay, Some(&key), parent, &name)?;
+            let contents = journal.keep(Path::new(&source))?;
             let (mut free, mut n) = (name.clone(), 1);
-            while self.named(&overlay, parent, &free)?.is_some() {
+            let same = loop {
+                match self.named(&overlay, parent, &free) {
+                    Ok(None) => break Ok(None),
+                    Ok(Some(there)) if !there.folder && there.content == contents.plain => break Ok(Some(there)),
+                    Ok(Some(_)) => {}
+                    Err(e) => break Err(e),
+                }
                 n += 1;
                 free = journal::numbered(&name, n);
-            }
-            let contents = journal.keep(Path::new(&source))?;
-            self.add(&journal, key, vec![Change::Write { base: base.try_into().ok(), parent, name: free, mtime: modified_ms, contents }])
+            };
+            if !matches!(same, Ok(None)) { journal.drop_contents(&contents) }
+            if let Some(there) = same? { return Ok(there) }
+            let mut changes = Vec::new();
+            if held { changes.push(Change::Move { parent, name: free.clone() }) }
+            changes.push(Change::Write { base: base.try_into().ok(), parent, name: free, mtime: modified_ms, contents });
+            self.add(&journal, key, changes)
         })
     }
 

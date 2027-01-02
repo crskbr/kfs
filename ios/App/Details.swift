@@ -303,6 +303,7 @@ struct ForgetButton: View {
     let pool: String
     let pending: [Pending]
     @State private var confirm = false
+    @State private var unsure = false
 
     var body: some View {
         Text("This can happen after restoring this \(deviceKind) from a backup. The pool can’t be opened here any more. Remove it, then join again with a new invite.")
@@ -310,24 +311,34 @@ struct ForgetButton: View {
         Button("Remove this pool", role: .destructive) { confirm = true }
             .disabled(!model.ready)
             .alert("Remove this pool from this \(deviceKind)?", isPresented: $confirm) {
-                Button(pending.isEmpty ? "Remove" : "Save files and remove", role: .destructive) {
-                    Task {
-                        do {
-                            let saved = try await model.owner.forget(pool, pending: pending)
-                            await model.refresh()
-                            await model.matchFiles()
-                            if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
-                        } catch EngineError.NotRunning {
-                            model.notice = "The keys are available again, so the pool wasn’t removed."
-                            model.invalidate()
-                        } catch { model.report(error) }
-                    }
-                }
+                Button(pending.isEmpty ? "Remove" : "Save files and remove", role: .destructive) { remove() }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 let lost = "Files other devices have stay in the pool. Any that were only on this \(deviceKind) can’t be recovered."
                 Text(pending.isEmpty ? lost : lost + " Files that were waiting to be added are saved first, in Files under On My \(deviceKind) → Puddle.")
             }
+            .alert("iOS may still have changes", isPresented: $unsure) {
+                Button("Remove anyway", role: .destructive) { remove(dropEdits: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Puddle couldn’t check whether iOS still has changes from the Files app. If you remove the pool now, those are lost. You can also cancel and try again in a moment.")
+            }
+    }
+
+    private func remove(dropEdits: Bool = false) {
+        Task {
+            do {
+                let result = try await model.owner.forget(pool, pending: pending, dropEdits: dropEdits)
+                await model.refresh()
+                await model.matchFiles()
+                if let text = message(result, on: deviceKind) { model.notice = text }
+            } catch StorageError.handOver {
+                unsure = true
+            } catch EngineError.NotRunning {
+                model.notice = "The keys are available again, so the pool wasn’t removed."
+                model.invalidate()
+            } catch { model.report(error) }
+        }
     }
 }
 

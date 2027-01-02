@@ -207,31 +207,35 @@ final class ImportQueue: Sendable {
         try FileManager.default.removeItem(at: gone)
     }
 
-    /// Put the files of requests in a new folder in `parent`, for the user, and drop the requests.
-    /// False if there are none.
-    func save(_ items: [Pending], _ storage: Storage, to parent: URL, folder: String) throws -> Bool {
-        guard !items.isEmpty else { return false }
+    /// Copy the files of requests to a new folder in `parent`, for the user. Returns the requests
+    /// that were still there, or nil if there are none. They stay until they are discarded.
+    func copy(_ items: [Pending], _ storage: Storage, to parent: URL, folder: String) throws -> (folder: URL, items: [Pending])? {
         let files = FileManager.default
         return try metadata.withLock {
+            // Others were added or discarded since they were listed.
+            let items = items.filter { files.fileExists(atPath: $0.directory(storage).path) }
+            guard !items.isEmpty else { return nil }
             var (dir, n) = (parent.appending(component: folder), 1)
             while files.fileExists(atPath: dir.path) {
                 n += 1
                 dir = parent.appending(component: try copyName(folder, number: n))
             }
             try files.createDirectory(at: dir, withIntermediateDirectories: true)
-            for item in items {
-                // Added or discarded since it was listed.
-                guard files.fileExists(atPath: item.directory(storage).path) else { continue }
-                var (to, n) = (dir.appending(component: try childPath("", item.name)), 1)
-                while files.fileExists(atPath: to.path) {
-                    n += 1
-                    to = dir.appending(component: try copyName(item.name, number: n))
+            do {
+                for item in items {
+                    var (to, n) = (dir.appending(component: try childPath("", item.name)), 1)
+                    while files.fileExists(atPath: to.path) {
+                        n += 1
+                        to = dir.appending(component: try copyName(item.name, number: n))
+                    }
+                    // It shares the space.
+                    try files.copyItem(at: item.directory(storage).appending(path: "source"), to: to)
                 }
-                // A copy, so that there is a whole file at any moment. It shares the space.
-                try files.copyItem(at: item.directory(storage).appending(path: "source"), to: to)
-                try drop(item, storage)
+            } catch {
+                try? files.removeItem(at: dir)
+                throw error
             }
-            return true
+            return (dir, items)
         }
     }
 

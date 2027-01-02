@@ -171,7 +171,7 @@ final class EngineOwner: @unchecked Sendable {
 
     func setFiles(_ name: String, _ on: Bool) async throws {
         // iOS drops what it has not handed over yet when a place is removed.
-        if !on, let base = try await filesBase(), !(await handOver(base, name)) { throw EngineError.Waiting }
+        if !on, let base = try await filesBase(), !(await handOver(base, name)) { throw StorageError.handOver }
         try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
         if let base = try await filesBase() { try await FilesApp.shared.match(base) }
     }
@@ -288,7 +288,7 @@ final class EngineOwner: @unchecked Sendable {
 
     func leave(_ name: String, force: Bool, loseUnsaved: Bool = false) async throws -> Bool {
         if let base = try await filesBase(), try readableFilesPools(base: base).contains(where: { $0.name == name }),
-           !(await handOver(base, name)) { throw EngineError.Waiting }
+           !(await handOver(base, name)) { throw StorageError.handOver }
         return try await run { [self] engine, storage in
             var uploads: Uploads?
             if let pool = handles[name], let status = try? pool.status() {
@@ -303,18 +303,27 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
-    /// Only for a pool whose keys are gone. The engine refuses otherwise. `pending` are files that
-    /// were still to be added. They are saved with what the engine saves, or nothing is removed.
-    func forget(_ name: String, pending: [Pending] = []) async throws -> Bool {
-        // It may have edits that only need the journal's own key. Without that it cannot answer.
-        if let base = try await filesBase(), try readableFilesPools(base: base).contains(where: { $0.name == name }) {
-            _ = await handOver(base, name)
-        }
+    /// Only for a pool whose keys are gone. The engine refuses otherwise, and then nothing changes.
+    /// `pending` are files that were still to be added. They are saved with what the engine saves.
+    /// `dropEdits` goes on if iOS may still have edits from the Files app.
+    func forget(_ name: String, pending: [Pending] = [], dropEdits: Bool = false) async throws -> Forgotten {
+        try await run { engine, _ in try engine.checkForget(name: name) }
+        // The Files app has keys of its own. Without them iOS cannot hand over anything.
+        if let base = try await filesBase(), try await run({ engine, _ in try engine.filesTakeEdits(name: name) }),
+           !(await handOver(base, name)), !dropEdits { throw StorageError.handOver }
         return try await run { [self] engine, storage in
-            let moved = try imports.save(pending, storage, to: URL.documentsDirectory, folder: "\(name) not added")
-            let saved = try engine.forget(name: name, destination: URL.documentsDirectory.path)
+            let copies = try imports.copy(pending, storage, to: URL.documentsDirectory, folder: "\(name) not added")
+            var result: Forgotten
+            do { result = try engine.forget(name: name, destination: URL.documentsDirectory.path) }
+            catch {
+                // The requests are still there.
+                if let copies { try? FileManager.default.removeItem(at: copies.folder) }
+                throw error
+            }
             handles[name] = nil
-            return moved || saved != nil
+            for item in copies?.items ?? [] { try? imports.discard(item, storage) }
+            if result.folder == nil { result.folder = copies?.folder.path }
+            return result
         }
     }
 

@@ -5,7 +5,7 @@
 use super::*;
 use catalog::{Id, Placed, ROOT, folder, random, Writer};
 use puddle::embedded::{open_bytes, open_file, seal_bytes, seal_file};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior::Immediate, params};
 use std::{collections::HashSet, fs};
 
 type Key = [u8; 32];
@@ -103,8 +103,9 @@ pub(crate) struct Journal { dir: PathBuf, key: Key }
 
 fn key_id(pool: &str) -> String { format!("journal-{pool}") }
 fn sql(e: rusqlite::Error) -> EngineError {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
-    if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)) { return EngineError::ChangeDamaged }
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, Unknown};
+    // Unknown: a table that should be there is not.
+    if matches!(e.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase | Unknown)) { return EngineError::ChangeDamaged }
     EngineError::other("Changes from the Files app are not available")
 }
 fn disk(e: std::io::Error) -> EngineError {
@@ -119,6 +120,17 @@ pub struct FilesWaiting { pub changes: u64, pub problem: Option<EngineError> }
 /// Copies made of files that wait, and how many could not be made, with one reason.
 #[derive(uniffi::Record, Debug, PartialEq, Default)]
 pub struct FilesSaved { pub saved: u64, pub failed: u64, pub problem: Option<EngineError> }
+
+/// A pool that was removed without its keys. `folder` has files that were saved, and `lost` counts
+/// changes from the Files app that could not be.
+#[derive(uniffi::Record, Debug, PartialEq, Default)]
+pub struct Forgotten { pub folder: Option<String>, pub lost: u64 }
+
+/// What can be read of journals that were set aside.
+struct Aside { ops: Vec<Vec<Op>>, lost: u64 }
+
+/// One replacement at a time. Only the app does this.
+static RENEW: Mutex<()> = Mutex::new(());
 
 /// Whether trying again cannot help.
 fn lost(e: &EngineError) -> bool { matches!(e, EngineError::Damaged | EngineError::ChangeDamaged) }
@@ -151,8 +163,134 @@ impl Journal {
                 Self::open(base, pool, &*keys.0)?.ok_or(EngineError::KeysMissing)?
             }
         };
-        journal.prepare()?;
+        journal.renew()?;
         Ok(journal)
+    }
+
+    /// Make sure that changes can be added. A journal that is damaged as a whole is set aside, as one
+    /// that cannot be read would hold up everything after it.
+    pub fn renew(&self) -> Result<()> {
+        let _turn = RENEW.lock().unwrap_or_else(|e| e.into_inner());
+        if self.broken() { self.set_aside()? }
+        match self.prepare() {
+            Err(EngineError::ChangeDamaged) => { self.set_aside()?; self.prepare() }
+            result => result,
+        }
+    }
+
+    /// Not when single rows are damaged.
+    fn broken(&self) -> bool {
+        let read = || self.connect()?.map_or(Ok(()), |db| self.rows(&db).map(drop));
+        matches!(read(), Err(EngineError::ChangeDamaged))
+    }
+
+    fn set_aside(&self) -> Result<()> {
+        // The extension may have it open. If this cannot be written, it cannot write either.
+        if let Ok(db) = db::open(&self.dir.join("journal.sqlite"), false) { let _ = db.pragma_update(None, "user_version", CLOSED); }
+        let ends = ["", "-wal", "-shm"];
+        let old = |end: &str| self.dir.join(format!("journal.sqlite{end}"));
+        let name = |n: usize, end: &str| self.dir.join(format!("damaged-{n}.sqlite{end}"));
+        let n = (1..).find(|n| ends.iter().all(|end| name(*n, end).symlink_metadata().is_err())).unwrap();
+        // All of it has its second name before any loses the first.
+        for end in ends.into_iter().rev() {
+            match fs::hard_link(old(end), name(n, end)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+                _ => {}
+            }
+        }
+        let sync = || fs::File::open(&self.dir).and_then(|d| d.sync_all()).map_err(disk);
+        sync()?;
+        for end in ends {
+            match fs::remove_file(old(end)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+                _ => {}
+            }
+        }
+        sync()
+    }
+
+    fn damaged(dir: &Path) -> Vec<PathBuf> {
+        let mut all: Vec<_> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| {
+            p.extension().is_some_and(|e| e == "sqlite") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("damaged-"))
+        }).collect();
+        all.sort();
+        all
+    }
+
+    pub fn has_damaged(&self) -> bool { !Self::damaged(&self.dir).is_empty() }
+
+    /// The user has given up on them. What they refer to goes with the next `sweep`.
+    pub fn drop_damaged(&self) -> Result<()> { Self::erase_damaged(&self.dir) }
+
+    fn erase_damaged(dir: &Path) -> Result<()> {
+        for path in Self::damaged(dir) {
+            // The one that `damaged` goes by is the last.
+            for end in ["-shm", "-wal", ""] {
+                match fs::remove_file(format!("{}{end}", path.display())) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads from both ends, as a damaged part hides what comes after it. Alters nothing.
+    fn aside(&self) -> Result<Aside> {
+        let (mut out, mut bad, mut whole) = (Aside { ops: vec![], lost: 0 }, 0, true);
+        for path in Self::damaged(&self.dir) {
+            let mut ops = std::collections::BTreeMap::new();
+            match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(sql) {
+                Ok(db) => for order in ["ASC", "DESC"] {
+                    let problem = self.rows_until(&db, order, &mut |seq, op| { ops.insert(seq, op); });
+                    match problem { Ok(()) => break, Err(e) if lost(&e) => whole = false, Err(e) => return Err(e) }
+                },
+                Err(e) if lost(&e) => whole = false,
+                Err(e) => return Err(e),
+            }
+            let all = ops.len();
+            let ops: Vec<Op> = ops.into_values().flatten().collect();
+            bad += (all - ops.len()) as u64;
+            out.ops.push(ops);
+        }
+        if !whole || bad > 0 {
+            // Contents that no change is known for any more. There may have been others, without contents.
+            let now = self.connect()?.map_or(Ok(vec![]), |db| self.rows(&db))?;
+            let used: HashSet<String> = now.iter().filter_map(|(_, op)| op.as_ref().ok()).chain(out.ops.iter().flatten())
+                .filter_map(|op| op.change.contents()).map(|c| catalog::hex(&c.file)).collect();
+            let loose = Self::contents(&self.dir).iter().filter(|f| !used.contains(*f)).count() as u64;
+            out.lost = bad.max(loose).max(1);
+        }
+        Ok(out)
+    }
+
+    /// Names of the files with encrypted contents.
+    fn contents(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir.join("changes")).into_iter().flatten().flatten().filter(|e| e.path().extension().is_none())
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+    }
+
+    /// How many changes there are, as far as can be seen without the key.
+    pub fn count_sealed(base: &Path, pool: &str) -> u64 {
+        let dir = folder(base, pool);
+        let count = |path: &Path| db::open(path, false).ok()?.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).ok();
+        let path = Self::at(base, pool);
+        let known = if path.exists() { count(&path) } else { Some(0) };
+        let files = Self::contents(&dir).len() as u64;
+        match known {
+            Some(n) if Self::damaged(&dir).is_empty() => n as u64,
+            _ => files.max(1),
+        }
+    }
+
+    /// Whether the extension can add changes now.
+    pub fn is_open(&self) -> Result<bool> {
+        match self.connect() {
+            Err(EngineError::KeysMissing) => Ok(false),
+            // A new one takes its place as soon as the app uses it.
+            Err(EngineError::ChangeDamaged) => Ok(true),
+            db => Ok(db?.is_some()),
+        }
     }
 
     /// After all. Does nothing if it was erased.
@@ -169,7 +307,8 @@ impl Journal {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS ops(seq INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL,
             state INTEGER NOT NULL, sealed BLOB NOT NULL); CREATE TABLE IF NOT EXISTS head(sealed BLOB NOT NULL);").map_err(sql)?;
         if !self.fits(&tx)? {
-            self.read(&tx)?;
+            let rows = self.rows(&tx)?;
+            if !rows.is_empty() && rows.iter().all(|(_, op)| op.is_err()) { return Err(EngineError::ChangeDamaged) }
             tx.execute("DELETE FROM head", []).map_err(sql)?;
             tx.execute("INSERT INTO head(sealed) VALUES(?)", [seal_bytes(&self.key, b"head", b"")]).map_err(sql)?;
         }
@@ -191,6 +330,7 @@ impl Journal {
 
     /// Take no more changes. False, and nothing happens, if some wait.
     pub fn close(&self) -> Result<bool> {
+        if self.has_damaged() { return Ok(false) }
         let Some(mut db) = self.connect()? else { return Ok(true) };
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
         if tx.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map_err(sql)? > 0 { return Ok(false) }
@@ -212,6 +352,7 @@ impl Journal {
                 _ => {}
             }
         }
+        Self::erase_damaged(&dir)?;
         match fs::remove_dir_all(dir.join("changes")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(disk(e)),
             _ => {}
@@ -229,9 +370,11 @@ impl Journal {
         Self::durable(&db)?;
         match Self::version(&db)? {
             VERSION => if self.fits(&db)? { Ok(Some(db)) } else { Err(EngineError::KeysMissing) },
+            // Cut short: nothing is kept before there is a journal.
+            0 if !Self::contents(&self.dir).is_empty() && !self.has_damaged() => Err(EngineError::ChangeDamaged),
             // Killed while making it, or closed. It holds nothing.
             0 | CLOSED => Ok(None),
-            _ => Err(EngineError::Damaged),
+            _ => Err(EngineError::ChangeDamaged),
         }
     }
 
@@ -250,17 +393,26 @@ impl Journal {
 
     /// Every row with its number, also those that cannot be read.
     fn rows(&self, db: &Connection) -> Result<Vec<(i64, Result<Op>)>> {
-        let mut query = db.prepare("SELECT seq, id, state, sealed FROM ops ORDER BY seq").map_err(sql)?;
+        let mut out = Vec::new();
+        self.rows_until(db, "ASC", &mut |seq, op| out.push((seq, op)))?;
+        Ok(out)
+    }
+
+    fn rows_until(&self, db: &Connection, order: &str, visit: &mut dyn FnMut(i64, Result<Op>)) -> Result<()> {
+        let mut query = db.prepare(&format!("SELECT seq, id, state, sealed FROM ops ORDER BY seq {order}")).map_err(sql)?;
         let rows = query.query_map([], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, Id>(1), r.get::<_, i64>(2), r.get::<_, Vec<u8>>(3)))
         }).map_err(sql)?;
-        rows.map(|r| {
+        for r in rows {
             let (seq, id, state, sealed) = r.map_err(sql)?;
-            let (Ok(id), Ok(state), Ok(sealed)) = (id, state, sealed) else { return Ok((seq, Err(EngineError::ChangeDamaged))) };
-            let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped,
-                _ => return Ok((seq, Err(EngineError::ChangeDamaged))) };
-            Ok((seq, self.unseal(seq, &id, &sealed).map(|(change, before)| Op { seq, id, state, change, before })))
-        }).collect()
+            visit(seq, (|| {
+                let (Ok(id), Ok(state), Ok(sealed)) = (id, state, sealed) else { return Err(EngineError::ChangeDamaged) };
+                let state = match state { 0 => State::Waiting, 1 => State::Begun, 2 => State::Done, 3 => State::Dropped,
+                    _ => return Err(EngineError::ChangeDamaged) };
+                self.unseal(seq, &id, &sealed).map(|(change, before)| Op { seq, id, state, change, before })
+            })());
+        }
+        Ok(())
     }
 
     fn read(&self, db: &Connection) -> Result<Vec<Op>> { self.rows(db)?.into_iter().map(|(_, op)| op).collect() }
@@ -269,9 +421,15 @@ impl Journal {
         self.connect()?.map_or(Ok(vec![]), |db| self.read(&db))
     }
 
+    /// With those in journals that were set aside.
     pub fn count(&self) -> Result<u64> {
-        let Some(db) = self.connect()? else { return Ok(0) };
-        db.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(sql)
+        let now = self.connect()?.map_or(Ok(0), |db| {
+            db.query_row("SELECT count(*) FROM ops WHERE state<>3", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(sql)
+        })?;
+        if !self.has_damaged() { return Ok(now) }
+        // What is in the way for a moment must not hide that there is something.
+        let aside = self.aside().map_or(1, |a| a.lost + a.ops.iter().flatten().filter(|op| op.state != State::Dropped).count() as u64);
+        Ok(now + aside.max(1))
     }
 
     #[cfg(test)]
@@ -444,23 +602,44 @@ impl Journal {
             let old = entry.metadata().and_then(|m| m.modified()).ok()
                 .and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 3600));
             let plain = entry.path().extension().is_some();
-            if plain || (old && !used.contains(&*entry.file_name().to_string_lossy())) { let _ = fs::remove_file(entry.path()); }
+            // A damaged journal may not say what belongs to it.
+            if plain || (old && !self.has_damaged() && !used.contains(&*entry.file_name().to_string_lossy())) { let _ = fs::remove_file(entry.path()); }
         }
     }
 
     /// Readable copies of new contents, for when they cannot go into the pool. Goes on after
     /// one that cannot be read.
     pub fn save(&self, destination: &Path) -> Result<FilesSaved> {
-        self.connect()?.map_or(Ok(FilesSaved::default()), |db| self.save_from(&db, destination))
+        if self.broken() { self.renew()? }
+        let mut out = self.connect()?.map_or(Ok(FilesSaved::default()), |db| self.save_from(&db, destination))?;
+        self.save_aside(destination, &mut out);
+        Ok(out)
+    }
+
+    fn save_aside(&self, destination: &Path, out: &mut FilesSaved) {
+        if !self.has_damaged() { return }
+        match self.aside() {
+            Ok(aside) => {
+                for ops in aside.ops { self.save_ops(ops, destination, out) }
+                for _ in 0..aside.lost { out.fail(EngineError::ChangeDamaged) }
+            }
+            Err(e) => out.fail(e),
+        }
     }
 
     /// The same, and then takes no more changes. Nothing can be added in between. Fails, and
     /// stays open, if something was not saved that may be saved later.
     pub fn save_and_close(&self, destination: &Path) -> Result<FilesSaved> {
-        let Some(mut db) = self.connect()? else { return Ok(FilesSaved::default()) };
+        if self.broken() { self.renew()? }
+        let mut out = FilesSaved::default();
+        self.save_aside(destination, &mut out);
+        let waits = |out: &FilesSaved| out.problem.clone().filter(|e| !lost(e)).map_or(Ok(()), Err);
+        waits(&out)?;
+        let Some(mut db) = self.connect()? else { return Ok(out) };
         let tx = db.transaction_with_behavior(Immediate).map_err(sql)?;
-        let out = self.save_from(&tx, destination)?;
-        if let Some(e) = out.problem.clone().filter(|e| !lost(e)) { return Err(e) }
+        let now = self.save_from(&tx, destination)?;
+        waits(&now)?;
+        (out.saved, out.failed, out.problem) = (out.saved + now.saved, out.failed + now.failed, out.problem.or(now.problem));
         tx.pragma_update(None, "user_version", CLOSED).map_err(sql)?;
         tx.commit().map_err(sql)?;
         Ok(out)
@@ -469,6 +648,11 @@ impl Journal {
     fn save_from(&self, db: &Connection, destination: &Path) -> Result<FilesSaved> {
         let (mut out, mut ops) = (FilesSaved::default(), Vec::new());
         for (_, op) in self.rows(db)? { match op { Ok(op) => ops.push(op), Err(e) => out.fail(e) } }
+        self.save_ops(ops, destination, &mut out);
+        Ok(out)
+    }
+
+    fn save_ops(&self, ops: Vec<Op>, destination: &Path, out: &mut FilesSaved) {
         let overlay = fold(&ops);
         for op in ops.into_iter().filter(|op| op.state != State::Dropped) {
             let Some(contents) = op.change.contents() else { continue };
@@ -483,7 +667,6 @@ impl Journal {
                 Err(e) => out.fail(e),
             }
         }
-        Ok(out)
     }
 }
 
@@ -547,6 +730,8 @@ impl Applier {
         let result = self.work(pool, session, writer, stop);
         if let Err(e) = &result && !stop() && !matches!(e, EngineError::NotRunning | EngineError::Cancelled) {
             *self.problem.lock().unwrap() = Some(e.clone());
+            // The next round goes on with a new one.
+            if *e == EngineError::ChangeDamaged && self.journal.broken() { self.journal.renew()? }
         }
         result
     }
