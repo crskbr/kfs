@@ -5,10 +5,17 @@
     python3 tests/stress.py [scenario ...]
 
 Separate from e2e.py because these take minutes. Scenarios run one at a time.
+--quick leaves out the ones that only run nightly, to keep the run on each push short.
+upgrade needs PUDDLE_PREVIOUS, a puddle built from the last release. The newer scenarios take
+their random choices from PUDDLE_STRESS_SEED, which they print.
 """
+import contextlib, hashlib, pathlib, struct, subprocess, tempfile
 import json, os, random, shutil, signal, sys, threading, time
 
+from concurrent.futures import ThreadPoolExecutor
+
 from e2e import BIN, BUILT, MB, Pool, TMP, sealed, until
+from e2e import Skip, Volume, knows, need_volume, past_ids, sha, wire_str
 
 
 def verified(n):
@@ -352,11 +359,514 @@ def burst_shared(t, files=200, rounds=15):
     t.ok(f"both editors have the same {len(saved[0])} files, and none is torn")
 
 
-ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, list_restored, only_copies, server_gone, false_copies, burst, burst_killed, burst_shared]
+def random_for(t):
+    seed = int(os.environ.get("PUDDLE_STRESS_SEED", os.environ.get("GITHUB_RUN_NUMBER", "1")))
+    print(f"  {t.name} seed {seed}", flush=True)
+    return random.Random(seed)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def exported(n):
+    """Leave offline so every byte has to come from this device."""
+    n.stop()
+    n.cli("leave", "--force", "--files-to", str(n.dir))
+    root = n.dir / "e2e (left puddle)"
+    return {str(p.relative_to(root)): sha(p) for p in root.rglob("*") if p.is_file()}
+
+
+def check_files(n, want):
+    got = exported(n)
+    bad = sorted(p for p in got.keys() | want.keys() if got.get(p) != want.get(p))
+    assert not bad, f"{n.name}: {len(bad)} missing, extra or wrong files: {bad[:5]}"
+
+
+def clone(t, n, label):
+    """A stopped device's home again under another name, to look into it without changing it."""
+    copy = t.node(label)
+    copy.binary = n.binary
+    shutil.copytree(n.home, copy.home, dirs_exist_ok=True)
+    return copy
+
+
+def check_restored(t, n, want, old):
+    """Restore one older version of many files, alone, from what this device stores itself.
+    `old` maps a path to the place of the version in its history and the expected hash."""
+    for other in t.nodes:
+        other.stop()
+    copy = clone(t, n, f"{n.name}-restored").start()
+    for path, (at, _) in old.items():
+        copy.cli("restore", path, past_ids(copy, path)[at][0])
+    check_files(copy, {**want, **{path: h for path, (_, h) in old.items()}})
+
+
+def show(t):
+    """What each device that runs reports about itself, for the log of a failed run."""
+    for n in t.nodes:
+        if n.proc and n.proc.poll() is None and (s := n.status()):
+            print(f"    {n.name}: files {s['files']}, unindexed {s['unindexed']}, cached {s['cached']}, short {s['copies']}", flush=True)
+
+
+def copies(nodes, count):
+    for n in nodes:
+        s = n.status()
+        if not s or s["files"] != count or s["unindexed"] or s["copies"]["short_bytes"] != 0:
+            return False
+    return True
+
+
+def mac_client(n):
+    sock = next(pathlib.Path(n.extra_env["PUDDLE_SOCKET_DIR"]).glob("*.sock"))
+    return contextlib.closing(Volume(str(sock)))
+
+
+def read_saves(n, want):
+    """Read every save, including any whose background download is waiting to retry."""
+    if sys.platform != "darwin":
+        got = {p.name: sha(p) for p in n.mnt.iterdir() if not p.name.startswith(".")}
+        assert got == want, f"{n.name}: files differ from the last saves"
+        return
+    with mac_client(n) as v:
+        entries = v.list(v.hello()[2].id)
+        assert entries.keys() == want.keys(), entries.keys() ^ want.keys()
+        for name, item in entries.items():
+            err, data = v.read(item.id)
+            assert not err and digest(data) == want[name], (n.name, name, err)
+
+
+def move_or_delete(n, name, new):
+    # The work folder imports saves. Only the file system records renames and deletions.
+    if sys.platform != "darwin":
+        if new:
+            (n.mnt / name).rename(n.mnt / new)
+        else:
+            (n.mnt / name).unlink()
+        return
+    with mac_client(n) as v:
+        root = v.hello()[2].id
+        path = struct.pack(">Q", root) + wire_str(name)
+        if new:
+            err, _ = v.call(7, path + struct.pack(">Q", root) + wire_str(new))
+        else:
+            err, item = v.lookup(root, name)
+            assert not err, (name, err)
+            err, _ = v.call(6, path + struct.pack(">QB", item.id, 0))
+        assert not err, (name, new, err)
+
+
+def flapping(t):
+    """Only alice stays up. Both editors keep saving while the other three devices crash."""
+    rng = random_for(t)
+    with contextlib.ExitStack() as stack:
+        a, b = editors = [t.node(name, flags=[], mount=True) for name in ("alice", "bob")]
+        if sys.platform == "darwin":
+            for n in editors:
+                folder = stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp"))
+                n.extra_env.update(PUDDLE_TEST_NO_ATTACH="1", PUDDLE_SOCKET_DIR=folder)
+        a.create("--mode", "replicate", "--replicas", "4").start()
+        t.admit(a, b)
+        boxes = [t.admit(a, t.node(name, flags=[]), "storage") for name in ("box1", "box2")]
+        def save_address(n):
+            n.hears("alice").stop()
+            n.start().hears("alice")
+        with ThreadPoolExecutor(3) as workers:
+            list(workers.map(save_address, (b, *boxes)))
+        if sys.platform != "darwin":
+            for n in editors:
+                n.wait_mounted()
+        # Every device holds these before the crashes begin. Alice deletes one in each outage.
+        # Only a file that was shared has a version to restore.
+        shared = {f"shared-{r:02}": f"shared {r} ".encode() * rng.randint(10, 500) for r in range(12)}
+        want = {}
+        for name, data in shared.items():
+            ((a.work if sys.platform == "darwin" else a.mnt) / name).write_bytes(data)
+            want[name] = digest(data)
+        until("the shared files everywhere", lambda: copies(editors, len(want))
+              and all(held(a, n) == len(want) for n in ("bob", "box1", "box2")), 40)
+        def save(n, r):
+            for i in range(15):
+                name = f"{n.name}-{15*r+i}"
+                for j in range(3):
+                    data = f"{name} {j} ".encode() * rng.randint(10, 500)
+                    root = n.work if sys.platform == "darwin" else n.mnt
+                    (root / name).write_bytes(data)
+                want[name] = digest(data)
+                if i % 3 != 2:
+                    new = name + "-moved" if i % 3 else None
+                    move_or_delete(n, name, new)
+                    value = want.pop(name)
+                    if new:
+                        want[new] = value
+        start = time.monotonic()
+        victims = []
+        for r in range(12):
+            if not victims:
+                victims = [b, *boxes]
+                rng.shuffle(victims)
+            # End with a simultaneous outage. Every returning device must
+            # rebuild its view from disk and the one surviving peer.
+            down = (victims.pop(),) if r < 11 else (b, *boxes)
+            # An editor about to die saves just before, the others while it is gone.
+            for n in editors:
+                if n in down:
+                    save(n, r)
+            for victim in down:
+                victim.stop(signal.SIGKILL)
+            move_or_delete(a, f"shared-{r:02}", None)
+            del want[f"shared-{r:02}"]
+            for n in editors:
+                if n not in down:
+                    save(n, r)
+            time.sleep(rng.uniform(.1, .6))
+            for victim in down:
+                victim.start()
+                # A killed process can leave status.json and a stale mount behind.
+                until(f"{victim.name} restarted", lambda: (s := victim.status()) and s["pid"] == victim.proc.pid and s["role"])
+                if victim.mount and sys.platform != "darwin":
+                    victim.wait_mounted()
+            time.sleep(max(0, start + 4.7 * (r + 1) - time.monotonic()))
+        t.ok("14 crashes during 1080 saves, 120 renames and 132 deletions")
+        try:
+            until("both file lists", lambda: all(n.status()["files"] == len(want) for n in editors), 25)
+            # Before reading, which would fetch what background copying had not brought. A copy
+            # whose source was just killed is left alone for 60 s before it is tried again.
+            until("four copies", lambda: copies(editors, len(want)), 90)
+        except AssertionError:
+            show(t)
+            raise
+        for n in editors:
+            read_saves(n, want)
+        for n in t.nodes:
+            report = verified(n)
+            assert report["ok"] and report["verified"] >= len(want), (n.name, report)
+        check_restored(t, a, want, {name: (0, digest(data)) for name, data in shared.items()})
+        for n in editors:
+            check_files(n, want)
+        t.ok("both editors hold the last saves, all four devices verified, deleted shared files restore")
+
+
+def disk_full(t):
+    """The box runs out of space during a burst and catches up without another save."""
+    rng = random_for(t)
+    mac = sys.platform == "darwin"
+    # A real small disk: an image on a Mac, memory on Linux where sudo asks nothing.
+    real = mac or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0
+    if not real:
+        if not knows("PUDDLE_TEST_VOLUME"):
+            raise Skip("needs a small disk or the debug volume hook")
+        print("  disk_full has no sudo for a small disk: the space is simulated", flush=True)
+    a = t.node("alice", flags=[]).create("--mode", "replicate", "--replicas", "3").start()
+    b = t.admit(a, t.node("bob", flags=[]))
+    box = t.node("box", flags=["--cache", "200M"])
+    if mac:
+        image = t.dir / "small.dmg"
+        subprocess.run(["hdiutil", "create", "-quiet", "-size", "420m", "-fs", "HFS+", str(image)], check=True)
+        box.work.rmdir()
+        subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(box.home), str(image)], check=True)
+    elif real:
+        subprocess.run(["sudo", "-n", "mount", "-t", "tmpfs", "-o",
+                        f"size=420m,mode=700,uid={os.getuid()},gid={os.getgid()}", "tmpfs", str(box.home)], check=True)
+    try:
+        t.admit(a, box, "storage")
+        want = {}
+        def save(i, r):
+            name = f"file-{i}"
+            data = f"{i} {r} ".encode() + rng.randbytes(4096)
+            (a.work / name).write_bytes(data)
+            want[name] = digest(data)
+        for i in range(300):
+            save(i, 0)
+        until("initial copies", lambda: copies((a, b), 300) and held(a, "box") == 300, 40)
+        first = dict(want)
+        if real:
+            # Leave less than the store's 256 MiB reserve.
+            filler = box.home / "filler"
+            with filler.open("wb") as f:
+                while shutil.disk_usage(box.home).free > 248 * MB:
+                    f.write(bytes(MB))
+        else:
+            box.hears("alice").stop()
+            # The hook sets volume pressure. The hard reserve uses
+            # statvfs directly, so also cap copies at the first batch.
+            box.flags = ["--cache", "1M"]
+            box.extra_env["PUDDLE_TEST_VOLUME"] = f"{420 * MB},{248 * MB}"
+            box.start()
+        for i in range(300):
+            for r in range(1, 4):
+                save(i, r)
+        until("copies blocked by the full disk", lambda: box.status()["no_room"] and a.status()["copies"]["short_bytes"])
+        t.ok("the box cannot take the new versions")
+        if real:
+            filler.unlink()
+        else:
+            box.stop()
+            box.flags = ["--cache", "200M"]
+            del box.extra_env["PUDDLE_TEST_VOLUME"]
+            box.start()
+        until("all versions replicated", lambda: copies((a, b), 300) and not box.status()["no_room"]
+              and held(a, "box") >= 600 and held(a, "bob") >= 600, 45)
+        report = verified(box)
+        assert report["ok"] and report["verified"] >= 600, report
+        check_restored(t, b, want, {name: (-1, h) for name, h in first.items()})
+        with ThreadPoolExecutor(2) as workers:
+            list(workers.map(lambda n: check_files(n, want), (a, b)))
+        t.ok("all 300 last saves survived and all 300 first versions restore")
+    finally:
+        if mac:
+            try:
+                box.cleanup()
+            finally:
+                if subprocess.run(["hdiutil", "detach", str(box.home)], capture_output=True).returncode:
+                    subprocess.run(["hdiutil", "detach", "-force", str(box.home)], check=True)
+        elif real:
+            try:
+                box.cleanup()
+            finally:
+                subprocess.run(["sudo", "-n", "umount", str(box.home)], check=True)
+
+
+def saved_copy(t, n, label):
+    """Inspect an offline copy with leave, keeping the original for another restart."""
+    n.stop()
+    return exported(clone(t, n, label))
+
+
+def upgrade(t):
+    """Move a whole pool forward, one editor back, then forward again."""
+    if not os.environ.get("PUDDLE_PREVIOUS"):
+        raise Skip("needs PUDDLE_PREVIOUS")
+    previous = str(TMP / "bin/previous")
+    shutil.copy2(os.environ["PUDDLE_PREVIOUS"], previous)
+    rng = random_for(t)
+    a, b, box = nodes = [t.node(name, flags=[]) for name in ("alice", "bob", "box")]
+    for n in nodes:
+        n.binary = previous
+    (a.work / "docs").mkdir()
+    original = {p: rng.randbytes(2000) for p in ("docs/note", "shared.txt", "offline")}
+    for p, data in original.items():
+        (a.work / p).write_bytes(data)
+    a.create("--mode", "replicate", "--replicas", "3").start()
+    t.admit(a, b)
+    t.admit(a, box, "storage")
+    until("previous release has three copies", lambda: copies((a, b), 3))
+    snapshot = a.run("snapshot", "--help").returncode == 0
+    if snapshot:
+        a.cli("snapshot", "before")
+        until("snapshot shared", lambda: "before" in b.cli("snapshot").split())
+    b.stop()
+    (a.work / "docs/note").write_bytes(b"second")
+    (a.work / "shared.txt").write_bytes(b"alice")
+    until("both edits indexed", lambda: past_ids(a, "docs/note") and past_ids(a, "shared.txt"))
+    (b.work / "shared.txt").write_bytes(b"bob")
+    b.start().hears("alice")
+    until("both sides of the conflict", lambda: copies((a, b), 4))
+    history = {p: past_ids(a, p) for p in original}
+    assert history["docs/note"] and history["shared.txt"], history
+    def members(n):
+        return sorted((p["id"], p["name"], p["role"]) for p in n.status()["peers"])
+    before = {n: members(n) for n in nodes}
+    for n in nodes:
+        n.stop()
+    want = saved_copy(t, b, "baseline")
+    assert {h for p, h in want.items() if p.startswith("shared")} == {digest(b"alice"), digest(b"bob")}, want
+    assert want["docs/note"] == digest(b"second") and want["offline"] == digest(original["offline"])
+    (a.work / "draft").write_bytes(b"saved while stopped")
+    want["draft"] = digest(b"saved while stopped")
+    for n in nodes:
+        n.binary = BIN
+    a.start()
+    # All three addresses changed. An unused invite supplies alice's new address.
+    bridge = t.node("bridge").join(a.invite("reader"))
+    for n in (b, box):
+        path = n.home / "config.json"
+        cfg = json.loads(path.read_text())
+        cfg["peers"] = json.loads((bridge.home / "config.json").read_text())["peers"]
+        path.write_text(json.dumps(cfg))
+        n.start().hears("alice")
+    def check(n):
+        assert members(n) == before[n]
+        assert {p: past_ids(n, p) for p in original} == history
+        if snapshot:
+            assert "before" in n.cli("snapshot").split()
+    until("offline edit replicated", lambda: copies((a, b), 5))
+    report = verified(box)
+    assert members(box) == before[box] and report["ok"] and report["verified"] >= 5, report
+    check(a)
+    check(b)
+    assert saved_copy(t, b, "upgraded") == want
+    b.start().hears("alice")
+    t.ok("files, conflict, history, members and offline edit survived upgrade")
+    (a.work / "draft").write_bytes(b"after upgrade")
+    want["draft"] = digest(b"after upgrade")
+    until("new edit replicated", lambda: past_ids(b, "draft") and copies((a, b), 5))
+    draft_history = past_ids(a, "draft")
+    for binary, label in ((previous, "downgraded"), (BIN, "again")):
+        b.stop()
+        b.binary = binary
+        b.start().hears("alice")
+        check(b)
+        assert past_ids(b, "draft") == draft_history
+        # A save on this version reaches the other editor, which stayed on the new one.
+        name = f"from-{label}"
+        (b.work / name).write_text(label)
+        want[name] = digest(label.encode())
+        until(f"alice has {name}", lambda: copies((a, b), len(want)))
+        assert saved_copy(t, b, label) == want
+        t.ok(f"{label}: every file exported intact")
+    for n in t.nodes:
+        n.stop()
+    # Every version in the history still opens, not only its entry.
+    for path, versions in history.items():
+        got = set()
+        for i, (version, _) in enumerate(versions):
+            old = clone(t, b, f"old-{path.replace('/', '-')}-{i}")
+            old.binary = BIN
+            old.start()
+            old.cli("restore", path, version)
+            files = exported(old)
+            got.add(files.pop(path))
+            assert files == {p: h for p, h in want.items() if p != path}, (path, files)
+        first = digest(original[path])
+        if path == "docs/note":
+            assert got == {first}, (path, got)
+        elif path == "shared.txt":
+            assert first in got and got <= {first, digest(b"alice"), digest(b"bob")}, (path, got)
+    check_files(a, want)
+    t.ok("every version in the history restores, and alice has every file")
+
+
+def big_file_overwritten(t):
+    """Crash during replication, then read back every version from the other editor."""
+    rng = random_for(t)
+    a = t.node("alice", flags=[])
+    path = a.work / "movie"
+    a.create("--mode", "replicate", "--replicas", "3").start()
+    box = t.admit(a, t.node("box", flags=[]), "storage")
+    b = t.admit(a, t.node("bob", flags=[]))
+    def versions(n):
+        return json.loads(n.cli("history", "movie", "--json"))["versions"]
+    a.hears("bob").hears("box")
+    # Persist both addresses before killing the only writer.
+    a.stop()
+    a.start().hears("bob")
+    with path.open("wb") as f:
+        # Exercise chunk reuse within the movie as well as across saves.
+        block = rng.randbytes(40 * MB)
+        for _ in range(5):
+            f.write(block)
+    hashes = {path.stat().st_size: sha(path)}
+    until("both destinations copying", lambda: all(n.status()["cached"] for n in (b, box)))
+    for i in range(4):
+        with path.open("r+b") as f:
+            f.seek(rng.randrange(190) * MB)
+            f.write(rng.randbytes(4 * MB))
+            f.seek(0, os.SEEK_END)
+            f.write(rng.randbytes(MB))
+        size = path.stat().st_size
+        hashes[size] = sha(path)
+        if i == 1:
+            a.stop(signal.SIGKILL)
+            a.start()
+        if i == 0:
+            # A local history entry can still be unpublished. Wait for the other
+            # devices to hold it before crashing during the next save.
+            until("two durable versions", lambda: versions(b)[0]["size"] == size
+                  and held(a, "box") == held(a, "bob") == 2, 50)
+    until("all versions copied", lambda: versions(b)[0]["size"] == size and versions(b) == versions(a)
+          and copies((a, b), 1) and held(a, "box") == held(a, "bob") == len(versions(b)), 50)
+    history = versions(b)
+    sizes = {v["size"] for v in history}
+    assert {200 * MB, 201 * MB, 204 * MB} <= sizes and len(sizes) == len(history), history
+    assert verified(box)["ok"]
+    for n in (a, b, box):
+        n.stop()
+    def restore(item):
+        i, v = item
+        # No other device is running. Restore from bob's encrypted chunks alone.
+        old = t.node(f"restore-{i}", flags=[])
+        shutil.copytree(b.home, old.home, dirs_exist_ok=True)
+        old.start()
+        old.cli("restore", "movie", v["version"])
+        check_files(old, {"movie": hashes[v["size"]]})
+    with ThreadPoolExecutor(3) as workers:
+        current = workers.submit(check_files, a, {"movie": hashes[size]})
+        list(workers.map(restore, enumerate(history[1:])))
+        current.result()
+    check_files(b, {"movie": hashes[size]})
+    t.ok(f"verified the last save and restored {len(history)-1} complete older versions")
+
+
+def burst_mounted(t, files=200, rounds=10):
+    """Read through bob's mount while alice saves in place and by atomic replacement."""
+    need_volume()
+    rng = random_for(t)
+    a = t.node("alice", flags=[], mount=True).create("--mode", "replicate", "--replicas", "2").start().wait_mounted()
+    b = t.admit(a, t.node("bob", flags=[], mount=True)).wait_mounted()
+    d = a.mnt / "burst"
+    d.mkdir()
+    names = [f"n{i:04}.txt" for i in range(files)]
+    allowed = {name: set() for name in names}
+    last = {}
+    def write(r):
+        for name in names:
+            data = f"{name} round {r} ".encode() * rng.randint(1, 400)
+            last[name] = digest(data)
+            allowed[name].add(last[name])
+            path = d / name
+            if r % 2:
+                tmp = d / f".{name}.tmp"
+                tmp.write_bytes(data)
+                os.replace(tmp, path)
+            else:
+                path.write_bytes(data)
+    write(0)
+    first = {f"burst/{name}": (-1, h) for name, h in last.items()}
+    # This deliberately changes more than the mass-overwrite limit.
+    a.cli("overwrites", "allow")
+    remote = b.mnt / "burst"
+    until("bob reads the initial files", lambda: all(sha(remote / p) == last[p] for p in names), 40)
+    stop = threading.Event()
+    reader = random.Random(rng.getrandbits(64))
+    def read():
+        count = 0
+        while not stop.is_set():
+            name = reader.choice(names)
+            got = sha(remote / name)
+            assert got in allowed[name], f"{name}: a torn or empty read ({got})"
+            count += 1
+        return count
+    with ThreadPoolExecutor(1) as worker:
+        reads = worker.submit(read)
+        try:
+            for r in range(1, rounds):
+                write(r)
+        finally:
+            stop.set()
+        count = reads.result()
+    assert count, "no concurrent reads"
+    until("both mounts have every last save", lambda: copies((a, b), files)
+          and all(sha(root / p) == last[p] for root in (d, remote) for p in names), 45)
+    want = {f"burst/{name}": h for name, h in last.items()}
+    check_restored(t, b, want, first)
+    for n in (a, b):
+        check_files(n, want)
+    t.ok(f"{files * rounds} mounted saves, {count} complete reads, first versions restore")
+
+
+ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, list_restored,
+       only_copies, server_gone, false_copies, burst, burst_killed, burst_shared, flapping, disk_full, upgrade,
+       big_file_overwritten, burst_mounted]
+# These run in nightly.yml: with them the job on each push would pass 15 minutes.
+NIGHTLY = [flapping, disk_full, upgrade, big_file_overwritten, burst_mounted]
 
 if __name__ == "__main__":
-    names = sys.argv[1:]
-    todo = [s for s in ALL if not names or s.__name__ in names]
+    names = [a for a in sys.argv[1:] if a != "--quick"]
+    unknown = set(names) - {s.__name__ for s in ALL}
+    if unknown:
+        sys.exit(f"no such scenario: {' '.join(sorted(unknown))}")
+    todo = [s for s in ALL if (s.__name__ in names if names else "--quick" not in sys.argv or s not in NIGHTLY)]
     os.makedirs(os.path.dirname(BIN), exist_ok=True)
     shutil.copy2(BUILT, BIN)
     failed = []
