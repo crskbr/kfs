@@ -126,6 +126,18 @@ fn a_pool_is_made_and_joined_once_wherever_it_was_cut_off() {
 }
 
 #[test]
+fn no_pool_appears_once_the_device_was_signed_out() {
+    let a = linked("signed-out-a", "https://console.example");
+    let order = create(&[(&a, KeepMode::Used)]);
+    // `puddle down` ran after the link was read and before the pool was in place.
+    let link = load(&a).unwrap().unwrap();
+    assert!(unlink(&a).unwrap());
+    assert!(pools::make_with(&a, &link, order, None).unwrap_err().to_string().contains("signed out"));
+    assert!(layout::private_homes(&a).unwrap().is_empty());
+    std::fs::remove_dir_all(a).unwrap();
+}
+
+#[test]
 fn an_order_that_was_changed_or_not_approved_makes_nothing() {
     let url = "https://console.example";
     let (a, b) = (linked("order-a", url), linked("order-b", url));
