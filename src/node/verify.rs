@@ -789,7 +789,12 @@ mod tests {
         assert!(ask().await.get(&victim).is_some_and(|ids| ids.contains(&box_id)));
         std::fs::remove_file(&box_chunk_path)?;
         assert!(box_node.state.read().unwrap().blobs[&victim].complete, "nobody noticed yet");
-        assert!(ask().await.is_empty());
+        // The store can show a deleted file while it has it open.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ask().await.is_empty() {
+            assert!(Instant::now() < deadline, "the box still shows a file that is gone");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert!(alice.doubted.lock().unwrap().contains_key(&(box_id, victim)));
         assert_eq!(box_node.without_file(vec![(victim, good_bytes.len() as u64)], false).await, [victim]);
 
