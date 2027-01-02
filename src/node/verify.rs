@@ -71,6 +71,19 @@ impl Report {
     }
 }
 
+/// The store keeps blobs up to this size in its database, and larger ones in files.
+const IN_DATABASE: u64 = 16 << 10;
+/// How often to look whether the files of all copies are still there.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
+/// How often to compare their sizes as well, which takes a call for each file.
+const SIZES_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Copies repaired at once.
+const MEND_AT_ONCE: usize = 8;
+/// Good copies that may gather on the disk before they are put in place.
+const MEND_BYTES: u64 = 256 << 20;
+/// The first wait before trying again to replace damaged copies. It doubles up to the usual pause.
+const MEND_AGAIN: Duration = Duration::from_secs(5);
+
 /// How often every copy is checked.
 const EVERY: u64 = 30 * 24 * 3600 * 1000;
 /// Bytes read per second meanwhile, to leave the disk to others.
@@ -117,18 +130,21 @@ impl Core {
         #[cfg(not(debug_assertions))]
         let soon = false;
         let pause = Duration::from_secs(if soon { 1 } else { 600 });
+        let mut again = MEND_AGAIN;
         let file = self.set.home.join("checked.json");
         let mut progress: Progress =
             std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         loop {
+            let waiting = !self.state.read().unwrap().damaged.is_empty();
             tokio::select! {
-                _ = tokio::time::sleep(pause) => {}
-                _ = self.suspect.notified() => {}
+                _ = tokio::time::sleep(if waiting { again.min(pause) } else { pause }) => {}
+                _ = self.suspect.notified() => again = MEND_AGAIN,
             }
             // These first. A good copy may have come online.
             let damaged: Vec<Hash> = self.state.read().unwrap().damaged.iter().copied().collect();
-            for hash in damaged {
-                self.look_after(hash).await;
+            if !damaged.is_empty() {
+                let mended = self.look_after_all(damaged).await;
+                again = if mended > 0 { MEND_AGAIN } else { (again * 2).min(pause) };
             }
             if !progress.due(now_ms()) {
                 continue;
@@ -155,6 +171,147 @@ impl Core {
                 tracing::warn!("saving which copies were checked: {e:#}");
             }
         }
+    }
+
+    /// Notice when the files of copies disappear: somebody cleans up a folder they do not know,
+    /// or a disk loses files. The store's database goes on listing them, so without this others
+    /// would count on the copies until the monthly check.
+    pub(super) async fn look_loop(&self) {
+        if self.set.transient {
+            return;
+        }
+        let data = self.set.home.join("blobs/data");
+        let changed = || std::fs::metadata(&data).and_then(|m| m.modified()).ok();
+        let (mut seen, mut sizes) = (changed(), Instant::now());
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            let now = changed();
+            let all = sizes.elapsed() > SIZES_EVERY;
+            // Adding or deleting a file changes the time of its folder.
+            if now.is_some() && now == seen && !all {
+                continue;
+            }
+            (seen, sizes) = (now, if all { Instant::now() } else { sizes });
+            if !self.lost_listings().await.is_empty() {
+                self.publish.notify_one();
+            }
+            let copies = self.state.read().unwrap().blobs.iter().filter(|(_, b)| b.complete).map(|(h, b)| (*h, b.bytes)).collect();
+            let mut lost = self.without_file(copies, all).await;
+            {
+                let mut st = self.state.write().unwrap();
+                lost.retain(|h| st.blobs.get(h).is_some_and(|b| b.complete) && st.damaged.insert(*h));
+            }
+            if !lost.is_empty() {
+                tracing::warn!(copies = lost.len(), "the files of some copies here are gone; fetching them again from other devices");
+                self.publish.notify_one();
+                self.suspect.notify_one();
+            }
+        }
+    }
+
+    /// Listings are blobs too. Has those of this device whose files are gone written again, and
+    /// forgets those kept for others, who have them.
+    pub(super) async fn lost_listings(&self) -> HashSet<Hash> {
+        let own = self.tagged("own/").await;
+        let kept: HashSet<Hash> = self.state.read().unwrap().kept.values().flatten().copied().collect();
+        let mut listed = Vec::new();
+        for &hash in own.union(&kept) {
+            if let Ok(BlobStatus::Complete { size }) = self.store.blobs().status(hash).await {
+                listed.push((hash, size));
+            }
+        }
+        let lost: HashSet<Hash> = self.without_file(listed, true).await.into_iter().collect();
+        let gone: Vec<(EndpointId, Hash)> = {
+            let mut st = self.state.write().unwrap();
+            st.kept.iter_mut().flat_map(|(id, kept)| {
+                let gone: Vec<_> = kept.intersection(&lost).map(|h| (*id, *h)).collect();
+                kept.retain(|h| !lost.contains(h));
+                gone
+            }).collect()
+        };
+        for (id, h) in gone {
+            self.store.tags().delete(format!("peer/{id}/{}", h.to_hex())).await.ok();
+        }
+        let lost: HashSet<Hash> = lost.intersection(&own).copied().collect();
+        self.relist.lock().unwrap().extend(&lost);
+        lost
+    }
+
+    /// Those of `copies`, complete blobs with their sizes, that have no file in the store
+    /// although they need one. With `sizes`, also those whose file has another length.
+    pub(super) async fn without_file(&self, copies: Vec<(Hash, u64)>, sizes: bool) -> Vec<Hash> {
+        let dir = self.set.home.join("blobs/data");
+        match self.tasks.blocking(move || without_file(&dir, copies, sizes)).await {
+            Ok(Ok(lost)) => lost,
+            // Says nothing about the copies. Reading one finds out.
+            Ok(Err(e)) => {
+                tracing::warn!("looking for the files of the copies here: {e}");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Check copies and replace the damaged ones, several at once. Returns how many it replaced.
+    async fn look_after_all(&self, mut hashes: Vec<Hash>) -> usize {
+        // The store cannot put a file in a folder that somebody deleted.
+        for dir in ["blobs/data", "blobs/temp"] {
+            std::fs::create_dir_all(self.set.home.join(dir)).ok();
+        }
+        let mut mended = 0;
+        let mut first = None;
+        while !hashes.is_empty() && !self.tasks.stopping() {
+            let batch: Vec<Hash> = {
+                let st = self.state.read().unwrap();
+                let mut bytes = 0u64;
+                let n = hashes.iter().take_while(|h| {
+                    let fits = bytes < MEND_BYTES;
+                    bytes = bytes.saturating_add(st.blobs.get(*h).map_or(0, |b| b.bytes));
+                    fits
+                }).count().clamp(1, 256);
+                hashes.split_off(hashes.len().saturating_sub(n))
+            };
+            let _one = self.mending.lock().await;
+            let spare = match Spare::open(self.temp("repair")).await {
+                Ok(spare) => spare,
+                Err(e) => {
+                    tracing::warn!("cannot repair copies: {e:#}");
+                    break;
+                }
+            };
+            let mut running = n0_future::stream::iter(batch)
+                .map(|hash| {
+                    let spare = &spare;
+                    async move {
+                        match self.examine(hash).await {
+                            Some(Ok(Check::Verified)) | None => Ok(false),
+                            _ => self.mend_from(spare, hash).await.map(|()| true).map_err(|e| (hash, e)),
+                        }
+                    }
+                })
+                .buffered_unordered(MEND_AT_ONCE);
+            while let Some(r) = running.next().await {
+                match r {
+                    Ok(done) => mended += usize::from(done),
+                    Err((hash, e)) => {
+                        // They tend to fail together, so only the first is worth a warning.
+                        tracing::debug!(hash = %hash.fmt_short(), "could not replace a damaged copy: {e:#}");
+                        first.get_or_insert((hash, e));
+                    }
+                }
+            }
+            drop(running);
+            spare.close().await;
+        }
+        if mended > 0 {
+            tracing::info!(copies = mended, "replaced damaged copies");
+            self.publish.notify_one();
+        }
+        if let Some((hash, e)) = first {
+            let left = self.state.read().unwrap().damaged.len();
+            tracing::warn!(hash = %hash.fmt_short(), left, "copies here are damaged and could not be replaced yet: {e:#}");
+        }
+        mended
     }
 
     /// Check one copy and replace it if it is damaged.
@@ -196,31 +353,25 @@ impl Core {
     /// until the other is here in full, since most of it may still be readable.
     async fn mend(&self, hash: Hash) -> Result<()> {
         let _one = self.mending.lock().await;
+        let spare = Spare::open(self.temp("repair")).await?;
+        let result = self.mend_from(&spare, hash).await;
+        spare.close().await;
+        result
+    }
+
+    async fn mend_from(&self, spare: &Spare, hash: Hash) -> Result<()> {
         let size = self.state.read().unwrap().blobs.get(&hash).context("it is not stored here any more")?.bytes;
         ensure!(storage::disk_budget(self.disk_available()) / 2 > size, "not enough disk space");
-        let dir = self.temp("repair");
-        let result = async {
-            std::fs::create_dir_all(&dir)?;
-            let spare: Store = FsStore::load(&dir).await.map_err(|e| anyhow::anyhow!("{e}"))?.into();
-            let file = dir.join("good");
-            let fetched = async {
-                self.swarm.fetch_into(&spare, hash, size).await?;
-                spare.blobs().export(hash, &file).finish().await?;
-                anyhow::Ok(())
-            }
-            .await;
-            spare.shutdown().await.ok();
-            fetched?;
-            // The store hashes it, and then puts it in the place of the damaged file in one step.
-            let opts = AddPathOptions { path: file, format: BlobFormat::Raw, mode: ImportMode::Copy };
-            let tag = self.store.blobs().add_path_with_opts(opts).temp_tag().await?;
-            ensure!(tag.hash() == hash, "the good copy changed on this disk");
-            ensure!(matches!(self.examine(hash).await, Some(Ok(Check::Verified))), "it is still damaged");
-            Ok(())
-        }
-        .await;
-        std::fs::remove_dir_all(&dir).ok();
-        result
+        self.swarm.fetch_into(&spare.store, hash, size).await?;
+        let file = spare.dir.join(format!("good-{}", hash.to_hex()));
+        spare.store.blobs().export(hash, &file).finish().await?;
+        // The store hashes it, and then puts it in the place of the damaged file in one step.
+        let opts = AddPathOptions { path: file.clone(), format: BlobFormat::Raw, mode: ImportMode::Copy };
+        let tag = self.store.blobs().add_path_with_opts(opts).temp_tag().await?;
+        std::fs::remove_file(&file).ok();
+        ensure!(tag.hash() == hash, "the good copy changed on this disk");
+        ensure!(matches!(self.examine(hash).await, Some(Ok(Check::Verified))), "it is still damaged");
+        Ok(())
     }
 
     pub(super) async fn verify(&self, repair: bool) -> Value {
@@ -245,6 +396,65 @@ impl Core {
         }
         report.finish()
     }
+}
+
+/// A store of its own for good copies, until they are checked and take the place of damaged ones.
+struct Spare {
+    dir: PathBuf,
+    store: Store,
+}
+
+impl Spare {
+    async fn open(dir: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&dir)?;
+        match FsStore::load(&dir).await {
+            Ok(store) => Ok(Self { dir, store: store.into() }),
+            Err(e) => {
+                std::fs::remove_dir_all(&dir).ok();
+                Err(anyhow::anyhow!("{e}"))
+            }
+        }
+    }
+
+    async fn close(self) {
+        self.store.shutdown().await.ok();
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn without_file(dir: &std::path::Path, copies: Vec<(Hash, u64)>, sizes: bool) -> std::io::Result<Vec<Hash>> {
+    // For a few, looking for each is cheaper than reading a folder that may have a million.
+    if copies.len() < 256 {
+        let mut lost = Vec::new();
+        for (hash, size) in copies.into_iter().filter(|(_, size)| *size > IN_DATABASE) {
+            match std::fs::metadata(dir.join(format!("{}.data", hash.to_hex()))) {
+                Ok(m) if !sizes || m.len() == size => {}
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => lost.push(hash),
+            }
+        }
+        return Ok(lost);
+    }
+    let mut files: HashMap<Hash, Option<u64>> = HashMap::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(hash) = name.to_str().and_then(|n| n.strip_suffix(".data")).and_then(|h| h.parse().ok()) else { continue };
+            // It can go between the listing and this call, when it is evicted.
+            let len = if sizes { entry.metadata().ok().map(|m| m.len()) } else { None };
+            files.insert(hash, len);
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(copies.into_iter()
+        .filter(|(h, size)| *size > IN_DATABASE && match files.get(h) {
+            None => true,
+            Some(len) => len.is_some_and(|len| len != *size),
+        })
+        .map(|(h, _)| h)
+        .collect())
 }
 
 #[derive(Debug, PartialEq)]
@@ -273,6 +483,16 @@ async fn check(store: &Store, hash: Hash) -> Result<Check> {
         }
     }
     Ok(if digest.finalize().as_bytes() == hash.as_bytes() { Check::Verified } else { Check::Corrupt })
+}
+
+/// Whether a blob is here in full and reads back as it should. Looks for the file first: after one
+/// failed read the store answers every other with an error that does not say why.
+pub(super) async fn intact(store: &Store, home: &std::path::Path, hash: Hash) -> Result<bool> {
+    let BlobStatus::Complete { size } = store.blobs().status(hash).await? else { return Ok(false) };
+    if !without_file(&home.join("blobs/data"), vec![(hash, size)], true)?.is_empty() {
+        return Ok(false);
+    }
+    Ok(check(store, hash).await? == Check::Verified)
 }
 
 #[cfg(test)]
@@ -305,6 +525,29 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["issues"], json!([{ "hash": missing.to_hex().to_string(), "status": "missing" }]));
         Ok(())
+    }
+
+    #[test]
+    fn copies_without_their_file_are_found() {
+        let dir = std::env::temp_dir().join(format!("puddle-files-{:016x}", rand::random::<u64>()));
+        let big = IN_DATABASE + 1;
+        let [here, gone, short, small] = ["here", "gone", "short", "small"].map(Hash::new);
+        let copies = [(here, big), (gone, big), (short, big), (small, IN_DATABASE)];
+        // Many are looked up in another way than a few.
+        for copies in [copies.to_vec(), copies.into_iter().chain((0..300).map(|i: u32| (Hash::new(i.to_le_bytes()), 1))).collect()] {
+            // A folder that is gone holds nothing. One that cannot be read says nothing.
+            assert_eq!(without_file(&dir, copies.clone(), true).unwrap(), [here, gone, short]);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (hash, len) in [(here, big), (short, big - 1)] {
+                std::fs::write(dir.join(format!("{}.data", hash.to_hex())), vec![0; len as usize]).unwrap();
+            }
+            assert_eq!(without_file(&dir, copies.clone(), false).unwrap(), [gone]);
+            assert_eq!(without_file(&dir, copies.clone(), true).unwrap(), [gone, short]);
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::write(&dir, b"").unwrap();
+            assert!(without_file(&dir, copies, true).is_err());
+            std::fs::remove_file(&dir).unwrap();
+        }
     }
 
     #[test]
@@ -440,6 +683,17 @@ mod tests {
         assert_eq!(repaired["repaired"], 1, "{repaired}");
         assert_eq!(repaired["verified"], expected_blobs, "{repaired}");
         assert_eq!(alice.read(&body, 0..body.len()).await?, data);
+
+        // A listing is a claim. Only a device that can show the copy lets others drop theirs.
+        let box_id = box_node.ep.id();
+        let (holders, wanted) = (HashSet::from([box_id]), [victim]);
+        let ask = || alice.prove(&wanted, false, &holders, 1);
+        assert!(ask().await.get(&victim).is_some_and(|ids| ids.contains(&box_id)));
+        std::fs::remove_file(&box_chunk_path)?;
+        assert!(box_node.state.read().unwrap().blobs[&victim].complete, "nobody noticed yet");
+        assert!(ask().await.is_empty());
+        assert!(alice.doubted.lock().unwrap().contains_key(&(box_id, victim)));
+        assert_eq!(box_node.without_file(vec![(victim, good_bytes.len() as u64)], false).await, [victim]);
 
         alice.stop(Instant::now() + Duration::from_secs(2)).await;
         box_node.stop(Instant::now() + Duration::from_secs(2)).await;

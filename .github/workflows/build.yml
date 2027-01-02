@@ -140,14 +140,40 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         run: scripts/check-apple.sh
 
-  # Skipped on branches, which GitHub counts as passed. But when apple-check fails this
+  # Lost disks, dead servers and thousands of overwrites. Apart from linux because it takes
+  # minutes, and mostly waits.
+  stress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TMPDIR: /var/tmp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - *changes
+      - if: steps.changes.outputs.code == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - if: steps.changes.outputs.code == 'true'
+        run: cargo build --locked
+      - id: e2e
+        if: steps.changes.outputs.code == 'true'
+        run: python3 tests/stress.py
+      # Other pools in each run. The seed of a failed one is in the log.
+      - if: steps.changes.outputs.code == 'true'
+        run: python3 tests/random_pool.py --minutes 5 --seed "$((GITHUB_RUN_NUMBER * 1000))"
+      - *e2e-logs
+
+  # Skipped on branches, which GitHub counts as passed. But when apple-check or stress fails this
   # job runs anyway and fails, to block the merge, on Linux to leave the Mac runners alone.
   macos:
-    needs: [linux, apple-check]
+    needs: [linux, apple-check, stress]
     if: >-
       ${{ !cancelled() && needs.linux.result == 'success' && needs.linux.outputs.code == 'true' &&
-      (github.ref == 'refs/heads/main' || needs.apple-check.result != 'success') }}
-    runs-on: ${{ needs.apple-check.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
+      (github.ref == 'refs/heads/main' || needs.apple-check.result != 'success' || needs.stress.result != 'success') }}
+    runs-on: ${{ needs.apple-check.result == 'success' && needs.stress.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     # Holds the signing secrets, and only lets main have them.
     environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
@@ -158,6 +184,10 @@ jobs:
       - if: needs.apple-check.result != 'success'
         run: |
           echo "::error::The Rust code does not compile for macOS or iOS. See the apple-check job."
+          exit 1
+      - if: needs.stress.result != 'success'
+        run: |
+          echo "::error::A stress test failed. See the stress job."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

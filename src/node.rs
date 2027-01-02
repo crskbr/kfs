@@ -8,6 +8,7 @@ pub(crate) mod enrollments;
 mod info;
 mod join;
 pub(crate) mod light;
+mod list_copy;
 mod offline;
 pub mod overwrites;
 mod share;
@@ -260,6 +261,8 @@ struct State {
     departed_wanted: HashMap<Hash, u64>,
     /// Timestamp (local `now_ms`) of the most recent captured departure.
     departed_since: u64,
+    /// The file list came from its copy, which may not name the latest files here.
+    keep_unknown: bool,
     /// True if `departed.bin` was damaged on disk, so storage must never evict.
     departed_damaged: bool,
     peers: HashMap<EndpointId, Peer>,
@@ -339,7 +342,7 @@ impl State {
 
     /// Whether this device holds a complete copy of `f` (list and every chunk when chunked).
     fn has_file(&self, f: &FileBody) -> bool {
-        self.all_blobs(f, |h| self.blobs.get(h).is_some_and(|b| b.complete))
+        self.all_blobs(f, |h| self.holds_blob(h))
     }
 
     fn holds_blob(&self, h: &Hash) -> bool {
@@ -354,7 +357,7 @@ impl State {
     /// Whether every blob of `f` is complete here or on some online peer.
     fn file_available(&self, f: &FileBody) -> bool {
         self.all_blobs(f, |h| {
-            self.blobs.get(h).is_some_and(|b| b.complete)
+            self.holds_blob(h)
                 || self.peers.values().any(|p| p.online() && p.complete.contains(h))
         })
     }
@@ -543,6 +546,10 @@ pub struct Core {
     suspect: Notify,
     /// One repair at a time: each needs room for a second copy.
     mending: tokio::sync::Mutex<()>,
+    /// One pass at a time decides what to drop.
+    evicting: tokio::sync::Mutex<()>,
+    /// Devices that listed a blob as complete but could not show it, and when.
+    doubted: Mutex<HashMap<(EndpointId, Hash), Instant>>,
     /// Index generations whose pointer and blobs are durable.
     published: watch::Sender<u64>,
     /// Counts changes to what the mount shows, for a mount that has to tell the system.
@@ -555,7 +562,10 @@ pub struct Core {
     waiting: RwLock<Option<String>>,
     clock: AtomicU64,
     /// See `Index::slot`.
-    slot: u64,
+    slot: AtomicU64,
+    copied: list_copy::Copied,
+    /// Listing blobs here whose files are gone, to be written again.
+    relist: Mutex<HashSet<Hash>>,
     started: Instant,
 }
 
@@ -834,13 +844,13 @@ async fn load_index(store: &Store, home: &std::path::Path, ring: &Ring) -> Resul
         gone();
         return Ok((index, seen));
     };
-    if !store.blobs().has(root).await? {
+    if !verify::intact(store, home, root).await? {
         gone();
         return Ok((index, seen));
     }
     let root: Root = wire::read(&store.blobs().get_bytes(root).await?)?;
     for hash in root.buckets.into_iter().flatten() {
-        if !store.blobs().has(hash).await? {
+        if !verify::intact(store, home, hash).await? {
             gone();
             continue;
         }
@@ -1017,12 +1027,17 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
         unindexed: AtomicUsize::new(0),
         suspect: Notify::new(),
         mending: Default::default(),
+        evicting: Default::default(),
+        doubted: Default::default(),
         leaving: AtomicBool::new(false),
         waiting: Default::default(),
         clock: AtomicU64::new(0),
-        slot,
+        slot: AtomicU64::new(slot),
+        copied: Default::default(),
+        relist: Default::default(),
         started: Instant::now(),
     });
+    core.remember_database();
     core.role_changed();
     let weak = Arc::downgrade(&core);
     let _ = core.weak.set(weak.clone());
@@ -1099,6 +1114,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     spawn_loop(&core, |c| async move { c.evict_loop().await });
     spawn_loop(&core, |c| async move { c.keys_loop().await });
     spawn_loop(&core, |c| async move { c.check_loop().await });
+    spawn_loop(&core, |c| async move { c.look_loop().await });
     Ok(Some(core))
 }
 
@@ -1750,11 +1766,15 @@ impl Core {
     async fn publish_loop(&self) {
         let mut last = self.last.lock().await;
         last.own = self.tagged("own/").await;
+        let lost = self.lost_listings().await;
+        last.own.retain(|h| !lost.contains(h));
         while !self.tasks.stopping() {
             if (self.role().is_some() || self.leaving.load(Ordering::Relaxed))
                 && let Err(e) = self.publish_once(&mut last, None).await
             {
                 tracing::warn!("announcing: {e:#}");
+            } else if let Err(e) = self.copy_list(false).await {
+                tracing::warn!("saving the copy of the file list: {e:#}");
             }
             tokio::select! {
                 _ = self.tasks.cancelled() => break,
@@ -1789,7 +1809,17 @@ impl Core {
 
     async fn publish_once(&self, last: &mut Published, deadline: Option<Instant>) -> Result<()> {
         self.refresh_blobs().await?;
+        let lost = std::mem::take(&mut *self.relist.lock().unwrap());
+        if !lost.is_empty() {
+            // Written again below, with the same contents.
+            last.own.retain(|h| !lost.contains(h));
+            (last.index, last.holds, last.holds_key) = (None, None, None);
+        }
         let mut used = last.own.clone();
+        if let Some(w) = last.wanted.as_ref().filter(|_| !lost.is_empty()) {
+            let sorted = w.blobs.iter().map(|(h, s)| (*h, *s)).collect();
+            self.store_root(wire::split_wanted(&sorted, w.past.as_ref()), &mut used).await?;
+        }
         let log = self.members.read().unwrap().log.encode();
         let log = self.store_own(log, &mut used).await?;
 
@@ -2042,7 +2072,7 @@ impl Core {
     fn edit(&self, f: impl FnOnce(&mut Index, EndpointId, u64)) {
         let now = self.edit_time();
         let mut st = self.state.write().unwrap();
-        st.index.slot = Some(self.slot);
+        st.index.slot = Some(self.slot.load(Ordering::Relaxed));
         f(&mut st.index, self.ep.id(), now);
         st.generation += 1;
         drop(st);
