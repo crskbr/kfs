@@ -261,6 +261,9 @@ enum Cmd {
     Recover {
         #[arg(long)]
         from: String,
+        /// Only say whether the code may be entered here. The Mac app runs this before it asks for it
+        #[arg(long, hide = true)]
+        check: bool,
         /// What other members see this device as [default: the computer's name]
         #[arg(long = "name")]
         device: Option<String>,
@@ -1002,10 +1005,12 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
                 println!("\nIt stays on this device for now.");
             }
         }
-        Cmd::Recover { from, device, relay, discovery } => {
+        Cmd::Recover { from, check, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
+            puddle::ensure_may_recover(&base, t.pool)?;
             let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
+            if check { return Ok(()) }
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
             let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
             cfg.peers = t.peers;
@@ -1154,6 +1159,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             }
         }
         Cmd::Remove { device, recovery } => {
+            if recovery { puddle::ensure_trusted(&first)?; }
             let recovery = recovery.then(read_code).transpose()?;
             say(request(&first, &Request::Remove { device, recovery }).await?)
         }
@@ -1844,7 +1850,7 @@ fn connection_note(p: &node::PeerStatus) -> &'static str {
 fn print_status(s: &node::Status) {
     let storage = s.role.as_deref() == Some("storage");
     let item = if storage { "blob" } else { "file" };
-    let role = if s.governed && !storage && s.role.is_some() { "member" } else { s.role.as_deref().unwrap_or("not a member yet") };
+    let role = if s.governed && storage { "backup server" } else if s.governed && s.role.is_some() { "member" } else { s.role.as_deref().unwrap_or("not a member yet") };
     let scope = if storage { " wanted" } else { "" };
     println!("Pool {:?}: {}{scope}, this device is {role}{}", s.pool, item_count(s.files, item), puddle_note(&s.puddle));
     if let Some(w) = &s.waiting {
@@ -1899,7 +1905,7 @@ fn print_status(s: &node::Status) {
     for p in &s.peers {
         let state = if p.online { "online" } else { "offline" };
         let role = if s.governed {
-            if p.keeper { "keeps everything, ".into() } else { String::new() }
+            if p.role == "storage" { "backup server, ".into() } else if p.keeper { "keeps everything, ".into() } else { String::new() }
         } else {
             format!("{}, ", p.role)
         };

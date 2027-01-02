@@ -881,6 +881,11 @@ final class Engine: ObservableObject {
         return try decode(InspectedTicket.self, text)
     }
 
+    /// Fails if this Mac only stores the pool, as its recovery code may then not be entered here.
+    func checkRecovery(from address: String) async throws {
+        _ = try await run(["recover", "--check", "--from", address])
+    }
+
     /// Adds this Mac to a pool as an admin. The code goes to puddle on standard input, never as an argument.
     func recover(from address: String, code: String) async throws -> String {
         let text = try await run(["recover", "--from", address], input: code)

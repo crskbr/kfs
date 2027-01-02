@@ -320,6 +320,8 @@ impl Core {
             Request::StorageEpoch => {
                 let m = self.members.read().unwrap();
                 ensure!(m.view.role(&self.ep.id()) == Some(Role::Storage), "not a storage device");
+                // No device can let another in there, so there is nobody to pass a request on to.
+                ensure!(!m.view.is_governed(), "this pool was made in the console; add devices there");
                 return Ok(m.view.epoch().context("no current key")?.1.to_vec())
             }
             Request::Deposit(parcel) => return self.deposit(from, parcel),

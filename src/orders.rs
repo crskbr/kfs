@@ -74,12 +74,25 @@ pub enum Action {
     RemovePerson { person: EndpointId },
     CreatePool { name: String, copies: Option<u8>, members: Vec<OrderMember> },
     AddDevices { members: Vec<OrderMember> },
+    /// As `AddDevices`, for devices that hold encrypted copies and never get the pool's key. An
+    /// action of its own, because an older puddle would give the key to whatever `AddDevices` names.
+    AddBackups { members: Vec<OrderMember> },
     SetDevice { device: EndpointId, settings: DeviceSettings },
     SetCopies { previous: u8, copies: u8 },
     /// How many days old versions are kept, 0 for ever.
     SetHistory { previous: u32, days: u32 },
     /// For a pool of another organization, named in `Order::pool_id`: this device may join it.
     AcceptPool { settings: DeviceSettings },
+}
+
+impl Action {
+    /// The devices that this lets into a pool, with or without its key.
+    pub fn admits(&self) -> Option<&[OrderMember]> {
+        match self {
+            Action::CreatePool { members, .. } | Action::AddDevices { members } | Action::AddBackups { members } => Some(members),
+            _ => None,
+        }
+    }
 }
 
 /// Orders and reports write the time old versions are kept as days, with 0 for ever.
@@ -100,6 +113,11 @@ pub struct DeviceSettings {
 }
 
 impl DeviceSettings {
+    /// A backup server holds every file and cannot read one, so only its limit can be chosen.
+    pub fn is_backup(&self) -> bool {
+        self.keep == KeepMode::All && !self.mount
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(self.limit.is_none_or(|n| (1..=9_007_199_254_740_991).contains(&n)),
             "device space limit is invalid");
@@ -202,6 +220,13 @@ impl Order {
                 ensure!(!members.iter().any(|member| member.device == self.executor),
                     "executor is already a member");
             }
+            Action::AddBackups { members } => {
+                check_members(members)?;
+                ensure!(!members.iter().any(|member| member.device == self.executor),
+                    "executor is already a member");
+                ensure!(members.iter().all(|member| member.settings.is_backup()),
+                    "a backup server keeps every file and has no folder");
+            }
             Action::SetCopies { previous, copies } => {
                 ensure!((1..=16).contains(previous) && (1..=16).contains(copies) && previous != copies, "invalid copy targets");
             }
@@ -265,6 +290,7 @@ impl Order {
                 action.push(12); action.extend_from_slice(&previous.to_be_bytes()); action.extend_from_slice(&days.to_be_bytes());
             }
             Action::AddDevices { members } => { action.push(8); encode_members(&mut action, members); }
+            Action::AddBackups { members } => { action.push(14); encode_members(&mut action, members); }
             Action::SetDevice { device, settings } => {
                 action.push(9); action.extend_from_slice(device.as_bytes()); settings.encode(&mut action);
             }
@@ -510,6 +536,7 @@ fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
         Action::RemovePerson { person } => (6, *person.as_bytes()),
         Action::CreatePool { .. } => (7, id.0),
         Action::AddDevices { .. } => (8, id.0),
+        Action::AddBackups { .. } => (14, id.0),
         Action::SetCopies { .. } => (10, [0; 32]),
         Action::SetHistory { .. } => (12, [0; 32]),
         Action::SetDevice { device, .. } => (9, *device.as_bytes()),
@@ -866,7 +893,11 @@ mod tests {
         create.action = Action::CreatePool { name: "family".into(), copies: Some(2), members: members.clone() };
         let mut add = base.clone();
         add.id = Hex32([11; 32]);
-        add.action = Action::AddDevices { members: members.into_iter().filter(|m| m.device != base.executor).collect() };
+        let others: Vec<_> = members.into_iter().filter(|m| m.device != base.executor).collect();
+        let mut backups = base.clone();
+        backups.id = Hex32([15; 32]);
+        backups.action = Action::AddBackups { members: others.clone() };
+        add.action = Action::AddDevices { members: others };
         let mut set = base.clone();
         set.id = Hex32([12; 32]);
         set.action = Action::SetDevice { device: base.executor, settings: settings.clone() };
@@ -880,7 +911,7 @@ mod tests {
         extended["action"]["settings"]["cache_days"] = 7.into();
         assert!(serde_json::from_value::<Order>(extended).is_err());
         let vector: Vec<_> = [("set_storage_limit", base), ("create_pool", create),
-            ("add_devices", add), ("set_device", set), ("accept_pool", accept), ("set_offline", offline)].into_iter().map(|(name, order)| {
+            ("add_devices", add), ("set_device", set), ("accept_pool", accept), ("set_offline", offline), ("add_backups", backups)].into_iter().map(|(name, order)| {
             serde_json::json!({"name":name, "order":order,
                 "encoding_hex":HEXLOWER.encode(&order.encode().unwrap()),
                 "challenge_base64url":BASE64URL_NOPAD.encode(&order.challenge().unwrap())})
@@ -915,6 +946,17 @@ mod tests {
         altered.action = Action::SetDevice { device: base.executor, settings: DeviceSettings { limit: Some(0), ..good.clone() } };
         altered.pool_id = base.pool_id.clone();
         assert!(altered.validate().is_err());
+        // A backup server has one way to be set up, besides its limit.
+        let other = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let backup = DeviceSettings { keep: KeepMode::All, limit: Some(5), mount: false };
+        let add = |device, settings| Order { action: Action::AddBackups { members: vec![OrderMember { device, seal_key: Hex32([4; 32]), settings }] }, ..base.clone() };
+        add(other, backup.clone()).validate().unwrap();
+        add(other, DeviceSettings { limit: None, ..backup.clone() }).validate().unwrap();
+        for bad in [DeviceSettings { mount: true, ..backup.clone() }, DeviceSettings { keep: KeepMode::Used, ..backup.clone() },
+            DeviceSettings { keep: KeepMode::Recent, ..backup.clone() }, DeviceSettings { limit: Some(0), ..backup.clone() }] {
+            assert!(add(other, bad).validate().is_err());
+        }
+        assert!(add(base.executor, backup).validate().is_err(), "a device cannot make itself one");
         // Accepting names a pool, and is never carried out by one.
         let pool = iroh::SecretKey::from_bytes(&[1; 32]).public();
         altered.action = Action::AcceptPool { settings: good.clone() };

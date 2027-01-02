@@ -123,6 +123,63 @@ pub fn pool_name(home: &Path) -> Result<String> {
     Ok(config::metadata(home)?.name)
 }
 
+/// The pool of a home, readable without access to its key store.
+#[cfg(feature = "cli")]
+pub fn pool_id(home: &Path) -> Result<iroh::EndpointId> {
+    Ok(config::metadata(home)?.pool)
+}
+
+/// Refuses the recovery code on a device that only stores the pool, before anybody types it: whoever
+/// runs that device is not meant to read the files, and the code opens all of them. Also where
+/// nothing says what the device may do.
+#[cfg(feature = "cli")]
+pub fn ensure_trusted(home: &Path) -> Result<()> {
+    use anyhow::Context;
+    let cfg = Config::load(home)?;
+    let invited = cfg.joining.as_ref().map(|i| i.role.trusted());
+    let trusted = match std::fs::read(home.join("members.bin")) {
+        // The list is empty until somebody lets this device in, and then only the invite says for what.
+        Ok(bytes) => invited != Some(false)
+            && Log::decode(cfg.pool, &bytes)?.view().was_trusted(&cfg.key().public()).or(invited) == Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            invited.context("the member list of this pool is missing here, so it is not known whether this device may read the files. \
+                If it only stores encrypted copies, never enter its recovery code here. Use the code on a device that you trust with the files")?
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context("reading the member list")),
+    };
+    anyhow::ensure!(trusted, NOT_HERE);
+    Ok(())
+}
+
+/// Refuses the recovery code of a pool if a home under this base only stores that pool.
+#[cfg(feature = "cli")]
+pub fn ensure_may_recover(base: &Path, pool: iroh::EndpointId) -> Result<()> {
+    use anyhow::Context;
+    let mut homes = vec![base.to_owned()];
+    match std::fs::read_dir(base.join("pools")) {
+        Ok(list) => for entry in list { homes.push(entry?.path()) },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::Error::new(e).context("reading the list of pools on this device")),
+    }
+    for home in homes {
+        // `pool_homes` leaves out a folder that may not be opened. Here that is no answer.
+        let other = match home.join("config.json").try_exists() {
+            Ok(false) => continue,
+            Ok(true) => pool_id(&home),
+            // A file, such as the .DS_Store that Finder leaves.
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
+            Err(e) => Err(e.into()),
+        };
+        let other = other.with_context(|| format!("the pool in {} cannot be read, so it is not known whether this device only stores \
+            the pool you are recovering. If it does, never enter its recovery code here. If not, move that folder somewhere else and try again", home.display()))?;
+        if other == pool { ensure_trusted(&home)? }
+    }
+    Ok(())
+}
+
+pub(crate) const NOT_HERE: &str = "this device only stores encrypted copies of the pool, so never enter its recovery code here. \
+    Whoever controls this device could read every file with it. Do this on a device that you trust with the files";
+
 /// Homes of pools under a base directory, including a pool directly in the base.
 pub use layout::private_homes as pool_homes;
 
@@ -397,5 +454,70 @@ mod tests {
         }]);
         let s: crate::Status = serde_json::from_value(old).unwrap();
         assert!(s.puddle.is_none() && s.peers[0].puddle.is_none());
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_recovery_code_is_asked_for_only_where_the_device_may_read_the_files() {
+        use crate::{config::{Config, Invite}, members::{Log, Role}};
+        let base = std::env::temp_dir().join(format!("puddle-trusted-{:016x}", rand::random::<u64>()));
+        let root = iroh::SecretKey::generate();
+        let config = |name: &str| Config::new(root.public(), "test".into(), name.into());
+        let (admin, reader, store) = (config("admin"), config("reader"), config("store"));
+        let (mut log, _) = Log::create(&root, admin.as_device(), 1).unwrap();
+        log.add(&root, reader.as_device(), Role::Reader, 2).unwrap();
+        log.add(&root, store.as_device(), Role::Storage, 3).unwrap();
+        let check = |cfg: &Config, log: Option<&Log>| {
+            let home = base.join(format!("{:016x}", rand::random::<u64>()));
+            std::fs::create_dir_all(&home).unwrap();
+            cfg.save(&home).unwrap();
+            if let Some(log) = log { std::fs::write(home.join("members.bin"), log.encode()).unwrap() }
+            let answer = crate::ensure_trusted(&home).map_err(|e| e.to_string());
+            assert!(answer.as_ref().err().is_none_or(|e| e.contains("never enter its recovery code here")), "{answer:?}");
+            answer.is_ok()
+        };
+        assert!(check(&admin, Some(&log)) && check(&reader, Some(&log)) && !check(&store, Some(&log)));
+        // A removal does not change what a device was there for, so an owner who was removed can go on.
+        let ring = log.view().unlock(&admin.key().public(), &admin.seal());
+        for cfg in [&reader, &store] { log.remove(&root, cfg.key().public(), &ring, 4).unwrap() }
+        assert!(log.view().role(&store.key().public()).is_none());
+        assert!(check(&reader, Some(&log)) && !check(&store, Some(&log)));
+        // Nothing says what these are for.
+        assert!(!check(&config("unknown"), Some(&log)) && !check(&admin, None) && !check(&store, None));
+        // One that was not let in yet knows that from its invite.
+        for (role, may) in [(Role::Editor, true), (Role::Storage, false)] {
+            let mut cfg = config("new");
+            cfg.joining = Some(Invite { seed: [7; 32], role, expires: u64::MAX });
+            assert_eq!(check(&cfg, None), may);
+            // `puddle join` writes an empty list. One that has the device counts more than the invite.
+            assert_eq!(check(&cfg, Some(&Log::new(root.public()))), may);
+            assert_eq!(check(&cfg, Some(&log)), may);
+            log.add(&root, cfg.as_device(), Role::Storage, 5).unwrap();
+            assert!(!check(&cfg, Some(&log)));
+        }
+
+        // Every pool here is asked, and one that cannot say which it is could be the one.
+        let all = base.join("all");
+        std::fs::create_dir_all(all.join("pools")).unwrap();
+        std::fs::write(all.join("pools/.DS_Store"), b"finder").unwrap();
+        let other = iroh::SecretKey::generate().public();
+        for (name, cfg) in [("first", &admin), ("second", &store)] {
+            let home = all.join("pools").join(name);
+            std::fs::create_dir_all(&home).unwrap();
+            cfg.save(&home).unwrap();
+            std::fs::write(home.join("members.bin"), log.encode()).unwrap();
+        }
+        assert!(crate::ensure_may_recover(&all, root.public()).is_err() && crate::ensure_may_recover(&all, other).is_ok());
+        std::fs::write(all.join("pools/second/config.json"), b"{").unwrap();
+        for pool in [root.public(), other] {
+            assert!(crate::ensure_may_recover(&all, pool).unwrap_err().to_string().contains("never enter its recovery code here"));
+        }
+        // Nor does a folder that cannot be opened count as none. A link to itself fails for root too.
+        std::fs::rename(all.join("pools/second"), base.join("aside")).unwrap();
+        std::os::unix::fs::symlink("second", all.join("pools/second")).unwrap();
+        assert!(crate::ensure_may_recover(&all, root.public()).unwrap_err().to_string().contains("never enter its recovery code here"));
+        std::fs::remove_file(all.join("pools/second")).unwrap();
+        assert!(crate::ensure_may_recover(&all, root.public()).is_ok());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

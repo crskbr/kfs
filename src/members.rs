@@ -294,7 +294,8 @@ pub struct View {
 }
 
 /// What only a pool made in the console has. Passkeys decide who is in it, and every member
-/// is an equal: `Role::Admin` stands for that, without its power over other members.
+/// with the key is an equal: `Role::Admin` stands for that, without its power over other members.
+/// A backup server is a `Role::Storage` and never gets the key.
 #[derive(Debug, Clone)]
 pub struct Governed {
     pub founding: Founding,
@@ -303,6 +304,8 @@ pub struct Governed {
     /// Keys by devices that were removed since. Nobody may use them for anything new, but
     /// they still open what was encrypted before.
     old_epochs: Vec<EpochRec>,
+    /// Devices that orders name both as a member with the key and as a backup server.
+    both: BTreeSet<EndpointId>,
 }
 
 #[derive(Debug, Clone)]
@@ -440,7 +443,7 @@ fn check_body(pool: &EndpointId, op: &Op) -> Result<()> {
             let order = &signed.order;
             order.validate()?;
             ensure!(order.executor == op.author && order.pool_id == service_pool_id(pool), "order for another device or pool");
-            ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
+            ensure!(matches!(order.action, Action::AddDevices { .. } | Action::AddBackups { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
                 "not an order that is kept");
         }
         Body::Remove { .. }
@@ -556,14 +559,17 @@ impl Log {
         let view = self.view();
         let founding = &view.governed.as_ref().context("this pool was not made in the console")?.founding;
         let by = me.public();
-        ensure!(view.role(&by).is_some(), "this device is no longer a member");
+        ensure!(view.role(&by).is_some_and(Role::trusted), "only a member with the pool's key can carry this out");
         ensure!(signed.order.executor == by, "the order is for another device");
         founding.approves(&signed)?;
         ensure!(!matches!(signed.order.action, Action::AddDevices { .. }) || view.epoch().is_some_and(|(_, k)| ring.contains_key(&k)), NO_KEY_YET);
-        if let Action::AddDevices { members } = &signed.order.action {
+        if let Action::AddDevices { members } | Action::AddBackups { members } = &signed.order.action {
+            let role = if matches!(signed.order.action, Action::AddBackups { .. }) { Role::Storage } else { Role::Admin };
             for m in members {
                 ensure!(m.device != self.pool && !view.removed.contains(&m.device), "a removed device needs a new key to come back");
                 ensure!(view.nodes.get(&m.device).is_none_or(|n| n.device.seal == m.seal_key.0), "this device is already known by another key");
+                ensure!(!view.nodes.contains_key(&m.device) || view.role(&m.device) == Some(role),
+                    "to change whether a device gets the pool's key, remove it and add it again");
             }
         }
         if let Action::RemoveDevice { device } = &signed.order.action {
@@ -583,6 +589,10 @@ impl Log {
                 for m in members.iter().filter(|m| lacking.contains(&m.device)) {
                     self.grant(me, m.device, ring, now)?;
                 }
+            }
+            // Nothing more: they get no key.
+            Action::AddBackups { members } => {
+                ensure!(members.iter().all(|m| view.role(&m.device) == Some(Role::Storage)), "the backup servers were not recorded");
             }
             Action::RemoveDevice { device } => {
                 ensure!(view.removed.contains(&device), "the removal was not recorded");
@@ -607,7 +617,7 @@ impl Log {
         let Some((by, founding)) = founding(self.pool, &self.ops) else { return vec![] };
         std::iter::once(&founding.create.order)
             .chain(self.ops.values().filter_map(|s| s.order(&by, founding)).map(|s| &s.order)
-                .filter(|o| matches!(o.action, Action::AddDevices { .. })))
+                .filter(|o| o.action.admits().is_some()))
             .collect()
     }
 
@@ -658,8 +668,8 @@ impl Log {
         // A member can write anything into the log, so no more than one short grant for each.
         log.ops.retain(|hash, s| s.op.author == self.pool || current.is_some_and(|c| match &s.op.body {
             Body::Epoch { .. } => c.0 == *hash,
-            Body::Grant { key, to, sealed } => c.1 == *key && sealed.len() <= 256 && view.members.contains_key(to)
-                && view.members.contains_key(&s.op.author) && granted.insert(*to),
+            Body::Grant { key, to, sealed } => c.1 == *key && sealed.len() <= 256 && view.role(to).is_some_and(Role::trusted)
+                && view.role(&s.op.author).is_some_and(Role::trusted) && granted.insert(*to),
             _ => false,
         }) || deciding.contains(hash) && !matches!(&s.op.body, Body::Ordered { signed } if matches!(signed.order.action, Action::SetDevice { .. })));
         log
@@ -669,11 +679,11 @@ impl Log {
     /// what it is called.
     pub fn name_self(&mut self, me: &SecretKey, device: Device, now: u64) -> Result<()> {
         let view = self.view();
-        ensure!(view.governed.is_some() && view.role(&me.public()).is_some(), "not a member of a pool made in the console");
+        let role = view.role(&me.public()).filter(|_| view.governed.is_some()).context("not a member of a pool made in the console")?;
         ensure!(device.id == me.public(), "a device can only name itself");
         check_device(&device)?;
         if view.name(&device.id).as_ref() == Some(&device.name) { return Ok(()) }
-        self.push(me, Body::Add { device, role: Role::Admin }, now).map(drop)
+        self.push(me, Body::Add { device, role }, now).map(drop)
     }
 
     /// Adds the operations we do not have yet. Returns true if any were kept.
@@ -871,6 +881,12 @@ impl Log {
         let signed = SignedOp { body: bytes, sig };
         ensure!(self.merge(vec![signed.clone()]), "member log is full");
         Ok(signed)
+    }
+
+    /// Writes an order down without a look at the pool, as a device does that missed something.
+    #[cfg(all(test, feature = "service"))]
+    pub(crate) fn write_down(&mut self, me: &SecretKey, signed: SignedOrder) {
+        self.push(me, Body::Ordered { signed: Box::new(signed) }, 1).unwrap();
     }
 
     /// Admin only. Adds a device directly, as the recovery code does.
@@ -1200,6 +1216,13 @@ fn founding(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> Option<(OpHash,
 /// 3. Whatever else would change who is in the pool is void.
 /// 4. A key counts only while the device that made it is a member. A removed device would
 ///    otherwise make the next one.
+/// 5. A backup server is added by an order of its own, gets no key and decides nothing: it can say
+///    what it is called and that it leaves. What else it writes down does not count, also not an
+///    order with a passkey. Older versions do not know these devices, and must see the same
+///    members with the key.
+/// 6. A device that was named both as a member with the key and as a backup server is neither, for
+///    good. It may hold the key, so nobody may take it for one that cannot read the files. The key
+///    changes once, see `View::key_due_for`. An older puddle goes on giving it the key until it is removed.
 ///
 /// Counters do not matter for any of it. Whoever uses one twice could otherwise take back an
 /// order that it wrote down.
@@ -1246,9 +1269,25 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
         }
     }
 
+    // Complete before any backup server is looked at, so these are the devices that an older
+    // puddle sees. Only they decide anything below.
+    let full: BTreeSet<EndpointId> = nodes.keys().copied().collect();
+    let mut backups: BTreeMap<EndpointId, &crate::orders::OrderMember> = BTreeMap::new();
+    for s in orders.iter().filter(|s| full.contains(&s.op.author)) {
+        let Some(Action::AddBackups { members }) = action(s, &by, founding) else { continue };
+        for m in members.iter().filter(|m| m.device != pool) {
+            backups.entry(m.device).and_modify(|old| if m.seal_key.0 < old.seal_key.0 { *old = m }).or_insert(m);
+        }
+    }
+    let both: BTreeSet<EndpointId> = backups.keys().copied().filter(|id| full.contains(id)).collect();
+    for (id, m) in backups.into_iter().filter(|(id, _)| !full.contains(id)) {
+        nodes.insert(id, Node { device: unnamed(id, m.seal_key.0), role: Role::Storage, parent: Some(pool), floor: 0 });
+        settings.insert(id, m.settings.clone());
+    }
+
     let mut removed = BTreeSet::new();
     for s in &orders {
-        if !nodes.contains_key(&s.op.author) { continue }
+        if !full.contains(&s.op.author) { continue }
         match action(s, &by, founding) {
             Some(Action::RemoveDevice { device }) => { removed.insert(*device); }
             // In counter order, so the last one stays.
@@ -1266,7 +1305,8 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
     // removal can arrive before the order that adds the device.
     removed.retain(|id| nodes.contains_key(id));
 
-    let member = |id: &EndpointId| nodes.contains_key(id) && !removed.contains(id);
+    // Also one that is both: older versions go on using a key it made until it is removed.
+    let member = |id: &EndpointId| full.contains(id) && !removed.contains(id);
     let (mut epochs, mut old_epochs, mut grants) = (Vec::new(), Vec::new(), Vec::new());
     let (mut keeps, mut copies_set) = (Vec::new(), vec![(0, by, *copies)]);
     let mut names = BTreeMap::new();
@@ -1275,9 +1315,9 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
         match &s.op.body {
             Body::Epoch { number, key, sealed, ring } => {
                 let epoch = EpochRec { author, hash: s.hash, number: *number, key: *key, sealed: sealed.clone(), ring: ring.clone() };
-                if member(&author) { epochs.push(epoch) } else { old_epochs.push(epoch) }
+                if member(&author) { epochs.push(epoch) } else if full.contains(&author) { old_epochs.push(epoch) }
             }
-            Body::Grant { key, to, sealed } => grants.push(GrantRec { author, key: *key, to: *to, sealed: sealed.clone() }),
+            Body::Grant { key, to, sealed } if full.contains(&author) => grants.push(GrantRec { author, key: *key, to: *to, sealed: sealed.clone() }),
             Body::KeepHistory { number, keep } if member(&author) => keeps.push((*number, s.hash, *keep)),
             Body::SetCopies { number, copies } if member(&author) => copies_set.push((*number, s.hash, *copies)),
             Body::Add { device, .. } if device.id == author && device.seal == nodes[&author].device.seal => {
@@ -1289,7 +1329,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
     for (id, name) in names {
         if let Some(node) = nodes.get_mut(&id) { node.device.name = name; }
     }
-    let members: BTreeMap<_, _> = nodes.iter().filter(|(id, _)| !removed.contains(*id))
+    let members: BTreeMap<_, _> = nodes.iter().filter(|(id, _)| !removed.contains(*id) && !both.contains(*id))
         .map(|(id, n)| (*id, Member { device: n.device.clone(), role: n.role, #[cfg(test)] by: n.parent.unwrap_or(pool) }))
         .collect();
     let mut epoch_numbers = BTreeMap::new();
@@ -1301,7 +1341,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
     let copies = copies_set.into_iter().max_by_key(|(number, hash, _)| (*number, Reverse(*hash)));
     View {
         pool,
-        keyed: members.keys().copied().collect(),
+        keyed: members.iter().filter(|(_, m)| m.role.trusted()).map(|(id, _)| *id).collect(),
         members,
         removed,
         undone: BTreeMap::new(),
@@ -1320,7 +1360,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
         grants,
         keep,
         copies,
-        governed: Some(Governed { founding: founding.clone(), settings, old_epochs }),
+        governed: Some(Governed { founding: founding.clone(), settings, old_epochs, both }),
     }
 }
 
@@ -1865,9 +1905,21 @@ impl View {
         }).collect()
     }
 
-    /// Whether this pool was made in the console, where all devices are equal.
+    /// Whether this pool was made in the console, where all devices with the key are equal.
     pub fn is_governed(&self) -> bool {
         self.governed.is_some()
+    }
+
+    /// Whether this device was let in to hold copies that it cannot read. Also if an order says
+    /// that it gets the key, as whoever let it in as a backup server does not trust it.
+    pub fn is_blind(&self, id: &EndpointId) -> bool {
+        self.role(id) == Some(Role::Storage) || self.governed.as_ref().is_some_and(|g| g.both.contains(id))
+    }
+
+    /// Whether this device was let in to read the files, also if it has left or was removed since.
+    /// None if it was never let in.
+    pub fn was_trusted(&self, id: &EndpointId) -> Option<bool> {
+        self.nodes.get(id).map(|n| n.role.trusted() && !self.is_blind(id))
     }
 
     /// Whether this device is there to hold copies for the others: a storage device, or a
@@ -1925,12 +1977,26 @@ impl View {
         out
     }
 
-    /// The current key was sealed or granted to a device that has since been removed.
+    /// The current key was sealed or granted to a device that has since been removed, or that
+    /// turned out to be named as a backup server too.
     pub fn needs_rotation(&self) -> bool {
         let Some(e) = self.current() else { return false };
         let sealed_to = e.sealed.iter().map(|(id, _)| id);
         let granted_to = self.grants.iter().filter(|g| g.key == e.key).map(|g| &g.to);
         sealed_to.chain(granted_to).any(|id| self.removed.contains(id))
+            || self.governed.iter().flat_map(|g| &g.both).any(|id| self.key_due_for(e, id))
+    }
+
+    /// Whether the key has to change because of a device that orders name both ways. An older
+    /// puddle takes it for a member and grants it each new key, so a grant alone cannot ask for the
+    /// next one: the two would go on for ever. One that left it out, after it had an earlier key,
+    /// was the change.
+    fn key_due_for(&self, e: &EpochRec, id: &EndpointId) -> bool {
+        if self.removed.contains(id) { return false }
+        let sealed = |e: &EpochRec| e.sealed.iter().any(|(to, _)| to == id);
+        // It can write anything about itself.
+        let granted = |key: &KeyId| self.grants.iter().any(|g| g.to == *id && g.author != *id && g.key == *key);
+        sealed(e) || granted(&e.key) && !self.all_epochs().any(|old| old.number < e.number && old.author != *id && (sealed(old) || granted(&old.key)))
     }
 
     pub(crate) fn revocation_targets(&self, by: EndpointId) -> Vec<EndpointId> {
@@ -1969,7 +2035,7 @@ impl View {
 
     /// In a pool made in the console, a removed device can still claim to have given a key.
     fn counts(&self, author: &EndpointId) -> bool {
-        self.governed.is_none() || self.members.contains_key(author)
+        self.governed.is_none() || self.role(author).is_some_and(Role::trusted)
     }
 
     /// Active trusted devices with no way to read the current key, except withheld ones.
@@ -3993,11 +4059,229 @@ mod tests {
         assert!(log.view().removed.contains(&b.device.id));
     }
 
+    fn backup(devices: &[&Who]) -> Action {
+        let mut members = named(devices);
+        for m in &mut members { m.settings = DeviceSettings { keep: KeepMode::All, limit: Some(1 << 30), mount: false }; }
+        Action::AddBackups { members }
+    }
+
+    /// The same log as a puddle sees it that does not know `AddBackups`. See `verify`.
+    fn older(log: &Log) -> Log {
+        let mut log = log.clone();
+        for s in log.ops.values_mut() {
+            if matches!(&s.op.body, Body::Ordered { signed } if matches!(signed.order.action, Action::AddBackups { .. })) { s.op.body = Body::Unknown }
+        }
+        log
+    }
+
+    /// Whether anybody sealed any key to this device, whatever the view makes of it.
+    fn was_given_a_key(log: &Log, w: &Who) -> bool {
+        log.ops.values().any(|s| match &s.op.body {
+            Body::Epoch { sealed, .. } => sealed.iter().any(|(to, _)| *to == w.device.id),
+            Body::Grant { to, .. } => *to == w.device.id,
+            _ => false,
+        })
+    }
+
+    /// Named both as a member with the key and as a backup server.
+    fn is_both(v: &View, id: &EndpointId) -> bool {
+        v.nodes.contains_key(id) && !v.members.contains_key(id) && !v.removed.contains(id)
+    }
+
+    #[test]
+    fn a_backup_server_never_gets_a_key() {
+        let root = SecretKey::generate();
+        let (a, b, c, s, t) = (who("a"), who("b"), who("c"), who("s"), who("t"));
+        let mut log = found(&root, &[&a, &b]);
+        let before = log.view().epoch();
+        order(&mut log, &a, backup(&[&s, &t])).unwrap();
+        let v = log.view();
+        assert_eq!((v.role(&s.device.id), v.epoch()), (Some(Role::Storage), before));
+        assert!(v.keeps_copies(&s.device.id) && !v.keyed.contains(&s.device.id) && !v.may_rotate(&s.device.id));
+        assert!(v.without_key(NOW).is_empty() && !v.needs_rotation());
+        assert_eq!(v.governed.as_ref().unwrap().settings[&s.device.id].limit, Some(1 << 30));
+        log.name_self(&s.key, s.device.clone(), NOW).unwrap();
+        assert_eq!(log.view().name(&s.device.id).as_deref(), Some("s"));
+
+        // Every way in which members hand the key on, by any of them.
+        order(&mut log, &b, Action::AddDevices { members: named(&[&c]) }).unwrap();
+        for w in [&a, &b, &c] {
+            let ring = ring_of(&log, w);
+            assert!(log.grant(&w.key, s.device.id, &ring, NOW).is_err());
+            log.rotate(&w.key, &ring, NOW).unwrap();
+        }
+        order(&mut log, &b, Action::RemoveDevice { device: c.device.id }).unwrap();
+        // And those of the recovery code.
+        let ring = log.view().unlock(&log.pool, &root_seal(&root));
+        log.rotate(&root, &ring, NOW).unwrap();
+        for w in [&s, &t] {
+            assert!(!was_given_a_key(&log, w) && ring_of(&log, w).is_empty());
+            assert!(log.every_key(&w.device.id, &w.seal).is_empty());
+            assert!(log.introduction().every_key(&w.device.id, &w.seal).is_empty());
+        }
+        assert_eq!(log.introduction().view().role(&s.device.id), Some(Role::Storage));
+
+        // Removing one needs no new key, and is final.
+        let epoch = log.view().epoch();
+        order(&mut log, &b, Action::RemoveDevice { device: s.device.id }).unwrap();
+        let v = log.view();
+        assert!(v.removed.contains(&s.device.id) && v.role(&s.device.id).is_none() && !v.needs_rotation() && v.epoch() == epoch);
+        // It was never meant to read the files, unlike one that had the key.
+        assert_eq!((v.was_trusted(&s.device.id), v.was_trusted(&who("nobody").device.id)), (Some(false), None));
+        assert!(v.removed.contains(&c.device.id) && v.was_trusted(&c.device.id) == Some(true) && v.was_trusted(&a.device.id) == Some(true));
+        assert!(order(&mut log, &a, backup(&[&s])).is_err());
+        assert!(order(&mut log, &a, Action::AddDevices { members: named(&[&s]) }).is_err());
+        // The other leaves.
+        log.remove(&t.key, t.device.id, &Ring::new(), NOW).unwrap();
+        assert!(log.view().removed.contains(&t.device.id) && !log.view().needs_rotation());
+
+        // A member that hands it over anyway is at fault, and this device does not take it.
+        let u = who("u");
+        order(&mut log, &a, backup(&[&u])).unwrap();
+        let (_, kid) = log.view().epoch().unwrap();
+        let sealed = seal_to(&u.device.seal, &grant_ctx(&log.pool, &kid, &u.device.id), &ring_of(&log, &a)[&kid]).unwrap();
+        raw(&mut log, &a.key, Body::Grant { key: kid, to: u.device.id, sealed });
+        assert!(ring_of(&log, &u).is_empty() && log.every_key(&u.device.id, &u.seal).is_empty());
+        order(&mut log, &b, Action::RemoveDevice { device: u.device.id }).unwrap();
+        assert!(!log.view().needs_rotation() && log.view().epoch().unwrap().1 != kid);
+    }
+
+    #[test]
+    fn a_backup_server_decides_nothing() {
+        let root = SecretKey::generate();
+        let (a, b, s, x) = (who("a"), who("b"), who("s"), who("x"));
+        let mut log = found(&root, &[&a, &b]);
+        order(&mut log, &a, backup(&[&s])).unwrap();
+        for action in [Action::AddDevices { members: named(&[&x]) }, backup(&[&x]), Action::RemoveDevice { device: a.device.id }] {
+            assert!(order(&mut log, &s, action).is_err());
+        }
+        let key: Key = [5; 32];
+        for ring in [Ring::new(), Ring::from([(key_id(&key), key)])] {
+            assert!(log.rotate(&s.key, &ring, NOW).is_err());
+            assert!(log.grant(&s.key, b.device.id, &ring, NOW).is_err());
+        }
+        assert!(log.keep_history(&s.key, Keep::Days(1), NOW).is_err() && log.set_copies(&s.key, Some(1), NOW).is_err());
+        assert!(log.add(&s.key, x.device.clone(), Role::Admin, NOW).is_err());
+        let before = format!("{:?}", log.view());
+        // The same written down by a device that does not play by the rules, also with a passkey.
+        let signed = |action| Body::Ordered { signed: Box::new(ordered(Some(log.pool), &s, action, 7)) };
+        let kid = log.view().epoch().unwrap().1;
+        for body in [
+            signed(Action::AddDevices { members: named(&[&x]) }), signed(backup(&[&x])),
+            signed(Action::RemoveDevice { device: a.device.id }),
+            signed(Action::SetDevice { device: s.device.id, settings: settings(KeepMode::Recent) }),
+            Body::Epoch { number: 9, key: key_id(&key), sealed: vec![(a.device.id, vec![1]), (b.device.id, vec![1])], ring: vec![] },
+            Body::Grant { key: kid, to: b.device.id, sealed: vec![1] },
+            Body::KeepHistory { number: 9, keep: Keep::Days(1) },
+            Body::SetCopies { number: 9, copies: Some(1) },
+            Body::Add { device: x.device.clone(), role: Role::Admin },
+            Body::Remove { device: a.device.id, upto: 0, last: [0; 32] },
+        ] {
+            raw(&mut log, &s.key, body);
+            assert_eq!(format!("{:?}", log.view()), before);
+        }
+    }
+
+    #[test]
+    fn a_device_cannot_be_a_member_with_the_key_and_a_backup_server() {
+        let root = SecretKey::generate();
+        let (a, b, c, s) = (who("a"), who("b"), who("c"), who("s"));
+        let mut log = found(&root, &[&a, &b, &c]);
+        order(&mut log, &a, backup(&[&s])).unwrap();
+        // The console and this device both see it, and refuse.
+        assert!(order(&mut log, &a, backup(&[&b])).is_err());
+        assert!(order(&mut log, &a, Action::AddDevices { members: named(&[&s]) }).is_err());
+        assert!(order(&mut log, &a, backup(&[&Who { seal: SealKey::generate(), key: s.key.clone(), device: Device { seal: [7; 32], ..s.device.clone() } }])).is_err());
+        assert_eq!(log.view().role(&s.device.id), Some(Role::Storage));
+
+        // Two members that did not hear of each other write both down.
+        let x = who("x");
+        let (mut one, mut two) = (log.clone(), log.clone());
+        order(&mut one, &a, backup(&[&x])).unwrap();
+        order(&mut two, &b, Action::AddDevices { members: named(&[&x]) }).unwrap();
+        one.merge(two.ops());
+        two.merge(one.ops());
+        assert_eq!(format!("{:?}", one.view()), format!("{:?}", two.view()));
+        let v = one.view();
+        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id) && v.is_blind(&x.device.id) && v.was_trusted(&x.device.id) == Some(false) && v.was_trusted(&b.device.id) == Some(true));
+        assert!(v.needs_rotation(), "it has the current key");
+        // It opens what it was given, and gets nothing new.
+        assert!(holds_current(&one, &x));
+        let ring = ring_of(&one, &a);
+        assert!(one.grant(&a.key, x.device.id, &ring, NOW).is_err());
+        one.rotate(&a.key, &ring, NOW).unwrap();
+        assert!(!holds_current(&one, &x) && holds_current(&one, &b) && !one.view().needs_rotation());
+        // A member on an older puddle sees an ordinary member without a key, and gives it one. That
+        // must not start another change, or the two would never stop.
+        let mut old = older(&one);
+        assert_eq!(old.view().without_key(NOW), [x.device.id]);
+        let ring = ring_of(&old, &b);
+        old.grant(&b.key, x.device.id, &ring, NOW).unwrap();
+        one.merge(old.ops());
+        assert!(holds_current(&one, &x) && !one.view().needs_rotation());
+        // It only does when somebody makes a key for it again, as an older puddle does in a removal.
+        let mut old = older(&one);
+        old.rotate(&b.key, &ring, NOW).unwrap();
+        one.merge(old.ops());
+        assert!(one.view().needs_rotation());
+        let ring = ring_of(&one, &a);
+        one.rotate(&a.key, &ring, NOW).unwrap();
+        assert!(!holds_current(&one, &x) && !one.view().needs_rotation());
+        for action in [backup(&[&x]), Action::AddDevices { members: named(&[&x]) }] { assert!(order(&mut one, &c, action).is_err()); }
+        order(&mut one, &c, Action::RemoveDevice { device: x.device.id }).unwrap();
+        let v = one.view();
+        assert!(v.removed.contains(&x.device.id) && !v.needs_rotation());
+        // The recovery code itself cannot be made one.
+        let pool = one.pool;
+        let own = Action::AddBackups { members: vec![OrderMember { device: pool, seal_key: Hex32([1; 32]),
+            settings: DeviceSettings { keep: KeepMode::All, limit: None, mount: false } }] };
+        raw(&mut one, &a.key, Body::Ordered { signed: Box::new(ordered(Some(pool), &a, own, 7)) });
+        assert_eq!(one.view().role(&pool), Some(Role::Admin));
+    }
+
+    /// An older puddle keeps the order as one from a newer puddle, see `verify`. It must agree on
+    /// who has the key and on which key, or it could hand the key to somebody that others removed.
+    #[test]
+    fn an_older_puddle_agrees_on_the_key_and_takes_a_backup_server_for_a_stranger() {
+        // It cannot read the action, whatever it does know about orders.
+        let root = SecretKey::generate();
+        let (a, b, c, s) = (who("a"), who("b"), who("c"), who("s"));
+        let mut log = found(&root, &[&a, &b, &c]);
+        order(&mut log, &a, backup(&[&s])).unwrap();
+        log.name_self(&s.key, s.device.clone(), NOW).unwrap();
+        // The bytes of an action that this puddle does not know, in the place of that one.
+        let at = log.ops.values().find(|s| matches!(&s.op.body, Body::Ordered { .. })).unwrap().signed.body.clone();
+        let (from, to) = (b"add_backups".as_slice(), b"add_bbckups".as_slice());
+        let mut newer = at.clone();
+        if let Some(n) = at.windows(from.len()).position(|w| w == from) { newer[n..n + to.len()].copy_from_slice(to); }
+        else { panic!("the action is not written by its name") }
+        let sig = a.key.sign(&sig_message(&log.pool, &newer)).to_bytes().to_vec();
+        assert_eq!(verify(&log.pool, &SignedOp { body: newer, sig }).unwrap().body, Body::Unknown);
+
+        let old = older(&log);
+        let v = old.view();
+        assert!(v.role(&s.device.id).is_none() && !v.keeps_copies(&s.device.id) && v.name(&s.device.id).is_none());
+        assert_eq!(v.epoch(), log.view().epoch());
+        // It makes the next key without it, and passes the order on as it came.
+        let mut next = old.clone();
+        order(&mut next, &b, Action::RemoveDevice { device: c.device.id }).unwrap();
+        assert!(!was_given_a_key(&next, &s));
+        assert!(order(&mut next, &b, Action::RemoveDevice { device: s.device.id }).is_err(), "so the console must not ask it to");
+        let mut back = Log::decode(log.pool, &next.encode()).unwrap();
+        assert_eq!(back.view().role(&s.device.id), Some(Role::Storage));
+        assert!(back.view().removed.contains(&c.device.id) && !back.view().needs_rotation());
+        order(&mut back, &a, Action::RemoveDevice { device: s.device.id }).unwrap();
+        let v = older(&back).view();
+        assert_eq!(v.removed, BTreeSet::from([c.device.id]));
+        assert!(!v.needs_rotation());
+    }
+
     /// Several devices change a console pool apart, some of them removed or hostile. Every
     /// device that hears everything agrees, in whatever order it heard it, and nothing it
     /// hears later brings a removed device back.
     #[test]
     fn console_pools_merge_the_same_in_any_order() {
+        let (mut backups, mut both) = (0, 0);
         for seed in 1..=if cfg!(debug_assertions) { 12 } else { 100 } {
             let mut rng = Prng(seed);
             let root = SecretKey::generate();
@@ -4009,7 +4293,9 @@ mod tests {
                 let (w, x) = (&all[rng.next() as usize % all.len()], &all[rng.next() as usize % all.len()]);
                 let log = &mut logs[at];
                 let ring = ring_of(log, w);
-                match rng.next() % 12 {
+                match rng.next() % 15 {
+                    12 if w.device.id != x.device.id => { let _ = order(log, w, backup(&[x])); }
+                    13 if w.device.id != x.device.id => { raw(log, &w.key, Body::Ordered { signed: Box::new(ordered(Some(pool), w, backup(&[x]), 7)) }); }
                     0..=2 if w.device.id != x.device.id => { let _ = order(log, w, Action::AddDevices { members: named(&[x]) }); }
                     3 => { let _ = order(log, w, Action::RemoveDevice { device: x.device.id }); }
                     4 => { let _ = order(log, w, Action::SetDevice { device: w.device.id, settings: settings(if at == 0 { KeepMode::All } else { KeepMode::Recent }) }); }
@@ -4032,6 +4318,19 @@ mod tests {
             let mut whole = Log::new(pool);
             whole.merge(ops.clone());
             let want = format!("{:?}", whole.view());
+            // No member gave a key to a device that is a backup server, and a puddle that does not
+            // know of those agrees on everything else.
+            let (v, old) = (whole.view(), older(&whole).view());
+            for w in &all {
+                let role = v.nodes.get(&w.device.id).map(|n| n.role);
+                backups += usize::from(role == Some(Role::Storage));
+                both += usize::from(is_both(&v, &w.device.id));
+                if role == Some(Role::Storage) { assert!(!was_given_a_key(&whole, w) && ring_of(&whole, w).is_empty(), "seed {seed}"); }
+                let known = role == Some(Role::Admin);
+                assert_eq!(old.nodes.contains_key(&w.device.id), known, "seed {seed}");
+                assert_eq!(old.removed.contains(&w.device.id), known && v.removed.contains(&w.device.id), "seed {seed}");
+            }
+            assert_eq!((old.epoch(), old.keep(), old.copies()), (v.epoch(), v.keep(), v.copies()), "seed {seed}");
             for _ in 0..4 {
                 rng.shuffle(&mut ops);
                 let mut log = Log::new(pool);
@@ -4041,7 +4340,7 @@ mod tests {
                     let v = log.view();
                     if v.governed.is_none() { continue }
                     assert!(v.removed.is_superset(&gone), "seed {seed}: a removed device came back");
-                    assert!(seen.iter().all(|id| v.members.contains_key(id) || v.removed.contains(id)), "seed {seed}");
+                    assert!(seen.iter().all(|id| v.members.contains_key(id) || v.removed.contains(id) || is_both(&v, id)), "seed {seed}");
                     gone = v.removed.clone();
                     seen = v.members.keys().copied().collect();
                 }
@@ -4057,11 +4356,12 @@ mod tests {
             }
             let v = whole.view();
             if all.iter().any(|w| v.role(&w.device.id).is_some() && holds_current(&whole, w)) {
-                for w in &all {
-                    assert_eq!(holds_current(&whole, w), v.role(&w.device.id).is_some(), "seed {seed} {}", w.device.name);
+                for w in all.iter().filter(|w| !is_both(&v, &w.device.id)) {
+                    assert_eq!(holds_current(&whole, w), v.role(&w.device.id).is_some_and(Role::trusted), "seed {seed} {}", w.device.name);
                 }
             }
         }
+        assert!(backups > 0 && both > 0, "the seeds cover neither");
     }
 
     #[test]

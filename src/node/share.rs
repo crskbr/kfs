@@ -390,23 +390,35 @@ impl Core {
     pub(super) async fn share(&self, path: &str, days: u32) -> Result<Value> {
         ensure!(self.edits(), "only admins and editors can share files outside the pool");
         ensure!((1..=MAX_DAYS).contains(&days), "a link lasts 1–{MAX_DAYS} days");
+        // A file is also found with extra slashes, but what this is compared with has none.
+        let path = &path.split('/').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
         ensure!(!storage::hidden(path), "this is a system file, which stays on this device and is not shared");
         // Whoever opens a link must not end up with a file that they cannot see, or that
         // their shell runs, so `puddle get` refuses these names.
         ensure!(!path.rsplit('/').next().is_some_and(|n| n.starts_with('.')), "a link cannot be made for a file whose name starts with a dot");
         let path = self.spelled(path);
-        let snapshot = self.checkout();
-        if snapshot.is_none() {
+        // What is at the path, and the names of the other versions shown next to it.
+        let shown = |tree: &Tree| {
+            let mut conflicts: Vec<_> = tree.conflicts.iter().filter(|(_, (of, _))| *of == path).map(|(name, _)| name.clone()).collect();
+            conflicts.sort_unstable();
+            (tree.find(&path).map(|n| match &n.kind { Kind::File(f) => Some(f.clone()), Kind::Dir(_) => None }), conflicts)
+        };
+        let found = if let Some(snapshot) = self.checkout() {
+            shown(&snapshot).0
+        } else {
+            let seen = shown(&self.tree.read().unwrap());
             let same = |p: &String| crate::layout::nfc(p) == crate::layout::nfc(&path);
             ensure!(!self.unsaved().await?.keys().any(same), "the latest version of {path:?} is still being saved; try again in a moment");
-        }
-        let file = {
-            let live = self.tree.read().unwrap();
-            match snapshot.as_deref().unwrap_or(&live).find(&path).map(|n| &n.kind) {
-                Some(Kind::File(f)) => f.clone(),
-                Some(_) => anyhow::bail!("a link is for one file, and {path:?} is a folder"),
-                None => anyhow::bail!("there is no file at {path:?}"),
-            }
+            // What is shown can be seconds behind the changes of others. Whoever opens the link keeps
+            // what it gives, so that is neither an older version nor one that nobody here has seen.
+            self.rebuild();
+            ensure!(shown(&self.tree.read().unwrap()) == seen, "{path:?} just changed. Look at it, then share it again");
+            seen.0
+        };
+        let file = match found {
+            Some(Some(f)) => f,
+            Some(None) => anyhow::bail!("a link is for one file, and {path:?} is a folder"),
+            None => anyhow::bail!("there is no file at {path:?}"),
         };
         ensure!(!file.is_link(), "{path:?} is a symbolic link; share the file it leads to");
         let expires = now_ms() + u64::from(days) * DAY;
@@ -844,6 +856,7 @@ async fn from_any_with<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::testing::Solo;
     use std::sync::atomic::AtomicUsize;
 
     fn noise(len: usize, seed: u64) -> Vec<u8> {
@@ -1446,5 +1459,63 @@ mod tests {
         box_node.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_link_is_never_for_a_version_that_was_not_shown_or_is_not_current() {
+        use crate::{index::{Head, Record, Vv}, node::testing::stranger};
+        let solo = Solo::new("share-seen").await;
+        let (theirs, file) = (stranger(), |n: u8| FileBody::new(Hash::new([n]), 5000, [n; 32], [n; 32], false));
+        let head = |vv: &[(u64, u64)], body| Head { vv: Vv::from_iter(vv.iter().copied()), mtime: 1, time: 1, author: theirs, body };
+        let arrives = |heads: Vec<Head>| solo.receive("log", Record { heads, past: vec![] });
+        let shown = || solo.core.with_tree(|t| (t.find("log").and_then(|n| match &n.kind { Kind::File(f) => Some(f.key[0]), _ => None }), t.conflicts.len()));
+        // What is shown changes a moment after something arrives, so each of these is not shown yet.
+        for (why, heads, then) in [
+            ("it appears", vec![head(&[(1, 1)], Body::File(file(1)))], Some((1, 0))),
+            ("it is replaced", vec![head(&[(1, 2)], Body::File(file(2)))], Some((2, 0))),
+            ("there is another version", vec![head(&[(1, 3)], Body::File(file(2))), head(&[(1, 2), (2, 1)], Body::File(file(3)))], Some((2, 1))),
+            ("that one is gone", vec![head(&[(1, 4), (2, 2)], Body::File(file(2)))], Some((2, 0))),
+            ("it is deleted", vec![head(&[(1, 5), (2, 3)], Body::Deleted)], None),
+        ] {
+            let before = shown();
+            arrives(heads);
+            assert_eq!(shown(), before, "{why}");
+            let refused = solo.core.share("log", 1).await.unwrap_err().to_string();
+            assert!(refused.contains("just changed. Look at it"), "{why}: {refused}");
+            assert!(solo.core.shares.lock().unwrap().is_empty());
+            // Now it is shown, and the answer is for that.
+            let again = solo.core.share("log", 1).await;
+            let Some((version, conflicts)) = then else {
+                assert!(again.unwrap_err().to_string().contains("there is no file"), "{why}");
+                continue;
+            };
+            // Which of two versions has the name does not matter here.
+            assert_eq!(shown().1, conflicts, "{why}");
+            let link = Link::decode(again.unwrap()["link"].as_str().unwrap()).unwrap();
+            assert_eq!(Some(link.key[0]), shown().0, "{why}");
+            assert!(conflicts > 0 || link.key == file(version).key, "{why}");
+            solo.core.shares.lock().unwrap().clear();
+        }
+        solo.end().await;
+    }
+
+    #[tokio::test]
+    async fn a_path_with_more_slashes_gives_no_older_version() {
+        let solo = Solo::new("share-slashes").await;
+        let work = crate::layout::work(&solo.home).unwrap();
+        for dir in ["docs", "caf\u{e9}"] {
+            std::fs::create_dir(work.join(dir)).unwrap();
+            solo.share(&format!("{dir}/memo"), b"before redaction").await;
+            let slashes = [format!("{dir}//memo"), format!("/{dir}/memo/"), format!("//{dir}///memo")];
+            for path in &slashes {
+                assert_eq!(solo.core.share(path, 1).await.unwrap()["path"], format!("{dir}/memo"));
+            }
+            std::fs::write(work.join(dir).join("memo"), b"redacted").unwrap();
+            for path in &slashes {
+                let refused = solo.core.share(path, 1).await.unwrap_err().to_string();
+                assert!(refused.contains("still being saved"), "{path}: {refused}");
+            }
+        }
+        solo.end().await;
     }
 }

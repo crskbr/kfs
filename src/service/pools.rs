@@ -21,7 +21,7 @@ use super::{AcceptedPool, JoinKey, StoredLink};
 use crate::{
     config::{Config, create_home, write_durable},
     KeyStore, crypto, layout,
-    members::{Log, View},
+    members::{Log, Role, View},
     node::now_ms,
     orders::{Action, DeviceSettings, Founding, Hex32, Order, SignedOrder, service_pool_id, verify},
 };
@@ -80,7 +80,7 @@ pub fn welcomes(key: &SecretKey, pool: EndpointId, log: &Log, order: &Hex32, pee
     let me = key.public();
     let order = log.admitting().into_iter().find(|o| o.id == *order).context("this pool has no such order")?;
     ensure!(order.executor == me, "another device carries out this order");
-    let (Action::CreatePool { members, .. } | Action::AddDevices { members }) = &order.action else { bail!("not an order that adds devices") };
+    let members = order.action.admits().context("not an order that adds devices")?;
     let log = log.introduction().encode();
     let mut out = Vec::new();
     for m in members.iter().filter(|m| m.device != me && view.role(&m.device).is_some()) {
@@ -128,7 +128,11 @@ fn open_welcome(link: &StoredLink, join: &JoinKey, order_id: &Hex32, sealed: &st
     let member = view.members.get(&me).context("this device is not in that pool")?;
     ensure!(member.device.seal == join.seal().public(), "the pool has another key for this device");
     ensure!(names(order, me), "the order does not name this device");
+    // What the owner approved is what it must be: a backup server gets no key, also not later.
+    let backup = matches!(order.action, Action::AddBackups { .. });
+    ensure!(member.role == if backup { Role::Storage } else { Role::Admin }, "the pool has another role for this device than the order");
     if shared {
+        ensure!(!backup, "a backup server can only join a pool of its own organization");
         // Its passkeys are strangers here. What vouches for them is the pool's ID, which the
         // owner of this device signed for.
         let id = service_pool_id(&w.pool);
@@ -142,7 +146,7 @@ fn open_welcome(link: &StoredLink, join: &JoinKey, order_id: &Hex32, sealed: &st
 }
 
 fn names(order: &Order, device: EndpointId) -> bool {
-    matches!(&order.action, Action::CreatePool { members, .. } | Action::AddDevices { members } if members.iter().any(|m| m.device == device))
+    order.action.admits().is_some_and(|members| members.iter().any(|m| m.device == device))
 }
 
 /// Remembers that the owner lets this device join a pool of another organization. Nothing
@@ -204,6 +208,7 @@ pub(super) fn join_with(base: &Path, link: &StoredLink, order_id: &Hex32, sealed
     ensure!(link.pinned.is_some(), "this device knows no passkey of its owner yet");
     let (mut log, view, peers) = open_welcome(link, join, order_id, sealed).context(Unusable)?;
     ensure!(own_pool(base, |cfg, _| cfg.pool == view.pool)?.is_none(), "this device is already in that pool");
+    ensure!(store.is_none() || view.role(&join.device().public()) != Some(Role::Storage), Unusable);
     let governed = view.governed.as_ref().expect("checked");
     let settings = governed.settings.get(&join.device().public()).context("the pool has no settings for this device")?;
     let name = founded_name(&governed.founding)?;

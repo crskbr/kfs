@@ -166,5 +166,42 @@
       "pool_id": "9e29d1d14f56b58adfcf76dd032ae560b1fb5727476ef44a310f0183a21655c4",
       "version": 1
     }
+  },
+  {
+    "challenge_base64url": "tMM3iJOyofoJFWUW-Y6-9p74c-RORa5QuYQSG8tRZdQ",
+    "encoding_hex": "707564646c652d636f6e736f6c652d6f72646572000002000100100101010101010101010101010101010100209e29d1d14f56b58adfcf76dd032ae560b1fb5727476ef44a310f0183a21655c400208139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b39400970e0002ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e01000000003b9aca0000ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d10d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d01000000003b9aca000000200f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f00080000018bcfe5680000080000018bcfe65260",
+    "name": "add_backups",
+    "order": {
+      "action": {
+        "kind": "add_backups",
+        "members": [
+          {
+            "device": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "seal_key": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e",
+            "settings": {
+              "keep": "all",
+              "limit": 1000000000,
+              "mount": false
+            }
+          },
+          {
+            "device": "ed4928c628d1c2c6eae90338905995612959273a5c63f93636c14614ac8737d1",
+            "seal_key": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+            "settings": {
+              "keep": "all",
+              "limit": 1000000000,
+              "mount": false
+            }
+          }
+        ]
+      },
+      "executor": "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394",
+      "expires_ms": 1700000060000,
+      "id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+      "issued_ms": 1700000000000,
+      "org_id": "01010101010101010101010101010101",
+      "pool_id": "9e29d1d14f56b58adfcf76dd032ae560b1fb5727476ef44a310f0183a21655c4",
+      "version": 1
+    }
   }
 ]

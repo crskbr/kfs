@@ -959,6 +959,8 @@ pub struct PoolSnapshot {
     pub name: String,
     pub role: Option<Role>,
     pub size: u64,
+    /// The encrypted size of the same files, from a device that can read them.
+    pub stored: Option<u64>,
     pub holds: u64,
     pub used: u64,
     pub limit: u64,
@@ -1002,6 +1004,9 @@ pub struct ReportRequest {
     /// This version understands `accept_pool`. An older one cannot read a list with that order.
     #[serde(default, skip_serializing_if = "is_false")]
     pub can_accept_pools: bool,
+    /// The same for `add_backups`. It also knows the backup servers in a pool, and can remove one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_add_backups: bool,
 }
 
 impl ReportRequest {
@@ -1017,7 +1022,12 @@ pub struct ReportPool {
     pub settings: Option<ReportedSettings>,
     pub id: String,
     pub name: String,
+    /// Of the files themselves, or from a storage device of their encrypted copies, all it knows.
     pub size: u64,
+    /// What a storage device with every current file reports as `size`. Only from a device that
+    /// can read the files, so that the console can compare the two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<u64>,
     pub role: String,
     /// Complete encrypted blobs on this device, including history and cached copies.
     pub holds: u64,
@@ -1073,6 +1083,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
                 id: service_pool_id(&s.pool),
                 name,
                 size: cap(s.size),
+                stored: s.stored.map(cap),
                 role: role.to_string(),
                 holds: cap(s.holds),
                 complete: s.complete,
@@ -1117,6 +1128,7 @@ pub fn build_report_from_snapshots(snaps: &[PoolSnapshot]) -> ReportRequest {
         join: None,
         pinned: Vec::new(),
         can_accept_pools: true,
+        can_add_backups: true,
     }
 }
 
@@ -2334,6 +2346,7 @@ mod tests {
             name: "studio".into(),
             role: Some(Role::Editor),
             size: 0,
+            stored: None,
             holds: 0,
             used: 0,
             limit: 0,
@@ -2392,7 +2405,7 @@ mod tests {
         save_linked(&base, url, "55".repeat(16), "studio", "tok".into(), None).unwrap();
         let registry = PoolRegistry::new();
         registry.update(home.clone(), PoolSnapshot { removals: None, settings: None, pool, device: me, person: None, name: "studio".into(),
-            role: Some(Role::Admin), size: 0, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, capacity: None, copies: None, recovery_unsaved: false });
+            role: Some(Role::Admin), size: 0, stored: None, holds: 0, used: 0, limit: 0, offload: false, transient: false, complete: true, capacity: None, copies: None, recovery_unsaved: false });
         let (stop_tx, stop_rx) = watch::channel(false);
         let task = tokio::spawn(run_orders_with(base.clone(), registry, stop_rx, Duration::from_millis(20)));
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2458,6 +2471,7 @@ mod tests {
                 name: "studio".into(),
                 role: Some(Role::Admin),
                 size: 1024,
+                stored: Some(1040),
                 holds: 1040,
                 used: 1040,
                 limit: 5 << 30,

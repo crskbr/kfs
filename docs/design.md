@@ -620,8 +620,8 @@ record. It replaces the pending record before using a token and saves new pool
 keys in the existing per-pool Keychain records. If the console ends the link, the phone keeps
 the passkeys it trusts for the next sign-in, like a computer. Only Sign Out forgets them.
 
-All members are equal; a "storage device" is only one that is told to
-keep everything. The owner's passkeys decide who is in the pool, not any device, so there is no
+All members are equal, apart from backup servers, which never get the key. A storage server is only a
+member that is told to keep everything and show no folder. The owner's passkeys decide who is in the pool, not any device, so there is no
 admin device to lose or to steal.
 
 - **Founding.** The device named in the order makes a root key, as for any pool. The root admits
@@ -631,15 +631,29 @@ admin device to lose or to steal.
   in each `Ordered` operation that adds devices, and those the root added with the recovery code.
   An order counts if a founding passkey signed it for this pool and any device that was ever
   a member wrote it down. It does not matter which, because the passkey approved it, not the device.
+- **Backup servers** have the storage role. Order 14, `add_backups`, lets them in, and not a role
+  in `add_devices`: older versions reject the log when an order in it has a field they do not know, and
+  give the key to every device that an order they do know lets in. An unknown kind of order is kept
+  and has no effect. The members with the key are worked out first, without looking at
+  backup servers, so all versions agree on who may have and make the key. Then the backup servers are added.
+  Only what members with the key write down counts: orders, pool keys, grants, copies and history. A
+  backup server's own entries count only for its name and its leaving. A device that orders name both ways is
+  neither, until an order removes it: which order came first cannot be told from the log, and it may
+  have the key. So one only becomes the other by being removed and joining again with new keys. The key
+  changes once if such a device has it. A later grant does not count: an older version takes the device
+  for a member and grants it every new key, so the two would change and grant it for ever.
+  `create_pool` names only members with the key, so a backup server is added to a pool by a second order.
 - **Removal is final**, by order, by the root, or by the device itself. An order that waited, or
   arrives late, can then never undo a removal, whatever the order of arrival. A computer
-  comes back with new keys. The device that carries out a removal changes the pool key at once.
+  comes back with new keys. The device that carries out a removal changes the pool key at once, unless
+  it removed a backup server, which never had it.
   Keys made by a removed device no longer count as the pool's key, but open old files.
 - **Time.** The executor checks the expiry before it writes an order down. The log has no clock,
   so nobody checks it afterwards: a dishonest member could write down an expired order. That gives
   nothing the owner did not approve, and removal still wins.
 - **Settings** of a device travel in the orders too. The device applies its own; the others read
-  only whether it keeps everything, to count it as a copy. Phones report
+  only whether it keeps everything, to count it as a copy. A backup server takes only its space limit
+  from an order, and no order about the pool. Phones report
   `kind: "phone"` and no complete copy or keeper capacity. They use a bounded
   on-demand cache for both `all` and `used`. `recent` uses the same limit
   and evicts least recently used eligible files first. The device applies the
@@ -654,6 +668,14 @@ admin device to lose or to steal.
   before issuing the usual local `SetCopies` operation. Only that operation goes
   into the log, so 0.4.0 peers can apply it. Reports include the missing replica
   bytes from status so spread copies count even without a complete device.
+- **Sizes in reports.** A storage device only knows the sizes of encrypted blobs, and reports their
+  sum as the pool's size. The others report the size of the files, and in `stored` what the storage
+  device would count. The console compares a copy only with sizes of its own kind, and counts it only if nothing any device says
+  speaks against it: it has to match the largest of both sizes, from one device that reported both, and
+  whatever an online device reports. Otherwise each could have heard of a file that the other has not.
+  A device on an older version leaves `stored` out. Beside a storage device nothing is then known
+  of the copies, and the console says which device to update. While every editor is away, a
+  storage device goes by what they last said to leave out old versions.
 - **How long old versions are kept.** Order 12 signs the current and requested days, four bytes
   each, with 0 for ever. It is checked and carried out like order 10 and leaves an ordinary
   `KeepHistory` operation. A report of `history_days` gives the current time and says that the
@@ -681,7 +703,8 @@ admin device to lose or to steal.
   only if the sender is the executor named in the order, and every founding passkey is one it
   pinned. The first check is needed because the service has the order as well, and could found
   a pool of its own with it. The welcome has no pool key: that comes from a member over the
-  ordinary connection, once both are online.
+  ordinary connection, once both are online. It names the role, and the device refuses one that
+  differs from its order.
 - **Another organization's pool** trusts passkeys that the guest's device never pinned, so that
   device needs its own owner's word first. Its passkey signs `accept_pool` (tag 11) with the pool's ID and
   the settings there. The ID comes from the root key that signed the founding passkeys, so it settles
@@ -692,7 +715,8 @@ admin device to lose or to steal.
   for its join key at that moment: joining another pool first changes the key. The device takes
   orders only from its own organization, so the pool's owner cannot send it `set_device`.
   The consent never enters a log. The guest's passkeys have no say in the pool, which is why the
-  device's settings there cannot be changed later without joining again.
+  device's settings there cannot be changed later without joining again. The consent does not say that
+  the device gets no key, so a guest's device cannot be a backup server.
 - **Interruption.** A new pool is prepared in `making-pool` and appears under `pools/` in one rename.
   What is left to do is a file in it: `welcome-<order>` until the service has the welcomes,
   `recovery.key` until the code is saved. Orders are repeated safely: the log is asked first
@@ -896,7 +920,7 @@ count, since its ordinary blob listing can omit copies it may drop. Only the lis
 used for transfers, replication and eviction.
 
 An admin may set `copies` to 1 through 16 in the signed member log, or clear it. In a pool made
-in the console any device may. Selecting
+in the console any device except a backup server may. Selecting
 Extend or lowering the target requires acknowledging possible data loss. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
 tie. Wall clocks do not choose the value. Storage devices can read this operation without a
@@ -1109,7 +1133,13 @@ generated on this device carry that name in the existing ticket field.
   satisfy the target or release a wanted copy. Upgrade all holders before relying on the
   displayed protection level. A mixed pool can keep extra copies or show a shortfall.
 - A device that does not know `accept_pool` could not read a list of orders with one in it.
-  Devices therefore report `can_accept_pools`, and the console refuses the order for others.
+  Devices therefore report `can_accept_pools`, and the console refuses the order for others. The same
+  goes for `add_backups` and `can_add_backups`, for the device that carries it out and for the one it adds.
+- A member that does not know `add_backups` keeps the order without acting on it. To it, the
+  backup server is a stranger: it does not connect to it, gives it no key and does not count its copies. It may
+  then hold more copies itself, and never fewer. It cannot fetch a file that only the backup server has until
+  it is updated. It cannot remove one either, so the console asks an updated device to, and holds the
+  order back if that one has gone back to an older version.
 - Member operations keep their rules about numbers used twice, so all versions work out the same
   members and the same key. Up to 0.4.1 a device still hands the current key to a device whose
   removal is void, does not make its own removal again, and signs at once after it was restored from a backup.

@@ -930,9 +930,15 @@ def open_files(t):
     versions = lambda n: json.loads(n.cli("history", "recording.raw", "--json"))["versions"]
     until("bob has the first version", lambda: [v["size"] for v in versions(b)] == [6])
 
+    def link():
+        r = b.run("share", "recording.raw")
+        # Only this answer is asked again: a version arrived that bob had not seen.
+        assert r.returncode == 0 or "just changed. Look at it" in r.stderr, r.stderr
+        return r.returncode == 0 and r.stdout.strip()
+
     def read(name):
         out = guest.dir / name
-        guest.cli("get", b.cli("share", "recording.raw"), "--to", str(out), "--relay", "none", "--no-discovery")
+        guest.cli("get", until("bob can share what he sees", link), "--to", str(out), "--relay", "none", "--no-discovery")
         return out.read_bytes()
 
     content, sizes, done = bytearray(b"before"), [], threading.Event()
@@ -2121,6 +2127,36 @@ def storage_full(t):
     box.cli("set", "--cache", "20M")
     until("everything fits", lambda: box.status()["cached"] == 3 * sealed(len(one)) and box.status()["no_room"] == 0, 60)
     t.ok("with more room it holds every version again")
+
+
+def code_on_storage(t):
+    """A storage device refuses the recovery code before anybody types it, and does not look at one it gets."""
+    a = t.node("alice").create().start()
+    box = t.admit(a, t.node("box"), "storage")
+    invited = t.node("invited")
+    invited.join(a.invite("storage"))
+    recover = ["recover", "--from", a.cli("address"), "--name", "new", "--relay", "none", "--no-discovery"]
+    for node, command in ((box, ["remove", "alice", "--recovery"]), (box, recover), (invited, recover)):
+        # Nothing is typed, and it does not wait for that.
+        p = subprocess.Popen([node.binary, "--home", str(node.home), *command], env=node.env(), text=True,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            p.wait(20 * SLOW)
+            out, err = p.stdout.read(), p.stderr.read()
+            assert p.returncode != 0 and "never enter its recovery code here" in err and not out, (command, out, err)
+        finally:
+            p.kill()
+            p.wait()
+    assert {p["name"] for p in box.status()["peers"]} == {"alice"}
+    t.ok("neither puddle remove nor puddle recover asks for the code there")
+    box.refusal(*recover, "--check", contains="never enter its recovery code here")
+    other = t.node("other")
+    other.cli("join", a.invite("editor"), "--local-name", "pending")
+    other.cli(*recover, "--check")
+    t.ok("the Mac app can ask that first, and a device invited to read the files may have the code")
+    # It still works on a device that can read the files.
+    print("  " + a.cli("remove", "box", "--recovery", input=a.recovery + "\n"))
+    t.ok("a device with the key takes it")
 
 
 def storage_recovery(t):
@@ -3976,6 +4012,7 @@ SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_roo
 if sys.platform == "linux":
     SCENARIOS.append(linux_files)
 SCENARIOS.append(storage_recovery)
+SCENARIOS.append(code_on_storage)
 if sys.platform == "darwin":
     SCENARIOS.append(mac_volume)
 if os.environ.get("PUDDLE_PREVIOUS"):

@@ -48,7 +48,8 @@ For an x86-64 server. In an empty folder, which should not be `~/puddle`:
     docker compose exec puddle puddle up
 
 Approve the link that the last command prints, and add the device to a pool in
-[the console](#the-console) as a **Storage server**. The console also sets how much space it may use.
+[the console](#the-console). Choose **Backup server** if it should not be able to read the files, or
+**Storage server** if you trust it with them. The console also sets how much space it may use.
 Without a limit, Puddle leaves 5% of the disk free (at least 2 GB, at most 20 GB).
 
 The container keeps its keys and its encrypted copies in the volume `data`. To keep them on another
@@ -584,7 +585,7 @@ Snapshots keep their files regardless.
     puddle set --history forever    # never remove them because of their age
 
 This applies to the whole pool, and only an admin can change it, while Puddle is running. In a
-pool made in the console, every device can. A
+pool made in the console, every device except a backup server can. A
 shorter time removes older versions within seconds on every device that is online. Setting
 it back does not return them.
 
@@ -647,7 +648,8 @@ Admins and editors can share. The other person needs Puddle, but no pool:
     puddle get puddle://share/...           # saves the file in the current folder
     puddle get puddle://share/... --to ~/Downloads
 
-A link is for one file, in the version you see when you make it. Later edits are not shared.
+A link is for one file, in the version you see when you make it. Later edits are not shared. If a
+newer version arrives just as you share, Puddle makes no link and asks you to look at the file first.
 You cannot make one for a file whose name starts with a dot.
 It gives no access to anything else in the pool. Send it privately: whoever has it can
 download the file until it expires. `puddle get` never replaces a file that is there already.
@@ -696,11 +698,12 @@ In a pool made in the console, you remove devices there. Only `puddle leave` and
 - An editor or reader can remove only itself, with `puddle leave`.
 - An admin can remove any device that is not an admin. It can remove an admin only if
   it brought that admin in, directly or through admins it brought in.
-- The recovery code can remove any device.
+- The recovery code can remove any device. Use it on a device that you trust with the files: a storage
+  device or backup server refuses it, as whoever runs that could read every file with it.
 
 Removing a device that held the pool key changes the key. The remaining devices get the
-new key from members that hold it. Storage devices never hold the key, so removing one
-does not change it.
+new key from members that hold it. Storage devices and backup servers never hold the key, so
+removing one does not change it.
 
 A removed device gets no further changes and keeps every file it already had. It learns
 it was removed when it next tries to reach the pool. It can save its files with
@@ -709,6 +712,11 @@ it was removed when it next tries to reach the pool. It can save its files with
 Changes that a removed device made and no device with the pool key had received are lost to
 the pool, even if a storage device has their contents. Let a computer that still works sync
 before you remove it.
+
+The others stop fetching from a removed device at once, so a file that only it has is lost to the
+pool. In the console, the question before a removal warns you unless enough other devices are known
+to have every file. Then add another device first, or wait until the copies are made. Remove a lost or
+stolen device anyway.
 
 If `puddle status` or the Mac app says that a device was removed but **is still a member**, remove
 it again. This can happen after you use the recovery code on two devices that cannot reach each
@@ -741,9 +749,10 @@ copy the output. Then, on the new device:
 Puddle asks for the recovery code, or you can pipe it in. The new device becomes an admin.
 `puddle address` only says where to find the pool. It does not let anyone in.
 
-If only a storage device survives, use its address. Enter the recovery code on
-the replacement computer. The storage device never needs the code or a pool key.
-Open the recovered files and copy them to a separate backup while the storage
+If only a storage device or a backup server survives, use its address. Enter the recovery code on
+the replacement computer. The surviving device never needs the code or a pool key. For a pool made in
+the console, **Show recovery code** there shows the code if you did not write it down.
+Open the recovered files and copy them to a separate backup while that
 device is online. The code cannot restore data that no surviving device holds.
 Once you have checked the backup, remove the lost devices as described above.
 
@@ -778,8 +787,8 @@ device and spread through the signed member log. New pools and pools without an
 explicit target use **Replicate ×2**.
 
 For a pool made in the console, open **Pools**, select the pool and look under
-**Pool storage**. Approve changes with a founding passkey. Any device in the pool can also
-change the target with `puddle set`, without a passkey. At least one online
+**Pool storage**. Approve changes with a founding passkey. Any device that can read the pool,
+so not a backup server, can also change the target with `puddle set`, without a passkey. At least one online
 member must support console storage changes. Version 0.4.0 can receive the new
 target from that member. When creating a pool in the console, choose up to eight
 copies. After creation you can raise the target to sixteen.
@@ -858,8 +867,9 @@ deletes a file that could still be saved.
 
 ## Storage devices
 
-This is about devices that join with a storage invite. A **Storage server** in a pool made in
-[the console](#make-a-pool-in-the-console) holds the pool key and can read the files.
+This is about devices that join with a storage invite. In a pool made in
+[the console](#make-a-pool-in-the-console) a **Backup server** is the same and needs no invite. A
+**Storage server** there holds the pool key and can read the files.
 
 A storage device keeps encrypted copies of files for the other members. It cannot read
 file names, folder names or contents, and it never gets the pool key. It can see how large
@@ -920,7 +930,7 @@ in by hand, run `docker compose exec puddle puddle up` and approve the link ther
 On a trusted Linux server, choose **Always-on server** for the device in the
 console. It stores copies for the pool and lets apps read and write files. For example,
 a downloader can save videos to `/puddle/YouTube`. The server holds the pool key.
-A device joined with a storage invite cannot mount the folder.
+A backup server, or a device joined with a storage invite, cannot mount the folder.
 
 1. Create an empty directory such as `/srv/puddle` owned by the Puddle container's
    `PUID` and `PGID`. Its host mount must support shared propagation.
@@ -1008,12 +1018,14 @@ device makes the pool and tells the others, which join when they are next online
 nothing on any of them. A phone may be asleep. Open Puddle to let it pick up work.
 An order can expire while the device is away, in which case approve it again.
 
-All devices in such a pool are equals: each one can read and change every file. What differs is
-how each is set up, which you also choose in the console:
+All devices in such a pool except backup servers are equals: each one can read and change every
+file. What differs is how each is set up, which you also choose in the console:
 
+- **Backup server** stores encrypted copies for the pool and never gets its key, so it cannot read
+  the files or their names. Use it for a server at a friend's house or a rented one.
+  [SECURITY.md](SECURITY.md#what-a-storage-device-learns) says what it can still see.
 - **Storage server** stores copies for the pool without showing the folder. It has the pool key and
-  can read the files. For an untrusted server, make a pool on the command line and add a
-  [storage device](#storage-devices).
+  can read the files, so only use a server you trust.
 - **Always-on server** stores copies and shows the folder, so apps can open and change files there.
 - **Home computer** works the same way. The console only shows it under another name. If it is
   off for over 15 minutes, other devices may start making new copies, so choose Portable for a computer
@@ -1024,10 +1036,18 @@ how each is set up, which you also choose in the console:
   offline. It still does not count as a copy. It can go over the space limit. This is the same as
   `puddle keep .`, and `puddle keep --stop .` also turns it off.
 
-The first three follow the pool's Extend or Replicate setting. Each device can have a space limit.
+All but Portable follow the pool's Extend or Replicate setting. Each device can have a space limit.
 Without one, a device that stores copies leaves 5% of the disk free (at least 2 GB, at most 20 GB),
 and a phone uses up to 5 GB. A device set up in the console before as **Computer** keeps its settings
 and shows as **Custom** until you choose another.
+
+Add a backup server once the pool exists, with **Add devices** on its page, and approve it
+separately from other devices. It must run a version of Puddle that knows backup servers, and so must a
+device that is in the pool and online. The console says what to update. Update the other devices too: an older
+version does not connect to the backup server or count its copies, so it cannot get a file that is
+only there. Phones and devices from another organization cannot be backup servers. A backup server
+cannot be changed into another kind of device, or the other way round: bring it back as described
+below for a removed device.
 
 Adding a device, removing one and changing its settings here are also approved with a passkey.
 No device can add or remove another by itself, so `puddle invite` refuses in such a pool, and
@@ -1049,7 +1069,7 @@ whoever opens it first and signs in can use it. It works once, for 7 days. They 
 with them that it is theirs, and choose **Approve**. It joins when it is next online. Each further
 device takes the same two approvals.
 
-This shares the whole pool: their devices can read, change and delete every file, like yours. Only
+This shares the whole pool: their devices can read, change and delete every file, like yours. They cannot be backup servers. Only
 you can add or remove devices. Removing one stops new changes from reaching it, but cannot take
 back the files it has. They can take a device out with `puddle leave`. To put it back or change how it
 is set up, remove it in the console first, and let them offer it again. Their device needs a version
