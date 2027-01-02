@@ -652,6 +652,8 @@ impl Core {
             list_copy::load_list(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
         if restored {
             self.slot.store(list_copy::mark_restored(&self.set.home)?, Ordering::Relaxed);
+        }
+        if list_copy::unfinished(&self.set.home) {
             self.copied.recover();
         }
         let keep_unknown = list_copy::keep_unknown(&self.set.home);
