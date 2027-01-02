@@ -122,6 +122,25 @@ impl Ids {
         }
     }
 
+    /// Take one id off its path. Whatever has it open goes on using it.
+    fn detach(&mut self, id: u64) {
+        if let Some(Some(key)) = self.paths.insert(id, None) {
+            self.ids.remove(&key);
+            self.versions.remove(&id);
+        }
+    }
+
+    /// Give a file's path to an id that is open. Returns the id that had it.
+    fn attach(&mut self, id: u64, path: &str) -> Option<u64> {
+        let key = (path.to_string(), Type::File);
+        let old = self.ids.get(&key).copied().filter(|old| *old != id);
+        self.remove(path);
+        self.detach(id);
+        self.paths.insert(id, Some(key.clone()));
+        self.ids.insert(key, id);
+        old
+    }
+
     fn rename(&mut self, from: &str, to: &str) {
         self.remove(to);
         for key in self.below(from) {
@@ -134,10 +153,24 @@ impl Ids {
     }
 }
 
+/// Files that are open and not in the work folder. Each keeps the version it was opened at.
+/// When the pool comes to show another one at its path, the name gets a new id, as when a
+/// file is replaced on a disk: who opens it from then on reads what is shown, and the old
+/// id stays with those that have it open. Taken before `ids`.
+#[derive(Default)]
+struct Frozen {
+    open: HashMap<u64, crate::crypto::Key>,
+    /// Where an id was when it lost its path in this way.
+    left: HashMap<u64, String>,
+    /// `Core::changes` when the versions were last compared.
+    seen: Option<u64>,
+}
+
 struct Puddle {
     core: Arc<Core>,
     files: Files,
     ids: Mutex<Ids>,
+    frozen: Mutex<Frozen>,
     uid: u32,
     gid: u32,
 }
@@ -178,7 +211,80 @@ fn join(dir: &str, name: &str) -> String {
 
 impl Puddle {
     fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
-        Self { files: Files::new(core.clone()), core, ids: Mutex::new(Ids::new()), uid, gid }
+        Self { files: Files::new(core.clone()), core, ids: Mutex::new(Ids::new()), frozen: Default::default(), uid, gid }
+    }
+
+    fn freeze(&self, id: u64, plain: crate::crypto::Key) {
+        let mut frozen = self.frozen.lock().unwrap();
+        frozen.open.insert(id, plain);
+        frozen.seen = None;
+    }
+
+    fn thaw(&self, id: u64) {
+        let mut frozen = self.frozen.lock().unwrap();
+        frozen.open.remove(&id);
+        frozen.left.remove(&id);
+    }
+
+    /// The path an open file had when the pool came to show another version there.
+    fn left(&self, id: u64) -> Option<String> {
+        self.frozen.lock().unwrap().left.get(&id).cloned()
+    }
+
+    /// Whether what is at `path` is still the version `plain`, or a copy of it being edited.
+    fn still(&self, path: &str, plain: &crate::crypto::Key) -> bool {
+        match self.files.look(path) {
+            Ok(Some(Item::Remote { body, .. })) => body.plain == *plain,
+            Ok(Some(Item::Local { meta, .. })) => meta.is_file() && self.core.seen(path).1 == Some(*plain),
+            Ok(_) => false,
+            // Not known to have changed.
+            Err(_) => true,
+        }
+    }
+
+    /// Take open files off the paths that show another version by now. The caller holds the
+    /// mount gate, so no name changes meanwhile.
+    fn retire(&self) {
+        let mut frozen = self.frozen.lock().unwrap();
+        let now = *self.core.changes.borrow();
+        if frozen.open.is_empty() || frozen.seen == Some(now) {
+            return;
+        }
+        frozen.seen = Some(now);
+        let open: Vec<(u64, String)> = {
+            let ids = self.ids.lock().unwrap();
+            frozen.open.keys().filter_map(|id| Some((*id, ids.path(*id)?.0))).collect()
+        };
+        for (id, path) in open {
+            if !self.still(&path, &frozen.open[&id]) {
+                self.ids.lock().unwrap().detach(id);
+                frozen.left.insert(id, path);
+            }
+        }
+    }
+
+    /// The same for one file, when a change is about to be made through it.
+    fn retire_one(&self, id: u64, path: &str) {
+        let mut frozen = self.frozen.lock().unwrap();
+        if frozen.open.contains_key(&id) {
+            self.ids.lock().unwrap().detach(id);
+            frozen.left.insert(id, path.to_string());
+        }
+    }
+
+    /// An open file was put into the work folder at `path`, which is its name from now on.
+    fn adopt(&self, id: u64, path: &str) {
+        let mut frozen = self.frozen.lock().unwrap();
+        frozen.open.remove(&id);
+        frozen.left.remove(&id);
+        if let Some(old) = self.ids.lock().unwrap().attach(id, path)
+            && frozen.open.contains_key(&old)
+        {
+            frozen.left.insert(old, path.to_string());
+        }
+        drop(frozen);
+        // The folder lists another id for the name from here on.
+        self.core.changed();
     }
 
     fn look(&self, path: &str) -> Res<Option<Item>> {
@@ -208,6 +314,7 @@ impl Puddle {
     }
 
     fn children(&self, path: &str) -> Res<BTreeMap<String, Type>> {
+        self.retire();
         Ok(self.files.children(path)?)
     }
 
@@ -294,6 +401,7 @@ impl NfsReadFileSystem for Puddle {
 
     async fn lookup(&self, dir: &FileHandleU64, name: &filename3<'_>) -> Result<FileHandleU64, nfsstat3> {
         let _gate = self.core.mount_gate.read().await;
+        self.retire();
         let folder = self.folder(dir.as_u64())?;
         let name = std::str::from_utf8(name.0.as_ref()).map_err(|_| NFS3ERR_NOENT)?;
         match name {

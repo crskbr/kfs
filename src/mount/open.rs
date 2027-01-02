@@ -12,6 +12,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use tokio::sync::RwLockReadGuard;
 use nfs3_server::{
     nfs3_types::nfs3::{fattr3, nfsstat3, nfstime3, sattr3, set_mode3, set_mtime, set_size3},
     vfs::{FileHandleU64, NfsFileSystem, NfsReadFileSystem},
@@ -86,10 +87,10 @@ impl Files {
         }
     }
 
-    fn open_local(&self, path: &Path) -> Res<Opened> {
+    fn open_local(&self, path: &Path) -> Res<Arc<File>> {
         let file = File::options().read(true).write(true).open(path).map_err(error)?;
         self.pin(&file, true);
-        Ok(Opened::Local(Arc::new(file)))
+        Ok(Arc::new(file))
     }
 
     pub async fn open(&self, ino: u64) -> Res<()> {
@@ -103,8 +104,11 @@ impl Files {
         let what = match self.fs.node(ino)?.1 {
             Item::Dir { .. } => return Err(NFS3ERR_ISDIR),
             item if item.kind() == Type::Link => return Err(NFS3ERR_INVAL),
-            Item::Local { path, .. } => self.open_local(&path)?,
-            Item::Remote { body, mtime } => Opened::Remote(body, mtime),
+            Item::Local { path, .. } => Opened::Local(self.open_local(&path)?),
+            Item::Remote { body, mtime } => {
+                self.fs.freeze(ino, body.plain);
+                Opened::Remote(body, mtime)
+            }
         };
         open.insert(ino, Open { what, count: 1, noted: false });
         Ok(())
@@ -114,10 +118,11 @@ impl Files {
         let mut open = self.open.lock().unwrap();
         if let Some(o) = open.get_mut(&ino) {
             o.count -= 1;
-            if o.count == 0
-                && let Some(Open { what: Opened::Local(file), .. }) = open.remove(&ino)
-            {
-                self.pin(&file, false);
+            if o.count == 0 {
+                match open.remove(&ino) {
+                    Some(Open { what: Opened::Local(file), .. }) => self.pin(&file, false),
+                    _ => self.fs.thaw(ino),
+                }
             }
         }
     }
@@ -155,21 +160,30 @@ impl Files {
         }
     }
 
-    /// The file to change, fetched into the work folder on the first change.
-    async fn editable(&self, ino: u64, empty: bool) -> Res<Arc<File>> {
+    /// The file to change, fetched into the work folder on the first change. The guard
+    /// keeps it there, and keeps sharing from getting in before the change.
+    async fn editable(&self, ino: u64, empty: bool) -> Res<(Arc<File>, RwLockReadGuard<'_, ()>)> {
         loop {
-            if let Some(Opened::Local(file)) = self.opened(ino) {
-                return Ok(file);
-            }
-            let (path, _guard) = match self.fs.edit(ino, empty).await {
+            let staged = match self.opened(ino) {
+                Some(Opened::Local(file)) => return Ok((file, self.fs.mutation().await?)),
+                // What it writes is a change to the version it opened.
+                Some(Opened::Remote(body, mtime)) => self.fs.edit_opened(ino, &body, mtime, empty).await,
+                None => self.fs.edit(ino, empty).await,
+            };
+            let (path, guard) = match staged {
                 Err(NFS3ERR_JUKEBOX) => continue,
                 r => r?,
             };
             let mut open = self.open.lock().unwrap();
             match open.get_mut(&ino) {
-                Some(Open { what: Opened::Local(file), .. }) => return Ok(file.clone()),
-                Some(o) => o.what = self.open_local(&path)?,
-                None => return File::options().write(true).open(path).map(Arc::new).map_err(error),
+                Some(Open { what: Opened::Local(file), .. }) => return Ok((file.clone(), guard)),
+                Some(o) => {
+                    let file = self.open_local(&path)?;
+                    o.what = Opened::Local(file.clone());
+                    self.fs.thaw(ino);
+                    return Ok((file, guard));
+                }
+                None => return Ok((File::options().write(true).open(path).map(Arc::new).map_err(error)?, guard)),
             }
         }
     }
@@ -202,16 +216,14 @@ impl Files {
 
     pub async fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Res<()> {
         let asked = self.ask(ino)?;
-        let file = self.editable(ino, false).await?;
-        let _guard = self.fs.mutation().await?;
+        let (file, _guard) = self.editable(ino, false).await?;
         self.note(ino, asked);
         file.write_all_at(data, offset).map_err(error)
     }
 
     pub async fn resize(&self, ino: u64, size: u64) -> Res<()> {
         let asked = self.ask(ino)?;
-        let file = self.editable(ino, size == 0).await?;
-        let _guard = self.fs.mutation().await?;
+        let (file, _guard) = self.editable(ino, size == 0).await?;
         self.note(ino, asked);
         file.set_len(size).map_err(error)
     }
@@ -221,6 +233,13 @@ impl Files {
             self.resize(ino, size).await?;
         }
         let mtime = set.mtime;
+        if let Some(Opened::Remote(body, _)) = self.opened(ino)
+            && set.mode.is_some_and(|mode| (mode & 0o100 != 0) != body.exec)
+        {
+            // The only part of a mode that is shared. It is changed on the version that is open.
+            drop(self.editable(ino, false).await?);
+        }
+        let frozen = matches!(self.opened(ino), Some(Opened::Remote(..)));
         if let Some(Opened::Local(file)) = self.opened(ino) {
             // It may have been deleted, so use the open file rather than its path.
             if let Some(mode) = set.mode {
@@ -242,6 +261,10 @@ impl Files {
                 ..Default::default()
             };
             while let Err(e) = self.fs.setattr(&id(ino), change.clone()).await {
+                // A time alone is not worth a version, also where the name shows another by now.
+                if frozen && matches!(e, NFS3ERR_STALE) {
+                    break;
+                }
                 if !matches!(e, NFS3ERR_JUKEBOX) {
                     return Err(e);
                 }
@@ -318,6 +341,150 @@ mod tests {
         Some(String::from_utf8(files.read(ino, 0, 100).await.ok()?.to_vec()).unwrap())
     }
 
+    /// A pool of the files that are in `home/work`.
+    async fn pool(home: &Path) -> (Arc<crate::node::Core>, Files, impl Sized + use<>) {
+        let root = iroh::SecretKey::generate();
+        let cfg = Config::new(root.public(), "test".into(), "mac".into());
+        let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms()).unwrap();
+        cfg.init(&home.join("home"), &log).unwrap();
+        std::fs::create_dir(home.join("home/tmp")).unwrap();
+        let set = Settings::new(home.join("home"), home.join("work"), iroh::RelayMode::Disabled,
+            Discovery::default(), crate::settings::Saved::default());
+        let (tx, mut stop) = tokio::sync::watch::channel(false);
+        let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();
+        (core.clone(), Files::new(Puddle::new(core, 501, 20)), (tx, stop))
+    }
+
+    /// A pool in which these files are shared, and no longer in the work folder.
+    async fn shared(name: &str, texts: &[(&str, &str)]) -> (std::path::PathBuf, Arc<crate::node::Core>, Files, impl Sized + use<>) {
+        let home = std::env::temp_dir().join(format!("puddle-{name}-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        for (name, text) in texts {
+            std::fs::write(home.join("work").join(name), text).unwrap();
+        }
+        let (core, files, stop) = pool(&home).await;
+        eventually("all files are shared", async || {
+            core.with_tree(|t| t.file_count()) == texts.len() && core.unshared().await.unwrap() == 0 && core.saved().await
+        }).await;
+        for (name, _) in texts {
+            core.drop_staged(name).unwrap();
+        }
+        (home, core, files, stop)
+    }
+
+    /// What each name in the pool's folder holds.
+    async fn all(files: &Files) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for name in files.fs.children("").unwrap().into_keys() {
+            let text = text(files, &name).await.unwrap();
+            out.push((name, text));
+        }
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_was_open_when_another_version_arrived_is_edited_apart() {
+        let texts = [("part", "one two"), ("whole", "one two"), ("log", "one\n"), ("both", "one two"), ("gone", "one two")];
+        let (home, core, files, _stop) = shared("apart", &texts).await;
+        let mut old = Vec::new();
+        for (name, text) in texts {
+            let ino = find(&files, name).await.unwrap();
+            files.open(ino).await.unwrap();
+            assert_eq!(files.read(ino, 0, 100).await.unwrap(), text);
+            old.push(ino);
+        }
+        for (name, _) in &texts[..4] {
+            core.arrive(name, core.shown(name).1, format!("theirs in {name}").as_bytes()).await;
+        }
+        core.delete("gone");
+
+        // Who opens it from now on gets what the pool shows, under an id of its own.
+        for ((name, was), ino) in texts[..4].iter().zip(&old) {
+            let new = find(&files, name).await.unwrap();
+            assert_ne!(new, *ino, "{name}");
+            files.open(new).await.unwrap();
+            assert_eq!(files.read(new, 0, 100).await.unwrap(), format!("theirs in {name}"));
+            files.release(new);
+            assert_eq!(files.read(*ino, 0, 100).await.unwrap(), *was, "{name} as it was opened");
+            assert_eq!(files.getattr(*ino).unwrap().size, was.len() as u64);
+        }
+        assert!(find(&files, "gone").await.is_err());
+
+        // A part of it, all of it, and an addition to its end.
+        files.write(old[0], 4, b"2").await.unwrap();
+        files.resize(old[1], 0).await.unwrap();
+        files.write(old[1], 0, b"mine").await.unwrap();
+        files.write(old[2], 4, b"two\n").await.unwrap();
+        // Here somebody else is already changing what arrived.
+        let new = find(&files, "both").await.unwrap();
+        files.open(new).await.unwrap();
+        files.write(new, 0, b"T").await.unwrap();
+        files.write(old[3], 0, b"O").await.unwrap();
+        files.release(new);
+        // The other device deleted it. The change brings it back.
+        files.write(old[4], 0, b"ONE").await.unwrap();
+        for ino in old {
+            files.release(ino);
+        }
+
+        let want = |name: &str, mine: &str| [format!("theirs in {name}"), mine.to_string()];
+        let check = |found: &[(String, String)], name: &str, mine: &str| {
+            let mut texts: Vec<_> = found.iter().filter(|(n, _)| n.starts_with(name)).map(|(_, t)| t.clone()).collect();
+            texts.sort();
+            let mut want = want(name, mine).to_vec();
+            want.sort();
+            assert_eq!(texts, want, "{name} in {found:?}");
+        };
+        // Until it is shared, a file being changed hides what arrived at its name.
+        eventually("the changes are shared", async || core.unshared().await.unwrap() == 0 && core.saved().await).await;
+        let found = all(&files).await;
+        check(&found, "part", "one 2wo");
+        check(&found, "whole", "mine");
+        check(&found, "log", "one\ntwo\n");
+        assert!(found.contains(&("gone".into(), "ONE two".into())), "{found:?}");
+        let mut both: Vec<_> = found.iter().filter(|(n, _)| n.starts_with("both")).map(|(_, t)| t.as_str()).collect();
+        both.sort();
+        assert_eq!(both, ["One two", "Theirs in both"]);
+        assert_eq!(found.len(), 9, "{found:?}");
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_written_without_opening_it_stays_until_the_write_is_made() {
+        let texts = [("a", "old"), ("b", "old"), ("c", "old")];
+        let (home, core, files, _stop) = shared("unopened", &texts).await;
+        let files = Arc::new(files);
+        for (name, _) in texts {
+            let ino = find(&files, name).await.unwrap();
+            // Holds up the copy on its way into the work folder until the other is in line.
+            let held = core.mount_gate.read().await;
+            let writer = tokio::spawn({
+                let files = files.clone();
+                async move { files.write(ino, 0, b"new").await }
+            });
+            eventually("the copy waits", async || core.mount_gate.try_read().is_err()).await;
+            // As when the copy is cleared away: once before the write looks, once right after.
+            let clearer = tokio::spawn({
+                let core = core.clone();
+                async move {
+                    let gate = core.mount_gate.write().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    drop(gate);
+                    let _gate = core.mount_gate.write().await;
+                    core.drop_staged(name).is_ok()
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+            writer.await.unwrap().unwrap();
+            assert!(!clearer.await.unwrap(), "{name} was cleared away under its writer");
+            assert_eq!(text(&files, name).await.as_deref(), Some("new"));
+        }
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn changing_much_of_the_pool_pauses_and_can_be_undone() {
         let home = std::env::temp_dir().join(format!("puddle-overwrites-{}", rand::random::<u64>()));
@@ -326,16 +493,7 @@ mod tests {
         for name in &names {
             std::fs::write(home.join("work").join(name), name).unwrap();
         }
-        let root = iroh::SecretKey::generate();
-        let cfg = Config::new(root.public(), "test".into(), "mac".into());
-        let (log, _) = Log::create(&root, cfg.as_device(), node::now_ms()).unwrap();
-        cfg.init(&home.join("home"), &log).unwrap();
-        std::fs::create_dir(home.join("home/tmp")).unwrap();
-        let set = Settings::new(home.join("home"), home.join("work"), iroh::RelayMode::Disabled,
-            Discovery::default(), crate::settings::Saved::default());
-        let (_tx, mut stop) = tokio::sync::watch::channel(false);
-        let core = node::start(cfg, set, &mut stop).await.unwrap().unwrap();
-        let files = Files::new(Puddle::new(core.clone(), 501, 20));
+        let (core, files, _stop) = pool(&home).await;
         let shared = async || core.unshared().await.unwrap() == 0 && core.saved().await;
         eventually("all files are shared", async || core.with_tree(|t| t.file_count()) == POOL && shared().await).await;
         // Half of them are only in the pool by now, and half still in the work folder.

@@ -2189,7 +2189,7 @@ impl Core {
     }
 
     /// Call after a change to what the mount shows, holding none of the locks above.
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 

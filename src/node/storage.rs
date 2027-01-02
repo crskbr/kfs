@@ -1117,17 +1117,19 @@ impl Core {
     // ---- editing ----
 
     /// Put a readable copy of a file into the work folder so that it can be changed.
-    /// With `empty`, its contents are about to be replaced and are not fetched.
+    /// With `empty`, its contents are about to be replaced and are not fetched. With `apart`,
+    /// it is the version that a program still has open while the path shows another: what
+    /// the program writes is then an edit of the one it opened.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
+    pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool, apart: bool) -> Result<()> {
         // In a task of its own: the caller may stop waiting and ask again later.
         let (this, path) = (self.clone(), path.to_string());
         ensure!(!self.tasks.stopping(), "stopping");
-        tokio::spawn(self.tasks.track(async move { this.stage_now(&path, f, mtime, empty).await })).await?
+        tokio::spawn(self.tasks.track(async move { this.stage_now(&path, f, mtime, empty, apart).await })).await?
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
+    async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool, apart: bool) -> Result<()> {
         let lock = self.staging.lock().unwrap().entry(path.to_string()).or_default().clone();
         let _one = lock.lock().await;
         ensure!(!self.tasks.stopping(), "stopping");
@@ -1156,7 +1158,7 @@ impl Core {
             let _gate = self.mount_gate.write().await;
             let base = Some(f.plain);
             if target.try_exists()? || !self.edits() || self.checkout().is_some()
-                || (!hidden(path) && self.shown(path).1 != base)
+                || (!hidden(path) && !apart && self.shown(path).1 != base)
             {
                 return Ok(());
             }
@@ -1577,6 +1579,19 @@ impl Core {
     pub(super) async fn import_now(self: &Arc<Self>) {
         let found = scan(&self.set.work).unwrap();
         self.import(&found, &found).await;
+    }
+
+    /// As when another device's version of a file arrives, replacing `over`.
+    #[cfg(test)]
+    pub(crate) async fn arrive(&self, path: &str, over: Option<Key>, contents: &[u8]) -> Key {
+        let tmp = self.temp("arrive");
+        std::fs::write(&tmp, contents).unwrap();
+        let (f, _keep) = self.seal(&tmp).await.unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        let author = SecretKey::generate().public();
+        self.edit(|index, _, now| index.write_over(path, over, author, Body::File(f.clone()), now, now));
+        self.rebuild();
+        f.plain
     }
 
     async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>) {

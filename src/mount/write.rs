@@ -67,11 +67,69 @@ impl Puddle {
             };
             // Fetching can take long, and must not hold up everything else.
             drop(guard);
-            if let Err(e) = self.files.stage(&path, body, mtime, empty, WAIT).await {
-                if !matches!(e, FileError::Unavailable) {
-                    tracing::warn!("opening {path:?} for editing: {e:#}");
+            self.stage(&path, body, mtime, empty, false).await?;
+        }
+        Err(NFS3ERR_IO)
+    }
+
+    async fn stage(&self, path: &str, body: FileBody, mtime: u64, empty: bool, apart: bool) -> Res<()> {
+        self.files.stage(path, body, mtime, empty, apart, WAIT).await.map_err(|e| {
+            if !matches!(e, FileError::Unavailable) {
+                tracing::warn!("opening {path:?} for editing: {e:#}");
+            }
+            e.into()
+        })
+    }
+
+    /// The same for a file that was opened when the pool showed `body`. If another version is
+    /// shown by now, that one is left alone: the change goes to a copy of what was opened,
+    /// which is then shared as an edit made apart.
+    pub(super) async fn edit_opened(&self, id: u64, body: &FileBody, mtime: u64, empty: bool) -> Res<(PathBuf, RwLockReadGuard<'_, ()>)> {
+        let plain = Some(body.plain);
+        for _ in 0..8 {
+            let guard = self.mutation().await?;
+            let at = self.ids.lock().unwrap().path(id).map(|(path, _)| path);
+            let (path, apart) = match at {
+                Some(path) => match self.look(&path)? {
+                    Some(Item::Local { path: file, meta }) if meta.is_file() && self.core.seen(&path).1 == plain => {
+                        return Ok((file, guard));
+                    }
+                    Some(Item::Remote { body: shown, .. }) if shown.plain == body.plain => (path, false),
+                    _ => {
+                        self.retire_one(id, &path);
+                        continue;
+                    }
+                },
+                // One that was deleted or replaced here is nobody's any more.
+                None => match self.apart(&self.left(id).ok_or(NFS3ERR_STALE)?, &body.plain)? {
+                    (path, Some(file)) => {
+                        self.adopt(id, &path);
+                        return Ok((file, guard));
+                    }
+                    (path, None) => (path, true),
+                },
+            };
+            // Fetching can take long, and must not hold up everything else.
+            drop(guard);
+            self.stage(&path, body.clone(), mtime, empty, apart).await?;
+        }
+        Err(NFS3ERR_IO)
+    }
+
+    /// Where the copy of an opened version goes once the pool shows another one at its path,
+    /// and the copy if it is there already. It takes the path itself unless something else is
+    /// being edited there: the two versions then become a conflict like any other.
+    fn apart(&self, path: &str, plain: &crate::crypto::Key) -> Res<(String, Option<PathBuf>)> {
+        let names = std::iter::once(path.to_string()).chain((0..100).map(|n| crate::index::conflict_name(path, plain, n)));
+        for name in names {
+            match self.look(&name)? {
+                Some(Item::Local { path: file, meta }) if meta.is_file() && self.core.seen(&name).1 == Some(*plain) => {
+                    return Ok((name, Some(file)));
                 }
-                return Err(e.into());
+                Some(Item::Local { .. } | Item::Dir { .. }) => {}
+                Some(Item::Remote { body, .. }) if name != path && body.plain != *plain => {}
+                _ if !crate::index::path_ok(&name) => {}
+                _ => return Ok((name, None)),
             }
         }
         Err(NFS3ERR_IO)
@@ -176,7 +234,7 @@ impl NfsFileSystem for Puddle {
             if let Some((body, mtime)) = self.files.move_item(&src, &dst)? {
                 // It leaves the pool, so its contents have to be here first.
                 drop(guard);
-                self.files.stage(&src, body, mtime, false, WAIT).await?;
+                self.files.stage(&src, body, mtime, false, false, WAIT).await?;
                 continue;
             }
             if src != dst {

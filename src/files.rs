@@ -260,9 +260,9 @@ impl Files {
     /// expires, while the underlying stage task keeps fetching the file.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) async fn stage(
-        &self, path: &str, body: FileBody, mtime: u64, empty: bool, wait: std::time::Duration,
+        &self, path: &str, body: FileBody, mtime: u64, empty: bool, apart: bool, wait: std::time::Duration,
     ) -> Result<()> {
-        match tokio::time::timeout(wait, self.core.stage(path, body, mtime, empty)).await {
+        match tokio::time::timeout(wait, self.core.stage(path, body, mtime, empty, apart)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(Error::Io(io::Error::other(e))),
             Err(_) => Err(Error::Unavailable),
