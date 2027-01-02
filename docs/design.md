@@ -89,11 +89,13 @@ all their files. They are listed as `name (kept 1a2b3c4d)`, and deleting one onl
 this device's list. Older builds ignore the file and keep nothing.
 
 A file that is still being written is shared every few minutes, and on purpose those versions
-leave no history. So a version that lived less than an hour is not spared when its own author
-announces the change, and then only the author's device may still have it. The author is the member
-whose list is being merged. Who made a change is only a claim in the list, and an honest member
-passes on the claims of others, so nothing else is concluded from it. At worst a copy of such a
-version is kept for a while.
+leave no history. So a version is not spared if it came here less than an hour ago from the same
+member that now replaces it, and was not known here under that name before, in any form. Then only
+that member may still have it. Who made a change and when is only a claim in the list, so it does
+not count: a member could announce an old version of somebody else as its own, and then delete it.
+Each device goes by what it saw itself, and by a clock of its own that nobody can set and that goes
+on during sleep. It remembers up to 50,000 such versions, in memory. Without room, and after a
+restart, the version is spared. At worst a copy of it is kept for a while.
 
 The list has no limit, and no change is ever refused because of it. A limit has to refuse changes
 or drop versions when it is reached. To a device that was away for long an honest deletion looks
@@ -103,7 +105,12 @@ anything either: a member has to send a version before it can be spared, which c
 an entry in the history, and that has no limit. Both expire.
 
 An entry is one version: the same encrypted file, key, contents and size. A member can claim the
-contents of a file with a key or blob that nobody can read, and that is another version.
+contents of a file with a key or blob that nobody can read, and that is another version. Both have
+the same ID, which comes from the contents. The history then shows the one that can be read, and
+restoring by ID takes it. Best is one whose key opens the blob here, with all its chunks here or on
+a device that is online. Next is one that another device offers, since a key cannot be tried on a
+blob that is not here. Of a large file only the chunk list is opened, so this does not notice other
+contents in its chunks.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
 the time that other members' announcements show. The time of the only other member is believed up to a year ahead, or in

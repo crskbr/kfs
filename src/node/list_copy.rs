@@ -212,7 +212,7 @@ fn database(home: &std::path::Path) -> Option<u64> {
 #[derive(Default)]
 pub(super) struct Copied {
     /// The generation in the copy, and when it was written.
-    last: Mutex<Option<(u64, KeyId, Instant)>>,
+    pub(super) last: Mutex<Option<(u64, KeyId, Instant)>>,
     database: std::sync::OnceLock<Option<u64>>,
     /// The list came from the copy, and others may still have the one this device announced last.
     recover: Mutex<Option<Recover>>,
@@ -391,11 +391,13 @@ impl Core {
             .try_collect().await
     }
 
-    /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`.
+    /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`, and only
+    /// of a list that is saved: what others dropped from it without a history is saved with it.
     pub(super) async fn copy_list(&self, now: bool) -> Result<()> {
         let Some((id, key)) = self.pool_key().filter(|_| !self.set.transient) else { return Ok(()) };
         let (generation, parts, older) = {
             let st = self.state.read().unwrap();
+            if !now && st.published != st.generation { return Ok(()) }
             if let Some((generation, key, at)) = *self.copied.last.lock().unwrap()
                 && ((generation, key) == (st.generation, id) || !now && at.elapsed() < EVERY)
             {

@@ -187,6 +187,9 @@ impl Core {
             _ => path.clone(),
         };
 
+        // A conflict copy has no record of its own.
+        let record = |tree: &Tree| tree.conflicts.get(path).map_or(path.as_str(), |(record, _)| record).to_string();
+        let useless = self.useless(&snapshot.as_deref().map_or_else(|| self.with_tree(record), record)).await;
         let (now, history) = (now_ms(), self.history_time());
         let m = self.members.read().unwrap();
         let live = self.tree.read().unwrap();
@@ -305,9 +308,8 @@ impl Core {
                         "online": p.is_some_and(Peer::online), "heard": p.map(|p| heard(p, now)) })
             }));
         }
-        // A conflict copy has no record of its own.
-        let record = tree.conflicts.get(path).map_or(path.as_str(), |(record, _)| record);
-        let versions = control::versions(&st, record, &m.view, history);
+        let record = record(tree);
+        let versions = control::versions(&st, &record, &m.view, history, &useless);
         let size = local.copied().or(shown.map(|(f, _)| f.len()));
         Ok(json!({
             "path": path, "folder": false, "size": size, "modified": shown.map(|(_, t)| t),

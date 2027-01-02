@@ -324,8 +324,8 @@ impl Session {
     pub fn address(&self) -> String { self.core.ticket(None).encode() }
     pub fn invite(&self, role: Role, uses: u32, days: u32) -> Result<String> { self.core.invite(role, uses, days) }
     pub fn remove(&self, device: &str, recovery: Option<String>) -> Result<String> { self.core.remove_member(device, recovery).map(|(name, _)| name) }
-    pub fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
-        self.core.history(&self.core.spelled(path), offset, limit)
+    pub async fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
+        self.core.history(&self.core.spelled(path), offset, limit).await
     }
     pub async fn restore(&self, path: &str, version: Option<String>) -> Result<usize> {
         Ok(self.core.restore(&self.core.spelled(path), version).await?.len())

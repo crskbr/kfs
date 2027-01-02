@@ -499,8 +499,9 @@ fn own_name(me: &EndpointId, now: u64, path: &str) -> u64 {
 }
 
 /// Brings a record that this device saved within the limits. No file is lost: versions for which
-/// there is no room go into the history.
-fn tame(path: &str, rec: &mut Record, now: u64) {
+/// there is no room go into the history. The one that was just written, with the vector
+/// `written`, always has room: nothing else would say that a file was deleted.
+fn tame(path: &str, rec: &mut Record, written: Option<&Vv>, now: u64) {
     canon(rec);
     if fits(rec).is_ok() {
         return;
@@ -510,7 +511,7 @@ fn tame(path: &str, rec: &mut Record, now: u64) {
         h.vv = Vv::from([(own_name(&h.author, h.time, path), 1)]);
     }
     let mut all = std::mem::take(&mut rec.heads);
-    all.sort_by_key(|h| (!matches!(h.body, Body::File(_)), Reverse(h.time)));
+    all.sort_by_key(|h| (Some(&h.vv) != written, !matches!(h.body, Body::File(_)), Reverse(h.time)));
     for h in all {
         let (author, mtime) = (h.author, h.mtime);
         rec.heads.push(h);
@@ -678,9 +679,9 @@ impl Index {
                 rec.past.push(Past { body: f, mtime: h.mtime, author: h.author, replaced: now, by: me });
             }
         }
-        rec.heads.push(Head { vv: next, mtime, time: now, author: me, body });
+        rec.heads.push(Head { vv: next.clone(), mtime, time: now, author: me, body });
         // Each version that was counted anew has one more name.
-        tame(path, rec, now);
+        tame(path, rec, Some(&next), now);
     }
 
     /// Like `write_over`, where the version `over` was only written here to share a file
@@ -817,7 +818,7 @@ impl Index {
     /// over the limits. They must not stop it from starting.
     pub fn decode_own(bytes: &[u8], now: u64) -> Result<Vec<(String, Record)>> {
         let mut items = Self::parse(bytes)?;
-        items.iter_mut().for_each(|(path, rec)| tame(path, rec, now));
+        items.iter_mut().for_each(|(path, rec)| tame(path, rec, None, now));
         Ok(items)
     }
 
@@ -1989,6 +1990,23 @@ mod tests {
         let many = &own.records["many"];
         assert_eq!((many.heads.len(), many.past.len()), (HEADS_MAX, 500));
         assert!(many.heads.iter().all(|h| h.time >= 500) && many.past.iter().all(|p| p.replaced == 77), "the newest stay current");
+    }
+
+    #[test]
+    fn a_deletion_has_room_among_long_vectors() {
+        let mut i = Index::default();
+        let vv = |from: u64, n: usize| (from..from + n as u64).map(|k| (k, 1)).collect::<Vv>();
+        let head = |vv, name: &str| Head { vv, mtime: 1, time: 9, author: id(2), body: fbody(name) };
+        let (most, some) = (VV_MAX - 30, VV_TOTAL - 2 * (VV_MAX - 30));
+        let full = vec![head(vv(0, most), "a"), head(vv(10_000, most), "b"), head(vv(20_000, some), "c")];
+        assert!(i.merge("f", &Record { heads: full, past: vec![] }));
+        let Body::File(c) = fbody("c") else { unreachable!() };
+        i.write_over("f", Some(c.plain), id(1), Body::Deleted, 1, 1);
+        let rec = &i.records["f"];
+        assert!(rec.heads.iter().any(|h| h.body == Body::Deleted && h.author == id(1)), "nothing says that it was deleted");
+        assert!(!rec.files().any(|f| *f == c));
+        assert_eq!(rec.files().count() + rec.past.len(), 3);
+        all_accepted(&i);
     }
 
     #[test]

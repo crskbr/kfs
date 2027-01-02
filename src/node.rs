@@ -2060,7 +2060,7 @@ impl Core {
                 |(id, key)| (st.generation, id, listing_key(&key), st.index.parts(), st.index.encode_older()),
             );
             let spared = key.map(|(id, key)| ((st.spared.revision(), id), key)).filter(|(at, _)| last.spared != Some(*at))
-                .map(|(at, key)| (at, st.spared.seal(at.1, &listing_key(&key))));
+                .map(|(at, key)| (at, listing_key(&key), st.spared.encode()));
             let held_files = tree.as_ref().filter(|_| !leaving && key.is_some()).map(|tree| {
                 let versions = (TrackedRead::version(tree), state_ver);
                 if last.held_files.is_none_or(|(v, _)| v != versions) {
@@ -2084,8 +2084,8 @@ impl Core {
             }
             last.holds_key = Some(holds_key);
         }
-        if let Some((at, sealed)) = spared {
-            spared::save(&self.set.home, sealed.as_deref()).context("saving the versions replaced without a history")?;
+        if let Some((at, key, list)) = spared {
+            spared::save(&self.set.home, at.1, &key, list.as_deref()).context("saving the versions replaced without a history")?;
             last.spared = Some(at);
             self.spared_saved();
         }
@@ -3468,11 +3468,11 @@ mod tests {
                 index.write("f", me, Body::File(body), long_ago, long_ago);
             }
         });
-        let versions = || match core.history("f", 0, 10).unwrap() {
+        let versions = async || match core.history("f", 0, 10).await.unwrap() {
             control::History::File { versions, .. } => versions.len(),
             _ => 0,
         };
-        assert_eq!((core.history_time(), versions()), (0, 2), "nobody can confirm the time");
+        assert_eq!((core.history_time(), versions().await), (0, 2), "nobody can confirm the time");
 
         let id = bob.key().public();
         let ann = Announcement::new(EndpointAddr::new(id), now_ms(), Hash::new("l"), Hash::new("h"));
@@ -3486,7 +3486,7 @@ mod tests {
             last_seen: Some(Instant::now()),
         });
         assert!(core.history_time() >= now);
-        assert_eq!(versions(), 1, "the other one has expired");
+        assert_eq!(versions().await, 1, "the other one has expired");
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&home).ok();
         Ok(())
