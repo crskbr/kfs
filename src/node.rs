@@ -1939,6 +1939,12 @@ impl Core {
         }
     }
 
+    // Sample at the usual half-second cadence. A quiet interval ends a
+    // burst promptly, and a continuous import still publishes every ten seconds.
+    fn batching_import(ticks: usize, unindexed: usize, previous: u64, generation: u64) -> bool {
+        ticks < 20 && unindexed >= 128 && generation != previous
+    }
+
     async fn publish_loop(&self) {
         let mut last = self.last.lock().await;
         last.own = self.tagged("own/").await;
@@ -1955,7 +1961,15 @@ impl Core {
             tokio::select! {
                 _ = self.tasks.cancelled() => break,
                 _ = self.publish.notified() => {
-                    self.tasks.until_stop(tokio::time::sleep(Duration::from_millis(500))).await;
+                    let mut previous = self.state.read().unwrap().generation;
+                    for ticks in 1..=20 {
+                        self.tasks.until_stop(tokio::time::sleep(Duration::from_millis(500))).await;
+                        let generation = self.state.read().unwrap().generation;
+                        if self.tasks.stopping() || !Self::batching_import(ticks, self.unindexed.load(Ordering::Relaxed), previous, generation) {
+                            break;
+                        }
+                        previous = generation;
+                    }
                 }
                 _ = tokio::time::sleep(HEARTBEAT) => {}
             }
@@ -3233,6 +3247,23 @@ fn holder(hash: Hash, transient: bool) -> Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_publications_are_bounded_and_flush_the_last_generation() {
+        let mut published = Vec::new();
+        let mut ticks = 0;
+        let mut previous = 0;
+        for generation in (1..=43).chain([43]) {
+            ticks += 1;
+            if !Core::batching_import(ticks, 1000, previous, generation) {
+                published.push(generation);
+                ticks = 0;
+            }
+            previous = generation;
+        }
+        assert_eq!(published, [20, 40, 43]);
+        assert!(!Core::batching_import(1, 1, 0, 1));
+    }
 
     #[test]
     fn unequal_boxes_cannot_hold_two_copies_of_one_blob() {
