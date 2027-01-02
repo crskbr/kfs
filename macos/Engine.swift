@@ -688,6 +688,11 @@ final class Engine: ObservableObject {
         process.arguments = ["start", "--exit-with-stdin"]
         process.standardInput = input
         FileManager.default.createFile(atPath: Self.log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        // The log names files, so keep it out of Time Machine like the pools.
+        var log = Self.log
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? log.setResourceValues(values)
         let output = FileHandle(forWritingAtPath: Self.log.path) ?? .nullDevice
         process.standardOutput = output
         process.standardError = output

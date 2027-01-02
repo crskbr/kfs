@@ -744,6 +744,13 @@ admin device to lose or to steal.
 
 ## Encryption
 
+- **Time Machine leaves the Puddle folder out.** The keys are in it beside the encrypted files, so
+  a backup of it would open every pool. Puddle sets the attribute that `tmutil addexclusion` sets
+  on the folder when it makes it, and on one from an earlier version whenever a command runs.
+  The Mac app does the same for its log, which names files. Leaving out only the files with keys
+  was rejected: a restored pool folder without its keys cannot be opened, is not listed, and is
+  in the way when the Mac joins again. The price is that Time Machine cannot bring back a file
+  that only this Mac had.
 - **Each file has its own key,** made from its contents and a secret that storage devices do
   not have. The same photo added twice gives the same encrypted file, so it is stored once
   and fetched from every device that has it. Without the secret, nobody can test for a known
@@ -1272,6 +1279,16 @@ allows a minute for devices to reconnect before checking copies or offline stora
 Missing status does not resolve an incident. Alerts of one kind due in the same poll
 share one notification. No notification data is exchanged between devices.
 
+The app also reports each device that appears in a pool, naming both. In a pool made in the
+console one passkey approval on a web page adds a device and gives it the pool key, so a
+compromised console could have one added that the owner did not mean to add. There is no
+confirmation step. Noticing it afterwards is the safeguard. For each pool the app saves the
+short IDs of the members it has seen, taken from the member list, which also holds offline
+devices. The first look at a pool, including the first after turning notifications on,
+records them without a notification. IDs are kept for as long as the pool is, as a removed
+device needs a new key, and so a new ID, to come back. A device is recorded once its
+notification is posted. Each has its own.
+
 ## Updating the Mac app
 
 A maintainer publishes a numbered alpha from `main` after choosing the package version.
@@ -1294,7 +1311,7 @@ Installing without asking was rejected: it would unmount pools while files in th
 
 | Missing | Notes |
 | --- | --- |
-| Desktop pool keys in the Keychain or a keyring | Desktop pool keys remain in `config.json`, readable only by the user |
+| Desktop pool keys in the Keychain or a keyring | Desktop pool keys remain in `config.json`, readable only by the user. On a Mac the folder is left out of Time Machine |
 | A passphrase on the recovery code | |
 | Asking for part of the recovery code back on the command line | The Mac app does |
 | An ignore file | Only names that systems make for themselves stay on the device |

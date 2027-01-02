@@ -750,6 +750,13 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
     }
     let user = std::env::home_dir().context("no home directory")?;
     let base = cli.home.clone().unwrap_or_else(|| user.join(".puddle"));
+    // Now for a home that an older version made, and when the command ends for one it makes.
+    struct NoBackup(PathBuf);
+    impl Drop for NoBackup {
+        fn drop(&mut self) { puddle::cli::exclude_from_backup(&self.0); }
+    }
+    puddle::cli::exclude_from_backup(&base);
+    let _no_backup = NoBackup(base.clone());
     if let Cmd::Shell = cli.cmd {
         // Keep using this executable even when puddle is an alias or PATH changes.
         ensure!(pool_empty, "shell selects pools by name, omit --pool");
