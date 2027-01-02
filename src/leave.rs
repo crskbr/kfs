@@ -398,9 +398,11 @@ fn delete_own(home: &Path) -> Result<()> {
             Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
         }
     }
-    // One for each order that other devices still had to be told of.
+    // One for each order that other devices still had to be told of, and lists that could not
+    // be read.
     for entry in std::fs::read_dir(home)?.flatten() {
-        if entry.file_name().to_str().is_some_and(|n| n.starts_with("welcome-") && n.len() == 72) {
+        let ours = |n: &str| n.starts_with("welcome-") && n.len() == 72 || crate::node::is_aside(n);
+        if entry.file_name().to_str().is_some_and(ours) {
             std::fs::remove_file(entry.path())?;
         }
     }

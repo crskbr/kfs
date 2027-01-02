@@ -32,7 +32,7 @@ const VV_TOTAL: usize = 2 * VV_MAX;
 const PART_MAX: usize = crate::wire::MAX_BUCKET as usize - 1024;
 pub(crate) const SIZE_MAX: u64 = 1 << 50;
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// How long a pool keeps replaced and deleted versions. Current versions always stay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

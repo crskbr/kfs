@@ -688,7 +688,7 @@ impl Core {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let spared = spared::Spared::load(&self.set.home, &ring);
+        let spared = spared::Spared::load(&self.set.home, &ring)?;
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
         }

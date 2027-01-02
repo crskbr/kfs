@@ -71,6 +71,7 @@ pub use join::{enroll, request_approval};
 pub use join::{PendingSummary, all_pending_enrollments, cancel_pending_enrollment, pending_enrollment};
 #[cfg(feature = "cli")]
 pub use share::get;
+pub(crate) use spared::is_aside;
 pub use storage::{Exported, export};
 
 /// What a device whose key is withheld tells its user.
@@ -1673,8 +1674,7 @@ impl Core {
         if let Some(now) = self.expiry_time() {
             records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
         }
-        let members = self.members.read().unwrap().view.members.keys().copied().collect();
-        let judge = spared::Judge { me: self.ep.id(), members, keep, now: self.edit_time() };
+        let judge = self.judge();
         self.merged(bucket, records, |st, (path, record)| st.join(&path, &record, &judge));
     }
 
@@ -1882,6 +1882,7 @@ impl Core {
             *self.uncounted_since.lock().unwrap() = None;
         }
         let key = self.pool_key();
+        self.unlock_spared();
         let (holds, index, spared, held_files) = {
             let tree = uncounted.then(|| self.tree.read().unwrap());
             let st = self.state.read().unwrap();
@@ -1943,6 +1944,7 @@ impl Core {
         if let Some((at, sealed)) = spared {
             spared::save(&self.set.home, sealed.as_deref()).context("saving the versions replaced without a history")?;
             last.spared = Some(at);
+            self.spared_saved();
         }
         if let Some((generation, id, key, parts, older)) = index {
             let seal = |parts: Vec<Option<Vec<u8>>>, label: &[u8]| {

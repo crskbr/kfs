@@ -4,22 +4,30 @@
 //! Each device that had one keeps it in a list of its own, which is never sent, as an old
 //! version: the pool goes on storing it, and it can be restored.
 use super::*;
-use crate::index::{Head, covers};
+use crate::index::{DAY_MS, Head, covers};
 
-/// How many are kept. At that number, changes that drop further ones are not taken over.
+/// How many are kept, besides one for each path of the pool.
 const MAX: usize = 100_000;
 /// A file that is being written is shared every few minutes, and each such version replaces
 /// the last without a trace on purpose. Only its author spares one that lived less than this.
 const BRIEF: u64 = 60 * 60 * 1000;
 const FILE: &str = "spared.bin";
+/// The start of the name of a list that could not be read.
+pub(crate) const ASIDE: &str = "spared-";
+
+type Items = BTreeMap<String, Vec<Past>>;
 
 #[derive(Default)]
 pub(super) struct Spared {
-    items: BTreeMap<String, Vec<Past>>,
+    items: Items,
     /// How many versions are in it.
     count: usize,
     /// Counts changes, so that only they are saved.
     revision: u64,
+    /// Lists set aside because their key was missing.
+    locked: Vec<(PathBuf, KeyId)>,
+    /// Lists that were set aside and are in this one now. They go once it is saved.
+    taken: Vec<PathBuf>,
 }
 
 /// What decides whether a version that a merge drops has to be spared.
@@ -35,26 +43,35 @@ impl Judge {
     /// must match in full: with another key or size nobody could read it. An entry older than
     /// half of what the pool keeps does not count, since it may be dated back to expire at once.
     fn has(&self, rec: &Record, f: &FileBody) -> bool {
-        let same = |g: &FileBody| (g.hash, g.key, g.plain, g.blob_size()) == (f.hash, f.key, f.plain, f.blob_size());
-        let recent = |p: &Past| {
-            let age = self.now.saturating_sub(p.replaced);
-            p.kept(self.keep, p.replaced.saturating_add(age.saturating_mul(2)))
-        };
-        rec.heads.iter().any(|h| matches!(&h.body, Body::File(g) if same(g)))
-            || rec.past.iter().any(|p| same(&p.body) && recent(p))
+        rec.heads.iter().any(|h| matches!(&h.body, Body::File(g) if same(g, f)))
+            || rec.past.iter().any(|p| same(&p.body, f) && self.recent(p.replaced))
     }
 
-    /// The versions in `old` that are gone from `new`.
-    fn lost(&self, old: &[Head], new: &Record) -> Vec<Past> {
-        old.iter().filter_map(|h| {
+    fn recent(&self, time: u64) -> bool {
+        let age = self.now.saturating_sub(time);
+        self.keep.days().is_none_or(|d| age.saturating_mul(2) <= u64::from(d) * DAY_MS)
+    }
+
+    /// The versions in `old` that are gone from `new`, and whether none of them can be missing
+    /// for an honest reason. To a device that was away for long, deletions come with a history
+    /// that is old or has expired. Authors leave out the versions of a file still being written.
+    fn lost(&self, old: &[Head], new: &Record) -> (Vec<Past>, bool) {
+        let mut wrong = true;
+        let lost = old.iter().filter_map(|h| {
             let Body::File(f) = &h.body else { return None };
             if self.has(new, f) { return None }
             let by = new.heads.iter().find(|n| covers(&n.vv, &h.vv)).map_or(h.author, |n| n.author);
             let brief = self.now.saturating_sub(h.time) < BRIEF;
             if brief && by == h.author && by != self.me && self.members.contains(&by) { return None }
+            wrong &= by != h.author && self.recent(h.time) && !new.past.iter().any(|p| same(&p.body, f));
             Some(Past { body: f.clone(), mtime: h.mtime, author: h.author, replaced: self.now, by })
-        }).collect()
+        }).collect();
+        (lost, wrong)
     }
+}
+
+fn same(a: &FileBody, b: &FileBody) -> bool {
+    (a.hash, a.key, a.plain, a.blob_size()) == (b.hash, b.key, b.plain, b.blob_size())
 }
 
 impl Spared {
@@ -62,9 +79,16 @@ impl Spared {
         self.revision
     }
 
-    fn add(&mut self, path: &str, lost: Vec<Past>) -> Result<()> {
+    /// In a full list, one path cannot take the room of others, and what looks honest is never
+    /// refused. `paths` is the number of paths in the pool.
+    fn add(&mut self, path: &str, lost: Vec<Past>, wrong: bool, paths: usize) -> Result<()> {
         if lost.is_empty() { return Ok(()) }
-        ensure!(self.count + lost.len() <= MAX, "too many versions were replaced without a history");
+        if self.count + lost.len() > MAX + paths {
+            ensure!(!wrong, "too many versions were replaced without a history");
+            tracing::warn!("the list of versions that were replaced without a history is full; keeping only the first of each file");
+            self.items.values_mut().for_each(|list| drop(list.drain(..list.len() - 1)));
+            self.count = self.items.len();
+        }
         let list = self.items.entry(path.to_string()).or_default();
         self.count -= list.len();
         for p in lost {
@@ -86,6 +110,10 @@ impl Spared {
     /// Lets go of one version. Returns true if it was here.
     pub fn forget(&mut self, path: &str, plain: &Key) -> bool {
         self.retain(|at, p| at != path || p.body.plain != *plain)
+    }
+
+    pub fn forget_all(&mut self, named: &HashSet<(String, Key)>) {
+        self.retain(|at, p| !named.contains(&(at.to_string(), p.body.plain)));
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&str, &Past) -> bool) -> bool {
@@ -111,6 +139,16 @@ impl Spared {
             .flat_map(|(name, list)| list.iter().map(move |p| (name, &p.body)))
     }
 
+    /// The entries that `index` names itself. Older versions arrive after the change that
+    /// replaced them, so a long history is not complete at first.
+    pub fn named(&self, index: &Index, judge: &Judge) -> Vec<(String, Key)> {
+        self.items.iter().filter_map(|(path, list)| Some((path, list, index.records.get(path)?)))
+            .flat_map(|(path, list, rec)| {
+                list.iter().filter(|p| judge.has(rec, &p.body)).map(|p| (path.clone(), p.body.plain))
+            })
+            .collect()
+    }
+
     /// The list as it is saved, or None if it is empty.
     pub fn seal(&self, id: KeyId, key: &Key) -> Option<Vec<u8>> {
         if self.items.is_empty() { return None }
@@ -118,23 +156,65 @@ impl Spared {
         Some(postcard::to_stdvec(&(id, crypto::seal_bytes(key, b"spared", &list))).expect("the list serializes"))
     }
 
-    pub fn load(home: &std::path::Path, ring: &Ring) -> Self {
-        let read = || -> Result<Self> {
-            let bytes = match std::fs::read(home.join(FILE)) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-                Err(e) => return Err(e.into()),
-            };
-            let (id, sealed): (KeyId, Vec<u8>) = postcard::from_bytes(&bytes)?;
-            let key = listing_key(ring.get(&id).context("its key is missing")?);
-            let items: BTreeMap<String, Vec<Past>> = postcard::from_bytes(&crypto::open_bytes(&key, b"spared", &sealed)?)?;
-            Ok(Self { count: items.values().map(Vec::len).sum(), items, revision: 1 })
+    /// Reads the list. One that cannot be read is set aside, so that nothing is saved over it.
+    pub fn load(home: &std::path::Path, ring: &Ring) -> Result<Self> {
+        let mut out = Self::default();
+        for entry in std::fs::read_dir(home)? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if is_aside(name) { out.open(path, ring) }
+        }
+        let path = home.join(FILE);
+        let error = match read(&path, ring) {
+            Ok(Ok(items)) => {
+                out.take(items);
+                return Ok(out);
+            }
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => return Ok(out),
+            Ok(Err(_)) => anyhow::anyhow!("its key is missing"),
+            Err(e) => e,
         };
-        read().unwrap_or_else(|e| {
-            tracing::warn!("the list of versions that were replaced without a history cannot be read: {e:#}");
-            Self::default()
-        })
+        let aside = home.join(format!("{ASIDE}{:016x}.bin", rand::random::<u64>()));
+        std::fs::rename(&path, &aside).with_context(|| format!("setting {} aside", path.display()))?;
+        tracing::warn!("the list of versions that were replaced without a history cannot be read: {error:#}; it is {} now", aside.display());
+        out.open(aside, ring);
+        Ok(out)
     }
+
+    /// Takes in a list that was set aside, if it can be read now.
+    fn open(&mut self, path: PathBuf, ring: &Ring) {
+        match read(&path, ring) {
+            Ok(Ok(items)) => {
+                self.take(items);
+                self.taken.push(path);
+            }
+            Ok(Err(id)) => self.locked.push((path, id)),
+            Err(e) => tracing::debug!("{}: {e:#}", path.display()),
+        }
+    }
+
+    fn take(&mut self, items: Items) {
+        for (path, list) in items {
+            let here = self.items.entry(path).or_default();
+            here.extend(list);
+            here.sort_by_key(|p| std::cmp::Reverse(p.replaced));
+            let mut seen = HashSet::new();
+            here.retain(|p| seen.insert(p.body.plain));
+        }
+        self.count = self.items.values().map(Vec::len).sum();
+        self.revision += 1;
+    }
+}
+
+pub(crate) fn is_aside(name: &str) -> bool {
+    name.strip_prefix(ASIDE).and_then(|n| n.strip_suffix(".bin")).is_some_and(|n| n.len() == 16)
+}
+
+/// A saved list, or the ID of its key if that is missing.
+fn read(path: &std::path::Path, ring: &Ring) -> Result<Result<Items, KeyId>> {
+    let (id, sealed): (KeyId, Vec<u8>) = postcard::from_bytes(&std::fs::read(path)?)?;
+    let Some(key) = ring.get(&id).map(listing_key) else { return Ok(Err(id)) };
+    Ok(Ok(postcard::from_bytes(&crypto::open_bytes(&key, b"spared", &sealed)?)?))
 }
 
 /// Goes before the index that no longer has these versions.
@@ -152,7 +232,8 @@ impl State {
     pub(super) fn join(&mut self, path: &str, other: &Record, judge: &Judge) -> Result<bool> {
         let Some(new) = self.index.joined(path, other)? else { return Ok(false) };
         let old = self.index.records.get(path).map_or(&[][..], |r| &r.heads);
-        self.spared.add(path, judge.lost(old, &new))?;
+        let (lost, wrong) = judge.lost(old, &new);
+        self.spared.add(path, lost, wrong, self.index.records.len())?;
         self.index.records.insert(path.to_string(), new);
         Ok(true)
     }
@@ -166,6 +247,35 @@ impl State {
         let mut all: Vec<_> = rec.past.iter().chain(spared).collect();
         all.sort_by_key(|p| std::cmp::Reverse(p.replaced));
         all
+    }
+}
+
+impl Core {
+    pub(super) fn judge(&self) -> Judge {
+        let members = self.members.read().unwrap().view.members.keys().copied().collect();
+        Judge { me: self.ep.id(), members, keep: self.keep_history(), now: self.edit_time() }
+    }
+
+    /// Looks again at the lists that were set aside, if the key of one has arrived.
+    pub(super) fn unlock_spared(&self) {
+        if self.state.read().unwrap().spared.locked.is_empty() { return }
+        let ring = self.members.read().unwrap().ring.clone();
+        let came = |s: &Spared| s.locked.iter().any(|(_, id)| ring.contains_key(id));
+        if !came(&self.state.read().unwrap().spared) { return }
+        let mut st = self.state.write().unwrap();
+        for (path, _) in std::mem::take(&mut st.spared.locked) {
+            st.spared.open(path, &ring);
+        }
+        st.generation += 1;
+    }
+
+    /// The list is saved, with what was in those set aside.
+    pub(super) fn spared_saved(&self) {
+        for path in std::mem::take(&mut self.state.write().unwrap().spared.taken) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                tracing::warn!("removing {}: {e}", path.display());
+            }
+        }
     }
 }
 
@@ -234,17 +344,145 @@ mod tests {
         let (me, other) = (stranger(), stranger());
         let j = judge(me, &[me, other]);
         let mut st = State::default();
-        let old = Record { heads: vec![head(1, me, 1, Body::File(file("a")))], past: vec![] };
+        let old = Record { heads: vec![head(1, me, NOW - DAY, Body::File(file("a")))], past: vec![] };
         st.join("f", &old, &j).unwrap();
-        let full = Past { body: file("x"), mtime: 1, author: me, replaced: NOW, by: other };
-        st.spared.items.insert("x".into(), vec![full; MAX]);
-        st.spared.count = MAX;
+        fill(&mut st, other);
         let change = Record { heads: vec![head(2, other, NOW, Body::Deleted)], past: vec![] };
         assert!(st.join("f", &change, &j).is_err());
         assert_eq!(st.index.records["f"], old);
         assert!(st.spared.prune(Keep::Days(90), NOW + 91 * DAY));
         assert!(st.join("f", &change, &j).unwrap());
         assert_eq!(st.spared.files().collect::<Vec<_>>(), [&file("a")]);
+    }
+
+    /// Fills the list with versions of one path.
+    fn fill(st: &mut State, by: EndpointId) {
+        let full = MAX + st.index.records.len();
+        let past = |i: usize| Past { body: file("x"), mtime: 1, author: by, replaced: NOW - i as u64, by };
+        st.spared.items.insert("x".into(), (0..full).map(past).collect());
+        st.spared.count = full;
+    }
+
+    #[test]
+    fn changes_heard_of_late_are_taken_over_however_many_there_are() {
+        let (me, other) = (stranger(), stranger());
+        let j = judge(me, &[me, other]);
+        let past = |days, by| vec![Past { body: file("a"), mtime: 1, author: me, replaced: NOW - days * DAY, by }];
+        // Deleted while this device was away: the history is old, or has expired. Or by its author.
+        for (author, age, past) in [(me, 200, past(50, other)), (me, 200, past(95, other)), (me, 200, vec![]), (me, 60, vec![]), (other, 1, vec![])] {
+            let mut st = State::default();
+            st.join("f", &Record { heads: vec![head(1, author, NOW - age * DAY, Body::File(file("a")))], past: vec![] }, &j).unwrap();
+            fill(&mut st, other);
+            let change = Record { heads: vec![head(2, other, NOW, Body::Deleted)], past };
+            assert!(st.join("f", &change, &j).unwrap(), "{age} days");
+            assert_eq!(st.index.records["f"].heads, change.heads);
+            assert_eq!(st.spared.files().collect::<Vec<_>>(), [&file("a"), &file("x")], "one path took all the room");
+            assert_eq!(st.spared.items["x"][0].replaced, NOW - MAX as u64, "the first stays");
+        }
+    }
+
+    #[test]
+    fn a_pool_with_more_files_than_the_list_holds_loses_none() {
+        let (me, other) = (stranger(), stranger());
+        let j = judge(me, &[me, other]);
+        let mut st = State::default();
+        let n = MAX + 10;
+        for i in 0..n {
+            let old = Record { heads: vec![head(1, me, 1, Body::File(file("a")))], past: vec![] };
+            st.index.records.insert(format!("{i}"), old);
+        }
+        let gone = Record { heads: vec![head(2, other, NOW - 100 * DAY, Body::Deleted)], past: vec![] };
+        for i in 0..n { assert!(st.join(&format!("{i}"), &gone, &j).unwrap()) }
+        assert_eq!((st.spared.count, st.spared.items.len()), (n, n));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_that_cannot_be_read_is_set_aside_until_its_key_is_there() {
+        let solo = Solo::new("spared-aside").await;
+        let f = solo.share("taxes", b"the only copy").await;
+        solo.core.drop_staged("taxes").unwrap();
+        solo.cover("taxes", stranger(), Body::Deleted);
+        solo.published().await;
+        let (id, key) = solo.core.pool_key().unwrap();
+        let list = |core: &Core| core.state.read().unwrap().spared.files().cloned().collect::<Vec<_>>();
+        let aside = |home: &PathBuf| -> Vec<PathBuf> {
+            std::fs::read_dir(home).unwrap().map(|e| e.unwrap().path()).filter(|p| is_aside(p.file_name().unwrap().to_str().unwrap())).collect()
+        };
+        let sealed = solo.core.state.read().unwrap().spared.seal(id, &listing_key(&key)).unwrap();
+        let (later, other): (KeyId, Key) = ([9; 16].into(), [9; 32]);
+        let locked = solo.core.state.read().unwrap().spared.seal(later, &listing_key(&other)).unwrap();
+
+        let home = solo.stop().await;
+        let mut damaged = sealed.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(home.join(FILE), &damaged).unwrap();
+        let solo = Solo::open(home.clone()).await.unwrap();
+        solo.share("other", b"something else").await;
+        assert!(list(&solo.core).is_empty());
+        let [bad] = &aside(&home)[..] else { panic!("not kept") };
+        assert_eq!(std::fs::read(bad).unwrap(), damaged, "something was saved over it");
+        solo.stop().await;
+
+        std::fs::write(home.join(FILE), &locked).unwrap();
+        let solo = Solo::open(home.clone()).await.unwrap();
+        solo.published().await;
+        assert!(list(&solo.core).is_empty() && aside(&home).len() == 2);
+        solo.core.members.write().unwrap().ring.insert(later, other);
+        solo.share("third", b"makes it save").await;
+        assert_eq!(list(&solo.core), [f.clone()]);
+        assert_eq!(aside(&home), [bad.clone()], "the other is part of the list again");
+        let ring = Ring::from([(id, key)]);
+        assert_eq!(Spared::load(&home, &ring).unwrap().files().collect::<Vec<_>>(), [&f], "and is saved with it");
+
+        let (home, user) = (solo.stop().await, home.with_extension("user"));
+        std::fs::create_dir(&user).unwrap();
+        crate::leave(&home, &home, &user, true, false, None, None).unwrap();
+        assert!(aside(&home).is_empty() && !home.join(FILE).exists());
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_history_that_arrives_after_the_change_takes_the_version_off_the_list() {
+        let solo = Solo::new("spared-late").await;
+        let (core, me) = (&solo.core, solo.core.ep.id());
+        let f = solo.share("taxes", b"saved often").await;
+        core.drop_staged("taxes").unwrap();
+        let other = stranger();
+        solo.cover("taxes", other, Body::Deleted);
+        let spared = || core.state.read().unwrap().spared.count;
+        let history = |replaced| core.merge_older(Hash::new(b"bucket"), vec![("taxes".into(), vec![Past { body: f.clone(), mtime: 1, author: me, replaced, by: other }])]);
+        for (replaced, left) in [(now_ms() - 80 * DAY, 1), (now_ms(), 0)] {
+            history(replaced);
+            solo.published().await;
+            core.copy_list(true).await.unwrap();
+            assert_eq!(spared(), left, "{replaced}");
+        }
+        core.refresh_wanted().await;
+        assert!(core.state.read().unwrap().wanted.contains_key(&f.hash));
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_list_restored_from_its_copy_keeps_what_was_spared() {
+        let solo = Solo::new("spared-restored").await;
+        let f = solo.share("taxes", b"the only copy").await;
+        solo.core.copy_list(true).await.unwrap();
+        let older = std::fs::read(solo.home.join("filelist.bin")).unwrap();
+        solo.core.drop_staged("taxes").unwrap();
+        solo.cover("taxes", stranger(), Body::Deleted);
+        solo.published().await;
+        let home = solo.stop().await;
+        std::fs::write(home.join("filelist.bin"), older).unwrap();
+        std::fs::remove_file(home.join("index.json")).unwrap();
+        let solo = Solo::open(home).await.unwrap();
+        solo.core.refresh_wanted().await;
+        {
+            let st = solo.core.state.read().unwrap();
+            assert!(st.keep_unknown.is_some(), "the list was not restored");
+            assert_eq!(st.spared.files().collect::<Vec<_>>(), [&f]);
+            assert!(st.wanted.contains_key(&f.hash));
+        }
+        solo.end().await;
     }
 
     /// Deletes "taxes" from another device and lets the cache pass run. Whether the blob is left.

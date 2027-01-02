@@ -42,8 +42,8 @@ entries in a version vector, and 8,192 in all of those with more than 16 entries
 member comes near. If merging would go over a limit, the device keeps what it had and
 does not take over that record, so for this one path the result depends on what came first. No rule
 was found that drops some of the versions, loses none and gives the same result in any order. An
-edit or deletion covers the versions that its device has, which makes room, and the devices
-agree again. An edit that would make its own vector too long covers only the versions that fit, and the others stay as
+edit or deletion covers the versions that its device has, which makes room there. Two devices that
+are both at the limit agree again once the path was edited on each of them. An edit that would make its own vector too long covers only the versions that fit, and the others stay as
 conflicts. Records over the limits in another device's list are left out, and the rest of the list is read. Older
 builds refuse the whole bucket of 1 to 4,096 that such a record is in, so a device never sends one.
 Versions before this could save one. At the start it is brought within the limits, with the files for
@@ -69,15 +69,22 @@ out, and nothing would then keep the contents. Merging still drops the version, 
 disagree. But each device that had it, and finds no readable and recent entry for it in the merged
 record, notes it in `spared.bin`. That list is sealed like the index, is never sent, and is saved
 before the index that lacks the version. Its versions count as old ones: editors name them in the
-list of needed blobs, they show in the history, and they expire with it. Snapshots are spared with
+list of needed blobs, they show in the history, and they expire with it. An entry goes once the
+index and `filelist.bin` are saved with a recent entry of their own for that version, as when older
+history arrives later than the change. A list that cannot be read is set aside as `spared-….bin`.
+If only its key was missing, it is taken in again when the key is there. Snapshots are spared with
 all their files. They are listed as `name (kept 1a2b3c4d)`, and deleting one only removes it from
 this device's list. Older builds ignore the file and keep nothing. Two cases are limited:
 
 - A file that is still being written is shared every few minutes, and on purpose those versions
   leave no history. A version that its own author replaced within an hour is spared only by the
   author's device.
-- The list holds 100,000 versions. When it is full, a change that would drop another one is not taken over
-  until older entries expire, and this device goes on showing the version it had.
+- The list holds 100,000 versions, and one more for each path of the pool. A device that was away
+  for long cannot tell an honest deletion from a bad one, since the history of both is old or has
+  expired. It notes those versions too and always takes the changes over. If the list is full, it
+  keeps only the first version of each path to make room. A change that left out a recent
+  version of somebody else has no honest reason. While the list is full it is not taken over,
+  and this device goes on showing the version it had.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
 the time that other members' announcements show. The time of the only other member is believed up to a year ahead, or in

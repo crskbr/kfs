@@ -52,9 +52,9 @@ fn load(home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
     let saved: Saved = postcard::from_bytes(body)?;
     // Of a pool that was here before, if an older puddle left that.
     let Some(key) = ring.get(&saved.key).map(listing_key) else { return Ok(None) };
-    let mut index = Index::default();
+    let (mut index, now) = (Index::default(), now_ms());
     for part in saved.parts {
-        for (path, record) in Index::decode_own(&crypto::open_bytes(&key, b"copy", &part)?, now_ms())? {
+        for (path, record) in Index::decode_own(&crypto::open_bytes(&key, b"copy", &part)?, now)? {
             index.merge(&path, &record);
         }
     }
@@ -90,7 +90,7 @@ async fn lost(store: &Store, home: &std::path::Path) -> Result<bool> {
 /// Every part of this device's lists that is still in the store and can be read, also without the
 /// root that names them. None if there is none.
 async fn salvage(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
-    let (mut index, mut older, mut found) = (Index::default(), Vec::new(), false);
+    let (mut index, mut older, mut found, now) = (Index::default(), Vec::new(), false, now_ms());
     let mut tags = std::pin::pin!(store.tags().list_prefix("own/").await?);
     while let Some(tag) = tags.next().await {
         let hash = tag?.hash;
@@ -102,7 +102,7 @@ async fn salvage(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<O
         let bytes = store.blobs().get_bytes(hash).await?;
         for key in ring.values().map(listing_key) {
             if let Ok(part) = crypto::open_bytes(&key, b"index", &bytes) {
-                for (path, record) in Index::decode_own(&part, now_ms())? {
+                for (path, record) in Index::decode_own(&part, now)? {
                     index.merge(&path, &record);
                 }
                 found = true;
@@ -276,8 +276,9 @@ impl Core {
     async fn read_own(self: &Arc<Self>, a: &Announcement, via: &[EndpointId]) -> Result<()> {
         let (id, index) = a.index.context("it had none")?;
         let key = self.members.read().unwrap().ring.get(&id).map(listing_key).context("its key is missing")?;
+        let now = now_ms();
         for part in self.own_parts(index, via).await? {
-            self.merge_index(part.0, Index::decode_own(&crypto::open_bytes(&key, b"index", &part.1)?, now_ms())?);
+            self.merge_index(part.0, Index::decode_own(&crypto::open_bytes(&key, b"index", &part.1)?, now)?);
         }
         if let Some(older) = a.older {
             for part in self.own_parts(older, via).await? {
@@ -321,18 +322,24 @@ impl Core {
     /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`.
     pub(super) async fn copy_list(&self, now: bool) -> Result<()> {
         let Some((id, key)) = self.pool_key().filter(|_| !self.set.transient) else { return Ok(()) };
-        let (generation, parts, older) = {
+        let judge = self.judge();
+        let (generation, parts, older, named) = {
             let st = self.state.read().unwrap();
             if let Some((generation, key, at)) = *self.copied.last.lock().unwrap()
                 && ((generation, key) == (st.generation, id) || !now && at.elapsed() < EVERY)
             {
                 return Ok(());
             }
-            (st.generation, st.index.parts(), st.index.encode_older())
+            // Only what is in both lists on disk then.
+            let named = if st.published == st.generation { st.spared.named(&st.index, &judge) } else { vec![] };
+            (st.generation, st.index.parts(), st.index.encode_older(), named)
         };
         let home = self.set.home.clone();
         self.tasks.blocking(move || save(&home, id, &key, parts, older)).await??;
         *self.copied.last.lock().unwrap() = Some((generation, id, Instant::now()));
+        if !named.is_empty() {
+            self.state.write().unwrap().spared.forget_all(&named.into_iter().collect());
+        }
         Ok(())
     }
 }
@@ -452,6 +459,23 @@ mod tests {
             std::fs::write(restored_path(&home), serde_json::to_vec(&at).unwrap()).unwrap();
             assert_eq!(keep_unknown(&home).unwrap() > now_ms(), kept);
         }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_copy_with_records_over_the_limits_loses_no_file() {
+        let home = temp();
+        let (id, key): (KeyId, Key) = ([1; 16].into(), [2; 32]);
+        let mut index = list(&["f"]);
+        let head = index.records["f"].heads[0].clone();
+        // An earlier version could save this.
+        index.records.get_mut("f").unwrap().heads = (0..1500u64).map(|i| {
+            let body = FileBody::new(Hash::new(i.to_le_bytes()), 1, [0; 32], *blake3::hash(&i.to_le_bytes()).as_bytes(), false);
+            crate::index::Head { vv: crate::index::Vv::from([(i + 1, 1)]), body: Body::File(body), ..head.clone() }
+        }).collect();
+        save(&home, id, &key, index.encode(1), None).unwrap();
+        let loaded = load(&home, &[(id, key)].into_iter().collect()).unwrap().unwrap();
+        assert_eq!(loaded.wanted(), index.wanted());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

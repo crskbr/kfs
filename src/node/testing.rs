@@ -16,7 +16,7 @@ impl Solo {
         Self::open(home).await.unwrap()
     }
 
-    async fn open(home: PathBuf) -> Result<Self> {
+    pub async fn open(home: PathBuf) -> Result<Self> {
         let set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled, Discovery::default(), Default::default());
         let (stop, mut stopped) = watch::channel(false);
         let core = start(Config::load_with(&home, None)?, set, &mut stopped).await?.context("stopped")?;
