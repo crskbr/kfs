@@ -2080,12 +2080,16 @@ impl Core {
         }
     }
 
+    fn yield_settle_gate(processed: usize) -> bool {
+        processed != 0 && processed % 100 == 0
+    }
+
     /// Remove readable copies that are published and no longer in use.
     async fn settle(&self, found: &HashMap<String, Meta>, stopping: bool) {
         // Files where another version is shown to everybody else: one from another device,
         // or the other side of a conflict. Those give way at once.
         let shown: Vec<Option<Key>> = found.keys().map(|p| self.shown(p).1).collect();
-        let done: Vec<(String, Meta)> = {
+        let done: Vec<_> = {
             let st = self.state.read().unwrap();
             found
                 .iter()
@@ -2098,7 +2102,10 @@ impl Core {
                             && (stopping || s.since.elapsed() > SETTLE || *shown != s.base)
                     })
                 })
-                .map(|((p, m), _)| (p.clone(), *m))
+                .map(|((p, m), _)| {
+                    let s = &st.staged[p];
+                    (p.clone(), *m, s.base, s.generation, s.since)
+                })
                 .collect()
         };
         if done.is_empty() {
@@ -2108,7 +2115,7 @@ impl Core {
         let copies = {
             let st = self.state.read().unwrap();
             let mut copies = HashMap::new();
-            for (path, _) in &done {
+            for (path, ..) in &done {
                 let heads = st.index.records.get(path).into_iter().flat_map(|r| &r.heads);
                 for f in heads.filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None }) {
                     st.all_blobs(f, |h| {
@@ -2123,9 +2130,14 @@ impl Core {
             self.suspect(hash);
         }
         // No change can be made through the mount while this is held.
-        let _gate = self.mount_gate.write().await;
+        let mut gate = self.mount_gate.write().await;
         let mut removed = false;
-        for (path, meta) in done {
+        for (i, (path, meta, base, generation, since)) in done.into_iter().enumerate() {
+            if Self::yield_settle_gate(i) {
+                drop(gate);
+                tokio::task::yield_now().await;
+                gate = self.mount_gate.write().await;
+            }
             use std::os::unix::fs::MetadataExt;
             let full = self.set.work.join(&path);
             let Ok(now) = std::fs::symlink_metadata(&full) else { continue };
@@ -2133,9 +2145,14 @@ impl Core {
                 continue;
             }
             // The encrypted copy must be complete before the readable one goes.
-            let base = self.state.read().unwrap().staged.get(&path).and_then(|s| s.base);
+            let shown = self.shown(&path).1;
             let stored = {
                 let st = self.state.read().unwrap();
+                if !st.staged.get(&path).is_some_and(|s| {
+                    (s.clean, s.base, s.generation, s.since) == (Some(meta), base, generation, since)
+                        && generation <= st.published && s.pending.is_none()
+                        && (stopping || since.elapsed() > SETTLE || shown != base)
+                }) { continue }
                 st.index.records.get(&path).is_some_and(|r| {
                     r.heads.iter().map(|h| &h.body).any(|b| {
                         matches!(b, Body::File(f) if Some(f.plain) == base && st.has_file(f))
@@ -3011,6 +3028,18 @@ mod tests {
         core.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(home)?;
         Ok(())
+    }
+
+    #[test]
+    fn settling_yields_between_complete_batches() {
+        let files: Vec<_> = (0..10_001).collect();
+        let mut batches = vec![Vec::new()];
+        for &i in &files {
+            if Core::yield_settle_gate(i) { batches.push(Vec::new()); }
+            batches.last_mut().unwrap().push(i);
+        }
+        assert_eq!(batches.len(), 101);
+        assert_eq!(batches.concat(), files);
     }
 
     #[test]
