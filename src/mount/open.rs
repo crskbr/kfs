@@ -151,6 +151,7 @@ impl Files {
     }
 
     /// Whether the file is open, and not only kept after it was closed.
+    #[cfg(any(test, target_os = "macos"))]
     pub fn is_open(&self, ino: u64) -> bool {
         self.open.lock().unwrap().get(&ino).is_some_and(|o| o.count > 0)
     }
@@ -438,6 +439,19 @@ mod tests {
         out
     }
 
+    /// The same, once all of `want` are among it. A copy that was shared as the losing side of
+    /// a conflict hides the other side at its name until the next scan clears it away.
+    async fn all_with(files: &Files, want: &[&str]) -> Vec<(String, String)> {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let found = all(files).await;
+            if want.iter().all(|want| found.iter().any(|(_, text)| text == want)) || Instant::now() > end {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_that_was_open_when_another_version_arrived_is_edited_apart() {
         let texts = [("part", "one two"), ("whole", "one two"), ("log", "one\n"), ("both", "one two"), ("gone", "one two")];
@@ -493,7 +507,7 @@ mod tests {
         };
         // Until it is shared, a file being changed hides what arrived at its name.
         eventually("the changes are shared", async || core.unshared().await.unwrap() == 0 && core.saved().await).await;
-        let found = all(&files).await;
+        let found = all_with(&files, &["theirs in part", "theirs in whole", "theirs in log", "Theirs in both"]).await;
         check(&found, "part", "one 2wo");
         check(&found, "whole", "mine");
         check(&found, "log", "one\ntwo\n");
@@ -517,7 +531,7 @@ mod tests {
             old.push(ino);
         }
         for (name, _) in &texts[..3] {
-            core.arrive(name, core.shown(name).1, b"theirs").await;
+            core.arrive(name, core.shown(name).1, format!("theirs in {name}").as_bytes()).await;
         }
         // Nobody looks at the third name before its file is closed.
         for ((name, _), ino) in texts[..2].iter().zip(&old) {
@@ -542,15 +556,15 @@ mod tests {
         assert!(files.fs.frozen.lock().unwrap().open.is_empty());
 
         eventually("the changes are shared", async || core.unshared().await.unwrap() == 0 && core.saved().await).await;
-        let found = all(&files).await;
+        let found = all_with(&files, &["theirs in read", "theirs in mapped", "theirs in unseen"]).await;
         let of = |name: &str| {
             let mut texts: Vec<_> = found.iter().filter(|(n, _)| n.starts_with(name)).map(|(_, t)| t.as_str()).collect();
             texts.sort();
             texts
         };
-        assert_eq!(of("read"), ["theirs"]);
-        assert_eq!(of("mapped"), ["one 2wo", "theirs"]);
-        assert_eq!(of("unseen"), ["one 2wo", "theirs"]);
+        assert_eq!(of("read"), ["theirs in read"]);
+        assert_eq!(of("mapped"), ["one 2wo", "theirs in mapped"]);
+        assert_eq!(of("unseen"), ["one 2wo", "theirs in unseen"]);
         assert_eq!(of("same"), ["one two"]);
         core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
