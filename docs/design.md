@@ -238,10 +238,10 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   it removes unused copies without waiting for that minute. An edit stays until
   its index is safely on disk. A copy goes only when the file list has its very version,
   current or in the history, and the encrypted copy of that is whole on this device, with its
-  file there, or on one that stays. A version that the list had since the start and no longer
-  has was replaced: its copy goes too, or an old or deleted file would come back for everybody.
-  A copy of a version that the list has not had since the start is all there is of it, and is
-  shared again like a changed file. Failed publications are retried. A file that cannot be
+  file there, or on one that stays. A version that the list had once, which `work.json` notes, and
+  no longer has was replaced: its copy goes too, or an old or deleted file would come back for
+  everybody. The note does not count for a list that came from its copy. A copy of a version
+  that the list never had is all there is of it, and is shared again like a changed file. Failed publications are retried. A file that cannot be
   encrypted, as when the disk is full, is tried again after ten seconds and then after twice
   as long each time, up to ten minutes, or at once when it changes.
 - `work.json` lists the files in `work` with the version each started from, which is the
