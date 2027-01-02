@@ -517,6 +517,8 @@ If two members change the same file before either sees the other's change, Puddl
 both. The version with the newest modification time keeps the name. The other appears
 next to it as `name (conflict 1a2b3c4d).ext`. The eight hex digits come from the
 contents, so every device shows the same name. A long name is cut short to make room.
+The same happens when a program had the file open while another member changed it, and
+writes to it after that.
 
 ## History and restore
 
@@ -1030,6 +1032,10 @@ closes its open connections.
 - **Files that systems make for themselves stay on the device,** such as `.DS_Store` and
   trash folders. macOS keeps tags and other extra data in files that start with `._`; those
   stay too. Owners and permissions other than the executable bit are not shared.
+- **A Mac takes `README.md` and `Readme.md` for one name.** A pool can hold both, for example
+  from a Linux computer, and a Mac can read both. It can edit only one of them at a time:
+  saving the second waits a few seconds for the first to be shared, and fails if that takes
+  longer. Try again then.
 - **Symbolic links only work within the pool.** One that leads elsewhere, or that starts with
   `/`, is refused, because it would lead to something else on another computer. On an iPhone,
   a link is a small file that holds the path.
