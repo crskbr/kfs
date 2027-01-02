@@ -158,6 +158,9 @@ impl State {
     }
 
     async fn readdir(&self, ino: INodeNo, fh: FileHandle, offset: u64, reply: &mut ReplyDirectoryPlus) -> Res<()> {
+        // A rename being made is seen before or after, never half done: listing takes open
+        // files off the names that show another version, and would take them off the old name.
+        let _gate = self.files.fs.core.mount_gate.read().await;
         let list = self.listing(ino, fh, offset)?;
         for (i, (name, child)) in list.iter().enumerate().skip(offset as usize) {
             let next = i as u64 + 1;
@@ -218,6 +221,12 @@ impl Filesystem for Fuse {
         config
             .add_capabilities(InitFlags::FUSE_DO_READDIRPLUS)
             .map_err(|_| io::Error::other("this kernel's FUSE is too old"))
+    }
+
+    fn forget(&self, _: &Request, ino: INodeNo, _: u64) {
+        if let Some(s) = self.active() {
+            s.files.forget(ino.0);
+        }
     }
 
     fn interrupt(&self, _: &Request, request: RequestId) -> Result<(), Errno> {

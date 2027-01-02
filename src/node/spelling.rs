@@ -11,13 +11,24 @@ fn busy() -> io::Error {
     io::ErrorKind::ResourceBusy.into()
 }
 
+/// Remove a folder if there are only empty folders in it.
+fn clear(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            clear(&entry.path());
+        }
+    }
+    std::fs::remove_dir(dir).ok();
+}
+
 impl Core {
     /// Clear the way for a file or folder at `path`: nothing may be there, or lead there,
     /// under another spelling. A copy that is shared gives way. One that is still being
     /// changed cannot, and the caller gets `ResourceBusy`: it can try again once that is
     /// shared. `moving` is what is about to be renamed to this path, and so not in the way.
+    /// With `folder` a folder is to be there, which takes over one of another spelling.
     /// The caller holds the mount gate.
-    pub(crate) fn make_room(&self, path: &str, moving: Option<&str>) -> io::Result<()> {
+    pub(crate) fn make_room(&self, path: &str, moving: Option<&str>, folder: bool) -> io::Result<()> {
         if !cfg!(any(target_os = "macos", target_os = "ios")) {
             return Ok(());
         }
@@ -60,6 +71,16 @@ impl Core {
                 return Ok(());
             }
             self.empty(there)?;
+            if end == path.len() && !folder {
+                // A file cannot take a folder's name, unless nothing was in it but shared
+                // files. Else whoever asked is refused, and must find the folder as it was.
+                clear(&root.join(there));
+                return match std::fs::symlink_metadata(root.join(there)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                };
+            }
             // What is left is only on this device, such as a `.DS_Store`. It goes along.
             match std::fs::rename(root.join(there), &full) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -78,7 +99,7 @@ impl Core {
         }
         match full.canonicalize() {
             Ok(real) => Ok(real.ends_with(path)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(false),
             Err(e) => Err(e),
         }
     }

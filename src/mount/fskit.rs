@@ -40,6 +40,7 @@ use super::{
     Item, Puddle, MAX_TRANSFER, Type,
     open::{Changes, Files, Opened, id},
     root::{RootAttr, RootFs, RootKind},
+    write::naming,
 };
 use crate::index::ROOT;
 
@@ -520,7 +521,15 @@ impl Conn {
     /// Tell the extension if a known id is no longer as it was. Blocks.
     fn check(&self, id: u64) {
         // An open file keeps its version. It is looked at again when it is closed.
-        if self.files.opened(id).is_some() {
+        if self.files.is_open(id) {
+            return;
+        }
+        // Closed, and kept because its name shows another version. To the extension that is a
+        // file deleted while it was open: the kernel can go on using it until it lets go.
+        if self.files.opened(id).is_some() && self.files.fs.ids.lock().unwrap().path(id).is_none() {
+            if self.known.lock().unwrap().remove(&id).is_some() {
+                self.push(GONE, id);
+            }
             return;
         }
         let Some(dir) = self.known.lock().unwrap().get(&id).map(|k| k.dir) else { return };
@@ -598,20 +607,32 @@ impl Conn {
             }
             Request::Create { dir, name, folder, mode } => {
                 self.rely(dir).await;
-                let _books = self.books.read().await;
                 let set = sattr3 { mode: set_mode3::Some(mode), ..Default::default() };
                 let (parent, named) = (id(dir), name3(name.clone()));
-                let made = if folder { fs.mkdir(&parent, &named, set).await } else { fs.create(&parent, &named, set).await };
-                let made = made.map_err(errno)?.0.as_u64();
-                self.adjust(dir, entry(&name, folder, made));
+                // Each attempt lets go of `books`: a folder that is read meanwhile must not wait.
+                let made = naming(|| async {
+                    let _books = self.books.read().await;
+                    let made = fs.make(&parent, &named, folder, &set).await?.map(|made| made.0.as_u64());
+                    if let Some(made) = made {
+                        self.adjust(dir, entry(&name, folder, made));
+                    }
+                    Ok(made)
+                });
+                let made = made.await.map_err(errno)?;
                 attrs(&[&self.attr(made, true).await?, &self.attr(dir, false).await?])
             }
             Request::Symlink { dir, name, target } => {
                 self.rely(dir).await;
-                let _books = self.books.read().await;
-                let (named, target) = (name3(name.clone()), nfspath3::from(target.into_bytes()));
-                let made = fs.symlink(&id(dir), &named, &target, &sattr3::default()).await.map_err(errno)?.0.as_u64();
-                self.adjust(dir, entry(&name, false, made));
+                let (parent, named, target) = (id(dir), name3(name.clone()), nfspath3::from(target.into_bytes()));
+                let made = naming(|| async {
+                    let _books = self.books.read().await;
+                    let made = fs.link(&parent, &named, &target).await?.map(|made| made.0.as_u64());
+                    if let Some(made) = made {
+                        self.adjust(dir, entry(&name, false, made));
+                    }
+                    Ok(made)
+                });
+                let made = made.await.map_err(errno)?;
                 attrs(&[&self.attr(made, true).await?, &self.attr(dir, false).await?])
             }
             Request::Readlink { id } => {
@@ -648,7 +669,7 @@ impl Conn {
                 let moving = fs.lookup(&id(from), &old_name).await.map_err(errno)?.as_u64();
                 // Fetching it on the way out of the pool changes its attributes.
                 let _busy = self.busy(moving);
-                let attempts = async {
+                let attempts = naming(|| async {
                     loop {
                         // Let go between attempts, which can each wait for a download.
                         let _books = self.books.read().await;
@@ -658,10 +679,11 @@ impl Conn {
                             Ok(found) => Some((found.as_u64(), matches!(fs.node(found.as_u64())?.1, Item::Dir { .. }))),
                             Err(_) => None,
                         };
-                        match fs.rename(&id(from), &old_name, &id(to), &new_name).await {
+                        match fs.move_once(&id(from), &old_name, &id(to), &new_name).await {
                             Err(NFS3ERR_JUKEBOX) => continue,
+                            Ok(None) => return Ok(None),
                             r => r?,
-                        }
+                        };
                         if from != to || name != new {
                             self.adjust(from, entry(&name, dir, item).wrapping_neg());
                             if let Some((old, old_dir)) = replaced {
@@ -672,9 +694,9 @@ impl Conn {
                             }
                             self.adjust(to, entry(&new, dir, item));
                         }
-                        return Ok(item);
+                        return Ok(Some(item));
                     }
-                };
+                });
                 let item = patiently(attempts).await?;
                 attrs(&[&self.attr(item, true).await?, &self.attr(from, false).await?, &self.attr(to, false).await?])
             }
@@ -767,6 +789,7 @@ impl Conn {
             }
             Request::Forget { id } => {
                 self.known.lock().unwrap().remove(&id);
+                files.forget(id);
                 vec![]
             }
         })
@@ -1546,6 +1569,47 @@ mod tests {
         c.call(SYNC, &items[0]).await.ok().unwrap();
         tokio::time::sleep(super::super::FLUSH_AFTER * 2).await;
         assert_eq!(flushes.load(Ordering::Relaxed), 2);
+        server.files.fs.core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_has_to_wait_does_not_hold_up_the_folder() {
+        let home = std::env::temp_dir().join(format!("puddle-fskit-{}", rand::random::<u64>()));
+        std::fs::create_dir(&home).unwrap();
+        let server = pool(&home).await;
+        let mut c = Client::new(&server);
+        c.call(HELLO, &VERSION.to_be_bytes()).await.ok().unwrap();
+        let create = |name: &str| [&n(1)[..], &string(name), &[0], &0o644u32.to_be_bytes()].concat();
+        let item = n(attr_from(&mut c.call(CREATE, &create("README.md")).await.ok().unwrap()).id);
+        c.call(OPEN, &item).await.ok().unwrap();
+        c.call(WRITE, &[&item[..], &n(0), &string("not shared yet")].concat()).await.ok().unwrap();
+        // The disk takes this for the same name, so it waits until the other is shared.
+        let waiting = c.tag + 1;
+        c.stream.write_all(&request(waiting, CREATE, &create("readme.md"))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.stream.write_all(&request(waiting + 1, LIST, &[n(1), n(0)].concat())).await.unwrap();
+        c.tag += 2;
+        let asked = Instant::now();
+        let mut answered = vec![];
+        while answered.len() < 2 {
+            let mut reply = c.next().await.unwrap();
+            match reply.u64().unwrap() {
+                0 => {}
+                tag if tag == waiting => {
+                    // Made once the other was shared, or given up.
+                    let made = reply.u32().unwrap();
+                    assert!(made == 0 || made == Errno::EXIST.raw_os_error() as u32, "{made}");
+                    answered.push(tag);
+                }
+                tag => {
+                    assert_eq!(reply.u32(), Some(0));
+                    assert!(asked.elapsed() < Duration::from_secs(1), "reading the folder waited for the name");
+                    answered.push(tag);
+                }
+            }
+        }
+        assert_eq!(answered, [waiting + 1, waiting]);
         server.files.fs.core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }

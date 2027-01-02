@@ -148,6 +148,9 @@ impl Item {
     }
 }
 
+/// The longest path that the disk of the work folder takes, counted from its root.
+pub(crate) const DISK_PATH_MAX: usize = if cfg!(any(target_os = "macos", target_os = "ios")) { 1023 } else { 4095 };
+
 pub(crate) fn mtime_ms(meta: &fs::Metadata) -> u64 {
     (meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000).max(0) as u64
 }
@@ -168,8 +171,9 @@ impl Files {
         let full = self.work(path);
         let meta = match fs::symlink_metadata(&full) {
             Ok(meta) => meta,
-            // A pool's path can be longer than this disk takes. Then it is only in the pool.
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename) => return Ok(None),
+            // A pool's path can be longer than this disk takes, or lead through a folder where
+            // this disk has a file of another spelling. Then it is only in the pool.
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename | io::ErrorKind::NotADirectory) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         if meta.is_symlink() && hidden(path) {
@@ -273,8 +277,8 @@ impl Files {
     /// Create the folders in the work folder that lead to a path, which `moving` is about to
     /// be renamed to. What is there under another spelling has to give way first, and if
     /// it is being changed the caller is to try again.
-    fn make_way(&self, path: &str, moving: Option<&str>) -> Result<PathBuf> {
-        self.core.make_room(path, moving).map_err(|e| match e.kind() {
+    fn make_way(&self, path: &str, moving: Option<&str>, folder: bool) -> Result<PathBuf> {
+        self.core.make_room(path, moving, folder).map_err(|e| match e.kind() {
             io::ErrorKind::ResourceBusy => Error::Unavailable,
             _ => e.into(),
         })?;
@@ -290,9 +294,9 @@ impl Files {
         if folder && !hidden(path) {
             self.core.make_dir(path);
         } else if folder {
-            fs::create_dir(self.make_way(path, None)?)?;
+            fs::create_dir(self.make_way(path, None, true)?)?;
         } else {
-            let file = fs::File::create_new(self.make_way(path, None)?)?;
+            let file = fs::File::create_new(self.make_way(path, None, false)?)?;
             if exec {
                 file.set_permissions(fs::Permissions::from_mode(0o755))?;
             }
@@ -333,7 +337,7 @@ impl Files {
         }
         match body {
             Some(body) => self.core.put_link(path, body),
-            None => std::os::unix::fs::symlink(target, self.make_way(path, None)?)?,
+            None => std::os::unix::fs::symlink(target, self.make_way(path, None, false)?)?,
         }
         Ok(())
     }
@@ -403,7 +407,7 @@ impl Files {
                 self.core.unstage(to);
             }
             Item::Local { path, .. } => {
-                let target = self.make_way(to, Some(from))?;
+                let target = self.make_way(to, Some(from), false)?;
                 let base = self.core.seen(to).1;
                 fs::rename(&path, target)?;
                 self.core.overwriting(to);
@@ -438,7 +442,7 @@ impl Files {
         // leave the shared tree and the previous destination intact.
         let local = self.local(from)?;
         if let Some((src, _)) = &local {
-            fs::rename(src, self.make_way(to, Some(from))?)?;
+            fs::rename(src, self.make_way(to, Some(from), true)?)?;
             self.core.prune_work(src);
         }
         if !hidden(from) {
@@ -452,23 +456,29 @@ impl Files {
         Ok(())
     }
 
-    /// Whether everything in a folder still has a path that a pool can hold once the folder
-    /// is named `to`, in the pool and in the work folder.
+    /// Whether everything in a folder still has a path once the folder is named `to`: one
+    /// that a pool can hold, and for what is in the work folder one that its disk takes.
+    /// The disk counts the work folder's own path too. A file beyond that could be neither
+    /// shared nor opened any more.
     fn fits(&self, from: &str, to: &str) -> Result<bool> {
         if to.len() <= from.len() {
             return Ok(true);
         }
-        let fits = |path: &str| path_ok(&format!("{to}{}", &path[from.len()..]));
-        if !self.core.with_tree(|tree| tree.under(from).iter().all(|node| fits(&node.path))) {
+        let renamed = |path: &str| format!("{to}{}", &path[from.len()..]);
+        if !self.core.with_tree(|tree| tree.under(from).iter().all(|node| path_ok(&renamed(&node.path)))) {
             return Ok(false);
         }
+        let work = &self.core.set.work;
+        // The longer of its two names counts: the disk looks at both on the way.
+        let prefix = work.canonicalize().map_or(0, |real| real.as_os_str().len()).max(work.as_os_str().len());
         let mut todo: Vec<String> = self.local(from)?.iter().map(|_| from.to_string()).collect();
         while let Some(dir) = todo.pop() {
             for entry in fs::read_dir(self.work(&dir))? {
                 let entry = entry?;
                 let Ok(name) = entry.file_name().into_string() else { continue };
                 let path = format!("{dir}/{name}");
-                if !fits(&path) {
+                let new = renamed(&path);
+                if !path_ok(&new) || prefix + 1 + new.len() > DISK_PATH_MAX {
                     return Ok(false);
                 }
                 if entry.file_type()?.is_dir() {
@@ -669,7 +679,7 @@ impl Files {
                 Err(e) => return Err(e.into()),
             };
             self.check_work_parents(&path)?;
-            self.make_way(&path, None)?;
+            self.make_way(&path, None, false)?;
             self.core.admit_import(&path, &tmp.0, base, body).map_err(Error::from_engine)?
         };
         accepted(version);

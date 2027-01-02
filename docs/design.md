@@ -84,14 +84,21 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   the version it opened, and is shared as an edit made apart: both stay, one under a conflict
   name. Writing it into the new version instead would replace that with a mix of the two. A
   file that a program keeps open in `work`, such as a log, stays there while it is open, so a
-  change from another device likewise becomes a conflict with what is written next.
+  change from another device likewise becomes a conflict with what is written next. A file
+  that is closed after its name came to show another version keeps its own until the system
+  forgets it: a program that mapped it can still have pages to read and to write. At most 256
+  closed files are kept so.
 - Folder changes, deletes and renames are recorded at once. A rename moves no data. A folder
   cannot be renamed to where a path below it would be longer than 1,024 bytes: those files
-  would be deleted under the old name and fit under no new one.
+  would be deleted under the old name and fit under no new one. Nor to where a file in `work`
+  would have a longer path than its disk takes, which on a Mac is 1,023 bytes with the path of
+  `work` itself: the file could be neither opened nor shared. The scan passes over such a path
+  and logs it, and shares the other files.
 - A Mac's disk takes `README.md` and `Readme.md` for one name, and so the two ways of writing
   an accented letter. A pool tells them apart, so `work` can hold only one of such files at a
   time. Before one is put there, a shared copy of the other is removed, and a folder that holds
-  only files of this device takes the wanted spelling. While the other is still being changed,
+  only files of this device takes the wanted spelling. A file takes the place of a folder only
+  if nothing but shared copies was in it, and never renames it. While the other is still being changed,
   the operation waits up to six seconds for it to be shared and then fails. Both can always be
   read. A name that a Mac program writes with the other form of an accent means the file that
   is there, unless the pool holds both forms.
@@ -149,7 +156,8 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   list is not written in full for each file. The log starts with the hash of the `work.json`
   that it continues and counts for no other, so a version without it reads the list as it was
   last written in full. A clean stop writes the list in full and removes the log, which such
-  a version would leave behind when the device leaves the pool. Neither is forced to the disk. A file that a crash leaves without an
+  a version would leave behind when the device leaves the pool. If the list cannot be written
+  then, the log stays. Neither is forced to the disk. A file that a crash leaves without an
   entry counts as new, and is kept beside the version it replaced. At a start, entries whose
   file is gone are dropped, and the scan checks the files again if the list was lost. A copy
   under a name that was never shared, as after a crash right after its folder was renamed, is

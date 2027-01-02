@@ -18,6 +18,26 @@ fn sync(file: &fs::File) -> Res<()> {
     rustix::fs::fsync(file).map_err(|e| error(e.into()))
 }
 
+/// A file that is still being shared can be in the way in the work folder, whose disk takes
+/// names that differ only in case for one. An attempt then gives `None`, and is made again
+/// for a little. Nothing is held between attempts: others go on changing names meanwhile.
+pub(super) async fn naming<T, F: Future<Output = Res<Option<T>>>>(mut once: impl FnMut() -> F) -> Res<T> {
+    for _ in 0..25 {
+        if let Some(done) = once().await? {
+            return Ok(done);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Err(NFS3ERR_EXIST)
+}
+
+fn in_the_way<T>(made: Res<T>) -> Res<Option<T>> {
+    match made {
+        Err(NFS3ERR_JUKEBOX) => Ok(None),
+        made => made.map(Some),
+    }
+}
+
 impl Puddle {
     /// Allows one change. Sharing and switching snapshots wait until it is made.
     pub(super) async fn mutation(&self) -> Res<RwLockReadGuard<'_, ()>> {
@@ -63,22 +83,6 @@ impl Puddle {
             }
         }
         Ok(path)
-    }
-
-    /// Change names under the mount gate. A file that is still being shared can be in the
-    /// way in the work folder, whose disk takes names that differ only in case for one.
-    /// That is waited for a little.
-    async fn naming<T>(&self, mut change: impl FnMut() -> Res<T>) -> Res<T> {
-        for _ in 0..25 {
-            let guard = self.namespace_change().await?;
-            match change() {
-                Err(NFS3ERR_JUKEBOX) => {}
-                r => return r,
-            }
-            drop(guard);
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        Err(NFS3ERR_EXIST)
     }
 
     /// Have a file ready in the work folder, fetching it first if needed. With `empty`
@@ -177,6 +181,64 @@ impl Puddle {
         Ok((Handle::new(id), self.attr(id, &item)))
     }
 
+    /// One attempt to make a file or a folder. See `naming`.
+    pub(super) async fn make(&self, dir: &Handle, name: &filename3<'_>, folder: bool, attr: &sattr3) -> Res<Option<(Handle, fattr3)>> {
+        let _guard = self.namespace_change().await?;
+        in_the_way(self.add(dir, name, folder, attr))
+    }
+
+    /// One attempt to make a link. See `naming`.
+    pub(super) async fn link(&self, dir: &Handle, name: &filename3<'_>, target: &nfspath3<'_>) -> Res<Option<(Handle, fattr3)>> {
+        let target = std::str::from_utf8(target.0.as_ref()).map_err(|_| NFS3ERR_INVAL)?;
+        if target.len() as u64 > crate::index::LINK_MAX {
+            return Err(NFS3ERR_NAMETOOLONG);
+        }
+        let place = || {
+            let path = self.child(dir, name)?;
+            if self.look(&path)?.is_some() { Err(NFS3ERR_EXIST) } else { Ok(path) }
+        };
+        let path = {
+            let _guard = self.mutation().await?;
+            place()?
+        };
+        // Encrypting takes a moment, and must not hold up everything else.
+        let (body, _keep) = self.files.seal_link(&path, target).await?.unzip();
+        let _guard = self.namespace_change().await?;
+        if place()? != path {
+            return Err(NFS3ERR_STALE);
+        }
+        match self.files.add_link(&path, target, body) {
+            Err(FileError::Unavailable) => return Ok(None),
+            made => made?,
+        }
+        self.ids.lock().unwrap().remove(&path);
+        let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
+        let id = self.id_of(&path, &item);
+        Ok(Some((Handle::new(id), self.attr(id, &item))))
+    }
+
+    /// One attempt to rename, which waits for what has to be fetched first. See `naming`.
+    pub(super) async fn move_once(&self, from: &Handle, name: &filename3<'_>, to: &Handle, new: &filename3<'_>) -> Res<Option<()>> {
+        loop {
+            let guard = self.namespace_change().await?;
+            let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
+            let staged = match self.files.move_item(&src, &dst) {
+                Err(FileError::Unavailable) => return Ok(None),
+                r => r?,
+            };
+            if let Some((body, mtime)) = staged {
+                // It leaves the pool, so its contents have to be here first.
+                drop(guard);
+                self.files.stage(&src, body, mtime, false, false, WAIT).await?;
+                continue;
+            }
+            if src != dst {
+                self.ids.lock().unwrap().rename(&src, &dst);
+            }
+            return Ok(Some(()));
+        }
+    }
+
     pub(super) fn delete(&self, path: &str) -> Res<()> {
         self.files.delete_current(path)?;
         self.ids.lock().unwrap().remove(path);
@@ -239,15 +301,16 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn create(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        self.naming(|| self.add(dir, name, false, &attr)).await
+        naming(|| self.make(dir, name, false, &attr)).await
     }
 
     async fn create_exclusive(&self, dir: &Handle, name: &filename3<'_>, _: createverf3) -> Res<Handle> {
-        self.naming(|| self.add(dir, name, false, &sattr3::default()).map(|v| v.0)).await
+        let attr = sattr3::default();
+        naming(|| self.make(dir, name, false, &attr)).await.map(|made| made.0)
     }
 
     async fn mkdir(&self, dir: &Handle, name: &filename3<'_>, attr: sattr3) -> Res<(Handle, fattr3)> {
-        self.naming(|| self.add(dir, name, true, &attr)).await
+        naming(|| self.make(dir, name, true, &attr)).await
     }
 
     async fn remove(&self, dir: &Handle, name: &filename3<'_>) -> Res<()> {
@@ -256,32 +319,7 @@ impl NfsFileSystem for Puddle {
     }
 
     async fn rename<'a>(&self, from: &Handle, name: &filename3<'a>, to: &Handle, new: &filename3<'a>) -> Res<()> {
-        let mut tries = 0;
-        loop {
-            let guard = self.namespace_change().await?;
-            let (src, dst) = (self.child(from, name)?, self.child(to, new)?);
-            let staged = match self.files.move_item(&src, &dst) {
-                // See `naming`.
-                Err(FileError::Unavailable) if tries < 25 => {
-                    tries += 1;
-                    drop(guard);
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    continue;
-                }
-                Err(FileError::Unavailable) => return Err(NFS3ERR_EXIST),
-                r => r?,
-            };
-            if let Some((body, mtime)) = staged {
-                // It leaves the pool, so its contents have to be here first.
-                drop(guard);
-                self.files.stage(&src, body, mtime, false, false, WAIT).await?;
-                continue;
-            }
-            if src != dst {
-                self.ids.lock().unwrap().rename(&src, &dst);
-            }
-            return Ok(());
-        }
+        naming(|| self.move_once(from, name, to, new)).await
     }
 
     async fn symlink<'a>(
@@ -291,29 +329,6 @@ impl NfsFileSystem for Puddle {
         target: &nfspath3<'a>,
         _: &sattr3,
     ) -> Res<(Handle, fattr3)> {
-        let target = std::str::from_utf8(target.0.as_ref()).map_err(|_| NFS3ERR_INVAL)?;
-        if target.len() as u64 > crate::index::LINK_MAX {
-            return Err(NFS3ERR_NAMETOOLONG);
-        }
-        let place = || {
-            let path = self.child(dir, name)?;
-            if self.look(&path)?.is_some() { Err(NFS3ERR_EXIST) } else { Ok(path) }
-        };
-        let path = {
-            let _guard = self.mutation().await?;
-            place()?
-        };
-        // Encrypting takes a moment, and must not hold up everything else.
-        let (body, _keep) = self.files.seal_link(&path, target).await?.unzip();
-        self.naming(|| {
-            if place()? != path {
-                return Err(NFS3ERR_STALE);
-            }
-            self.files.add_link(&path, target, body.clone())?;
-            self.ids.lock().unwrap().remove(&path);
-            let item = self.look(&path)?.ok_or(NFS3ERR_IO)?;
-            let id = self.id_of(&path, &item);
-            Ok((Handle::new(id), self.attr(id, &item)))
-        }).await
+        naming(|| self.link(dir, name, target)).await
     }
 }

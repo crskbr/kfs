@@ -3,7 +3,7 @@
 //! macOS. They keep working after they are renamed, replaced or deleted, and readers keep
 //! seeing the version they opened.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::File,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::Path,
@@ -22,8 +22,13 @@ use nfsstat3::*;
 use super::{Item, Puddle, Res, Type, error, read_at};
 use crate::index::FileBody;
 
+/// How many closed files keep the version they were opened at. A kernel that never says
+/// what it forgot must not make them more.
+const KEPT: usize = 256;
+
 struct Open {
     what: Opened,
+    /// None once it is closed and only kept: see `Files::kept`.
     count: usize,
     /// What it held has been noted, so further writes need not ask.
     noted: bool,
@@ -49,6 +54,11 @@ pub(super) struct Files {
     pub fs: Puddle,
     /// Open files by inode.
     open: Mutex<HashMap<u64, Open>>,
+    /// Files that were closed after the pool came to show another version under their name,
+    /// oldest first. A kernel can still read and write one for a program that mapped it, and
+    /// that must go on meaning the version that was opened. They stay in `open` until the
+    /// kernel forgets them. Taken after `open`.
+    kept: Mutex<VecDeque<u64>>,
 }
 
 pub(super) fn id(ino: u64) -> FileHandleU64 {
@@ -57,7 +67,7 @@ pub(super) fn id(ino: u64) -> FileHandleU64 {
 
 impl Files {
     pub fn new(fs: Puddle) -> Self {
-        Self { fs, open: Default::default() }
+        Self { fs, open: Default::default(), kept: Default::default() }
     }
 
     pub fn opened(&self, ino: u64) -> Option<Opened> {
@@ -116,14 +126,42 @@ impl Files {
 
     pub fn release(&self, ino: u64) {
         let mut open = self.open.lock().unwrap();
-        if let Some(o) = open.get_mut(&ino) {
-            o.count -= 1;
-            if o.count == 0 {
-                match open.remove(&ino) {
-                    Some(Open { what: Opened::Local(file), .. }) => self.pin(&file, false),
-                    _ => self.fs.thaw(ino),
+        let Some(o) = open.get_mut(&ino).filter(|o| o.count > 0) else { return };
+        o.count -= 1;
+        if o.count > 0 {
+            return;
+        }
+        if matches!(o.what, Opened::Remote(..)) && self.fs.parted(ino) {
+            let mut kept = self.kept.lock().unwrap();
+            kept.retain(|k| *k != ino);
+            kept.push_back(ino);
+            while kept.len() > KEPT {
+                let old = kept.pop_front().unwrap_or(ino);
+                if open.get(&old).is_some_and(|o| o.count == 0) {
+                    open.remove(&old);
+                    self.fs.thaw(old);
                 }
             }
+            return;
+        }
+        match open.remove(&ino) {
+            Some(Open { what: Opened::Local(file), .. }) => self.pin(&file, false),
+            _ => self.fs.thaw(ino),
+        }
+    }
+
+    /// Whether the file is open, and not only kept after it was closed.
+    pub fn is_open(&self, ino: u64) -> bool {
+        self.open.lock().unwrap().get(&ino).is_some_and(|o| o.count > 0)
+    }
+
+    /// The kernel has let go of a file, and will not ask for it by this id again.
+    pub fn forget(&self, ino: u64) {
+        let mut open = self.open.lock().unwrap();
+        if open.get(&ino).is_some_and(|o| o.count == 0) {
+            open.remove(&ino);
+            self.fs.thaw(ino);
+            self.kept.lock().unwrap().retain(|k| *k != ino);
         }
     }
 
@@ -175,6 +213,12 @@ impl Files {
                 r => r?,
             };
             let mut open = self.open.lock().unwrap();
+            // Closed already, and written for a program that had mapped it. From here on it is
+            // a file in the work folder like any other.
+            if open.get(&ino).is_some_and(|o| o.count == 0) {
+                open.remove(&ino);
+                self.fs.thaw(ino);
+            }
             match open.get_mut(&ino) {
                 Some(Open { what: Opened::Local(file), .. }) => return Ok((file.clone(), guard)),
                 Some(o) => {
@@ -462,6 +506,56 @@ mod tests {
         std::fs::remove_dir_all(home).ok();
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_file_keeps_its_version_until_the_kernel_forgets_it() {
+        let texts = [("read", "one two"), ("mapped", "one two"), ("unseen", "one two"), ("same", "one two")];
+        let (home, core, files, _stop) = shared("kept", &texts).await;
+        let mut old = Vec::new();
+        for (name, _) in texts {
+            let ino = find(&files, name).await.unwrap();
+            files.open(ino).await.unwrap();
+            old.push(ino);
+        }
+        for (name, _) in &texts[..3] {
+            core.arrive(name, core.shown(name).1, b"theirs").await;
+        }
+        // Nobody looks at the third name before its file is closed.
+        for ((name, _), ino) in texts[..2].iter().zip(&old) {
+            assert_ne!(find(&files, name).await.unwrap(), *ino);
+        }
+        for ino in &old {
+            files.release(*ino);
+        }
+        // A kernel still reads and writes pages for a program that mapped the file.
+        for ino in &old[..3] {
+            assert_eq!(files.read(*ino, 0, 100).await.unwrap(), "one two");
+            assert_eq!(files.getattr(*ino).unwrap().size, 7);
+            assert!(!files.is_open(*ino));
+        }
+        assert_ne!(find(&files, "unseen").await.unwrap(), old[2]);
+        files.write(old[1], 4, b"2").await.unwrap();
+        files.write(old[2], 4, b"2").await.unwrap();
+        files.forget(old[0]);
+        assert!(matches!(files.read(old[0], 0, 100).await, Err(NFS3ERR_STALE)));
+        // Nothing is held for one that was closed as its name shows it, or written since.
+        assert!(old.iter().all(|ino| files.opened(*ino).is_none()));
+        assert!(files.fs.frozen.lock().unwrap().open.is_empty());
+
+        eventually("the changes are shared", async || core.unshared().await.unwrap() == 0 && core.saved().await).await;
+        let found = all(&files).await;
+        let of = |name: &str| {
+            let mut texts: Vec<_> = found.iter().filter(|(n, _)| n.starts_with(name)).map(|(_, t)| t.as_str()).collect();
+            texts.sort();
+            texts
+        };
+        assert_eq!(of("read"), ["theirs"]);
+        assert_eq!(of("mapped"), ["one 2wo", "theirs"]);
+        assert_eq!(of("unseen"), ["one 2wo", "theirs"]);
+        assert_eq!(of("same"), ["one two"]);
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+    }
+
     /// A pool as Linux can make it, on a disk that takes the names of each pair for one.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
@@ -479,6 +573,10 @@ mod tests {
         // Left in the work folder by a folder of another spelling.
         std::fs::create_dir(home.join("work/docs")).unwrap();
         std::fs::write(home.join("work/docs/.DS_Store"), "").unwrap();
+        // A file cannot take the folder's place, and must not respell it on the way.
+        assert!(matches!(create(&files, "DOCS").await, Err(NFS3ERR_EXIST)));
+        let spelled = |name: &str| std::fs::read_dir(home.join("work")).unwrap().flatten().any(|e| e.file_name() == name);
+        assert!(spelled("docs"), "the folder was renamed for a file that was then refused");
         let read = async |want: &[(&str, &str)]| {
             for (name, want) in want {
                 assert_eq!(text(&files, name).await.as_deref(), Some(*want), "{name}");
@@ -520,7 +618,15 @@ mod tests {
             assert!(find(&files, "docs/f").await.is_err() && find(&files, "docs/new").await.is_err());
             eventually("the changes are shared", quiet).await;
         }
-        assert_eq!(core.with_tree(|t| t.file_count()), 6);
+        // A folder of which all is shared gives way to a file, once nothing else is in it.
+        assert!(spelled("Docs"));
+        assert!(matches!(create(&files, "docs").await, Err(NFS3ERR_EXIST)));
+        std::fs::remove_file(home.join("work/Docs/.DS_Store")).unwrap();
+        save(&files, "docs", "a file").await.unwrap();
+        assert!(spelled("docs"));
+        read(&[("docs", "a file"), ("Docs/f", "in Docs again"), ("Docs/new", "new in Docs")]).await;
+        eventually("the change is shared", quiet).await;
+        assert_eq!(core.with_tree(|t| t.file_count()), 7);
         core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }
@@ -542,6 +648,19 @@ mod tests {
             assert_eq!(text(&files, &format!("{fits}{name}")).await.as_deref(), Some(want));
         }
         assert_eq!(core.with_tree(|t| t.file_count()), 3);
+
+        // A Mac's disk counts the work folder's own path too. The pool could hold this one.
+        if cfg!(target_os = "macos") {
+            let deep = format!("/{0}/{0}/{0}", "n".repeat(250));
+            core.arrive(&format!("c{deep}/near"), None, b"near").await;
+            save(&files, &format!("c{deep}/new"), "new").await.unwrap();
+            let long = "d".repeat(200);
+            assert!(crate::index::path_ok(&format!("{long}{deep}/new")));
+            assert!(matches!(rename(&files, "c", &long).await, Err(NFS3ERR_NAMETOOLONG)));
+            assert_eq!(text(&files, &format!("c{deep}/new")).await.as_deref(), Some("new"));
+            eventually("the new file is shared", async || core.unshared().await.is_ok_and(|n| n == 0) && core.saved().await).await;
+            assert_eq!(core.with_tree(|t| t.file_count()), 6);
+        }
         core.stop(Instant::now()).await;
         std::fs::remove_dir_all(home).ok();
     }

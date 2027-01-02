@@ -6,7 +6,7 @@
 //!
 //! A version of Puddle that does not know the log reads the list as it was last written in
 //! full. That is what a crash left behind before there was a log.
-use std::{collections::HashMap, io::Write};
+use std::{collections::HashMap, fs::File, io::Write, path::Path};
 
 use anyhow::Result;
 
@@ -18,6 +18,17 @@ const LOG_MAX: u64 = 1 << 20;
 
 fn header(list: &[u8]) -> String {
     format!("{}\n", blake3::hash(list).to_hex())
+}
+
+/// Add a line to the log, which is `len` long. A line that is there in part would hide the
+/// ones after it, so what a failed write left is cut off again. Only if that fails too
+/// does the log go, with what it said.
+fn append(log: &Path, file: &File, len: u64, write: impl FnOnce(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+    write(file).inspect_err(|_| {
+        if file.set_len(len).is_err() {
+            std::fs::remove_file(log).ok();
+        }
+    })
 }
 
 impl Core {
@@ -57,13 +68,22 @@ impl Core {
 
     /// Write the whole list, and start the log again.
     pub(super) fn persist_staged(&self, durable: bool) -> Result<()> {
+        self.write_staged(durable, true)
+    }
+
+    fn write_staged(&self, durable: bool, log: bool) -> Result<()> {
         let _one = self.worklog.lock().unwrap();
         let bytes = serde_json::to_vec(&self.state.read().unwrap().staged)?;
-        let (list, log) = (self.set.home.join("work.json"), self.set.home.join("work.log"));
+        let (list, changes) = (self.set.home.join("work.json"), self.set.home.join("work.log"));
+        // If this fails, the old list and its log still say what they did.
         if durable { write_durable(&list, &bytes) } else { write_private(&list, &bytes) }?;
+        if !log {
+            std::fs::remove_file(&changes).ok();
+            return Ok(());
+        }
         // Until this is done the old log is there, which does not count for the new list.
-        write_private(&log, header(&bytes).as_bytes()).inspect_err(|_| {
-            std::fs::remove_file(&log).ok();
+        write_private(&changes, header(&bytes).as_bytes()).inspect_err(|_| {
+            std::fs::remove_file(&changes).ok();
         })
     }
 
@@ -74,11 +94,12 @@ impl Core {
     }
 
     /// Write the list in full and leave no log, for a version that does not know it: that
-    /// one would neither read the log nor delete it when the device leaves the pool.
+    /// one would neither read the log nor delete it when the device leaves the pool. If
+    /// the list cannot be written, the log stays: it is all that says what changed.
     pub(super) fn close_staged(&self) {
-        self.save_staged();
-        let _one = self.worklog.lock().unwrap();
-        std::fs::remove_file(self.set.home.join("work.log")).ok();
+        if let Err(e) = self.write_staged(false, false) {
+            tracing::warn!("saving the list of files being edited: {e:#}");
+        }
     }
 
     /// Save what the list says about one file now. It is not forced to the disk: after a
@@ -89,20 +110,17 @@ impl Core {
         line.push('\n');
         let log = self.set.home.join("work.log");
         match std::fs::File::options().append(true).open(&log) {
-            Ok(mut file) if file.metadata()?.len() < LOG_MAX => Ok(file.write_all(line.as_bytes()).inspect_err(|_| {
-                // A line that is there in part would hide the ones after it.
-                std::fs::remove_file(&log).ok();
-            })?),
-            Ok(_) => {
-                drop(one);
-                self.persist_staged(false)
+            Ok(file) => {
+                let len = file.metadata()?.len();
+                if len < LOG_MAX {
+                    return Ok(append(&log, &file, len, |mut file| file.write_all(line.as_bytes()))?);
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                drop(one);
-                self.persist_staged(false)
-            }
-            Err(e) => Err(e.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
+        drop(one);
+        self.persist_staged(false)
     }
 
     pub(super) fn save_one(&self, path: &str) {
@@ -223,6 +241,49 @@ mod tests {
         core.unstage("g");
         assert_eq!(names(serde_json::from_slice(&std::fs::read(home.join("work.json")).unwrap()).unwrap()), ["f", "gone"]);
         assert_eq!(names(core.load_staged()), ["f"]);
+        drop(_gate);
+        end(home, core).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_is_kept_when_nothing_better_could_be_written() {
+        let (home, work, core, _stop) = pool(&[("f", "one"), ("g", "one more")]).await;
+        let _gate = core.mount_gate.write().await;
+        core.save_staged();
+        let (list, log) = (home.join("work.json"), home.join("work.log"));
+        // Only the log knows of this one.
+        std::fs::write(work.join("h"), "one").unwrap();
+        {
+            let mut st = core.state.write().unwrap();
+            let same = st.staged["f"].clone();
+            st.staged.insert("h".into(), same);
+        }
+        core.save_one("h");
+        let names = |staged: HashMap<String, Staged>| {
+            let mut names: Vec<_> = staged.into_keys().collect();
+            names.sort();
+            names
+        };
+        // The disk is full in the middle of a line.
+        let (file, len) = (File::options().append(true).open(&log).unwrap(), log.metadata().unwrap().len());
+        let cut = |mut file: &File| file.write_all(b"[\"f\",nu").and(Err(std::io::ErrorKind::StorageFull.into()));
+        assert!(append(&log, &file, len, cut).is_err());
+        assert_eq!(names(core.load_staged()), ["f", "g", "h"], "what the log said before is lost with the line");
+        core.save_one("g");
+        assert_eq!(names(core.load_staged()), ["f", "g", "h"]);
+        // The list cannot be written when the device stops.
+        let old = std::fs::read(&list).unwrap();
+        std::fs::remove_file(&list).unwrap();
+        std::fs::create_dir(&list).unwrap();
+        std::fs::write(list.join("in the way"), "").unwrap();
+        core.close_staged();
+        assert!(log.exists(), "it is all that says that h is being edited");
+        std::fs::remove_dir_all(&list).unwrap();
+        std::fs::write(&list, old).unwrap();
+        assert_eq!(names(core.load_staged()), ["f", "g", "h"]);
+        core.close_staged();
+        assert!(!log.exists());
+        assert_eq!(names(serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap()), ["f", "g", "h"]);
         drop(_gate);
         end(home, core).await;
     }

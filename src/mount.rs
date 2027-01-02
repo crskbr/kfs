@@ -274,6 +274,26 @@ impl Puddle {
         frozen.left.remove(&id);
     }
 
+    /// Whether a file that is being closed is not, or may not be, what its name shows by now.
+    /// Nothing may have looked at the name since the other version arrived, so this does.
+    fn parted(&self, id: u64) -> bool {
+        let mut frozen = self.frozen.lock().unwrap();
+        if frozen.left.contains_key(&id) {
+            return true;
+        }
+        let Some(plain) = frozen.open.get(&id).copied() else { return false };
+        // Deleted or replaced here. Nothing can be written through it any more.
+        let Some((path, _)) = self.ids.lock().unwrap().path(id) else { return false };
+        // Names are changing just now. Whoever uses it later finds out under the gate.
+        let Ok(_gate) = self.core.mount_gate.try_read() else { return true };
+        if self.still(&path, &plain) {
+            return false;
+        }
+        self.ids.lock().unwrap().detach(id);
+        frozen.left.insert(id, path);
+        true
+    }
+
     /// The path an open file had when the pool came to show another version there.
     fn left(&self, id: u64) -> Option<String> {
         self.frozen.lock().unwrap().left.get(&id).cloned()

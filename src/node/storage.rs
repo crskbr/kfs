@@ -324,15 +324,32 @@ fn unknown_folders(root: &Path, known: impl Fn(&str) -> bool) -> Vec<String> {
     out
 }
 
+/// A path in the work folder that its disk does not take, for being too long. It is said
+/// once: every scan comes by again.
+fn unreachable(path: &Path) {
+    static SAID: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap();
+    let said = said.get_or_insert_default();
+    if said.len() < 64 && said.insert(path.to_path_buf()) {
+        tracing::warn!("{} has a longer path than this disk takes, so it cannot be shared from here", path.display());
+    }
+}
+
 /// List regular files. Private names and symlinks are skipped, so a link inside the
-/// folder can never expose something outside it.
+/// folder can never expose something outside it. So is what the disk has no path for: one
+/// such file must not keep all the others from being shared.
 fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
+    let too_long = |e: &std::io::Error| e.kind() == std::io::ErrorKind::InvalidFilename;
     let mut out = HashMap::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         let list = match std::fs::read_dir(&dir) {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
+            Err(e) if too_long(&e) && dir != root => {
+                unreachable(&dir);
+                continue;
+            }
             Err(e) => return Err(e).with_context(|| dir.display().to_string()),
         };
         for entry in list {
@@ -343,6 +360,10 @@ fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
             let meta = match std::fs::symlink_metadata(entry.path()) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if too_long(&e) => {
+                    unreachable(&entry.path());
+                    continue;
+                }
                 Err(e) => return Err(e).with_context(|| entry.path().display().to_string()),
             };
             if meta.is_dir() {
@@ -1151,7 +1172,7 @@ impl Core {
             let mut tries = 0;
             let _gate = loop {
                 let gate = self.mount_gate.write().await;
-                match self.make_room(path, None) {
+                match self.make_room(path, None, false) {
                     Ok(()) => break gate,
                     // Being shared under another spelling. The caller waits less long than this.
                     Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy && tries < 25 => tries += 1,
@@ -3243,6 +3264,26 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_ne!(stat(&replacement.metadata().unwrap()), clean);
         assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&clean).unwrap()).unwrap(), clean);
+    }
+
+    #[test]
+    fn a_path_that_the_disk_does_not_take_leaves_the_other_files_to_share() {
+        let root = std::env::temp_dir().join(format!("puddle-deep-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("other"), "other").unwrap();
+        // As deep as the disk takes, and then moved beyond that by a longer name on the way.
+        let room = crate::files::DISK_PATH_MAX - root.canonicalize().unwrap().as_os_str().len() - "/a/deep".len();
+        let mut dir = root.join("a");
+        for _ in 0..room / 201 {
+            dir.push("n".repeat(200));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("deep"), "deep").unwrap();
+        assert_eq!(scan(&root).unwrap().len(), 2);
+        std::fs::rename(root.join("a"), root.join("b".repeat(250))).unwrap();
+        let found = scan(&root).unwrap();
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["other"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
