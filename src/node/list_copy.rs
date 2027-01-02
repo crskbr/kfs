@@ -255,6 +255,11 @@ impl Copied {
         *self.recover.lock().unwrap() = Some(Recover::default());
     }
 
+    #[cfg(test)]
+    pub(super) fn recovered(&self) {
+        *self.recover.lock().unwrap() = None;
+    }
+
     pub(super) fn met(&self) {
         if let Some(r) = self.recover.lock().unwrap().as_mut() {
             let now = Instant::now();
@@ -392,12 +397,13 @@ impl Core {
     }
 
     /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`, and only
-    /// of a list that is saved: what others dropped from it without a history is saved with it.
+    /// once what others dropped from it without a history is saved. It does not wait for the list
+    /// itself to be saved, which is hardly ever up to date while many files are added.
     pub(super) async fn copy_list(&self, now: bool) -> Result<()> {
         let Some((id, key)) = self.pool_key().filter(|_| !self.set.transient) else { return Ok(()) };
         let (generation, parts, older) = {
             let st = self.state.read().unwrap();
-            if !now && st.published != st.generation { return Ok(()) }
+            if !now && !st.spared.is_saved() { return Ok(()) }
             if let Some((generation, key, at)) = *self.copied.last.lock().unwrap()
                 && ((generation, key) == (st.generation, id) || !now && at.elapsed() < EVERY)
             {

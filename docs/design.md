@@ -164,7 +164,31 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 
 - Opening a file to write copies it into `work` first, which may download it. Opening it to
   replace all of it skips the download.
-- Folder changes, deletes and renames are recorded at once. A rename moves no data.
+- An open file keeps the version it was opened at. When another device changes the file, its
+  name gets a new file ID and shows the new version to whoever opens it from then on, as when a
+  file is replaced on a disk. A write through the file that was open before goes to a copy of
+  the version it opened, and is shared as an edit made apart: both stay, one under a conflict
+  name. Writing it into the new version instead would replace that with a mix of the two. A
+  file that a program keeps open in `work`, such as a log, stays there while it is open, so a
+  change from another device likewise becomes a conflict with what is written next. A file
+  that is closed after its name came to show another version keeps its own until the system
+  forgets it: a program that mapped it can still have pages to read and to write. At most 256
+  closed files are kept so.
+- Folder changes, deletes and renames are recorded at once. A rename moves no data. A folder
+  cannot be renamed to where a path below it would be longer than 1,024 bytes: those files
+  would be deleted under the old name and fit under no new one. Nor to where a file in `work`
+  would have a longer path than its disk takes, which on a Mac is 1,023 bytes with the path of
+  `work` itself: the file could be neither opened nor shared. The scan passes over such a path
+  and logs it, and shares the other files. What it passed over counts as not shared, for the
+  status and before the device leaves.
+- A Mac's disk takes `README.md` and `Readme.md` for one name, and so the two ways of writing
+  an accented letter. A pool tells them apart, so `work` can hold only one of such files at a
+  time. Before one is put there, a shared copy of the other is removed, and a folder that holds
+  only files of this device takes the wanted spelling. A file takes the place of a folder only
+  if nothing but shared copies was in it, and never renames it. While the other is still being changed,
+  the operation waits up to six seconds for it to be shared and then fails. A file cannot be
+  moved into the folder whose place it has. Both can always be read. A name that a Mac program writes with the other form of an accent means the file that
+  is there, unless the pool holds both forms.
 - Deletions are counted, and past a limit refused until the user answers. Holding them back from
   other devices instead would also hold back the edits made after them. Ordinary devices keep
   the count in memory. A phone stops whenever the app goes into the background, so it saves
@@ -212,8 +236,28 @@ is a plain file in `work`. Anything else is decrypted as it is read.
 - The readable copy normally goes away about a minute after the last change. This spares
   editors that save often from encrypting and decrypting each time. When Puddle stops,
   it removes unused copies without waiting for that minute. An edit stays until
-  its index is safely on disk. Failed publications are retried. After a restart the scan
-  checks the files again if the list of edits in `work.json` was lost.
+  its index is safely on disk. A copy goes only when the file list has its very version,
+  current or in the history, and the encrypted copy of that is whole on this device, with its
+  file there, or on one that stays. A version that the list had once, which `work.json` notes, and
+  no longer has was replaced: its copy goes too, or an old or deleted file would come back for
+  everybody. The note does not count for a list that came from its copy. A copy of a version
+  that the list never had is all there is of it, and is shared again like a changed file. Failed publications are retried. A file that cannot be
+  encrypted, as when the disk is full, is tried again after ten seconds and then after twice
+  as long each time, up to ten minutes, or at once when it changes.
+- `work.json` lists the files in `work` with the version each started from, which is the
+  one its next version replaces. A change to one file is added to `work.log`, so that the
+  list is not written in full for each file. The log starts with the hash of the `work.json`
+  that it continues and counts for no other, so a version without it reads the list as it was
+  last written in full. A clean stop writes the list in full and removes the log, which such
+  a version would leave behind when the device leaves the pool. If the list cannot be written
+  then, the log stays. Neither is forced to the disk. A file that a crash leaves without an
+  entry counts as new, and is kept beside the version it replaced. At a start, entries whose
+  file is gone are dropped, and the scan checks the files again if the list was lost. After
+  a start from `filelist.bin`, every file whose version that older file list does not have is
+  marked as changed, and the list is written before anything else. Such files wait up to two
+  minutes for the lists of other devices, which may have the version or a later deletion. A copy
+  under a name that was never shared, as after a crash right after its folder was renamed, is
+  removed once its version is in the pool under another name.
 
 `puddle keep` saves paths in the pool's private `keep.json`. They stay on this device.
 A mark belongs to a name, so a rename needs no special handling and a replacement at
@@ -243,9 +287,13 @@ The extension is a thin client. It connects to Puddle on a socket in the app gro
 Only the user can open the socket: it is mode 0600, and Puddle accepts only peers with the same
 user ID. The extension holds no keys and no pool logic, and
 its sandbox gives it no network access. It forwards each file operation,
-and Puddle does the rest. A write is answered only once it is in the `work` folder. When a
+and Puddle does the rest. A write is answered only once it is in the `work` folder. A sync
+hands the file to the drive, which may still have it in its own cache. Emptying that for each
+file makes copying many small files several times slower, and a program cannot ask for it:
+FSKit passes no `F_FULLFSYNC` on. So Puddle empties it once, a second after files were
+synced. When a
 file or folder changes on another device, Puddle tells the extension, which drops what it had
-cached. Linux uses FUSE.
+cached. Linux uses FUSE, where a sync reaches the disk before it is answered.
 
 The CLI has its own control socket. On Linux it uses the pool home if the socket path fits.
 Otherwise it uses a short name under the user's private temporary directory, as on macOS.

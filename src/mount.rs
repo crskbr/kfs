@@ -47,6 +47,9 @@ use crate::{
 /// pieces keep downloading.
 const WAIT: Duration = Duration::from_secs(8);
 const MAX_TRANSFER: u32 = 1 << 20;
+/// How long after a file was synced the drive's own cache is emptied.
+#[cfg(target_os = "macos")]
+const FLUSH_AFTER: Duration = Duration::from_secs(1);
 
 type Res<T> = Result<T, nfsstat3>;
 
@@ -122,6 +125,25 @@ impl Ids {
         }
     }
 
+    /// Take one id off its path. Whatever has it open goes on using it.
+    fn detach(&mut self, id: u64) {
+        if let Some(Some(key)) = self.paths.insert(id, None) {
+            self.ids.remove(&key);
+            self.versions.remove(&id);
+        }
+    }
+
+    /// Give a file's path to an id that is open. Returns the id that had it.
+    fn attach(&mut self, id: u64, path: &str) -> Option<u64> {
+        let key = (path.to_string(), Type::File);
+        let old = self.ids.get(&key).copied().filter(|old| *old != id);
+        self.remove(path);
+        self.detach(id);
+        self.paths.insert(id, Some(key.clone()));
+        self.ids.insert(key, id);
+        old
+    }
+
     fn rename(&mut self, from: &str, to: &str) {
         self.remove(to);
         for key in self.below(from) {
@@ -134,10 +156,29 @@ impl Ids {
     }
 }
 
+/// Files that are open and not in the work folder. Each keeps the version it was opened at.
+/// When the pool comes to show another one at its path, the name gets a new id, as when a
+/// file is replaced on a disk: who opens it from then on reads what is shown, and the old
+/// id stays with those that have it open. Taken before `ids`.
+#[derive(Default)]
+struct Frozen {
+    open: HashMap<u64, crate::crypto::Key>,
+    /// Where an id was when it lost its path in this way.
+    left: HashMap<u64, String>,
+    /// `Core::changes` when the versions were last compared.
+    seen: Option<u64>,
+}
+
 struct Puddle {
     core: Arc<Core>,
     files: Files,
     ids: Mutex<Ids>,
+    frozen: Mutex<Frozen>,
+    /// The drive's cache is about to be emptied.
+    #[cfg(target_os = "macos")]
+    flushing: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(all(test, target_os = "macos"))]
+    flushes: Arc<std::sync::atomic::AtomicUsize>,
     uid: u32,
     gid: u32,
 }
@@ -149,6 +190,7 @@ fn error(e: io::Error) -> nfsstat3 {
         io::ErrorKind::DirectoryNotEmpty => NFS3ERR_NOTEMPTY,
         io::ErrorKind::StorageFull => NFS3ERR_NOSPC,
         io::ErrorKind::PermissionDenied => NFS3ERR_ACCES,
+        io::ErrorKind::InvalidFilename => NFS3ERR_NAMETOOLONG,
         _ => NFS3ERR_IO,
     }
 }
@@ -178,7 +220,139 @@ fn join(dir: &str, name: &str) -> String {
 
 impl Puddle {
     fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
-        Self { files: Files::new(core.clone()), core, ids: Mutex::new(Ids::new()), uid, gid }
+        Self {
+            files: Files::new(core.clone()),
+            core,
+            ids: Mutex::new(Ids::new()),
+            frozen: Default::default(),
+            #[cfg(target_os = "macos")]
+            flushing: Default::default(),
+            #[cfg(all(test, target_os = "macos"))]
+            flushes: Default::default(),
+            uid,
+            gid,
+        }
+    }
+
+    /// A sync leaves what was written in the drive's own cache on a Mac, where a power cut
+    /// can lose it. Emptying that cache for every file makes copying many small files several
+    /// times slower, and a program cannot ask for it either: the system passes no
+    /// `F_FULLFSYNC` on to this volume. So it is emptied once, a moment after files were
+    /// synced, which covers all that was written until then.
+    #[cfg(target_os = "macos")]
+    fn flush_soon(&self) {
+        use std::sync::atomic::Ordering;
+        if self.flushing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (core, flushing) = (self.core.clone(), self.flushing.clone());
+        #[cfg(test)]
+        let flushes = self.flushes.clone();
+        tokio::spawn(self.core.tasks.track(async move {
+            core.tasks.until_stop(tokio::time::sleep(FLUSH_AFTER)).await;
+            // What is synced from here on needs another.
+            flushing.store(false, Ordering::Release);
+            let work = core.set.work.clone();
+            match core.tasks.blocking(move || fs::File::open(work)?.sync_all()).await {
+                Ok(Err(e)) => tracing::warn!("emptying the drive's cache: {e}"),
+                #[cfg(test)]
+                Ok(Ok(())) => drop(flushes.fetch_add(1, Ordering::Relaxed)),
+                _ => {}
+            }
+        }));
+    }
+
+    fn freeze(&self, id: u64, plain: crate::crypto::Key) {
+        let mut frozen = self.frozen.lock().unwrap();
+        frozen.open.insert(id, plain);
+        frozen.seen = None;
+    }
+
+    fn thaw(&self, id: u64) {
+        let mut frozen = self.frozen.lock().unwrap();
+        frozen.open.remove(&id);
+        frozen.left.remove(&id);
+    }
+
+    /// Whether a file that is being closed is not, or may not be, what its name shows by now.
+    /// Nothing may have looked at the name since the other version arrived, so this does.
+    fn parted(&self, id: u64) -> bool {
+        let mut frozen = self.frozen.lock().unwrap();
+        if frozen.left.contains_key(&id) {
+            return true;
+        }
+        let Some(plain) = frozen.open.get(&id).copied() else { return false };
+        // Deleted or replaced here. Nothing can be written through it any more.
+        let Some((path, _)) = self.ids.lock().unwrap().path(id) else { return false };
+        // Names are changing just now. Whoever uses it later finds out under the gate.
+        let Ok(_gate) = self.core.mount_gate.try_read() else { return true };
+        if self.still(&path, &plain) {
+            return false;
+        }
+        self.ids.lock().unwrap().detach(id);
+        frozen.left.insert(id, path);
+        true
+    }
+
+    /// The path an open file had when the pool came to show another version there.
+    fn left(&self, id: u64) -> Option<String> {
+        self.frozen.lock().unwrap().left.get(&id).cloned()
+    }
+
+    /// Whether what is at `path` is still the version `plain`, or a copy of it being edited.
+    fn still(&self, path: &str, plain: &crate::crypto::Key) -> bool {
+        match self.files.look(path) {
+            Ok(Some(Item::Remote { body, .. })) => body.plain == *plain,
+            Ok(Some(Item::Local { meta, .. })) => meta.is_file() && self.core.seen(path).1 == Some(*plain),
+            Ok(_) => false,
+            // Not known to have changed.
+            Err(_) => true,
+        }
+    }
+
+    /// Take open files off the paths that show another version by now. The caller holds the
+    /// mount gate, so no name changes meanwhile.
+    fn retire(&self) {
+        let mut frozen = self.frozen.lock().unwrap();
+        let now = *self.core.changes.borrow();
+        if frozen.open.is_empty() || frozen.seen == Some(now) {
+            return;
+        }
+        frozen.seen = Some(now);
+        let open: Vec<(u64, String)> = {
+            let ids = self.ids.lock().unwrap();
+            frozen.open.keys().filter_map(|id| Some((*id, ids.path(*id)?.0))).collect()
+        };
+        for (id, path) in open {
+            if !self.still(&path, &frozen.open[&id]) {
+                self.ids.lock().unwrap().detach(id);
+                frozen.left.insert(id, path);
+            }
+        }
+    }
+
+    /// The same for one file, when a change is about to be made through it.
+    fn retire_one(&self, id: u64, path: &str) {
+        let mut frozen = self.frozen.lock().unwrap();
+        if frozen.open.contains_key(&id) {
+            self.ids.lock().unwrap().detach(id);
+            frozen.left.insert(id, path.to_string());
+        }
+    }
+
+    /// An open file was put into the work folder at `path`, which is its name from now on.
+    fn adopt(&self, id: u64, path: &str) {
+        let mut frozen = self.frozen.lock().unwrap();
+        frozen.open.remove(&id);
+        frozen.left.remove(&id);
+        if let Some(old) = self.ids.lock().unwrap().attach(id, path)
+            && frozen.open.contains_key(&old)
+        {
+            frozen.left.insert(old, path.to_string());
+        }
+        drop(frozen);
+        // The folder lists another id for the name from here on.
+        self.core.changed();
     }
 
     fn look(&self, path: &str) -> Res<Option<Item>> {
@@ -208,6 +382,7 @@ impl Puddle {
     }
 
     fn children(&self, path: &str) -> Res<BTreeMap<String, Type>> {
+        self.retire();
         Ok(self.files.children(path)?)
     }
 
@@ -294,6 +469,7 @@ impl NfsReadFileSystem for Puddle {
 
     async fn lookup(&self, dir: &FileHandleU64, name: &filename3<'_>) -> Result<FileHandleU64, nfsstat3> {
         let _gate = self.core.mount_gate.read().await;
+        self.retire();
         let folder = self.folder(dir.as_u64())?;
         let name = std::str::from_utf8(name.0.as_ref()).map_err(|_| NFS3ERR_NOENT)?;
         match name {
@@ -301,10 +477,10 @@ impl NfsReadFileSystem for Puddle {
             ".." => return Ok(FileHandleU64::new(self.parent_id(&folder))),
             _ => {}
         }
-        let path = join(&folder, name);
-        if name.contains('/') || !crate::index::path_ok(&path) {
+        if name.contains('/') || !crate::index::path_ok(&join(&folder, name)) {
             return Err(NFS3ERR_NOENT);
         }
+        let path = self.named(&folder, name)?;
         let item = self.look(&path)?.ok_or(NFS3ERR_NOENT)?;
         Ok(FileHandleU64::new(self.id_of(&path, &item)))
     }

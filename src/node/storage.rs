@@ -110,6 +110,13 @@ const BUSY: Duration = Duration::from_secs(5 * 60);
 const BUSY_RATE: u64 = 256 << 10;
 /// Changes through the mount can wait while a file up to this size is copied.
 const QUICK: u64 = 64 << 20;
+/// How long a file that could not be shared waits for the next try, and at most.
+const RETRY: Duration = Duration::from_secs(10);
+const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// Files that could not be shared: as what they were found, when to try again, and the wait
+/// that led there.
+type Failed = HashMap<String, (Meta, Instant, Duration)>;
 /// Copies in flight share this many units, one unit per piece (see `units`).
 const BUDGET: u64 = 32;
 /// Candidates looked up in one pass over the wanted list.
@@ -224,7 +231,7 @@ pub struct Item {
 // time so those writes, replacements and chmod do not look clean. Old work.json
 // entries lack this fingerprint and must be checked again before eviction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Meta(u64, u128, #[serde(default)] Option<(u64, i64, i64, u32)>);
+pub(super) struct Meta(u64, u128, #[serde(default)] Option<(u64, i64, i64, u32)>);
 
 /// A readable file in the work folder.
 #[derive(Clone, Serialize, Deserialize)]
@@ -244,6 +251,13 @@ pub struct Staged {
     /// The index generation that includes it.
     #[serde(skip)]
     generation: u64,
+    /// The file list has had the version that the file was last equal to. If it is not there
+    /// any more, the pool has replaced it. Says nothing of a list that came from its copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) known: bool,
+    /// What `clean` was before a restored list turned out not to have the version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lost: Option<Meta>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -253,15 +267,43 @@ struct Pending {
 }
 
 impl Staged {
+    /// Whether the file was equal to `base` when it was last looked at.
+    pub(super) fn is_clean(&self) -> bool {
+        self.clean.is_some()
+    }
+
+    /// Have the file count as changed, so that it is shared again.
+    pub(super) fn forget_clean(&mut self) {
+        self.lost = self.clean.take();
+        self.known = false;
+    }
+
+    /// The list has the version after all: another device had it.
+    pub(super) fn found(&mut self) {
+        self.clean = self.lost.take();
+        self.known = true;
+    }
+
+    /// As before the list with the last import was saved.
+    #[cfg(test)]
+    pub(super) fn unpublish(&mut self, previous: Option<Key>) {
+        self.pending = Some(Pending { previous, exec: false });
+    }
+
     fn recover(&mut self, record: Option<&Record>) {
         let Some(pending) = self.pending.take() else { return };
         // A crash may have occurred on either side of the index rename.
-        let committed = record.is_some_and(|r| r.heads.iter().any(|h| {
-            matches!(&h.body, Body::File(f) if Some(f.plain) == self.base && f.exec == pending.exec)
-        }));
+        let committed = record.is_some_and(|r| {
+            let is = |f: &FileBody| Some(f.plain) == self.base && f.exec == pending.exec;
+            // Others may have replaced it since. If what it replaced is still current, it is an
+            // older version with the same contents that is in the history.
+            let replaced = pending.previous.is_some_and(|p| !r.files().any(|f| f.plain == p));
+            r.files().any(is) || replaced && r.past.iter().any(|p| is(&p.body))
+        });
         if !committed {
             self.base = pending.previous;
             self.clean = None;
+            self.known = false;
         }
     }
 }
@@ -324,15 +366,39 @@ fn unknown_folders(root: &Path, known: impl Fn(&str) -> bool) -> Vec<String> {
     out
 }
 
+/// A path in the work folder that its disk does not take, for being too long. It is said
+/// once: every scan comes by again. Returns 1 if a pool could hold the path, and so what is
+/// there counts as not shared. Longer ones are never shared, from any disk.
+fn unreachable(root: &Path, path: &Path) -> usize {
+    if !path.strip_prefix(root).ok().and_then(Path::to_str).is_some_and(crate::index::path_ok) {
+        return 0;
+    }
+    static SAID: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap();
+    let said = said.get_or_insert_default();
+    if said.len() < 64 && said.insert(path.to_path_buf()) {
+        tracing::warn!("{} has a longer path than this disk takes, so it cannot be shared from here", path.display());
+    }
+    1
+}
+
 /// List regular files. Private names and symlinks are skipped, so a link inside the
-/// folder can never expose something outside it.
-fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
+/// folder can never expose something outside it. So is what the disk has no path for: one
+/// such file must not keep all the others from being shared. How many paths that were is
+/// returned too, since nothing below them is known to be shared.
+fn scan(root: &Path) -> Result<(HashMap<String, Meta>, usize)> {
+    let too_long = |e: &std::io::Error| e.kind() == std::io::ErrorKind::InvalidFilename;
+    let mut passed = 0;
     let mut out = HashMap::new();
     let mut todo = vec![root.to_path_buf()];
     while let Some(dir) = todo.pop() {
         let list = match std::fs::read_dir(&dir) {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => continue,
+            Err(e) if too_long(&e) && dir != root => {
+                passed += unreachable(root, &dir);
+                continue;
+            }
             Err(e) => return Err(e).with_context(|| dir.display().to_string()),
         };
         for entry in list {
@@ -343,6 +409,10 @@ fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
             let meta = match std::fs::symlink_metadata(entry.path()) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if too_long(&e) => {
+                    passed += unreachable(root, &entry.path());
+                    continue;
+                }
                 Err(e) => return Err(e).with_context(|| entry.path().display().to_string()),
             };
             if meta.is_dir() {
@@ -355,7 +425,27 @@ fn scan(root: &Path) -> Result<HashMap<String, Meta>> {
             }
         }
     }
-    Ok(out)
+    Ok((out, passed))
+}
+
+/// Whether the pool has a version for good, so that a readable copy of it may go: its
+/// encrypted copy is whole here or on a device that stays. `None` if the file list does not
+/// know the version among these records. The readable copy may then be all there is of it.
+pub(super) fn kept<'a>(st: &State, records: impl IntoIterator<Item = &'a Record>, plain: Key) -> Option<bool> {
+    let mut known = None;
+    for record in records {
+        let heads = record.heads.iter().filter_map(|h| match &h.body {
+            Body::File(f) => Some(f),
+            _ => None,
+        });
+        for f in heads.chain(record.past.iter().map(|p| &p.body)).filter(|f| f.plain == plain) {
+            if st.has_file(f) || st.file_backed_up(f) {
+                return Some(true);
+            }
+            known = Some(false);
+        }
+    }
+    known
 }
 
 /// Marks a blob as being copied. The mark goes away however the copy ends,
@@ -710,12 +800,7 @@ impl Core {
             self.copied.recover();
         }
         let keep_unknown = list_copy::keep_unknown(&self.set.home, now_ms(), wire::Puddle::local().build * 1000);
-        let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b)
-                .inspect_err(|e| tracing::warn!("work.json is damaged; checking the files in the work folder again: {e}"))
-                .ok())
-            .unwrap_or_default();
+        let mut staged = self.load_staged();
         let spared = spared::Spared::load(&self.set.home, &ring)?;
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
@@ -752,8 +837,7 @@ impl Core {
             st.departed_since = departed_since;
             st.departed_damaged = departed_damaged;
         }
-        let work = self.set.work.clone();
-        let count = match self.tasks.blocking(move || scan(&work)).await? {
+        let count = match self.scan_work().await? {
             Ok(found) => self.count_unindexed(&found),
             // The scan loop retries and reports it. Until then nothing is known to be safe.
             Err(_) => 1,
@@ -777,18 +861,6 @@ impl Core {
         drop(st);
         if changed {
             self.save_staged();
-        }
-    }
-
-    fn persist_staged(&self, durable: bool) -> Result<()> {
-        let bytes = serde_json::to_vec(&self.state.read().unwrap().staged)?;
-        let path = self.set.home.join("work.json");
-        if durable { write_durable(&path, &bytes) } else { write_private(&path, &bytes) }
-    }
-
-    fn save_staged(&self) {
-        if let Err(e) = self.persist_staged(false) {
-            tracing::warn!("saving the list of files being edited: {e:#}");
         }
     }
 
@@ -1212,24 +1284,27 @@ impl Core {
     // ---- editing ----
 
     /// Put a readable copy of a file into the work folder so that it can be changed.
-    /// With `empty`, its contents are about to be replaced and are not fetched.
+    /// With `empty`, its contents are about to be replaced and are not fetched. With `apart`,
+    /// it is the version that a program still has open while the path shows another: what
+    /// the program writes is then an edit of the one it opened.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
+    pub async fn stage(self: &Arc<Self>, path: &str, f: FileBody, mtime: u64, empty: bool, apart: bool) -> Result<()> {
         // In a task of its own: the caller may stop waiting and ask again later.
         let (this, path) = (self.clone(), path.to_string());
         ensure!(!self.tasks.stopping(), "stopping");
-        tokio::spawn(self.tasks.track(async move { this.stage_now(&path, f, mtime, empty).await })).await?
+        tokio::spawn(self.tasks.track(async move { this.stage_now(&path, f, mtime, empty, apart).await })).await?
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool) -> Result<()> {
+    async fn stage_now(&self, path: &str, f: FileBody, mtime: u64, empty: bool, apart: bool) -> Result<()> {
         let lock = self.staging.lock().unwrap().entry(path.to_string()).or_default().clone();
         let _one = lock.lock().await;
         ensure!(!self.tasks.stopping(), "stopping");
         let target = self.set.work.join(path);
         let tmp = self.temp("edit");
         let result = async {
-            if target.try_exists()? {
+            // Not one that the disk takes for the same name: that is another file.
+            if self.in_work(path)? {
                 return Ok(());
             }
             if !empty {
@@ -1248,23 +1323,32 @@ impl Core {
 
             // Fetching can outlive the request. Recheck before creating even the
             // parent folders, so a concurrent rename or deletion stays in effect.
-            let _gate = self.mount_gate.write().await;
+            let mut tries = 0;
+            let _gate = loop {
+                let gate = self.mount_gate.write().await;
+                match self.make_room(path, None, false) {
+                    Ok(()) => break gate,
+                    // Being shared under another spelling. The caller waits less long than this.
+                    Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy && tries < 25 => tries += 1,
+                    Err(e) => return Err(e).with_context(|| format!("{path:?} is in the work folder under another spelling")),
+                }
+                drop(gate);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            };
             let base = Some(f.plain);
             if target.try_exists()? || !self.edits() || self.checkout().is_some()
-                || (!hidden(path) && self.shown(path).1 != base)
+                || (!hidden(path) && !apart && self.shown(path).1 != base)
             {
                 return Ok(());
             }
             std::fs::create_dir_all(target.parent().context("no parent folder")?)?;
-            self.staged_new(path, base);
             // Persist the base before exposing the file. A crash here leaves it dirty.
-            if let Err(e) = self.persist_staged(false) {
+            if let Err(e) = self.note_staged(path, base) {
                 self.unstage(path);
                 return Err(e);
             }
             if let Err(e) = std::fs::hard_link(&tmp, &target) {
                 self.unstage(path);
-                self.save_staged();
                 return Err(e.into());
             }
             // Both link and unlink change ctime. Sample only after the last unlink.
@@ -1273,8 +1357,9 @@ impl Core {
                 let clean = stat(&file.metadata()?);
                 if let Some(s) = self.state.write().unwrap().staged.get_mut(path) {
                     s.clean = Some(clean);
+                    s.known = true;
                 }
-                self.save_staged();
+                self.save_one(path);
             }
             Ok(())
         }
@@ -1392,15 +1477,32 @@ impl Core {
 
     /// Note that a new file in the work folder replaces what is shown at that path.
     pub fn staged_new(&self, path: &str, base: Option<Key>) {
-        let staged = Staged { base, clean: None, pending: None, interim: None, since: Instant::now(), generation: 0 };
-        self.state.write().unwrap().staged.insert(path.to_string(), staged);
+        if let Err(e) = self.note_staged(path, base) {
+            tracing::warn!("saving the list of files being edited: {e:#}");
+        }
+    }
+
+    /// The same, and tell whether it was saved. A file that a crash leaves without this note
+    /// counts as new, and what it replaced is kept beside it as a conflict.
+    fn note_staged(&self, path: &str, base: Option<Key>) -> Result<()> {
+        let staged = Staged { base, clean: None, pending: None, interim: None, since: Instant::now(), generation: 0, known: false, lost: None };
+        let was = self.state.write().unwrap().staged.insert(path.to_string(), staged);
+        // A file that is not listed counts as new too.
+        if base.is_none() && was.is_none() {
+            return Ok(());
+        }
+        self.persist_one(path)
     }
 
     /// Forget a file that left the work folder by deletion or renaming.
     pub fn unstage(&self, path: &str) {
         let mut st = self.state.write().unwrap();
-        st.staged.remove(path);
+        let was = st.staged.remove(path).is_some();
         shrink_map(&mut st.staged);
+        drop(st);
+        if was {
+            self.save_one(path);
+        }
     }
 
     /// Files being edited moved along with their folder.
@@ -1573,7 +1675,8 @@ impl Core {
         let full = self.set.work.join(path);
         let meta = match std::fs::symlink_metadata(&full) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Also where a file of another spelling has the place of its folder on this disk.
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
         // Restoring history must not discard the only durable copy of a pending edit.
@@ -1582,6 +1685,10 @@ impl Core {
             st.staged.get(path).is_some_and(|s| s.clean == Some(stat(&meta)) && s.generation <= st.published)
         };
         ensure!(shared && !self.pins.lock().unwrap().contains_key(&meta.ino()), "{path:?} is being edited; try again in a moment");
+        // Nor the only copy of a version that the pool does not have, or not in full. What is
+        // listed as complete may have lost its file.
+        self.look_for_files(path);
+        ensure!(self.copy_kept(path, &mut None) == Some(true), "the pool does not have {path:?} in full yet; try again in a moment");
         std::fs::remove_file(&full)?;
         self.unstage(path);
         self.prune_work(&full);
@@ -1601,15 +1708,102 @@ impl Core {
         }
     }
 
+    /// The files that are not shared as they are, with the paths that the last scan passed
+    /// over: whatever is below those is not shared either.
     fn count_unindexed(&self, found: &HashMap<String, Meta>) -> usize {
         let st = self.state.read().unwrap();
         found.iter().filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta))).count()
+            + self.passed.load(Ordering::Relaxed)
+    }
+
+    /// List the files in the work folder. The outer error says that this device is stopping.
+    async fn scan_work(&self) -> Result<Result<HashMap<String, Meta>>> {
+        let work = self.set.work.clone();
+        Ok(self.tasks.blocking(move || scan(&work)).await?.map(|(found, passed)| {
+            self.passed.store(passed, Ordering::Relaxed);
+            found
+        }))
+    }
+
+    /// The encrypted copies here of the versions that the copies at `paths` hold, with their
+    /// sizes: what `copy_kept` goes by.
+    fn encrypted<'a>(&self, paths: impl IntoIterator<Item = &'a String>) -> HashMap<Hash, u64> {
+        let records: Vec<(String, &String)> = paths.into_iter().map(|p| (self.shown(p).0, p)).collect();
+        let st = self.state.read().unwrap();
+        let mut copies = HashMap::new();
+        let mut add = |f: &FileBody| {
+            st.all_blobs(f, |h| {
+                copies.extend(st.blobs.get(h).filter(|b| b.complete).map(|b| (*h, b.bytes)));
+                true
+            });
+        };
+        let mut elsewhere = HashSet::new();
+        for (record, path) in records {
+            let Some(base) = st.staged.get(path).and_then(|s| s.base) else { continue };
+            match st.index.records.get(&record) {
+                Some(r) => r.files().chain(st.replaced(&record, r).into_iter().map(|p| &p.body)).filter(|f| f.plain == base).for_each(&mut add),
+                None => drop(elsewhere.insert(base)),
+            }
+        }
+        if !elsewhere.is_empty() {
+            let all = st.index.records.values().flat_map(|r| r.files().chain(r.past.iter().map(|p| &p.body)));
+            all.chain(st.spared.files()).filter(|f| elsewhere.contains(&f.plain)).for_each(&mut add);
+        }
+        copies
+    }
+
+    /// Notice encrypted copies of the version at `path` whose files are gone from the store.
+    fn look_for_files(&self, path: &str) {
+        let copies: Vec<(Hash, u64)> = self.encrypted([&path.to_string()]).into_iter().collect();
+        // In parts, because for many at once the whole folder would be read.
+        for part in copies.chunks(255) {
+            match super::verify::without_file(&self.set.home.join("blobs/data"), part.to_vec(), true) {
+                Ok(lost) => lost.into_iter().for_each(|hash| self.suspect(hash)),
+                Err(e) => tracing::warn!("looking for the files of the copies here: {e}"),
+            }
+        }
+    }
+
+    /// Whether the version that the copy at `path` holds is in the pool for good: see `kept`.
+    /// `elsewhere` is filled when needed, for the copies after this one.
+    pub(super) fn copy_kept(&self, path: &str, elsewhere: &mut Option<HashMap<Key, bool>>) -> Option<bool> {
+        let record = self.shown(path).0;
+        let st = self.state.read().unwrap();
+        // Nothing says what it was equal to, so it stays.
+        let Some((base, known)) = st.staged.get(path).and_then(|s| Some((s.base?, s.known))) else { return Some(false) };
+        // One that was in the list went the way of all old versions: others changed the file
+        // often, or the history has ended. Shared again, it would come back for everybody.
+        let replaced = known.then_some(true);
+        let whole = |f: &FileBody| st.has_file(f) || st.file_backed_up(f);
+        if let Some(r) = st.index.records.get(&record) {
+            // A version that a change dropped without a trace is an old version all the same.
+            return kept(&st, [r], base).or_else(|| st.replaced(&record, r).into_iter()
+                .filter(|p| p.body.plain == base).map(|p| whole(&p.body)).reduce(|a, b| a || b)).or(replaced);
+        }
+        // Nothing is shared under this name: a crash undid the renaming of its folder, or it
+        // was a conflict name. The version may be in the pool under another name.
+        let held = elsewhere.get_or_insert_with(|| {
+            let mut held: HashMap<Key, bool> = HashMap::new();
+            for record in st.index.records.values() {
+                let heads = record.heads.iter().filter_map(|h| match &h.body {
+                    Body::File(f) => Some(f),
+                    _ => None,
+                });
+                for f in heads.chain(record.past.iter().map(|p| &p.body)) {
+                    *held.entry(f.plain).or_default() |= whole(f);
+                }
+            }
+            for f in st.spared.files() {
+                *held.entry(f.plain).or_default() |= whole(f);
+            }
+            held
+        });
+        held.get(&base).copied().or(replaced)
     }
 
     /// Files on disk whose latest contents are not what the pool shows, with their sizes.
     pub(super) async fn unsaved(&self) -> Result<HashMap<String, u64>> {
-        let work = self.set.work.clone();
-        let found = self.tasks.blocking(move || scan(&work)).await??;
+        let found = self.scan_work().await??;
         let tree = self.tree.read().unwrap();
         let st = self.state.read().unwrap();
         let saved = |p: &str, meta: &Meta| {
@@ -1625,8 +1819,7 @@ impl Core {
 
     /// Files on disk that are not shared yet, as of right now.
     pub(crate) async fn unshared(&self) -> Result<usize> {
-        let work = self.set.work.clone();
-        let found = self.tasks.blocking(move || scan(&work)).await??;
+        let found = self.scan_work().await??;
         Ok(self.count_unindexed(&found))
     }
 
@@ -1635,6 +1828,7 @@ impl Core {
         let mut adopted = false;
         // Since when files have been changing without a pause long enough to share them.
         let mut busy: HashMap<String, Instant> = HashMap::new();
+        let mut failed = Failed::new();
         while !self.tasks.stopping() {
             // Only editors publish. A storage member has no key, and a reader's files
             // would be ignored by everyone.
@@ -1642,10 +1836,9 @@ impl Core {
                 if !std::mem::replace(&mut adopted, true) {
                     self.adopt_folders().await;
                 }
-                let work = self.set.work.clone();
-                match self.tasks.blocking(move || scan(&work)).await {
+                match self.scan_work().await {
                     Ok(Ok(found)) => {
-                        self.import(&found, &previous).await;
+                        self.import(&found, &previous, &mut failed).await;
                         self.import_busy(&found, &mut busy).await;
                         self.unindexed.store(self.count_unindexed(&found), Ordering::Relaxed);
                         self.settle(&found, false).await;
@@ -1681,47 +1874,83 @@ impl Core {
 
     #[cfg(test)]
     pub(super) async fn import_now(self: &Arc<Self>) {
-        let found = scan(&self.set.work).unwrap();
-        self.import(&found, &found).await;
+        let found = scan(&self.set.work).unwrap().0;
+        self.import(&found, &found, &mut Failed::new()).await;
     }
 
-    async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>) {
+    /// As when another device's version of a file arrives, replacing `over`.
+    #[cfg(test)]
+    pub(crate) async fn arrive(&self, path: &str, over: Option<Key>, contents: &[u8]) -> Key {
+        let tmp = self.temp("arrive");
+        std::fs::write(&tmp, contents).unwrap();
+        let (f, _keep) = self.seal(&tmp).await.unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+        let author = SecretKey::generate().public();
+        self.edit(|index, _, now| index.write_over(path, over, author, Body::File(f.clone()), now, now));
+        self.rebuild();
+        f.plain
+    }
+
+    /// Share the files that are new or changed. Returns how many were tried.
+    async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>, failed: &mut Failed) -> usize {
+        self.review_lost();
         // Report newly discovered edits before hashing or encrypting any of them.
         self.unindexed.store(self.count_unindexed(found), Ordering::Relaxed);
+        // One that changed since is tried afresh.
+        failed.retain(|p, (meta, ..)| found.get(p) == Some(meta));
+        shrink_map(failed);
+        let now = Instant::now();
         let ready: Vec<(String, Meta)> = {
             let st = self.state.read().unwrap();
             found
                 .iter()
-                .filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta)))
+                .filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta) && s.lost != Some(**meta)))
                 // Wait until a file is unchanged for one full scan: it may still be in
                 // the middle of being copied.
                 .filter(|(p, meta)| previous.get(*p) == Some(meta))
+                .filter(|(p, _)| failed.get(*p).is_none_or(|(_, next, _)| *next <= now))
                 .map(|(p, m)| (p.clone(), *m))
                 .collect()
         };
         if ready.is_empty() {
-            return;
+            return 0;
         }
+        let tried = ready.len();
+        // Reading and encrypting a file again every two seconds helps nobody, for example
+        // while the disk is full. Each failure doubles the wait.
+        let mut note = |done: Option<Result<(String, Meta, bool), tokio::task::JoinError>>| match done {
+            Some(Ok((path, _, true))) => drop(failed.remove(&path)),
+            Some(Ok((path, meta, false))) => {
+                let wait = failed.get(&path).map_or(RETRY, |(.., wait)| (*wait * 2).min(RETRY_MAX));
+                failed.insert(path, (meta, Instant::now() + wait, wait));
+            }
+            _ => {}
+        };
         let mut running = JoinSet::new();
         for (path, meta) in ready {
             while running.len() >= 8 {
-                running.join_next().await;
+                note(running.join_next().await);
             }
             if self.tasks.stopping() {
                 break;
             }
             let this = self.clone();
             running.spawn(self.tasks.track(async move {
-                if let Err(e) = this.import_scanned(&path, meta).await
+                let result = this.import_scanned(&path, meta).await;
+                if let Err(e) = &result
                     && !this.tasks.stopping()
                 {
                     tracing::warn!(path, "cannot share file: {e:#}");
                 }
+                (path, meta, result.is_ok())
             }));
         }
-        while running.join_next().await.is_some() {}
+        while let Some(done) = running.join_next().await {
+            note(Some(done));
+        }
         let _gate = self.mount_gate.write().await;
         self.save_staged();
+        tried
     }
 
     /// Encrypt a work file seen in two successive scans.
@@ -1888,6 +2117,8 @@ impl Core {
             interim: None,
             since: Instant::now(),
             generation,
+            known: true,
+            lost: None,
         };
         st.staged.insert(path.to_string(), staged);
         drop(st);
@@ -2072,14 +2303,14 @@ impl Core {
     }
 
     pub(super) async fn settle_on_stop(&self) {
-        if self.state.read().unwrap().staged.is_empty() {
-            return;
+        if !self.state.read().unwrap().staged.is_empty() {
+            // Use a fresh scan, never paths taken straight from work.json.
+            match scan(&self.set.work) {
+                Ok((found, _)) => self.settle(&found, true).await,
+                Err(e) => tracing::warn!("checking readable copies: {e:#}"),
+            }
         }
-        // Use a fresh scan, never paths taken straight from work.json.
-        match scan(&self.set.work) {
-            Ok(found) => self.settle(&found, true).await,
-            Err(e) => tracing::warn!("checking readable copies: {e:#}"),
-        }
+        self.close_staged();
     }
 
     /// Remove readable copies that are published and no longer in use.
@@ -2107,26 +2338,15 @@ impl Core {
             return;
         }
         // What is listed as complete may have lost its file, and this is the only other copy.
-        let copies = {
-            let st = self.state.read().unwrap();
-            let mut copies = HashMap::new();
-            for (path, _) in &done {
-                let heads = st.index.records.get(path).into_iter().flat_map(|r| &r.heads);
-                for f in heads.filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None }) {
-                    st.all_blobs(f, |h| {
-                        copies.extend(st.blobs.get(h).filter(|b| b.complete).map(|b| (*h, b.bytes)));
-                        true
-                    });
-                }
-            }
-            copies
-        };
+        let copies = self.encrypted(done.iter().map(|(path, _)| path));
         for hash in self.without_file(copies.into_iter().collect(), true).await {
             self.suspect(hash);
         }
         // No change can be made through the mount while this is held.
         let _gate = self.mount_gate.write().await;
         let mut removed = false;
+        // Which versions the pool has in full, under any name. Rarely needed.
+        let mut elsewhere = None;
         for (path, meta) in done {
             use std::os::unix::fs::MetadataExt;
             let full = self.set.work.join(&path);
@@ -2135,17 +2355,18 @@ impl Core {
                 continue;
             }
             // The encrypted copy must be complete before the readable one goes.
-            let base = self.state.read().unwrap().staged.get(&path).and_then(|s| s.base);
-            let stored = {
-                let st = self.state.read().unwrap();
-                st.index.records.get(&path).is_some_and(|r| {
-                    r.heads.iter().map(|h| &h.body).any(|b| {
-                        matches!(b, Body::File(f) if Some(f.plain) == base && st.has_file(f))
-                    }) || !r.heads.iter().any(|h| matches!(&h.body, Body::File(f) if Some(f.plain) == base))
-                })
-            };
-            if !stored {
-                continue;
+            match self.copy_kept(&path, &mut elsewhere) {
+                Some(true) => {}
+                Some(false) => continue,
+                // The file list never had this version, as far as is known: it came from an older
+                // copy of itself. This is then all there is of the version, and it is shared
+                // again like a file that changed.
+                None => {
+                    if let Some(file) = self.state.write().unwrap().staged.get_mut(&path) {
+                        file.clean = None;
+                    }
+                    continue;
+                }
             }
             if std::fs::remove_file(&full).is_ok() {
                 self.state.write().unwrap().staged.remove(&path);
@@ -3521,6 +3742,8 @@ mod tests {
             since: Instant::now(),
             interim: None,
             generation: 5,
+            known: false,
+            lost: None,
         };
         let bytes = serde_json::to_vec(&staged).unwrap();
         let restart = |record: Option<&Record>| {
@@ -3557,7 +3780,7 @@ mod tests {
         symlink(dir.join("outside/secret"), work.join("docs/file-link")).unwrap();
         symlink(dir.join("missing"), work.join("broken")).unwrap();
 
-        let found = scan(&work).unwrap();
+        let found = scan(&work).unwrap().0;
         assert_eq!(found.len(), 1);
         assert_eq!(found["docs/public"], stat(&fs::metadata(work.join("docs/public")).unwrap()));
         fs::remove_dir_all(dir).unwrap();
@@ -3598,6 +3821,90 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_ne!(stat(&replacement.metadata().unwrap()), clean);
         assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&clean).unwrap()).unwrap(), clean);
+    }
+
+    #[tokio::test]
+    async fn a_path_that_the_disk_does_not_take_leaves_the_other_files_to_share() -> Result<()> {
+        use crate::files::DISK_PATH_MAX;
+        let home = std::env::temp_dir().join(format!("puddle-deep-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("one".into()), None)?;
+        std::fs::create_dir_all(home.join("tmp"))?;
+        // So far down that the disk gives up on a path before the pool does. On a Mac that
+        // is not far.
+        let mut work = home.canonicalize()?.join("work");
+        while work.as_os_str().len() + 900 < DISK_PATH_MAX {
+            work.push("w".repeat(200));
+        }
+        std::fs::create_dir_all(work.join("a"))?;
+        std::fs::write(work.join("other"), "other")?;
+        let mut dir = work.join("a");
+        for _ in 0..(DISK_PATH_MAX - work.as_os_str().len() - "/a/deep".len()) / 201 {
+            dir.push("n".repeat(200));
+        }
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("deep"), "deep")?;
+        let found = scan(&work)?;
+        assert_eq!((found.0.len(), found.1), (2, 0));
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        let end = Instant::now() + Duration::from_secs(60);
+        while core.unshared().await? > 0 {
+            assert!(Instant::now() < end, "the files were not shared");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Moved one byte beyond what the disk takes, by a longer name on the way.
+        let over = DISK_PATH_MAX - dir.join("deep").as_os_str().len() + 1;
+        let long = "b".repeat(1 + over);
+        let moved = format!("{long}{}/deep", &dir.strip_prefix(&work)?.to_str().unwrap()[1..]);
+        assert!(crate::index::path_ok(&moved), "the pool could not hold it either");
+        std::fs::rename(work.join("a"), work.join(&long))?;
+        let (found, passed) = scan(&work)?;
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["other"]);
+        assert_eq!(passed, 1);
+        // Whatever is there is not shared, and nobody may be told that all is.
+        assert_eq!(core.unshared().await?, 1);
+        while core.status().unindexed != 1 {
+            assert!(Instant::now() < end, "the status says {} files are not shared", core.status().unindexed);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_shared_is_not_tried_at_every_scan() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("puddle-retry-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("one".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let locked = work.join("locked");
+        std::fs::write(&locked, b"one")?;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        // The test may run as a user that can read anything.
+        if std::fs::read(&locked).is_err() {
+            let (found, mut failed) = (scan(&work)?.0, Failed::new());
+            assert_eq!(core.import(&found, &found, &mut failed).await, 1);
+            assert_eq!(core.import(&found, &found, &mut failed).await, 0, "tried again at the next scan");
+            assert_eq!(failed["locked"].2, RETRY);
+            failed.get_mut("locked").unwrap().1 = Instant::now();
+            assert_eq!(core.import(&found, &found, &mut failed).await, 1);
+            assert_eq!(failed["locked"].2, RETRY * 2);
+            assert!(failed["locked"].1 > Instant::now() + RETRY);
+            // Once it changes it is tried at once.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644))?;
+            let found = scan(&work)?.0;
+            core.import(&found, &found, &mut failed).await;
+            assert!(failed.is_empty());
+            assert!(core.already_imported("locked", found["locked"]));
+        }
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
     }
 
     #[tokio::test]
@@ -3886,7 +4193,7 @@ mod tests {
             core.evict_at(&HashSet::new, HEALTHY_DISK, later).await?;
             assert_eq!(present(), (true, true, true), "no safe backup");
             core.state.write().unwrap().staged.insert("old".into(), Staged {
-                base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0,
+                base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0, known: false, lost: None,
             });
             core.evict_at(&|| storage.clone(), HEALTHY_DISK, later).await?;
             assert_eq!(present(), (true, true, true), "unsettled upload");
@@ -3932,7 +4239,7 @@ mod tests {
 
         // A file being edited keeps its copy, even when the cache is far over its limit.
         core.state.write().unwrap().staged.insert("recent".into(), Staged {
-            base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0,
+            base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0, known: false, lost: None,
         });
         settings::save(&home, settings::Saved { cache: Some(1), ..Default::default() })?;
         core.set.reload();
