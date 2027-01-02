@@ -616,6 +616,15 @@ impl Index {
         }
     }
 
+    /// Makes an old version current again in place of `over`, the one that is shown. Other
+    /// versions stay as conflicts. The newest has the plain name, which this one has to get.
+    pub fn restore(&mut self, path: &str, over: Option<Key>, me: EndpointId, f: FileBody, mtime: u64, now: u64) {
+        let others = self.records.get(path).into_iter().flat_map(|r| &r.heads)
+            .filter(|h| matches!(&h.body, Body::File(g) if Some(g.plain) != over && g.plain != f.plain));
+        let mtime = others.map(|h| h.mtime.saturating_add(1)).fold(mtime, u64::max);
+        self.write_over(path, over, me, Body::File(f), mtime, now);
+    }
+
     /// Number of buckets to split the index into when saving or sending it.
     pub fn buckets(&self) -> usize {
         let n = self.records.len();
@@ -2012,6 +2021,21 @@ mod tests {
         merge_all(&mut a, &b);
         a.write_over("f", Some(plain("bob 2")), id(1), Body::Deleted, 5, 5);
         assert!(a.records["f"].heads.iter().any(|h| h.body == fbody("alice")), "it was neither replaced nor deleted");
+    }
+
+    #[test]
+    fn restoring_a_version_leaves_conflict_copies() {
+        let [mut a, mut b] = [1, 2].map(|n| Index { slot: Some(n), ..Index::default() });
+        a.write_over("f", None, id(1), fbody("first"), 1, 1);
+        merge_all(&mut b, &a);
+        a.write_over("f", Some(plain("first")), id(1), fbody("mine"), 5, 5);
+        b.write_over("f", Some(plain("first")), id(2), fbody("theirs"), 4, 4);
+        merge_all(&mut a, &b);
+        let Body::File(first) = fbody("first") else { unreachable!() };
+        a.restore("f", Some(plain("mine")), id(1), first, 1, 6);
+        let tree = build(&a, &none(), &Tree::empty(), 1);
+        assert_eq!(paths(&tree), ["f".to_string(), format!("f (conflict {})", hex8("theirs"))]);
+        assert!(matches!(&tree.find("f").unwrap().kind, Kind::File(f) if f.plain == plain("first")));
     }
 
     #[test]

@@ -40,7 +40,8 @@ modified time, an author, and a file, a folder or a deletion. When records merge
 Clocks never decide which edit survives. They only choose which conflicting version keeps the
 plain name: the newest, except that a version some online device can serve goes before one
 that none can. A conflict name that would be too long, or that a file already has, is changed
-until the version can be shown.
+until the version can be shown. Restoring an old version replaces the one that is shown, and
+other conflicting ones stay. The restored one keeps the plain name, so it may get a later time than it had.
 
 A device counts its own edits in version vectors under a random name. The name belongs to one
 copy of the pool's data: a copy restored from a backup gets a new one, or it would reuse old

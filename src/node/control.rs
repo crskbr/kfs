@@ -565,10 +565,11 @@ impl Core {
         for (p, ..) in chosen {
             self.drop_staged(p)?;
         }
+        let shown: Vec<_> = chosen.iter().map(|(p, ..)| self.shown(p)).collect();
         self.edit(|index, me, now| {
-            for (p, f, mtime) in chosen {
+            for ((p, f, mtime), (record, plain)) in chosen.iter().zip(&shown) {
                 Self::put_dirs(index, p, me, now);
-                index.write(p, me, Body::File(f.clone()), *mtime, now);
+                index.restore(p, plain.filter(|_| record == p), me, f.clone(), *mtime, now);
             }
         });
         self.rebuild();
