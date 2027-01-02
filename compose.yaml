@@ -6,7 +6,7 @@
 #   docker compose up -d
 #   docker compose exec puddle puddle up      # sign in to the console
 #
-# Then add it to a pool in the console as a backup server. To sign in without a browser, put a
+# Then add it to a pool in the console as a storage server. To sign in without a browser, put a
 # sign-in key from the console in a file named .env next to this one, as PUDDLE_KEY=<key>.
 #
 # Without the console: make an invite on an admin device with `puddle invite --role storage` and

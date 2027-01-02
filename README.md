@@ -48,7 +48,7 @@ For an x86-64 server. In an empty folder, which should not be `~/puddle`:
     docker compose exec puddle puddle up
 
 Approve the link that the last command prints, and add the device to a pool in
-[the console](#the-console) as a **Backup server**. The console also sets how much space it may use.
+[the console](#the-console) as a **Storage server**. The console also sets how much space it may use.
 Without a limit, Puddle leaves 5% of the disk free (at least 2 GB, at most 20 GB).
 
 The container keeps its keys and its encrypted copies in the volume `data`. To keep them on another
@@ -855,7 +855,7 @@ deletes a file that could still be saved.
 
 ## Storage devices
 
-This is about devices that join with a storage invite. A **Backup server** in a pool made in
+This is about devices that join with a storage invite. A **Storage server** in a pool made in
 [the console](#make-a-pool-in-the-console) holds the pool key and can read the files.
 
 A storage device keeps encrypted copies of files for the other members. It cannot read
@@ -940,7 +940,7 @@ A device joined with a storage invite cannot mount the folder.
 Run `docker compose up -d` and check that the pool is mounted before starting a
 download. The parent directory is read-only so the app cannot write there while
 Puddle is down. The app can change files in **every mounted pool** under it.
-To stop showing a pool, close open files and choose **Backup server** for that pool.
+To stop showing a pool, close open files and choose **Storage server** for that pool.
 
 ## The console
 
@@ -1008,7 +1008,7 @@ An order can expire while the device is away, in which case approve it again.
 All devices in such a pool are equals: each one can read and change every file. What differs is
 how each is set up, which you also choose in the console:
 
-- **Backup server** stores copies for the pool without showing the folder. It has the pool key and
+- **Storage server** stores copies for the pool without showing the folder. It has the pool key and
   can read the files. For an untrusted server, make a pool on the command line and add a
   [storage device](#storage-devices).
 - **Always-on server** stores copies and shows the folder, so apps can open and change files there.
