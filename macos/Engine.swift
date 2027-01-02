@@ -649,8 +649,10 @@ final class Engine: ObservableObject {
     private var daemon: Process?
     /// puddle stops when this pipe closes, so it cannot outlive a crashed app.
     private var lifeline: Pipe?
-    private var onExit: (() -> Void)?
+    private var onExit: ((Bool) -> Void)?
     private var quitting = false
+    // Includes detached commands that have been scheduled but have yet to launch.
+    private var commands = 0
     /// Pools whose pause in deleting the user has been asked about.
     private var asked: Set<String> = []
     /// The same for the pause in changing files.
@@ -696,9 +698,14 @@ final class Engine: ObservableObject {
     }
 
     private func exited() {
+        let clean = daemon?.terminationReason == .exit && daemon?.terminationStatus == 0
         daemon = nil
         lifeline = nil
-        if let onExit { return onExit() }
+        if let onExit {
+            self.onExit = nil
+            return onExit(clean)
+        }
+        guard !quitting else { return }
         let text = (try? String(contentsOf: Self.log, encoding: .utf8)) ?? ""
         let last = text.split(separator: "\n").last.map(String.init) ?? "no details"
         problem = last.contains("already running")
@@ -717,15 +724,17 @@ final class Engine: ObservableObject {
     }
 
     /// Unmount everything, then call `done`.
-    func stop(done: @escaping () -> Void) {
+    func stop(done: @escaping (Bool) -> Void) {
         quitting = true
         cancelSignIn()
-        guard let daemon else { return done() }
-        onExit = done
+        guard let daemon else { return done(commands == 0) }
+        onExit = { [weak self] clean in done(clean && self?.commands == 0) }
         daemon.terminate()
         Task {
             try? await Task.sleep(for: .seconds(20))
-            if daemon.isRunning { kill(daemon.processIdentifier, SIGKILL) }
+            guard let onExit else { return }
+            self.onExit = nil
+            onExit(false)
         }
     }
 
@@ -939,7 +948,7 @@ final class Engine: ObservableObject {
     /// Open the console for the user to approve this Mac, and wait until they have. Returns
     /// without an error if the user cancels.
     func signIn() async throws {
-        guard !signingIn else { return }
+        guard !quitting, !signingIn else { return }
         signingIn = true
         let process = Process()
         defer {
@@ -983,6 +992,9 @@ final class Engine: ObservableObject {
 
     /// `input`, if given, is written to puddle's standard input and then closed.
     private func run(_ arguments: [String], input: String? = nil) async throws -> String {
+        guard !quitting else { throw CancellationError() }
+        commands += 1
+        defer { commands -= 1 }
         let binary = Self.binary
         return try await Task.detached {
             let process = Process()

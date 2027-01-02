@@ -4,6 +4,13 @@ import Foundation
 @main
 struct SettingsTests {
     static func main() async throws {
+        let clear = "/dev/disk1 on / (apfs, local)"
+        precondition(Updater.canReplace(clean: true, mounts: clear, inUse: false))
+        precondition(!Updater.canReplace(clean: false, mounts: clear, inUse: false))
+        precondition(!Updater.canReplace(clean: true, mounts: "socket on /a b (puddle, local)", inUse: false))
+        precondition(!Updater.canReplace(clean: true, mounts: nil, inUse: false))
+        precondition(!Updater.canReplace(clean: true, mounts: clear, inUse: true))
+        precondition(Updater.executableInUse(Bundle.main.executableURL!))
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
