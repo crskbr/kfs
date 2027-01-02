@@ -711,6 +711,11 @@ Changes that a removed device made and no device with the pool key had received 
 the pool, even if a storage device has their contents. Let a computer that still works sync
 before you remove it.
 
+The others stop fetching from a removed device at once, so a file that only it has is lost to the
+pool. In the console, the question before a removal warns you unless enough other devices are known
+to have every file. Then add another device first, or wait until the copies are made. Remove a lost or
+stolen device anyway.
+
 If `puddle status` or the Mac app says that a device was removed but **is still a member**, remove
 it again. This can happen after you use the recovery code on two devices that cannot reach each
 other, or restore an admin device from a backup. Use the recovery code on one device at a time.
@@ -742,9 +747,10 @@ copy the output. Then, on the new device:
 Puddle asks for the recovery code, or you can pipe it in. The new device becomes an admin.
 `puddle address` only says where to find the pool. It does not let anyone in.
 
-If only a storage device survives, use its address. Enter the recovery code on
-the replacement computer. The storage device never needs the code or a pool key.
-Open the recovered files and copy them to a separate backup while the storage
+If only a storage device or a backup server survives, use its address. Enter the recovery code on
+the replacement computer. The surviving device never needs the code or a pool key. For a pool made in
+the console, **Show recovery code** there shows the code if you did not write it down.
+Open the recovered files and copy them to a separate backup while that
 device is online. The code cannot restore data that no surviving device holds.
 Once you have checked the backup, remove the lost devices as described above.
 

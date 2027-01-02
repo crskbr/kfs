@@ -502,11 +502,24 @@ async fn a_device_that_takes_no_welcome_does_not_keep_it_from_the_others() {
 }
 
 /// Devices `d0`, `d1` and so on that run without a pool, each linked with its name as the token.
+type Device = (watch::Sender<bool>, tokio::task::JoinHandle<Result<()>>);
+
+fn started(base: &Path) -> Device {
+    let options = crate::StartOptions { transient: false, control: true, mount: None, relay: iroh::RelayMode::Disabled,
+        discovery: Default::default(), settings: Default::default() };
+    let (stop, stopped) = watch::channel(false);
+    (stop, tokio::spawn(crate::supervisor::run(base.to_owned(), options, None, None, stopped, |_| {})))
+}
+
+async fn stopped((stop, running): Device) {
+    stop.send(true).unwrap();
+    running.await.unwrap().unwrap();
+}
+
 struct Fleet {
     state: Arc<Mutex<Fake>>,
     bases: Vec<PathBuf>,
-    running: Vec<tokio::task::JoinHandle<Result<()>>>,
-    stop: watch::Sender<bool>,
+    running: Vec<Option<Device>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -527,20 +540,14 @@ impl Fleet {
             assert_eq!(load(base).unwrap().unwrap().token.as_deref(), Some(token.as_str()));
             state.lock().unwrap().machines.insert(token, join_key(base).device().public().to_string());
         }
-        let (stop, stopped) = watch::channel(false);
-        let running = bases.iter().map(|base| {
-            let options = crate::StartOptions { transient: false, control: true, mount: None, relay: iroh::RelayMode::Disabled,
-                discovery: Default::default(), settings: Default::default() };
-            tokio::spawn(crate::supervisor::run(base.clone(), options, None, None, stopped.clone(), |_| {}))
-        }).collect();
-        Self { state, bases, running, stop, server }
+        let running = bases.iter().map(|base| Some(started(base))).collect();
+        Self { state, bases, running, server }
     }
 
     async fn end(self) {
-        self.stop.send(true).unwrap();
-        for r in self.running { r.await.unwrap().unwrap(); }
+        for r in self.running.into_iter().flatten() { stopped(r).await; }
         self.server.abort();
-        for base in self.bases { std::fs::remove_dir_all(base).unwrap(); }
+        for base in self.bases.iter().filter(|b| b.exists()) { std::fs::remove_dir_all(base).unwrap(); }
     }
 }
 
@@ -745,6 +752,13 @@ async fn a_backup_server_holds_every_file_and_can_read_none() {
     until("its copies count", &|| status(0).is_some_and(|s| s.copies.is_some_and(|c| c.target == 1 && c.short_items == 0)
         && s.peers.iter().any(|p| p.name == "d2" && p.role == "storage" && p.keeper && p.stable == Some(true)))).await;
     let server = opened(&home(2).unwrap()).0.key().public();
+    // It knows only the encrypted sizes, so that is what the console compares.
+    until("its size agrees with that of a device that can read", &|| {
+        let st = state.lock().unwrap();
+        let pool = |d: &str| st.reports.get(d).map(|r| r["pools"][0].clone()).unwrap_or_default();
+        let (reader, server) = (pool("d0"), pool("d2"));
+        reader["stored"].is_u64() && reader["stored"] == server["size"] && reader["stored"].as_u64() > reader["size"].as_u64() && server.get("stored").is_none()
+    }).await;
     until("it reports what it is", &|| state.lock().unwrap().reports.get("d2").is_some_and(|r| {
         let p = &r["pools"][0];
         r["kind"] == "storage" && r["admin"] == false && r["can_add_backups"] == true && p["role"] == "storage" && p["complete"] == true
@@ -787,23 +801,6 @@ async fn a_backup_server_holds_every_file_and_can_read_none() {
     let (theirs, log) = opened(&home(2).unwrap());
     assert!(log.view().unlock(&server, &theirs.seal()).is_empty() && log.every_key(&server, &theirs.seal()).is_empty());
 
-    // With the recovery code it is enough to get the pool back: it has the keys sealed to that code.
-    let root = {
-        let backup = state.lock().unwrap().backups.values().next().unwrap().clone();
-        let aad = crate::orders::service_pool_id(&cfg.pool) + &owner().credential_id;
-        let sealed = BASE64URL_NOPAD.decode(backup["items"][0]["sealed"].as_str().unwrap().as_bytes()).unwrap();
-        let plain: serde_json::Value = serde_json::from_slice(&open_p256(&BACKUP, pools::BACKUP_INFO, &sealed, aad.as_bytes()).unwrap()).unwrap();
-        SecretKey::from_bytes(&crate::crypto::recovery_decode(plain["code"].as_str().unwrap()).unwrap())
-    };
-    let at = crate::node::control::request(&home(2).unwrap(), &crate::node::control::Request::Address).await.unwrap();
-    let mut saved = Config::new(cfg.pool, "saved".into(), "saved".into());
-    saved.peers = crate::config::Ticket::decode(at.as_str().unwrap()).unwrap().peers;
-    saved.peers.retain(|p| p.id == server);
-    assert_eq!(saved.peers.len(), 1);
-    let fresh = bases[2].join("recovered");
-    crate::node::recover(&saved, &fresh, &root, iroh::RelayMode::Disabled, Default::default()).await.unwrap();
-    assert_eq!(opened(&fresh).1.view().unlock(&saved.key().public(), &saved.seal()), ring);
-
     // Removing it changes no key.
     let epoch = opened(&home(0).unwrap()).1.view().epoch();
     give(0, "a4", order(pool, first, Action::RemoveDevice { device: server }));
@@ -811,6 +808,70 @@ async fn a_backup_server_holds_every_file_and_can_read_none() {
     let view = opened(&home(0).unwrap()).1.view();
     assert!(view.removed.contains(&server) && view.epoch() == epoch);
     fleet.end().await;
+}
+
+/// Every other device is lost. What the backup server holds and the recovery code give back every
+/// file, as `puddle recover`, `puddle keep .` and `puddle leave` do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_comes_back_from_a_backup_server_alone() {
+    use crate::node::control::{Request, latest_status, request};
+    use rand::RngExt;
+    let mut fleet = Fleet::start(2).await;
+    let (state, bases) = (fleet.state.clone(), fleet.bases.clone());
+    let home = |n: usize| layout::private_homes(&bases[n]).unwrap().first().cloned();
+    let status = |n: usize| home(n).and_then(|h| latest_status(&h).ok());
+    let random = |len: usize| { let mut bytes = vec![0; len]; rand::rng().fill(bytes.as_mut_slice()); bytes };
+
+    state.lock().unwrap().orders.insert("d0".into(), vec![("a1".repeat(16), create(&[(&bases[0], KeepMode::Used)]))]);
+    until("the pool runs", &|| status(0).is_some()).await;
+    let (cfg, _) = opened(&home(0).unwrap());
+    let work = layout::work(&home(0).unwrap()).unwrap();
+    // The third is stored as a list of chunks.
+    let files = BTreeMap::from([("note.txt", b"short".to_vec()), ("empty", vec![]), ("folder/deep/video.bin", random(9 << 20)), ("folder/one.bin", random(300_000))]);
+    std::fs::create_dir_all(work.join("folder/deep")).unwrap();
+    for (name, bytes) in &files { std::fs::write(work.join(name), bytes).unwrap(); }
+    state.lock().unwrap().orders.insert("d0".into(), vec![("a2".repeat(16), order(Some(cfg.pool), cfg.key().public(), backups(&[&bases[1]])))]);
+    until("the backup server has everything", &|| status(0).is_some_and(|s| s.files == files.len() && s.only_here == 0 && s.copies.is_some_and(|c| c.short_items == 0))
+        && status(1).is_some_and(|s| s.inventory.is_some_and(|i| i.held > files.len()))).await;
+    until("the recovery code is backed up", &|| !home(0).unwrap().join("recovery.key").exists()).await;
+
+    stopped(fleet.running[0].take().unwrap()).await;
+    std::fs::remove_dir_all(&bases[0]).unwrap();
+    stopped(fleet.running[1].take().unwrap()).await;
+    fleet.running[1] = Some(started(&bases[1]));
+    let root = {
+        let backup = state.lock().unwrap().backups.values().next().unwrap().clone();
+        let aad = crate::orders::service_pool_id(&cfg.pool) + &owner().credential_id;
+        let sealed = BASE64URL_NOPAD.decode(backup["items"][0]["sealed"].as_str().unwrap().as_bytes()).unwrap();
+        let plain: serde_json::Value = serde_json::from_slice(&open_p256(&BACKUP, pools::BACKUP_INFO, &sealed, aad.as_bytes()).unwrap()).unwrap();
+        SecretKey::from_bytes(&crate::crypto::recovery_decode(plain["code"].as_str().unwrap()).unwrap())
+    };
+    // The old status file says nothing about the run that has just begun.
+    let end = Instant::now() + Duration::from_secs(60);
+    let address = loop {
+        if let Ok(address) = request(&home(1).unwrap(), &Request::Address).await { break address }
+        assert!(Instant::now() < end, "the backup server does not start again");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let ticket = crate::config::Ticket::decode(address.as_str().unwrap()).unwrap();
+
+    let base = scratch("restored");
+    let fresh = layout::new_home(&base, &ticket.name, None).unwrap();
+    let mut saved = Config::new(ticket.pool, ticket.name, "restored".into());
+    saved.peers = ticket.peers;
+    crate::node::recover(&saved, &fresh, &root, iroh::RelayMode::Disabled, Default::default()).await.unwrap();
+    let device = started(&base);
+    until("the new device sees the files", &|| latest_status(&fresh).is_ok_and(|s| s.files == files.len())).await;
+    request(&fresh, &Request::Keep { path: Some(".".into()), stop: false }).await.unwrap();
+    until("the new device has every file", &|| latest_status(&fresh).is_ok_and(|s| s.inventory.is_some_and(|i| i.held == files.len()))).await;
+    stopped(device).await;
+    fleet.end().await;
+
+    let to = scratch("files");
+    crate::leave::leave(&base, &fresh, &to, true, false, Some(&to), None).unwrap();
+    let out = std::fs::read_dir(&to).unwrap().next().unwrap().unwrap().path();
+    for (name, bytes) in &files { assert!(std::fs::read(out.join(name)).unwrap() == *bytes, "{name} came back changed"); }
+    for dir in [base, to] { std::fs::remove_dir_all(dir).unwrap(); }
 }
 
 #[derive(Default)]

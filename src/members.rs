@@ -304,6 +304,8 @@ pub struct Governed {
     /// Keys by devices that were removed since. Nobody may use them for anything new, but
     /// they still open what was encrypted before.
     old_epochs: Vec<EpochRec>,
+    /// Devices that orders name both as a member with the key and as a backup server.
+    both: BTreeSet<EndpointId>,
 }
 
 #[derive(Debug, Clone)]
@@ -1219,7 +1221,8 @@ fn founding(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>) -> Option<(OpHash,
 ///    order with a passkey. Older versions do not know these devices, and must see the same
 ///    members with the key.
 /// 6. A device that was named both as a member with the key and as a backup server is neither, for
-///    good. It may hold the key, so nobody may take it for one that cannot read the files.
+///    good. It may hold the key, so nobody may take it for one that cannot read the files. The key
+///    changes once, see `View::key_due_for`. An older puddle goes on giving it the key until it is removed.
 ///
 /// Counters do not matter for any of it. Whoever uses one twice could otherwise take back an
 /// order that it wrote down.
@@ -1357,7 +1360,7 @@ fn governed(pool: EndpointId, ops: &BTreeMap<OpHash, Stored>, by: OpHash, foundi
         grants,
         keep,
         copies,
-        governed: Some(Governed { founding: founding.clone(), settings, old_epochs }),
+        governed: Some(Governed { founding: founding.clone(), settings, old_epochs, both }),
     }
 }
 
@@ -1962,12 +1965,26 @@ impl View {
         out
     }
 
-    /// The current key was sealed or granted to a device that has since been removed.
+    /// The current key was sealed or granted to a device that has since been removed, or that
+    /// turned out to be named as a backup server too.
     pub fn needs_rotation(&self) -> bool {
         let Some(e) = self.current() else { return false };
         let sealed_to = e.sealed.iter().map(|(id, _)| id);
         let granted_to = self.grants.iter().filter(|g| g.key == e.key).map(|g| &g.to);
         sealed_to.chain(granted_to).any(|id| self.removed.contains(id))
+            || self.governed.iter().flat_map(|g| &g.both).any(|id| self.key_due_for(e, id))
+    }
+
+    /// Whether the key has to change because of a device that orders name both ways. An older
+    /// puddle takes it for a member and grants it each new key, so a grant alone cannot ask for the
+    /// next one: the two would go on for ever. One that left it out, after it had an earlier key,
+    /// was the change.
+    fn key_due_for(&self, e: &EpochRec, id: &EndpointId) -> bool {
+        if self.removed.contains(id) { return false }
+        let sealed = |e: &EpochRec| e.sealed.iter().any(|(to, _)| to == id);
+        // It can write anything about itself.
+        let granted = |key: &KeyId| self.grants.iter().any(|g| g.to == *id && g.author != *id && g.key == *key);
+        sealed(e) || granted(&e.key) && !self.all_epochs().any(|old| old.number < e.number && old.author != *id && (sealed(old) || granted(&old.key)))
     }
 
     pub(crate) fn revocation_targets(&self, by: EndpointId) -> Vec<EndpointId> {
@@ -4171,13 +4188,30 @@ mod tests {
         two.merge(one.ops());
         assert_eq!(format!("{:?}", one.view()), format!("{:?}", two.view()));
         let v = one.view();
-        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id) && !v.needs_rotation());
+        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id));
+        assert!(v.needs_rotation(), "it has the current key");
         // It opens what it was given, and gets nothing new.
         assert!(holds_current(&one, &x));
         let ring = ring_of(&one, &a);
         assert!(one.grant(&a.key, x.device.id, &ring, NOW).is_err());
         one.rotate(&a.key, &ring, NOW).unwrap();
-        assert!(!holds_current(&one, &x) && holds_current(&one, &b));
+        assert!(!holds_current(&one, &x) && holds_current(&one, &b) && !one.view().needs_rotation());
+        // A member on an older puddle sees an ordinary member without a key, and gives it one. That
+        // must not start another change, or the two would never stop.
+        let mut old = older(&one);
+        assert_eq!(old.view().without_key(NOW), [x.device.id]);
+        let ring = ring_of(&old, &b);
+        old.grant(&b.key, x.device.id, &ring, NOW).unwrap();
+        one.merge(old.ops());
+        assert!(holds_current(&one, &x) && !one.view().needs_rotation());
+        // It only does when somebody makes a key for it again, as an older puddle does in a removal.
+        let mut old = older(&one);
+        old.rotate(&b.key, &ring, NOW).unwrap();
+        one.merge(old.ops());
+        assert!(one.view().needs_rotation());
+        let ring = ring_of(&one, &a);
+        one.rotate(&a.key, &ring, NOW).unwrap();
+        assert!(!holds_current(&one, &x) && !one.view().needs_rotation());
         for action in [backup(&[&x]), Action::AddDevices { members: named(&[&x]) }] { assert!(order(&mut one, &c, action).is_err()); }
         order(&mut one, &c, Action::RemoveDevice { device: x.device.id }).unwrap();
         let v = one.view();

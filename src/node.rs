@@ -484,6 +484,9 @@ struct StatusCounts {
     peer_inventory: HashMap<EndpointId, usize>,
     #[cfg(feature = "service")]
     pool_size: u64,
+    /// The encrypted size of the current files, as a storage device counts it.
+    #[cfg(feature = "service")]
+    stored_size: Option<u64>,
     #[cfg(feature = "service")]
     copy_progress: Option<(u8, u64)>,
     #[cfg(feature = "service")]
@@ -2875,23 +2878,19 @@ impl Core {
                         }).collect()
                     } else { HashMap::new() };
                     #[cfg(feature = "service")]
-                    let (pool_size, holds_bytes, complete) = {
+                    let (pool_size, stored_size, holds_bytes, complete) = {
                         let holds_bytes = st.blobs.iter().filter(|(h, _)| st.holds_blob(h))
                             .fold(0u64, |n, (_, b)| n.saturating_add(b.bytes));
+                        let stored = || st.wanted.iter().filter(|(h, _)| !st.past.contains(*h))
+                            .fold(0u64, |n, (_, &s)| n.saturating_add(s));
                         if storage {
-                            let mut size = 0u64;
-                            let mut complete = st.wanted_known;
-                            for (h, &s) in &st.wanted {
-                                if st.past.contains(h) { continue }
-                                size = size.saturating_add(s);
-                                complete &= st.holds_blob(h);
-                            }
-                            (size, holds_bytes, complete)
+                            let complete = st.wanted_known && st.wanted.keys().all(|h| st.past.contains(h) || st.holds_blob(h));
+                            (stored(), None, holds_bytes, complete)
                         } else if key.readable {
                             let size = live.iter().fold(0u64, |n, f| n.saturating_add(f.len()));
-                            (size, holds_bytes, inventory.as_ref().is_some_and(|i| i.held == live.len()))
+                            (size, st.wanted_known.then(stored), holds_bytes, inventory.as_ref().is_some_and(|i| i.held == live.len()))
                         } else {
-                            (0, holds_bytes, false)
+                            (0, None, holds_bytes, false)
                         }
                     };
                     let copies = compute_copies();
@@ -2909,6 +2908,8 @@ impl Core {
                         peer_inventory,
                         #[cfg(feature = "service")]
                         pool_size,
+                        #[cfg(feature = "service")]
+                        stored_size,
                         #[cfg(feature = "service")]
                         copy_progress: copies.as_ref().map(|c| (c.target, c.short_bytes)),
                         copies,
@@ -3074,6 +3075,7 @@ impl Core {
             name: self.name.clone(),
             role,
             size: counts.pool_size,
+            stored: counts.stored_size,
             holds: counts.holds_bytes,
             used: counts.used_bytes,
             limit: if self.set.cache_limited() { self.set.cache_limit() } else { 0 },

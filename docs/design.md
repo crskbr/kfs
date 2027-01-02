@@ -639,7 +639,9 @@ admin device to lose or to steal.
   Only what members with the key write down counts: orders, pool keys, grants, copies and history. A
   backup server's own entries count only for its name and its leaving. A device that orders name both ways is
   neither, until an order removes it: which order came first cannot be told from the log, and it may
-  have the key. So one only becomes the other by being removed and joining again with new keys.
+  have the key. So one only becomes the other by being removed and joining again with new keys. The key
+  changes once if such a device has it. A later grant does not count: an older version takes the device
+  for a member and grants it every new key, so the two would change and grant it for ever.
   `create_pool` names only members with the key, so a backup server is added to a pool by a second order.
 - **Removal is final**, by order, by the root, or by the device itself. An order that waited, or
   arrives late, can then never undo a removal, whatever the order of arrival. A computer
@@ -666,6 +668,10 @@ admin device to lose or to steal.
   before issuing the usual local `SetCopies` operation. Only that operation goes
   into the log, so 0.4.0 peers can apply it. Reports include the missing replica
   bytes from status so spread copies count even without a complete device.
+- **Sizes in reports.** A storage device only knows the sizes of encrypted blobs, and reports their
+  sum as the pool's size. The others report the size of the files, and in `stored` what the storage
+  device would count. The console compares a copy only with sizes of its own kind. For a device on an
+  older version, which leaves `stored` out, it uses the size of the files, which is smaller.
 - **How long old versions are kept.** Order 12 signs the current and requested days, four bytes
   each, with 0 for ever. It is checked and carried out like order 10 and leaves an ordinary
   `KeepHistory` operation. A report of `history_days` gives the current time and says that the
@@ -1128,7 +1134,8 @@ generated on this device carry that name in the existing ticket field.
 - A member that does not know `add_backups` keeps the order without acting on it. To it, the
   backup server is a stranger: it does not connect to it, gives it no key and does not count its copies. It may
   then hold more copies itself, and never fewer. It cannot fetch a file that only the backup server has until
-  it is updated. It cannot remove one either, so the console asks an updated device to.
+  it is updated. It cannot remove one either, so the console asks an updated device to, and holds the
+  order back if that one has gone back to an older version.
 - Member operations keep their rules about numbers used twice, so all versions work out the same
   members and the same key. Up to 0.4.1 a device still hands the current key to a device whose
   removal is void, does not make its own removal again, and signs at once after it was restored from a backup.
