@@ -13,7 +13,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::{Endpoint, EndpointId, endpoint::{Connection, ConnectionError}};
 use iroh_blobs::{
     Hash,
-    api::{Store, blobs::Bitfield, remote::GetProgressItem},
+    api::{Store, blobs::{BlobStatus, Bitfield}, remote::GetProgressItem},
     get::GetError,
     protocol::{ChunkRanges, ChunkRangesExt, GetRequest, ObserveRequest},
 };
@@ -231,10 +231,26 @@ impl Swarm {
         self.conns.lock().unwrap().remove(&peer);
     }
 
+    /// The size of a blob that is stored here in full.
+    async fn stored_size(&self, hash: Hash) -> Result<Option<u64>> {
+        Ok(match self.store.blobs().status(hash).await? {
+            BlobStatus::Complete { size } => Some(size),
+            _ => None,
+        })
+    }
+
     /// Fetch a small blob (an index listing) in full, refusing oversized ones
     /// before downloading them.
     pub async fn fetch_small(&self, hash: Hash, from: &[EndpointId], max: u64) -> Result<Vec<u8>> {
-        if !self.store.blobs().has(hash).await? {
+        self.store_small(hash, from, max).await?;
+        Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
+    }
+
+    /// The same without reading it into memory. Returns its size. One that is already here may
+    /// be a file of any size, which a listing names.
+    pub async fn store_small(&self, hash: Hash, from: &[EndpointId], max: u64) -> Result<u64> {
+        let fits = |size: u64| if size <= max { Ok(size) } else { Err(anyhow!("listing of {size} bytes is too large")) };
+        let Some(size) = self.stored_size(hash).await? else {
             let mut last = anyhow!("no peer to fetch from");
             for peer in from {
                 let attempt = async {
@@ -250,15 +266,15 @@ impl Swarm {
                     Ok(())
                 };
                 match timeout(Duration::from_secs(60), attempt).await {
-                    Ok(Ok(())) => return Ok(self.store.blobs().get_bytes(hash).await?.to_vec()),
+                    Ok(Ok(())) => return fits(self.stored_size(hash).await?.context("the listing is gone")?),
                     Ok(Err(e)) => last = e,
                     Err(_) => last = anyhow!("timed out"),
                 }
                 self.disconnect(*peer);
             }
             return Err(last);
-        }
-        Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
+        };
+        fits(size)
     }
 
     /// Fetch a whole blob into another store. Every byte is checked against the hash as it
@@ -651,6 +667,23 @@ mod tests {
 
         drop(download);
         assert!(active.lock().unwrap().is_empty());
+    }
+
+    async fn open(name: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("puddle-{name}-{:016x}", rand::random::<u64>()));
+        (dir.clone(), iroh_blobs::store::fs::FsStore::load(&dir).await.unwrap().into())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_over_the_limit_is_refused_even_if_it_is_stored_here() {
+        let (dir, store) = open("small").await;
+        let hash = store.blobs().add_bytes(vec![7; 2 << 20]).await.unwrap().hash;
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let swarm = Swarm::new(store.clone(), ep, Gate::default(), vec![]);
+        assert!(swarm.fetch_small(hash, &[], (2 << 20) - 1).await.is_err());
+        assert_eq!(swarm.fetch_small(hash, &[], 2 << 20).await.unwrap().len(), 2 << 20);
+        store.shutdown().await.ok();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The store fails calls beyond ten waiting for one blob, and a kernel reads ahead with more.

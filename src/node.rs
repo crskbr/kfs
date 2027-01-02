@@ -1679,10 +1679,18 @@ impl Core {
         owner: &EndpointId,
         keep: &mut HashSet<Hash>,
     ) -> Result<Vec<u8>> {
+        self.store_listing(hash, from, max, owner, keep).await?;
+        Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
+    }
+
+    /// The same without reading it. Returns its size.
+    async fn store_listing(
+        &self, hash: Hash, from: &[EndpointId], max: u64, owner: &EndpointId, keep: &mut HashSet<Hash>,
+    ) -> Result<u64> {
         let _guard = self.store.tags().temp_tag(raw(hash)).await?;
-        let bytes = self.swarm.fetch_small(hash, from, max).await?;
+        let size = self.swarm.store_small(hash, from, max).await?;
         self.keep_listing(hash, owner, keep).await?;
-        Ok(bytes)
+        Ok(size)
     }
 
     async fn keep_listing(&self, hash: Hash, owner: &EndpointId, keep: &mut HashSet<Hash>) -> Result<()> {
@@ -1692,8 +1700,8 @@ impl Core {
     }
 
     /// Fetch the buckets of a listing that `want` selects, several at a time, and hand each
-    /// to `read` as it arrives: all of them together may be larger than memory. Together
-    /// they may take up at most `max` bytes.
+    /// to `read` once it is stored. Only one is in memory at a time. Together they may take
+    /// up at most `max` bytes.
     #[allow(clippy::too_many_arguments)]
     async fn buckets(
         self: &Arc<Self>,
@@ -1715,7 +1723,7 @@ impl Core {
                 async move {
                     ensure!(!full.load(Ordering::Relaxed), "listing too large");
                     let mut keep = HashSet::new();
-                    this.fetch(h, &from, MAX_BUCKET.min(max), &owner, &mut keep).await.map(|b| (h, b))
+                    this.store_listing(h, &from, MAX_BUCKET.min(max), &owner, &mut keep).await.map(|size| (h, size))
                 }
             })
             .buffered_unordered(16);
@@ -1723,15 +1731,17 @@ impl Core {
         // Go on after an error: what arrives need not be fetched again next time, and what
         // was kept has to be known, so that it can be let go of.
         while let Some(part) = parts.next().await {
-            let done = part.and_then(|(hash, bytes)| {
+            let done = async {
+                let (hash, size) = part?;
                 keep.insert(hash);
-                total += bytes.len() as u64;
+                total += size;
                 if total > max {
                     full.store(true, Ordering::Relaxed);
                     anyhow::bail!("listing too large");
                 }
-                read(hash, bytes)
-            });
+                read(hash, self.store.blobs().get_bytes(hash).await?.to_vec())
+            };
+            let done = done.await;
             result = result.and(done);
         }
         drop(parts);
