@@ -54,7 +54,8 @@ calls off the main thread. The engine owns the runtime and the running pools.
   over its edits before `forget`: the Files app has keys of its own.
 - `filesWaiting` has a problem when changes from the Files app cannot be made. `saveFilesWaiting`
   goes on after a file that cannot be read, and says how many it saved and how many not. Both
-  include a journal that was damaged as a whole and set aside. `dropFilesWaiting` removes that.
+  include a journal that was damaged as a whole and set aside. `dropFilesWaiting` removes that,
+  and with `onlyDamaged` nothing else.
 - `filesPools` throws if a pool that is turned on cannot be read. Remove no place from the Files
   app then, as iOS may hold edits for it. `readableFilesPools` has the others.
 - When `change` throws `NotFound` and there are contents, pass them to `saveEdit` before telling iOS.

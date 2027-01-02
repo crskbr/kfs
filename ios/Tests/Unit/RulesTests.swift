@@ -125,6 +125,9 @@ final class RulesTests: XCTestCase {
         XCTAssertTrue(text(0, 2, .NoSpace).contains("free space"))
         let gone = { message(Forgotten(folder: $0, lost: $1), on: "iPhone") }
         XCTAssertNil(gone(nil, 0))
+        let drop = { discardQuestion(FilesWaiting(changes: 2, problem: .ChangeDamaged, onlyDamaged: $0)) }
+        XCTAssertTrue(drop(true).contains("made since then are kept"))
+        XCTAssertTrue(drop(false).hasPrefix("All changes that are still waiting are lost"))
         XCTAssertEqual(gone("x", 2), "Find your saved files in Files under On My iPhone → Puddle. 2 changes from the Files app couldn’t be read, so they weren’t saved.")
         XCTAssertEqual(gone(nil, 1), "1 change from the Files app couldn’t be read, so it wasn’t saved.")
     }

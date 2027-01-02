@@ -169,9 +169,10 @@ final class EngineOwner: @unchecked Sendable {
     /// Nil in tests that use a folder of their own.
     func filesBase() async throws -> String? { try await run { _, storage in storage.files } }
 
-    func setFiles(_ name: String, _ on: Bool) async throws {
-        // iOS drops what it has not handed over yet when a place is removed.
-        if !on, let base = try await filesBase(), !(await handOver(base, name)) { throw StorageError.handOver }
+    /// iOS drops what it has not handed over yet when a place is removed. `dropEdits` goes on all the
+    /// same: it may never hand them over, as when this device may no longer edit.
+    func setFiles(_ name: String, _ on: Bool, dropEdits: Bool = false) async throws {
+        if !on, !dropEdits, let base = try await filesBase(), !(await handOver(base, name)) { throw StorageError.handOver }
         try await run { engine, _ in try engine.setFilesEnabled(name: name, on: on) }
         if let base = try await filesBase() { try await FilesApp.shared.match(base) }
     }
@@ -286,8 +287,8 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
-    func leave(_ name: String, force: Bool, loseUnsaved: Bool = false) async throws -> Bool {
-        if let base = try await filesBase(), try readableFilesPools(base: base).contains(where: { $0.name == name }),
+    func leave(_ name: String, force: Bool, loseUnsaved: Bool = false, dropEdits: Bool = false) async throws -> Bool {
+        if !dropEdits, let base = try await filesBase(), try readableFilesPools(base: base).contains(where: { $0.name == name }),
            !(await handOver(base, name)) { throw StorageError.handOver }
         return try await run { [self] engine, storage in
             var uploads: Uploads?

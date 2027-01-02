@@ -281,11 +281,18 @@ impl Engine {
     pub fn files_waiting(&self, name: String) -> Result<FilesWaiting> {
         let name = embedded::nfc(&name);
         guarded(|| {
-            let journal = self.waiting(&name)?;
+            let id = embedded::pool_id(&self.base, &name)?;
+            let journal = match self.waiting(&name) {
+                // It is damaged, and cannot be set aside now, as when the disk is full.
+                Err(e) if e != EngineError::KeysMissing && journal::Journal::count_sealed(&self.base, &id) > 0 =>
+                    return Ok(FilesWaiting { changes: journal::Journal::count_sealed(&self.base, &id), problem: Some(e), only_damaged: false }),
+                journal => journal?,
+            };
             let changes = journal.as_ref().map_or(Ok(0), |j| j.count())?;
             let mut problem = self.sessions.lock().unwrap().get(&name).and_then(|p| p.held.lock().unwrap().clone());
-            if journal.is_some_and(|j| j.has_damaged()) { problem = problem.or(Some(EngineError::ChangeDamaged)) }
-            Ok(FilesWaiting { changes, problem: problem.filter(|_| changes > 0) })
+            let only_damaged = journal.is_some_and(|j| j.has_damaged()) && problem.is_none();
+            if only_damaged { problem = Some(EngineError::ChangeDamaged) }
+            Ok(FilesWaiting { changes, problem: problem.filter(|_| changes > 0), only_damaged })
         })
     }
 

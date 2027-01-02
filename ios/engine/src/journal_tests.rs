@@ -13,6 +13,13 @@ pub(super) fn step() -> Result<()> {
     })
 }
 
+thread_local!(static FULL: Cell<bool> = const { Cell::new(false) });
+pub(super) fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    // The files next to it still fit.
+    if FULL.get() && to.extension().is_some_and(|e| e == "sqlite") { return Err(std::io::ErrorKind::StorageFull.into()) }
+    fs::hard_link(from, to)
+}
+
 type Tree = BTreeMap<String, Option<Vec<u8>>>;
 
 /// Everything the pool has, with contents.
@@ -45,6 +52,15 @@ fn shown(c: &Catalog) -> BTreeMap<String, (String, Vec<u8>)> {
         }
     }
     out
+}
+
+impl Engine {
+    /// As when the pool starts, without anything after it.
+    fn call_renew(&self) { let _ = self.waiting_journal().renew(); }
+    fn waiting_journal(&self) -> Journal {
+        let id = puddle::embedded::pool_id(&self.base, "test").unwrap();
+        Journal::open(&self.base, &id, &*self.keys.0).unwrap().unwrap()
+    }
 }
 
 impl App {
@@ -608,7 +624,7 @@ fn a_damaged_change_is_reported_and_can_be_given_up() {
     let p = app.start();
     let waiting = || app.engine.files_waiting("test".into()).unwrap();
     until(|| waiting().problem.is_some());
-    assert_eq!(waiting(), FilesWaiting { changes: 2, problem: Some(EngineError::ChangeDamaged) });
+    assert_eq!(waiting(), FilesWaiting { changes: 2, problem: Some(EngineError::ChangeDamaged), only_damaged: false });
     let out = app.dir.path().join("out");
     fs::create_dir(&out).unwrap();
     assert_eq!(app.engine.save_files_waiting("test".into(), text(&out)).unwrap(),
@@ -717,8 +733,7 @@ fn damage_journal(app: &App, pages: std::ops::Range<usize>) {
     drop(db);
     let mut bytes = fs::read(&path).unwrap();
     let end = bytes.len().min(pages.end * 4096);
-    assert!(pages.start * 4096 < end);
-    bytes[pages.start * 4096..end].fill(0xa5);
+    if let Some(part) = bytes.get_mut(pages.start * 4096..end) { part.fill(0xa5) }
     fs::write(&path, bytes).unwrap();
 }
 
@@ -737,12 +752,12 @@ fn a_damaged_journal_is_set_aside_and_new_changes_go_on() {
         let waiting = || app.engine.files_waiting("test".into()).unwrap();
         // Also before the pool runs.
         let lost = if running { 1 } else { 2 };
-        assert_eq!(waiting(), FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged) });
+        assert_eq!(waiting(), FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged), only_damaged: true });
         assert!(asides() > 0);
         let p = if running { app.engine.sessions.lock().unwrap()["test"].clone() } else { app.start() };
         app.create_in(&c, "root", "later", Some(b"later")).unwrap();
         until(|| p.stat("later".into()).is_ok());
-        until(|| waiting() == FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged) });
+        until(|| waiting() == FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged), only_damaged: true });
         if !running { assert_eq!(fs::read_dir(app.folder().join("changes")).unwrap().count(), 2) }
         assert_eq!(app.engine.set_files_enabled("test".into(), false), Err(EngineError::Waiting));
         assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), true, false), Err(EngineError::Waiting));
@@ -754,7 +769,7 @@ fn a_damaged_journal_is_set_aside_and_new_changes_go_on() {
         // iOS has to list everything anew, since nobody knows what it still shows.
         let before = c.anchor().unwrap();
         app.engine.drop_files_waiting("test".into()).unwrap();
-        assert_eq!((waiting(), asides()), (FilesWaiting { changes: 0, problem: None }, 0));
+        assert_eq!((waiting(), asides()), (FilesWaiting::default(), 0));
         until(|| c.changes(before.clone(), 500).is_ok_and(|n| n.is_none()) && c.find("root".into(), "later".into()).is_ok_and(|i| i.is_some()));
         assert_eq!(pool_tree(&p), files(&[("a", b"a"), ("later", b"later")]));
         app.stop();
@@ -785,6 +800,173 @@ fn what_can_be_read_of_a_damaged_journal_is_saved() {
     assert_eq!(done.lost, saved.failed);
     assert_eq!(fs::read_dir(done.folder.unwrap()).unwrap().count() as u64, saved.saved);
     assert!(!app.dir.path().join("files").read_dir().unwrap().any(|_| true));
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut all: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    all.sort();
+    all
+}
+
+fn drop_pool_key(app: &App) {
+    let pool = app.memory.all().into_keys().find(|id| !id.starts_with("files-") && !id.starts_with("journal-")).unwrap();
+    app.memory.delete(pool).unwrap();
+}
+
+/// Ways to lose what waits: none may go on.
+fn nothing_can_be_erased(app: &App, out: &Path) {
+    let before = names_in(&app.folder().join("changes"));
+    assert!(app.engine.set_files_enabled("test".into(), false).is_err());
+    assert!(app.engine.leave("test".into(), text(out), true, true).is_err());
+    assert_eq!(names_in(&app.folder().join("changes")), before);
+}
+
+/// A journal of many pages with one that is damaged, and with changes in its log or not.
+fn damaged_in_the_middle(log: bool) -> (App, Catalog, PathBuf) {
+    let (app, c) = ready(&[]);
+    for i in 0..60 { app.create_in(&c, "root", &format!("{i:02}-{}", "x".repeat(200)), Some(format!("{i}").as_bytes())).unwrap(); }
+    damage_journal(&app, 7..8);
+    if log {
+        // As if the extension was killed. What it wrote last is in the log only.
+        let path = app.folder().join("journal.sqlite");
+        let db = db::open(&path, false).unwrap();
+        db.execute("UPDATE ops SET state=0 WHERE seq=1", []).unwrap();
+        let kept = ["", "-wal", "-shm"].map(|end| (with(&path, end), fs::read(with(&path, end)).unwrap()));
+        drop(db);
+        for (path, bytes) in kept { fs::write(path, bytes).unwrap() }
+    }
+    let spare = app.dir.path().join("spare");
+    copy(&app.folder(), &spare);
+    (app, c, spare)
+}
+
+#[test]
+fn a_journal_that_cannot_be_set_aside_is_not_taken_for_empty() {
+    let (app, _, _) = damaged_in_the_middle(false);
+    let out = app.dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    FULL.set(true);
+    for _ in 0..2 {
+        let waiting = app.engine.files_waiting("test".into()).unwrap();
+        assert_eq!((waiting.changes, waiting.problem), (60, Some(EngineError::NoSpace)));
+        nothing_can_be_erased(&app, &out);
+        // Nothing half done is left either.
+        assert!(!names_in(&app.folder()).iter().any(|n| n.starts_with("damaged-")));
+    }
+    let key = app.memory.all();
+    drop_pool_key(&app);
+    assert_eq!(app.engine.forget("test".into(), text(&out)), Err(EngineError::NoSpace));
+    assert_eq!(names_in(&app.folder().join("changes")).len(), 60);
+    for (id, record) in key { app.memory.save(id, record).unwrap() }
+    FULL.set(false);
+    let waiting = app.engine.files_waiting("test".into()).unwrap();
+    assert_eq!((waiting.changes, waiting.problem), (60, Some(EngineError::ChangeDamaged)));
+}
+
+#[test]
+fn a_kill_while_a_journal_is_set_aside_loses_and_repeats_nothing() {
+    for log in [false, true] {
+        let (app, _, spare) = damaged_in_the_middle(log);
+        let folder = app.folder();
+        let mut crash = 0;
+        loop {
+            fs::remove_dir_all(&folder).unwrap();
+            copy(&spare, &folder);
+            let out = app.dir.path().join(format!("out-{log}-{crash}"));
+            fs::create_dir(&out).unwrap();
+            CRASH.set(Some(crash));
+            let _ = app.engine.files_waiting("test".into());
+            let over = CRASH.get() != Some(0);
+            nothing_can_be_erased(&app, &out);
+            CRASH.set(None);
+            nothing_can_be_erased(&app, &out);
+            let waiting = app.engine.files_waiting("test".into()).unwrap();
+            assert_eq!((waiting.changes, waiting.problem), (60, Some(EngineError::ChangeDamaged)), "{crash}");
+            app.engine.call_renew();
+            let aside: Vec<_> = names_in(&folder).into_iter().filter(|n| n.starts_with("damaged-")).collect();
+            assert!(aside.iter().all(|n| n.starts_with("damaged-1.sqlite")) && aside[0] == "damaged-1.sqlite", "{crash}: {aside:?}");
+            let saved = app.engine.save_files_waiting("test".into(), text(&out)).unwrap();
+            assert_eq!(saved.saved + saved.failed, 60, "{crash}");
+            assert!(saved.failed < 20 && !names_in(&out).iter().any(|n| n.ends_with(" 2")), "{crash}");
+            if over { break }
+            crash += 1;
+        }
+        assert!(crash > 7, "{crash}");
+    }
+}
+
+#[test]
+fn a_closed_journal_that_holds_something_is_not_empty() {
+    let (app, c) = ready(&[]);
+    app.create_in(&c, "root", "a", Some(b"a")).unwrap();
+    let close = || db::open(&app.folder().join("journal.sqlite"), false).unwrap().pragma_update(None, "user_version", CLOSED).unwrap();
+    close();
+    assert_eq!(app.waiting(), 1);
+    nothing_can_be_erased(&app, app.dir.path());
+    let p = app.start();
+    app.settled();
+    assert_eq!(pool_tree(&p), files(&[("a", b"a")]));
+    app.stop();
+    // Contents that were never added are in nobody's way.
+    fs::write(app.folder().join("changes").join("0".repeat(32)), b"x").unwrap();
+    close();
+    app.engine.set_files_enabled("test".into(), false).unwrap();
+}
+
+#[test]
+fn a_journal_that_can_be_read_after_all_is_taken_back() {
+    for way in 0..4 {
+        let (app, c) = ready(&[("a", b"a")]);
+        let a = c.item(shown(&c)["a"].0.clone()).unwrap();
+        app.write(&c, &a, b"edit");
+        app.create_in(&c, "root", "b", Some(b"b")).unwrap();
+        let path = app.folder().join("journal.sqlite");
+        damage_journal(&app, 99..99);
+        let good = fs::read(&path).unwrap();
+        damage_journal(&app, 0..99);
+        assert_eq!(app.waiting(), 2);
+        let aside = app.folder().join("damaged-1.sqlite");
+        // Something later must not come before what waits in it.
+        if way == 1 { app.create_in(&c, "root", "later", Some(b"later")).unwrap(); }
+        // A version that this one does not know.
+        let mut good = good;
+        if way == 2 { good[63] = 9 }
+        fs::write(&aside, good).unwrap();
+        if way == 3 { CRASH.set(Some(0)) }
+        app.engine.call_renew();
+        CRASH.set(None);
+        assert_eq!(aside.exists(), way != 0, "way {way}");
+        let p = app.start();
+        let mut want = files(&[("a", b"edit"), ("b", b"b")]);
+        match way {
+            1 => want = files(&[("a", b"a"), ("later", b"later")]),
+            2 => want = files(&[("a", b"a")]),
+            _ => {}
+        }
+        if want.contains_key("b") { app.settled() } else { until(|| app.waiting() == 2) }
+        assert_eq!(pool_tree(&p), want, "way {way}");
+        assert_eq!(aside.exists(), way == 1 || way == 2);
+        app.stop();
+    }
+}
+
+#[test]
+fn a_kill_while_a_journal_is_made_is_not_damage() {
+    let (app, c) = ready(&[]);
+    app.create_in(&c, "root", "a", Some(b"a")).unwrap();
+    for end in ["", "-wal", "-shm"] { remove(&with(&app.folder().join("journal.sqlite"), end)).unwrap() }
+    CRASH.set(Some(0));
+    app.engine.call_renew();
+    CRASH.set(None);
+    app.start();
+    until(|| c.about().is_ok_and(|a| a.can_edit));
+    assert_eq!(app.engine.files_waiting("test".into()).unwrap(), FilesWaiting::default());
+    app.stop();
+    // One that was cut to nothing is.
+    app.create_in(&c, "root", "b", Some(b"b")).unwrap();
+    damage_journal(&app, 99..99);
+    fs::write(app.folder().join("journal.sqlite"), b"").unwrap();
+    assert_eq!(app.engine.files_waiting("test".into()).unwrap().problem, Some(EngineError::ChangeDamaged));
 }
 
 #[test]

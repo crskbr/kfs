@@ -76,6 +76,18 @@ func message(_ result: Forgotten, on device: String) -> String? {
     return lines.isEmpty ? nil : lines.joined(separator: " ")
 }
 
+/// Before going on although iOS could not hand over its edits.
+func editsQuestion(_ action: String) -> String {
+    "Puddle couldn’t check whether iOS still has changes from the Files app. If you \(action) now, any it still has are lost. You can also cancel and try again in a moment."
+}
+
+/// Before giving up on changes from the Files app.
+func discardQuestion(_ waiting: FilesWaiting) -> String {
+    waiting.onlyDamaged
+        ? "The damaged changes are lost, unless you saved copies of their files. Changes you made since then are kept."
+        : "All changes that are still waiting are lost, unless you saved copies of their files."
+}
+
 struct Invite {
     var text = ""
     mutating func take() -> String {

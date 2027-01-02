@@ -317,6 +317,19 @@ private final class MemoryKeys: KeyStore, Sendable {
         XCTAssertEqual(try filesPools(base: root.appending(component: "Pools").path).map(\.name), ["test"])
         do { _ = try await owner.leave("test", force: true); XCTFail("left with edits in iOS") }
         catch let error as StorageError { XCTAssertEqual(error, .handOver) }
+        // The user may insist, as iOS may never hand them over.
+        let other = try await owner.create("other", device: "Simulator")
+        XCTAssertFalse(other.isEmpty)
+        try await owner.performEnrollment { try $0.setFilesEnabled(name: "other", on: true) }
+        _ = try await owner.refresh()
+        _ = try await owner.leave("other", force: true, dropEdits: true)
+        let left = try await owner.refresh()
+        XCTAssertEqual(left.map(\.id), ["test"])
+        // Telling iOS about it fails here, after the engine has turned it off.
+        try? await owner.setFiles("test", false, dropEdits: true)
+        let off = try await owner.refresh()
+        XCTAssertEqual(off.first?.inFiles, false)
+        XCTAssertEqual(asked.withLock { $0 }, 2)
         owner.allow(false)
         try await owner.stop()
     }

@@ -330,7 +330,9 @@ iPhone or iPad the app and the extension share the work:
   the changes, and the others can be saved as files first. A journal that is damaged as a whole is set
   aside as `damaged-….sqlite`, and a new one takes its place, so that later changes go on. The app
   says so until the user discards it, and what can still be read of it can be saved first. iOS then
-  lists the pool anew, as nobody knows which items the lost changes were about.
+  lists the pool anew, as nobody knows which items the lost changes were about. If such a journal can be read
+  in full at a later start, it is taken back, but only while nothing was ever added to the new one: its
+  changes have to come first.
 - **An edit from the Files app never replaces what it did not start from.** If a file has
   changed in the pool meanwhile, both versions stay. If the name of a new file is taken it
   gets a number, and if its folder is gone it goes to the top folder. An edit of a file that
@@ -340,7 +342,8 @@ iPhone or iPad the app and the extension share the work:
 iOS keeps readable copies of files it opens. For a manually joined pool, the user
 chooses **Show in Files app**. For a console pool, the signed device setting
 (`mount`) decides. Before either turns it off, the app asks iOS to hand over its edits, and the
-pool stays in the Files app until iOS has done so and the pool has saved the journal. iOS has no way to
+pool stays in the Files app until iOS has done so and the pool has saved the journal. iOS may never do so,
+as when this device may no longer edit, so the user can go on without those edits. iOS has no way to
 remove a place and keep what it still holds. For the same reason no place is removed while
 a pool that is turned on cannot be read.
 
