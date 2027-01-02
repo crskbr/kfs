@@ -54,6 +54,12 @@ impl Marks {
         self.paths.is_empty() || (self.generation == Some(generation) && self.complete)
     }
 
+    /// Whether `blobs` belongs to this generation. Chunk lists may still be missing, so it can name
+    /// what to download, but not what may be removed.
+    pub(super) fn known(&self, generation: u64) -> bool {
+        self.paths.is_empty() || self.generation == Some(generation)
+    }
+
     pub(super) fn refresh(&mut self, tree: &Tree, st: &State) {
         if self.current(st.generation) { return }
         let mut blobs = HashSet::new();
@@ -228,6 +234,8 @@ mod tests {
         st.generation = 3;
         marks.refresh(&tree, &st);
         assert!(!marks.current(3), "missing chunk list keeps marks incomplete");
+        assert!(marks.known(3) && !marks.known(2));
+        assert_eq!(marks.blobs, HashSet::from([file("c").hash, chunked.hash]), "the rest can be downloaded meanwhile");
         st.chunks.insert(chunked.hash, vec![(c1, 100), (c2, 200)]);
         marks.refresh(&tree, &st);
         assert!(marks.current(3));

@@ -890,9 +890,11 @@ impl Core {
                 ensure!(members.view.role(&self.ep.id()) == Some(Role::Admin), "no longer a member");
                 governed.founding.approves(&SignedOrder { order: order.clone(), assertion: assertion.clone() })?;
             }
-            crate::orders::consume_order(&self.set.home, order)?;
+            // Used up last: stopped in between, it can be carried out again and changes nothing more.
+            crate::orders::check_unused(&self.set.home, order)?;
             self.mark_whole_pool(*on)?;
-            return Ok(if *on { "Downloads every file to this device" } else { "No longer downloads every file to this device" }.into());
+            crate::orders::consume_order(&self.set.home, order)?;
+            return Ok(if *on { "Set to download every file to this device" } else { "No longer set to download every file to this device" }.into());
         }
         ensure!(matches!(order.action, Action::AddDevices { .. } | Action::RemoveDevice { .. } | Action::SetDevice { .. }),
             "not for a pool made in the console");
