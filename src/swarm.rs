@@ -272,9 +272,16 @@ impl Swarm {
         let fits = |size: u64| if size <= max { Ok(size) } else { Err(anyhow!("listing of {size} bytes is too large")) };
         let Some(size) = self.stored_size(hash).await? else {
             let mut last = anyhow!("no peer to fetch from");
-            for peer in from {
+            // A peer that restarted leaves a connection behind that looks alive until it times
+            // out. Then ask it again at once: the next chance comes with its next announcement.
+            let mut again = None;
+            let mut peers = from.iter();
+            while let Some(peer) = again.take().or_else(|| peers.next().map(|p| (p, true))) {
+                let (peer, retry) = peer;
+                let mut used = None;
                 let attempt = async {
                     let conn = self.connect(*peer).await?;
+                    used = Some(conn.clone());
                     let tail = GetRequest::blob_ranges(hash, ChunkRanges::last_chunk());
                     self.store.remote().execute_get(conn.clone(), tail).await?;
                     let size = self.store.blobs().observe(hash).await?.validated_size();
@@ -291,6 +298,8 @@ impl Swarm {
                     Err(_) => last = anyhow!("timed out"),
                 }
                 self.disconnect(*peer);
+                let lost = matches!(used.and_then(|c| c.close_reason()), Some(ConnectionError::TimedOut | ConnectionError::Reset));
+                again = (retry && lost).then_some((peer, false));
             }
             return Err(last);
         };
@@ -795,6 +804,43 @@ mod tests {
             assert_eq!(wants.blobs().get_bytes(hash).await.unwrap().len() as u64, real);
             copy(claim).await.unwrap().unwrap();
         }
+        router.shutdown().await.ok();
+        for s in [has, wants] { s.shutdown().await.ok(); }
+        for d in [d1, d2] { std::fs::remove_dir_all(d).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_is_fetched_from_a_device_that_started_again() {
+        use iroh::{address_lookup::memory::MemoryLookup, endpoint::{QuicTransportConfig, presets::Minimal}, protocol::Router};
+        let ((d1, has), (d2, wants)) = (open("again-has").await, open("again-wants").await);
+        let key = iroh::SecretKey::generate();
+        let lookup = MemoryLookup::new();
+        let brief = QuicTransportConfig::builder().max_idle_timeout(Some(Duration::from_secs(2).try_into().unwrap())).build();
+        let b = Endpoint::builder(Minimal).address_lookup(lookup.clone()).transport_config(brief).bind().await.unwrap();
+        let swarm = Swarm::new(wants.clone(), b, Gate::default(), iroh_blobs::ALPN.to_vec());
+        let add = async |n| has.blobs().add_bytes(vec![n; 1000]).await.unwrap().hash;
+        let (first, second) = (add(1).await, add(2).await);
+        // In a runtime of its own, which ends as a killed process does: nobody is told.
+        let old = std::thread::spawn({
+            let (key, has, lookup) = (key.clone(), has.clone(), lookup.clone());
+            move || {
+                let life = tokio::runtime::Runtime::new().unwrap();
+                let router = life.block_on(async {
+                    let a = Endpoint::builder(Minimal).secret_key(key).bind().await.unwrap();
+                    lookup.add_endpoint_info(a.addr());
+                    Router::builder(a).accept(iroh_blobs::ALPN, iroh_blobs::BlobsProtocol::new(&has, None)).spawn()
+                });
+                std::mem::forget(router);
+                life
+            }
+        }).join().unwrap();
+        assert_eq!(swarm.fetch_small(first, &[key.public()], 1000).await.unwrap(), [1; 1000]);
+        old.shutdown_background();
+        let a = Endpoint::builder(Minimal).secret_key(key.clone()).bind().await.unwrap();
+        lookup.set_endpoint_info(a.addr());
+        let router = Router::builder(a).accept(iroh_blobs::ALPN, iroh_blobs::BlobsProtocol::new(&has, None)).spawn();
+        let got = timeout(Duration::from_secs(20), swarm.fetch_small(second, &[key.public()], 1000)).await.unwrap();
+        assert_eq!(got.unwrap(), [2; 1000], "given up with the old connection");
         router.shutdown().await.ok();
         for s in [has, wants] { s.shutdown().await.ok(); }
         for d in [d1, d2] { std::fs::remove_dir_all(d).ok(); }
