@@ -39,6 +39,15 @@ def setup(t, boxes, files=20, size=MB, copies=2, **env):
     return a, out, want
 
 
+# Without the waits that keep a real pool from acting on news that others have not heard yet.
+HASTY = {"PUDDLE_TEST_STORAGE_WAIT_SECS": "5", "PUDDLE_TEST_RECENT_SECS": "2", "PUDDLE_TEST_NOT_COUNTED_SECS": "10"}
+
+
+def lets_go(a, *more):
+    """Have an editor keep nothing that others have. An unstable one would wait for a full disk."""
+    a.cli("set", "--offload", "on", *more)
+
+
 def chunks_removed(t):
     """Somebody deletes the encrypted files on a storage box while it runs."""
     a, (box,), want = setup(t, ["box"])
@@ -86,7 +95,7 @@ def store_removed(t):
     shutil.rmtree(box.home / "blobs")
     t0 = time.time()
     try:
-        until("alice stops counting them or they return", lambda: held(a, "box") == 0 or len(data_files(box)) == 20, 120)
+        until("alice stops counting them, they return or the box ends", lambda: box.proc.poll() is not None or held(a, "box") == 0 or len(data_files(box)) == 20, 120)
         t.ok(f"noticed after {time.time() - t0:.0f}s")
         # A pool run alone ends, for systemd or Docker to start it again.
         until("running box ends or recovers", lambda: box.proc.poll() is not None or verified(box)["verified"] == 20, 120)
@@ -120,19 +129,40 @@ def editor_store_removed(t):
     t.ok("a file added just before the store went is still there")
 
 
+def list_restored(t):
+    """An editor is killed and loses its store before the copy of its file list has the latest files."""
+    a, (box,), want = setup(t, ["box"])
+    until("the box has all", lambda: a.status()["copies"]["short_bytes"] == 0 and box.status()["files"] == 20, 120)
+    until("the copy is written", lambda: (a.home / "filelist.bin").exists(), 30)
+    # Saves the address of the box.
+    a.stop()
+    a.start().hears("box")
+    late = os.urandom(MB)
+    (a.work / "late.bin").write_bytes(late)
+    a.settled()
+    until("the box has the late file", lambda: a.status()["copies"]["short_bytes"] == 0 and box.status()["files"] == 21, 60)
+    a.stop(signal.SIGKILL)
+    shutil.rmtree(a.home / "blobs")
+    a.start()
+    until("the late file is back", lambda: a.status()["files"] == 21, 90)
+    until("alice has copies again", lambda: a.status()["copies"]["short_bytes"] == 0 and verified(a)["verified"] == 21, 120)
+    assert verified(box)["verified"] == 21, "the box dropped files that the restored list did not name"
+    t.ok("the list that the box had kept brought back the files that the copy did not have")
+
+
 def server_gone(t):
     """One of two boxes disappears for good; a third takes over. Then a second disappears."""
-    env = {"PUDDLE_TEST_STORAGE_WAIT_SECS": "5", "PUDDLE_TEST_RECENT_SECS": "2"}
-    a, (b1, b2), want = setup(t, ["box1", "box2"], **env)
-    a.cli("set", "--availability", "unstable")
-    until("two copies of all", lambda: a.status()["copies"]["short_bytes"] == 0 and a.status()["cached"] < MB, 180)
+    a, (b1, b2), want = setup(t, ["box1", "box2"], **HASTY)
+    lets_go(a)
+    until("two boxes have all", lambda: all(len(data_files(b)) == 20 for b in (b1, b2)), 120)
+    until("the editor keeps nothing", lambda: not data_files(a), 120)
     t.ok("the editor let go of its copies")
     b1.stop(signal.SIGKILL)
     shutil.rmtree(b1.home)
     b3 = t.node("box3", flags=[])
-    b3.extra_env.update(env)
+    b3.extra_env.update(HASTY)
     t.admit(a, b3, "storage")
-    until("two copies again", lambda: a.status()["copies"]["short_bytes"] == 0 and b3.status()["cached"] >= 20 * MB, 180)
+    until("two copies again", lambda: len(data_files(b3)) == 20 and verified(b3)["verified"] == 20, 180)
     t.ok("a new box took over from the survivor")
     b2.stop(signal.SIGKILL)
     shutil.rmtree(b2.home)
@@ -141,19 +171,23 @@ def server_gone(t):
 
 
 def false_copies(t):
-    """Unstable editor relies on two boxes; one silently loses its files, then the other dies."""
-    env = {"PUDDLE_TEST_STORAGE_WAIT_SECS": "5", "PUDDLE_TEST_RECENT_SECS": "2"}
-    a, (b1, b2), want = setup(t, ["box1", "box2"], copies=3, **env)
-    until("three copies", lambda: all(held(a, n) == 20 for n in ("box1", "box2")), 120)
-    for f in data_files(b1):
+    """An editor drops its copies because two boxes have them, while one of those lost its files."""
+    a, boxes, want = setup(t, ["box1", "box2"], copies=3, **HASTY)
+    nodes = (a, *boxes)
+    until("three copies", lambda: all(len(data_files(n)) == 20 for n in nodes) and all(held(a, n) == 20 for n in ("box1", "box2")), 120)
+    names = {p.name for p in data_files(a)}
+    lets_go(a, "--replicas", "2", "--acknowledge-risk")
+    for f in data_files(boxes[0]):
         f.unlink()
-    a.cli("set", "--replicas", "2", "--availability", "unstable", "--acknowledge-risk")
-    time.sleep(60)
-    here, there = len(data_files(a)), len(data_files(b2))
-    print(f"  alice {here}, box1 {len(data_files(b1))}, box2 {there}; copies {a.status()['copies']}")
-    good = sum(len(data_files(n)) >= 20 for n in (a, b1, b2))
-    assert good >= 2, f"only {good} device still has the files, and the pool reports {a.status()['copies']}"
-    t.ok("nothing was dropped on the word of a box without its files")
+    fewest, end = 3, time.time() + 150
+    while data_files(a) and time.time() < end:
+        here = [{p.name for p in data_files(n)} for n in nodes]
+        fewest = min(fewest, *(sum(name in files for files in here) for name in names))
+        assert fewest >= 2, "a copy was dropped on the word of a box without its files"
+        time.sleep(0.2)
+    assert not data_files(a), "the editor never let go, so this tested nothing"
+    assert all({p.name for p in data_files(b)} == names for b in boxes)
+    t.ok("the editor let go only once the box had its files again")
 
 
 def burst(t, files=1000, rounds=20, kill=False):
@@ -264,7 +298,7 @@ def burst_shared(t, files=200, rounds=15):
     t.ok(f"both editors have the same {len(saved[0])} files, and none is torn")
 
 
-ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, server_gone, false_copies, burst, burst_killed, burst_shared]
+ALL = [chunks_removed, chunks_removed_restart, store_removed, editor_store_removed, list_restored, server_gone, false_copies, burst, burst_killed, burst_shared]
 
 if __name__ == "__main__":
     names = sys.argv[1:]

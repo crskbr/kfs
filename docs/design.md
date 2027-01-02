@@ -72,7 +72,11 @@ list is missing or damaged, never after an error that may pass. It adds every pa
 lists that is still in the store, which has the long history too. Changes of the last minutes may
 then be missing until another device sends them. So for 30 days the device drops no blob that the
 list does not name, and it counts its writes under a new name, since it may have used the next
-numbers already. A missing `index.json` is a loss too, and not a new pool, if either is there.
+numbers already. The storage devices still have the list that this device announced last. So it
+announces nothing until it has read that, for at most ten minutes, or until the others had 15 seconds
+to name one and did not.
+It asks for it with an announcement numbered 0, which older versions ignore. Those send the last
+one only when a device connects. A missing `index.json` is a loss too, and not a new pool, if either is there.
 
 The index has the newest 30 replaced versions of each file. The others are in a second listing, which `history.json` points to. It is split by
 path and by the day a version was replaced, so saving a file with a long history sends that
@@ -535,11 +539,13 @@ admin device to lose or to steal.
   listing a blob whose file somebody deleted. Puddle compares the two when it starts, when the
   folder of the blobs changes, and every half hour including the sizes. Lost copies count as damaged
   and are fetched again together. If the database itself goes while the pool runs, the pool stops
-  without deleting any readable copy, starts again with an empty store and fetches everything.
+  without deleting any readable copy, starts again with an empty store and fetches everything. One started with `--pool` ends, for
+  systemd or Docker to start it again.
 - **Nobody drops a copy on another device's word alone.** Before a device deletes a complete blob
   because others have it, those others each send a random 1 KiB piece, which is checked against the
   blob's hash. One that cannot is not counted for that blob. This is an ordinary download, so
-  devices of any version can answer. It finds lost and truncated files, not one bad sector.
+  devices of any version can answer. It always finds a lost file, and a truncated or damaged one only
+  if the piece is from the bad part.
 - **Names, folders, dates and file keys** are in the index, encrypted with the pool key.
 - **The pool key** changes when a device that held it is removed. Only the index is encrypted
   again. Files keep their keys, because the removed device could already read them, so removal

@@ -261,8 +261,9 @@ struct State {
     departed_wanted: HashMap<Hash, u64>,
     /// Timestamp (local `now_ms`) of the most recent captured departure.
     departed_since: u64,
-    /// The file list came from its copy, which may not name the latest files here.
-    keep_unknown: bool,
+    /// The file list came from its copy, which may not name the latest files here. They are kept
+    /// until this time.
+    keep_unknown: Option<u64>,
     /// True if `departed.bin` was damaged on disk, so storage must never evict.
     departed_damaged: bool,
     peers: HashMap<EndpointId, Peer>,
@@ -1082,6 +1083,7 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
                     Err(e) => tracing::debug!("bad gossip message: {e}"),
                 },
                 Ok(Event::NeighborUp(_)) => {
+                    c.copied.met();
                     c.publish.notify_one();
                     let all: Vec<_> =
                         c.state.read().unwrap().peers.values().map(|p| p.signed.clone()).collect();
@@ -1370,6 +1372,10 @@ impl Core {
             if a.seq > self.clock.fetch_max(a.seq, Ordering::Relaxed) && a.seq > now_ms() {
                 self.publish.notify_one();
             }
+            if self.copied.recovering() {
+                let c = self.clone();
+                tokio::spawn(self.tasks.track(async move { c.recover_own(a, via).await }));
+            }
             return;
         }
         if self.role().is_none() {
@@ -1380,6 +1386,15 @@ impl Core {
         {
             let mut st = self.state.write().unwrap();
             let newest = st.peers.get(&id).map_or(0, |p| p.ann.seq);
+            if a.seq == 0 && via == [id]
+                && let Some(known) = st.peers.get(&id).map(|p| p.signed.clone())
+            {
+                drop(st);
+                // It lost its own list and asks for what it said last.
+                let c = self.clone();
+                tokio::spawn(self.tasks.track(async move { c.relay(known).await }));
+                return;
+            }
             if a.seq <= newest.max(st.pending.get(&id).copied().unwrap_or(0)) {
                 // It may have come second-hand first.
                 if live
@@ -1913,6 +1928,7 @@ impl Core {
         // wanted list than the last one: union the last published list with everything known
         // now so new files still reach storage, or publish none if the last list is unavailable.
         if self.edits() {
+            self.recall_wanted(last);
             let wanted = {
                 let st = self.state.read().unwrap();
                 let state_ver = TrackedRead::version(&st);
@@ -1953,6 +1969,14 @@ impl Core {
             }
         }
 
+        // Others forget this device's last list when they hear of a new one, and it may have
+        // more than the one that was restored here.
+        if self.copied.recovering() {
+            // Number 0 is older than any, so this only asks for the newest. Older versions ignore
+            // it, and send what they know when this device connects.
+            self.relay(Signed::new(&Announcement::new(self.addr(), 0, log, log), &self.key, &self.pool)).await;
+            return Ok(());
+        }
         let holds = last.holds.as_ref().expect("just stored").2;
         let mut ann = Announcement::new(self.addr(), self.tick(), log, holds);
         if self.edits() {
@@ -2009,7 +2033,11 @@ impl Core {
     /// Whether everyone has stopped counting on the copies here, so that this device may
     /// drop one because another member has it. A phone's copies never counted.
     fn may_rely_on_others(&self) -> bool {
-        self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > NOT_COUNTED_AFTER)
+        #[cfg(debug_assertions)]
+        let after = std::env::var("PUDDLE_TEST_NOT_COUNTED_SECS").ok().and_then(|v| v.parse().ok()).map_or(NOT_COUNTED_AFTER, Duration::from_secs);
+        #[cfg(not(debug_assertions))]
+        let after = NOT_COUNTED_AFTER;
+        self.set.transient || self.uncounted_since.lock().unwrap().is_some_and(|t| t.elapsed() > after)
     }
 
     /// Whether the console told this device to stop keeping everything so recently that others

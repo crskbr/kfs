@@ -11,11 +11,17 @@ const EVERY: Duration = Duration::from_secs(10 * 60);
 /// After the list came from the copy: how long files that it does not name are kept.
 const KEEP_UNKNOWN: u64 = 30 * 24 * 60 * 60 * 1000;
 
+/// How long to wait for others to say which list this device announced last, once they are there.
+const LAST_LIST_ASK: Duration = Duration::from_secs(15);
+/// And how long for that list itself, which may be large.
+const LAST_LIST_READ: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     key: KeyId,
-    /// Sealed like the buckets of the published list.
+    /// Sealed like the buckets of the published lists.
     parts: Vec<Vec<u8>>,
+    older: Vec<Vec<u8>>,
 }
 
 fn copy_path(home: &std::path::Path) -> PathBuf {
@@ -26,10 +32,11 @@ fn restored_path(home: &std::path::Path) -> PathBuf {
     home.join("filelist-restored.json")
 }
 
-fn save(home: &std::path::Path, key: KeyId, pool_key: &Key, parts: Vec<Option<Vec<u8>>>) -> Result<()> {
+fn save(home: &std::path::Path, key: KeyId, pool_key: &Key, parts: Vec<Option<Vec<u8>>>, older: Option<Vec<Option<Vec<u8>>>>) -> Result<()> {
     let listing = listing_key(pool_key);
-    let parts = parts.into_iter().flatten().map(|p| crypto::seal_bytes(&listing, b"copy", &p)).collect();
-    let mut bytes = postcard::to_stdvec(&Saved { key, parts })?;
+    let seal = |parts: Vec<Option<Vec<u8>>>, name: &[u8]| parts.into_iter().flatten().map(|p| crypto::seal_bytes(&listing, name, &p)).collect();
+    let (parts, older) = (seal(parts, b"copy"), seal(older.unwrap_or_default(), b"copy of history"));
+    let mut bytes = postcard::to_stdvec(&Saved { key, parts, older })?;
     bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
     write_durable(&copy_path(home), &bytes)
 }
@@ -43,11 +50,17 @@ fn load(home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
     let (body, digest) = bytes.split_last_chunk::<32>().context("the copy of the file list is damaged")?;
     ensure!(blake3::hash(body).as_bytes() == digest, "the copy of the file list is damaged");
     let saved: Saved = postcard::from_bytes(body)?;
-    let key = listing_key(ring.get(&saved.key).context("the key of the copy of the file list is missing")?);
+    // Of a pool that was here before, if an older puddle left that.
+    let Some(key) = ring.get(&saved.key).map(listing_key) else { return Ok(None) };
     let mut index = Index::default();
     for part in saved.parts {
         for (path, record) in Index::decode(&crypto::open_bytes(&key, b"copy", &part)?)? {
             index.merge(&path, &record);
+        }
+    }
+    for part in saved.older {
+        for (path, past) in Index::decode_older(&crypto::open_bytes(&key, b"copy of history", &part)?)? {
+            index.merge_past(&path, past);
         }
     }
     Ok(Some(index))
@@ -154,12 +167,15 @@ pub(super) fn mark_restored(home: &std::path::Path) -> Result<u64> {
     write_slot(home)
 }
 
-/// Whether blobs here that the list does not name may belong to changes that it is missing.
-pub(super) fn keep_unknown(home: &std::path::Path) -> bool {
-    match std::fs::read(restored_path(home)) {
-        Ok(bytes) => serde_json::from_slice::<u64>(&bytes).is_ok_and(|at| now_ms().abs_diff(at) < KEEP_UNKNOWN),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    }
+/// Until when blobs here that the list does not name may belong to changes that it is missing.
+pub(super) fn keep_unknown(home: &std::path::Path) -> Option<u64> {
+    let at = match std::fs::read(restored_path(home)) {
+        Ok(bytes) => serde_json::from_slice::<u64>(&bytes).unwrap_or_else(|_| now_ms()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => now_ms(),
+    };
+    // Not for longer because of a clock that was ahead.
+    Some(at.min(now_ms()) + KEEP_UNKNOWN)
 }
 
 fn database(home: &std::path::Path) -> Option<u64> {
@@ -173,6 +189,47 @@ pub(super) struct Copied {
     /// The generation in the copy, and when it was written.
     last: Mutex<Option<(u64, KeyId, Instant)>>,
     database: std::sync::OnceLock<Option<u64>>,
+    /// The list came from the copy, and others may still have the one this device announced last.
+    recover: Mutex<Option<Recover>>,
+    /// One at a time reads it.
+    reading: tokio::sync::Mutex<()>,
+    /// What this device announced last as wanted, for the next announcement.
+    wanted: Mutex<Option<(Hash, HashMap<Hash, u64>)>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Recover {
+    /// When another device was first there to ask.
+    met: Option<Instant>,
+    /// When one first named a list.
+    heard: Option<Instant>,
+    /// The time in the newest own announcement that was read.
+    read: Option<u64>,
+}
+
+impl Copied {
+    pub(super) fn recover(&self) {
+        *self.recover.lock().unwrap() = Some(Recover::default());
+    }
+
+    pub(super) fn met(&self) {
+        if let Some(r) = self.recover.lock().unwrap().as_mut() {
+            r.met.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Whether to wait for the last list before announcing a new one. Without a device to hear
+    /// it there is no hurry. One that is there says at once what it knows of this device.
+    pub(super) fn recovering(&self) -> bool {
+        let mut recover = self.recover.lock().unwrap();
+        if recover.is_some_and(|r| match r.heard {
+            Some(at) => at.elapsed() > LAST_LIST_READ,
+            None => r.met.is_some_and(|at| at.elapsed() > LAST_LIST_ASK),
+        }) {
+            *recover = None;
+        }
+        recover.is_some()
+    }
 }
 
 impl Core {
@@ -186,20 +243,95 @@ impl Core {
         self.copied.database.get().is_some_and(|was| was.is_some() && *was != database(&self.set.home))
     }
 
+    /// Read the lists this device announced last from the members that still have them.
+    pub(super) async fn recover_own(self: &Arc<Self>, a: Announcement, via: Vec<EndpointId>) {
+        let reading = self.copied.reading.lock().await;
+        if self.copied.recover.lock().unwrap().is_none_or(|r| r.read.is_some_and(|read| read >= a.seq)) {
+            return;
+        }
+        if a.index.is_some() && let Some(r) = self.copied.recover.lock().unwrap().as_mut() {
+            r.heard.get_or_insert_with(Instant::now);
+        }
+        let result = self.read_own(&a, &via).await;
+        drop(reading);
+        match result {
+            Ok(()) => {
+                let first = {
+                    let mut recover = self.copied.recover.lock().unwrap();
+                    let Some(r) = recover.as_mut() else { return };
+                    r.read.replace(a.seq.max(r.read.unwrap_or(0))).is_none()
+                };
+                if first {
+                    tracing::info!("read the file list that this device announced last from another device");
+                    // Another device may have a newer one.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    *self.copied.recover.lock().unwrap() = None;
+                    self.publish.notify_one();
+                }
+            }
+            Err(e) => tracing::debug!("the list that this device announced last is unavailable: {e:#}"),
+        }
+    }
+
+    async fn read_own(self: &Arc<Self>, a: &Announcement, via: &[EndpointId]) -> Result<()> {
+        let (id, index) = a.index.context("it had none")?;
+        let key = self.members.read().unwrap().ring.get(&id).map(listing_key).context("its key is missing")?;
+        for part in self.own_parts(index, via).await? {
+            self.merge_index(part.0, Index::decode(&crypto::open_bytes(&key, b"index", &part.1)?)?);
+        }
+        if let Some(older) = a.older {
+            for part in self.own_parts(older, via).await? {
+                self.merge_older(part.0, Index::decode_older(&crypto::open_bytes(&key, b"history", &part.1)?)?);
+            }
+        }
+        if let Some(wanted) = a.wanted {
+            let mut blobs = HashMap::new();
+            for part in self.own_parts(wanted, via).await? {
+                blobs.extend(wire::read_wanted(&part.1)?.0);
+            }
+            // Until the chunk lists are read again, only this names the chunks of those files.
+            *self.copied.wanted.lock().unwrap() = Some((wanted, blobs));
+        }
+        self.refresh_wanted().await;
+        Ok(())
+    }
+
+    /// Have the next list of what is wanted take in what this device said before it lost its own.
+    pub(super) fn recall_wanted(&self, last: &mut Published) {
+        let Some((hash, blobs)) = self.copied.wanted.lock().unwrap().take() else { return };
+        match &mut last.wanted {
+            Some(w) => {
+                w.blobs.extend(blobs);
+                w.past = None;
+            }
+            None => last.wanted = Some(Wanted { blobs, past: None, hash }),
+        }
+        last.wanted_state = None;
+    }
+
+    async fn own_parts(&self, root: Hash, via: &[EndpointId]) -> Result<Vec<(Hash, Vec<u8>)>> {
+        let root: Root = wire::read(&self.swarm.fetch_small(root, via, MAX_ROOT).await?)?;
+        ensure!(root.valid(), "malformed listing");
+        n0_future::stream::iter(root.buckets.into_iter().flatten())
+            .map(|h| async move { Ok((h, self.swarm.fetch_small(h, via, MAX_BUCKET).await?)) })
+            .buffered_unordered(16)
+            .try_collect().await
+    }
+
     /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`.
     pub(super) async fn copy_list(&self, now: bool) -> Result<()> {
         let Some((id, key)) = self.pool_key().filter(|_| !self.set.transient) else { return Ok(()) };
-        let (generation, parts) = {
+        let (generation, parts, older) = {
             let st = self.state.read().unwrap();
             if let Some((generation, key, at)) = *self.copied.last.lock().unwrap()
                 && ((generation, key) == (st.generation, id) || !now && at.elapsed() < EVERY)
             {
                 return Ok(());
             }
-            (st.generation, st.index.encode(st.index.buckets()))
+            (st.generation, st.index.encode(st.index.buckets()), st.index.encode_older())
         };
         let home = self.set.home.clone();
-        self.tasks.blocking(move || save(&home, id, &key, parts)).await??;
+        self.tasks.blocking(move || save(&home, id, &key, parts, older)).await??;
         *self.copied.last.lock().unwrap() = Some((generation, id, Instant::now()));
         Ok(())
     }
@@ -255,7 +387,7 @@ mod tests {
         let store = open_store(&home, false).await?;
         assert!(!load_list(&store, &home, &ring).await?.restored, "a new pool has no list");
         let parts = publish(&store, &home, id, &key, &new).await;
-        save(&home, id, &key, old.encode(2))?;
+        save(&home, id, &key, old.encode(2), old.encode_older())?;
         let loaded = load_list(&store, &home, &ring).await?;
         assert!(!loaded.restored && loaded.index.records == new.records, "the copy is only a fallback");
 
@@ -302,7 +434,7 @@ mod tests {
         std::fs::remove_file(copy_path(&home))?;
         assert!(load_list(&store, &home, &ring).await.is_err());
         // A device that had just joined, and knew of no files yet.
-        save(&home, id, &key, Index::default().encode(1))?;
+        save(&home, id, &key, Index::default().encode(1), None)?;
         assert!(load_list(&store, &home, &ring).await?.restored);
         store.shutdown().await?;
         std::fs::remove_dir_all(&home)?;
@@ -313,11 +445,30 @@ mod tests {
     fn a_restored_list_counts_writes_under_a_new_name_and_keeps_unknown_files() {
         let home = temp();
         let slot = write_slot(&home).unwrap();
-        assert!(!keep_unknown(&home));
+        assert!(keep_unknown(&home).is_none());
         assert_ne!(mark_restored(&home).unwrap(), slot);
-        assert!(keep_unknown(&home));
-        std::fs::write(restored_path(&home), serde_json::to_vec(&(now_ms() - KEEP_UNKNOWN - 1)).unwrap()).unwrap();
-        assert!(!keep_unknown(&home));
+        assert!(keep_unknown(&home).unwrap() > now_ms() + KEEP_UNKNOWN / 2);
+        for (at, kept) in [(now_ms() - KEEP_UNKNOWN - 1, false), (u64::MAX, true)] {
+            std::fs::write(restored_path(&home), serde_json::to_vec(&at).unwrap()).unwrap();
+            assert_eq!(keep_unknown(&home).unwrap() > now_ms(), kept);
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_copy_has_the_long_history_and_is_not_taken_from_another_pool() {
+        let home = temp();
+        let (id, key): (KeyId, Key) = ([1; 16].into(), [2; 32]);
+        let (mut index, me) = (Index { slot: Some(7), ..Default::default() }, SecretKey::generate().public());
+        for i in 0..100u64 {
+            let body = FileBody::new(Hash::new(i.to_le_bytes()), 1, [0; 32], [i as u8; 32], false);
+            index.write("f", me, Body::File(body), 1, now_ms() + i * 3_600_000);
+        }
+        assert!(index.encode_older().is_some());
+        save(&home, id, &key, index.encode(1), index.encode_older()).unwrap();
+        let ring: Ring = [(id, key)].into_iter().collect();
+        assert_eq!(load(&home, &ring).unwrap().unwrap().records, index.records);
+        assert!(load(&home, &Ring::default()).unwrap().is_none());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

@@ -489,16 +489,19 @@ impl Pressure {
 }
 
 impl State {
-    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
-        self.copies(self.peers.values().filter(|p| p.online()
-            && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
-            && !self.pending.contains_key(&p.ann.addr.id)), hash).count()
-    }
-
-    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
+    /// The devices whose copy counts now.
+    fn holders<'a>(&'a self, hash: &'a Hash, storage: &'a HashSet<EndpointId>) -> impl Iterator<Item = &'a Peer> {
         self.copies(self.peers.values().filter(|p| p.online()
             && storage.contains(&p.ann.addr.id) && p.ann.stable && p.ann.capacity.is_some()
             && !self.pending.contains_key(&p.ann.addr.id)), hash)
+    }
+
+    fn storage_holders(&self, hash: &Hash, storage: &HashSet<EndpointId>) -> usize {
+        self.holders(hash, storage).count()
+    }
+
+    fn safe_storage_surplus(&self, hash: &Hash, me: EndpointId, storage: &HashSet<EndpointId>, target: usize) -> bool {
+        self.holders(hash, storage)
             .filter(|p| fixed_ahead(hash, p.ann.addr.id, me))
             .take(target).count() >= target
     }
@@ -571,10 +574,7 @@ impl State {
     }
 
     fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
-        self.copies(self.peers.values().filter(|p| {
-            p.online() && p.ann.stable && p.ann.capacity.is_some() && !self.pending.contains_key(&p.ann.addr.id)
-                && keepers.contains(&p.ann.addr.id)
-        }), hash).take(target).count() >= target
+        self.holders(hash, keepers).take(target).count() >= target
     }
 }
 
@@ -651,6 +651,7 @@ impl Core {
             list_copy::load_list(&self.store, &self.set.home, &ring).await.context("reading the file list")?;
         if restored {
             self.slot.store(list_copy::mark_restored(&self.set.home)?, Ordering::Relaxed);
+            self.copied.recover();
         }
         let keep_unknown = list_copy::keep_unknown(&self.set.home);
         let mut staged: HashMap<String, Staged> = std::fs::read(self.set.home.join("work.json"))
@@ -2372,6 +2373,7 @@ impl Core {
                 })
                 .collect();
             idle.sort_by_key(|(h, b)| leave_order(recent, heads.contains(*h), b.used));
+            let keep_unknown = st.keep_unknown.is_some_and(|until| now_ms() < until);
             let mut freed = 0u64;
             let mut room = self.room.lock().unwrap();
             let drop = idle.into_iter()
@@ -2379,7 +2381,7 @@ impl Core {
                     let expired = days != 0 && uncounted && !relied_on
                         && now.saturating_duration_since(b.used) >= Duration::from_secs(u64::from(days) * 86400);
                     let unknown = !st.wanted.contains_key(*h);
-                    if unknown && st.keep_unknown { return false }
+                    if unknown && keep_unknown { return false }
                     let obsolete = st.wanted_known && !st.wanted.contains_key(*h) && !st.mine.contains(*h);
                     // Extend converges to one durable copy even without disk pressure.
                     let redistribute = storage_member && copies_target == 1 && b.complete && !relied_on;
@@ -2421,7 +2423,8 @@ impl Core {
                 // A copy may have started since the list was made.
                 let mut st = self.state.write().unwrap();
                 // A new version or rename can bring a candidate under a mark.
-                if st.generation != generation { break }
+                if st.generation != generation || !self.marks.read().unwrap().current(generation) { break }
+                if self.marks.read().unwrap().blobs.contains(&h) { continue }
                 if st.blobs.get(&h).is_none_or(|b| b.used != used) { continue }
                 if self.inflight.lock().unwrap().contains_key(&h) {
                     continue;
@@ -2460,7 +2463,7 @@ impl Core {
             let mut asked = Vec::new();
             for h in blobs {
                 let Some(b) = st.blobs.get(h).filter(|_| st.counts_as_copy(h)) else { continue };
-                let mut holders: Vec<_> = st.copies(st.peers.values().filter(|p| p.online() && storage.contains(&p.ann.addr.id)), h)
+                let mut holders: Vec<_> = st.holders(h, storage)
                     .map(|p| p.ann.addr.id)
                     .filter(|id| !doubted.contains_key(&(*id, *h)) && (!stable || fixed_ahead(h, *id, self.ep.id())))
                     .collect();

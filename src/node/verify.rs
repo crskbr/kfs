@@ -4,6 +4,7 @@
 //! fetch missing data and hide damage.
 use super::*;
 use iroh_blobs::api::{Error as BlobError, blobs::{AddPathOptions, BlobStatus, ImportMode}, proto::ExportRangesItem};
+use iroh_blobs::store::IROH_BLOCK_SIZE;
 use std::io::ErrorKind;
 use serde_json::{Value, json};
 
@@ -269,7 +270,7 @@ impl Core {
                     bytes = bytes.saturating_add(st.blobs.get(*h).map_or(0, |b| b.bytes));
                     fits
                 }).count().clamp(1, 256);
-                hashes.split_off(hashes.len().saturating_sub(n))
+                hashes.drain(..n).collect()
             };
             let _one = self.mending.lock().await;
             let spare = match Spare::open(self.temp("repair")).await {
@@ -279,12 +280,19 @@ impl Core {
                     break;
                 }
             };
+            // The store can still read a deleted file that it has open.
+            let sizes = {
+                let st = self.state.read().unwrap();
+                batch.iter().filter_map(|h| Some((*h, st.blobs.get(h)?.bytes))).collect()
+            };
+            let gone: HashSet<Hash> = self.without_file(sizes, true).await.into_iter().collect();
             let mut running = n0_future::stream::iter(batch)
                 .map(|hash| {
-                    let spare = &spare;
+                    let (spare, gone) = (&spare, gone.contains(&hash));
                     async move {
                         match self.examine(hash).await {
-                            Some(Ok(Check::Verified)) | None => Ok(false),
+                            None => Ok(false),
+                            Some(Ok(Check::Verified)) if !gone => Ok(false),
                             _ => self.mend_from(spare, hash).await.map(|()| true).map_err(|e| (hash, e)),
                         }
                     }
@@ -423,36 +431,46 @@ impl Spare {
 }
 
 fn without_file(dir: &std::path::Path, copies: Vec<(Hash, u64)>, sizes: bool) -> std::io::Result<Vec<Hash>> {
+    // A large blob has its hash tree in a second file, and the store cannot open it without.
+    let needs_tree = |size: u64| bao_tree::BaoTree::new(size, IROH_BLOCK_SIZE).outboard_size() > IN_DATABASE;
     // For a few, looking for each is cheaper than reading a folder that may have a million.
     if copies.len() < 256 {
         let mut lost = Vec::new();
+        let len = |hash: &Hash, kind: &str| match std::fs::metadata(dir.join(format!("{}.{kind}", hash.to_hex()))) {
+            Ok(m) => Ok(Some(m.len())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        };
         for (hash, size) in copies.into_iter().filter(|(_, size)| *size > IN_DATABASE) {
-            match std::fs::metadata(dir.join(format!("{}.data", hash.to_hex()))) {
-                Ok(m) if !sizes || m.len() == size => {}
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                _ => lost.push(hash),
+            let whole = len(&hash, "data")?.is_some_and(|len| !sizes || len == size);
+            if !whole || needs_tree(size) && len(&hash, "obao4")?.is_none() {
+                lost.push(hash);
             }
         }
         return Ok(lost);
     }
     let mut files: HashMap<Hash, Option<u64>> = HashMap::new();
+    let mut trees: HashSet<Hash> = HashSet::new();
     match std::fs::read_dir(dir) {
         Ok(entries) => for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(hash) = name.to_str().and_then(|n| n.strip_suffix(".data")).and_then(|h| h.parse().ok()) else { continue };
-            // It can go between the listing and this call, when it is evicted.
-            let len = if sizes { entry.metadata().ok().map(|m| m.len()) } else { None };
-            files.insert(hash, len);
+            let Some((hash, kind)) = name.to_str().and_then(|n| n.split_once('.')).and_then(|(h, kind)| Some((h.parse().ok()?, kind))) else { continue };
+            match kind {
+                // It can go between the listing and this call, when it is evicted.
+                "data" => { files.insert(hash, if sizes { entry.metadata().ok().map(|m| m.len()) } else { None }); }
+                "obao4" => { trees.insert(hash); }
+                _ => {}
+            }
         },
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     Ok(copies.into_iter()
-        .filter(|(h, size)| *size > IN_DATABASE && match files.get(h) {
+        .filter(|(h, size)| *size > IN_DATABASE && (needs_tree(*size) && !trees.contains(h) || match files.get(h) {
             None => true,
             Some(len) => len.is_some_and(|len| len != *size),
-        })
+        }))
         .map(|(h, _)| h)
         .collect())
 }
@@ -548,6 +566,31 @@ mod tests {
             assert!(without_file(&dir, copies, true).is_err());
             std::fs::remove_file(&dir).unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whole_copies_of_any_size_are_not_taken_for_lost() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-sizes-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let store = open_store(&home, false).await?;
+        let group = 16 << 10;
+        let mut copies = Vec::new();
+        for size in [1, group - 1, group, group + 1, 2 * group, 256 * group, 256 * group + 1, 257 * group, 257 * group + 1, 300 * group] {
+            let hash = store.blobs().add_bytes(vec![size as u8; size]).with_named_tag(format!("blob/{size}")).await?.hash;
+            copies.push((hash, size as u64));
+        }
+        store.sync_db().await?;
+        let dir = home.join("blobs/data");
+        assert_eq!(without_file(&dir, copies.clone(), true)?, []);
+        let many: Vec<_> = copies.iter().copied().chain((0..300).map(|i: u32| (Hash::new(i.to_le_bytes()), 1))).collect();
+        assert_eq!(without_file(&dir, many.clone(), true)?, []);
+        let last = copies.last().unwrap().0;
+        std::fs::remove_file(dir.join(format!("{}.obao4", last.to_hex())))?;
+        assert_eq!(without_file(&dir, copies, false)?, [last]);
+        assert_eq!(without_file(&dir, many, false)?, [last]);
+        store.shutdown().await?;
+        std::fs::remove_dir_all(&home)?;
+        Ok(())
     }
 
     #[test]
