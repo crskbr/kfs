@@ -766,10 +766,11 @@ impl Log {
     /// reading what this device itself saved. A removal can void the operation that gave it
     /// its key, and its files must not go with that. Never for anything new: what the pool uses
     /// now is up to `View::unlock`. Each key is checked against its ID, so nobody can add another
-    /// one under the ID of a key that was used here.
+    /// one under the ID of a key that was used here. Empty for a storage device, also if its
+    /// invite stopped counting.
     pub(crate) fn every_key(&self, me: &EndpointId, seal: &SealKey) -> Ring {
         let mut view = self.view();
-        if view.nodes.get(me).is_some_and(|n| !n.role.trusted()) { return Ring::new() }
+        if !view.nodes.get(me).map_or_else(|| self.once_trusted(me), |n| n.role.trusted()) { return Ring::new() }
         let device = Device { id: *me, seal: seal.public(), name: String::new() };
         view.nodes.insert(*me, Node { device, role: Role::Reader, parent: None, floor: 0 });
         (view.epochs, view.grants) = (Vec::new(), Vec::new());
@@ -784,6 +785,20 @@ impl Log {
             }
         }
         view.unlock(me, seal)
+    }
+
+    /// Whether anybody let this device in with a role that gets keys, also if that does not count.
+    /// Whoever did may have been removed since, and so may whoever let that one in.
+    fn once_trusted(&self, me: &EndpointId) -> bool {
+        let used: BTreeSet<EndpointId> = self.ops.values().filter_map(|s| match &s.op.body {
+            Body::Join { invite, device, .. } if device.id == *me => Some(*invite),
+            _ => None,
+        }).collect();
+        self.ops.values().filter(|s| s.op.author != *me).any(|s| match &s.op.body {
+            Body::Add { device, role } => device.id == *me && role.trusted(),
+            Body::Invite { id, role, .. } => role.trusted() && used.contains(id),
+            _ => false,
+        })
     }
 
     pub(crate) fn near_cap(&self) -> bool {
@@ -822,14 +837,34 @@ impl Log {
         own.max_by(|a, b| a.op.n.cmp(&b.op.n).then(b.hash.cmp(&a.hash))).map_or((0, [0; 32]), |s| (s.op.n, s.hash))
     }
 
+    /// Where a removal of `device` by somebody else ends its history: at what was seen of it here,
+    /// or where it was cut the first time if it was removed before and that was undone, so that
+    /// nothing it did since counts.
+    fn cut(&self, view: &View, device: &EndpointId) -> Cut {
+        let seen = self.last(device);
+        let Some(authors) = view.undone.get(device) else { return seen };
+        let first = self.ops.values().filter(|s| authors.contains(&s.op.author)).filter_map(|s| match &s.op.body {
+            Body::Remove { device: d, upto, last } if d == device => Some((*upto, *last)),
+            _ => None,
+        }).min();
+        // The device may have signed another operation under that same number since, so there the
+        // first one decides.
+        first.filter(|c| c.0 <= seen.0).unwrap_or(seen)
+    }
+
     /// The operations by one author.
     pub fn by(&self, author: &EndpointId) -> Vec<SignedOp> {
         self.ops.values().filter(|s| s.op.author == *author).map(|s| s.signed.clone()).collect()
     }
 
     fn push(&mut self, me: &SecretKey, body: Body, now: u64) -> Result<SignedOp> {
+        let n = self.next_n(&me.public())?;
+        self.push_at(n, me, body, now)
+    }
+
+    pub(crate) fn push_at(&mut self, n: u64, me: &SecretKey, body: Body, now: u64) -> Result<SignedOp> {
         let author = me.public();
-        let op = Op { author, n: self.next_n(&author)?, prev: self.last(&author).1, time: now, body };
+        let op = Op { author, n, prev: self.last(&author).1, time: now, body };
         let bytes = postcard::to_stdvec(&op)?;
         ensure!(bytes.len() <= MAX_OP_BYTES, "operation too large");
         let sig = me.sign(&sig_message(&self.pool, &bytes)).to_bytes().to_vec();
@@ -972,7 +1007,7 @@ impl Log {
         let view = self.view();
         ensure!(view.may_rotate(&me.public()) && view.epoch().is_some_and(|(_, key)| ring.contains_key(&key)), NO_KEY_YET);
         for &device in targets {
-            let (upto, last) = self.last(&device);
+            let (upto, last) = self.cut(&view, &device);
             self.push(me, Body::Remove { device, upto, last }, now)?;
         }
         let view = self.view();
@@ -996,8 +1031,7 @@ impl Log {
         ensure!(view.may_remove(&by, &device), "not allowed to remove this device");
         let was_trusted = view.role(&device).is_some_and(Role::trusted);
         // A leaving device keeps all its own operations; others are cut at what we have seen.
-        let (seen, last) = self.last(&device);
-        let upto = if device == by { self.next_n(&by)? } else { seen };
+        let (upto, last) = if device == by { (self.next_n(&by)?, self.last(&by).1) } else { self.cut(&view, &device) };
         self.push(me, Body::Remove { device, upto, last }, now)?;
         // The removal stands even if the key cannot be changed now, or a member could prevent its
         // own removal. Admins try again while it is due.
@@ -1013,13 +1047,8 @@ impl Log {
     pub(crate) fn redo_removals(&mut self, me: &SecretKey, ring: &Ring, now: u64) -> Result<Vec<EndpointId>> {
         let by = me.public();
         let view = self.view();
-        let mut cuts: BTreeMap<EndpointId, Cut> = BTreeMap::new();
-        for s in self.ops.values().filter(|s| s.op.author == by) {
-            // Where the removal cut the first time, so that nothing the device did since counts.
-            if let Body::Remove { device, upto, last } = &s.op.body && view.removal_undone(&by, device) {
-                cuts.entry(*device).and_modify(|c| *c = (*c).min((*upto, *last))).or_insert((*upto, *last));
-            }
-        }
+        let cuts: BTreeMap<EndpointId, Cut> = view.undone.iter().filter(|(_, authors)| authors.contains(&by))
+            .map(|(device, _)| (*device, self.cut(&view, device))).collect();
         if cuts.is_empty() { return Ok(Vec::new()) }
         for (&device, &(upto, last)) in &cuts {
             self.push(me, Body::Remove { device, upto, last }, now)?;
@@ -1974,11 +2003,6 @@ impl View {
             Some(Role::Admin) => is_proper_ancestor(&self.nodes, by, device),
             _ => true,
         }
-    }
-
-    /// Whether `by` removed this device, and has to do that again.
-    fn removal_undone(&self, by: &EndpointId, device: &EndpointId) -> bool {
-        self.undone.get(device).is_some_and(|authors| authors.contains(by))
     }
 
     /// Whether `by` has removals to make again.
@@ -4143,6 +4167,83 @@ mod tests {
             assert!(!log.view().undone.contains_key(&t.device.id));
         }
         assert!(log.view().undone.is_empty());
+    }
+
+    /// Nobody makes a removal with the recovery code again by itself. Until somebody does it by
+    /// hand the device is a member, and as an admin it can let others in and remove them.
+    #[test]
+    fn a_device_removed_again_by_hand_keeps_nothing_it_did_while_it_was_back() {
+        let (root, a, mut log, _) = pool();
+        let t = join(&mut log, &a.key, Role::Admin, "thief");
+        give_key(&mut log, &a, &t);
+        let e = join(&mut log, &a.key, Role::Editor, "e");
+        give_key(&mut log, &a, &e);
+        let before = log.clone();
+        log.invite(&t.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        let mut other = log.clone();
+        let ring = log.view().unlock(&root.public(), &root_seal(&root));
+        log.remove(&root, t.device.id, &ring, NOW).unwrap();
+        other.invite(&root, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+        log.merge(other.ops());
+        assert!(log.view().undone.contains_key(&t.device.id));
+
+        // It also signs another operation under the number where it was cut. One that sorts first.
+        let cut = log.last(&t.device.id);
+        let mut rewritten = (0..).map(|_| {
+            let mut l = before.clone();
+            let seed = l.invite(&t.key, Role::Editor, 1, NOW + DAY_MS, NOW).unwrap();
+            (l, seed)
+        }).find(|(l, _)| l.last(&t.device.id).0 == cut.0 && l.last(&t.device.id).1 < cut.1).unwrap();
+        let sly = who("sly");
+        let op = rewritten.0.join(&sly.key, &rewritten.1, sly.device.clone(), NOW).unwrap();
+        log.merge(rewritten.0.ops());
+        log.merge(vec![op]);
+        let only_rewritten = log.clone();
+        let friend = join(&mut log, &t.key, Role::Editor, "friend");
+        let ring = ring_of(&log, &t);
+        log.remove(&t.key, e.device.id, &ring, NOW).unwrap();
+        assert!(log.view().role(&friend.device.id).is_some() && log.view().role(&e.device.id).is_none());
+
+        // One device, or all devices of a person, which takes another path.
+        for before in [only_rewritten, log] {
+            for batch in [false, true] {
+                let mut log = before.clone();
+                let ring = ring_of(&log, &a);
+                if batch { log.remove_batch(&a.key, &[t.device.id], &ring, NOW).unwrap() }
+                else { log.remove(&a.key, t.device.id, &ring, NOW).unwrap() }
+                let v = log.view();
+                assert!(v.removed.contains(&t.device.id) && v.undone.is_empty());
+                assert!(v.role(&friend.device.id).is_none() && v.role(&sly.device.id).is_none(), "batch: {batch}");
+                assert_eq!(v.role(&e.device.id), Some(Role::Editor), "its removals do not count either");
+            }
+        }
+    }
+
+    #[test]
+    fn a_storage_device_gets_no_key_when_its_invite_stopped_counting() {
+        let (_root, a, mut log, _) = pool();
+        let b = join(&mut log, &a.key, Role::Admin, "b");
+        give_key(&mut log, &a, &b);
+        // Both are let in by an admin that is removed by one that had not heard of it.
+        let mut far = log.clone();
+        let (st, ed) = (join(&mut log, &b.key, Role::Storage, "box"), join(&mut log, &b.key, Role::Editor, "ed"));
+        let added = who("added");
+        log.add(&b.key, added.device.clone(), Role::Reader, NOW).unwrap();
+        let (kid, key) = ring_of(&log, &a).pop_first().unwrap();
+        for w in [&st, &ed, &added] {
+            let sealed = seal_to(&w.device.seal, &grant_ctx(&log.pool, &kid, &w.device.id), &key).unwrap();
+            raw(&mut log, &b.key, Body::Grant { key: kid, to: w.device.id, sealed });
+        }
+        let ring = ring_of(&far, &a);
+        far.remove(&a.key, b.device.id, &ring, NOW).unwrap();
+        log.merge(far.ops());
+        let v = log.view();
+        assert!([&st, &ed, &added].iter().all(|w| !v.nodes.contains_key(&w.device.id)));
+        for w in [&ed, &added] { assert_eq!(log.every_key(&w.device.id, &w.seal), Ring::from([(kid, key)])); }
+        assert!(log.every_key(&st.device.id, &st.seal).is_empty());
+        // It cannot give itself another role.
+        raw(&mut log, &st.key, Body::Add { device: st.device.clone(), role: Role::Reader });
+        assert!(log.every_key(&st.device.id, &st.seal).is_empty());
     }
 
     /// Otherwise whoever is not an admin, or no longer, could keep the key from any member.

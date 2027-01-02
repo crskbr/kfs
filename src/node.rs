@@ -75,7 +75,8 @@ const WITHHELD: &str = "the invite this device used had expired, was cancelled, 
 /// What a device is told that was removed, when that has to be done again.
 const UNDONE: &str = "an admin removed this device, so it gets no new keys; leave this pool, and ask for a new invite if that was a mistake";
 /// What a device is told that others do not list. It may be right that they do not know it yet,
-/// so it goes on: what is changed here is kept, and shared once a member knows it.
+/// so it goes on: what is changed here is kept, and shared once a member knows it. Once its own
+/// list drops it too it has no role any more, and waits with this.
 const UNLISTED: &str = "the devices that this one can reach do not have it in their member list, so changes made here are not shared. Its invite \
     stops counting if the device that made it is removed by one that had not heard of it. If this is still so once every device of the pool has \
     been online, leave this pool, which saves your files, and join again with a new invite";
@@ -1271,10 +1272,12 @@ impl Core {
     }
 
     fn role_changed(&self) {
-        let (members, role, removed, view_copy) = {
+        let (members, role, removed, dropped, view_copy) = {
             let m = self.members.read().unwrap();
             let members: HashSet<EndpointId> = m.view.members.keys().copied().collect();
-            (members, m.role, m.view.removed.contains(&self.ep.id()), (m.role == Some(Role::Storage)).then(|| m.view.clone()))
+            // While it still joins, the list here is empty.
+            let dropped = m.role.is_none() && !members.is_empty();
+            (members, m.role, m.view.removed.contains(&self.ep.id()), dropped, (m.role == Some(Role::Storage)).then(|| m.view.clone()))
         };
         {
             let m = self.members.read().unwrap();
@@ -1321,6 +1324,8 @@ impl Core {
         self.gate.set(members);
         if removed {
             *self.waiting.write().unwrap() = Some("this device was removed from the pool".into());
+        } else if dropped {
+            *self.waiting.write().unwrap() = Some(UNLISTED.into());
         } else if role.is_some() {
             let locked = role.is_some_and(Role::trusted) && self.pool_key().is_none();
             let (undone, withheld) = {
@@ -1369,15 +1374,23 @@ impl Core {
                 };
                 (redo, revoke, rotate, lacking, renew)
             };
-            let result = if redo {
-                self.change_members(|log, ring| {
+            if redo {
+                match self.change_members(|log, ring| {
                     let again = log.redo_removals(&self.key, ring, now_ms())?;
-                    let names: Vec<_> = again.iter().filter_map(|id| log.view().name(id)).collect();
-                    tracing::warn!("{:?}: a removal made on this device did not count, because this device used its number twice, as a \
-                        copy restored from a backup can. Removed again, with a new pool key: {names:?}", self.name);
-                    Ok(())
-                })
-            } else if revoke {
+                    Ok(again.iter().filter_map(|id| log.view().name(id)).collect::<Vec<_>>())
+                }) {
+                    Ok(names) => {
+                        if !names.is_empty() {
+                            tracing::warn!("{:?}: a removal made on this device did not count, because this device used its number twice, as a \
+                                copy restored from a backup can. Removed again, with a new pool key: {names:?}", self.name);
+                        }
+                        continue;
+                    }
+                    // The others still need their keys. Those devices get none meanwhile.
+                    Err(e) => tracing::warn!("making a removal again: {e:#}"),
+                }
+            }
+            let result = if revoke {
                 self.change_members(|log, ring| log.finish_revocations(&self.key, ring, now_ms()))
             } else if rotate {
                 self.change_members(|log, ring| log.rotate(&self.key, ring, now_ms()).map(drop))

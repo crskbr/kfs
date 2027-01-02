@@ -441,6 +441,71 @@ async fn a_device_reads_and_saves_its_files_after_its_key_was_taken_back() -> Re
     Ok(())
 }
 
+/// Its invite stopped counting, and its own list says so as well, now and after a restart.
+#[tokio::test]
+async fn a_device_that_its_own_list_dropped_says_so() -> Result<()> {
+    let now = now_ms();
+    let root = SecretKey::generate();
+    let cfg = |n: &str| Config::new(root.public(), "test".into(), n.into());
+    let (a, b, c) = (cfg("a"), cfg("b"), cfg("c"));
+    let (mut log, _) = Log::create(&root, a.as_device(), now)?;
+    log.add(&a.key(), b.as_device(), Role::Admin, now)?;
+    let ring = log.view().unlock(&a.key().public(), &a.seal());
+    log.grant(&a.key(), b.key().public(), &ring, now)?;
+    let mut far = log.clone();
+    log.add(&b.key(), c.as_device(), Role::Editor, now)?;
+    log.grant(&b.key(), c.key().public(), &ring, now)?;
+    far.remove(&a.key(), b.key().public(), &ring, now)?;
+
+    let home = Home(std::env::temp_dir().join(format!("puddle-dropped-{}", rand::random::<u64>())));
+    c.init(&home.0, &log)?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    for restarted in [false, true] {
+        let core = home.open(false).await?;
+        if !restarted {
+            assert!(core.role().is_some() && core.waiting().is_none());
+            core.merge_members(&far)?;
+        }
+        let status = core.status();
+        assert!(status.role.is_none() && !core.members.read().unwrap().view.removed.contains(&c.key().public()));
+        assert_eq!(status.waiting.as_deref(), Some(UNLISTED), "restarted: {restarted}");
+        stop(core).await;
+    }
+    Ok(())
+}
+
+/// The numbers run out before both removals are made again. The others get their key all the same.
+#[tokio::test]
+async fn a_removal_that_cannot_be_made_again_keeps_no_key_from_the_others() -> Result<()> {
+    use crate::members::Body;
+    let now = now_ms();
+    let root = SecretKey::generate();
+    let cfg = |n: &str| Config::new(root.public(), "test".into(), n.into());
+    let (a, new) = (cfg("a"), cfg("new"));
+    let thieves = [cfg("one"), cfg("two")];
+    let (mut log, _) = Log::create(&root, a.as_device(), now)?;
+    for c in thieves.iter().chain([&new]) { log.add(&a.key(), c.as_device(), Role::Editor, now)?; }
+    let ring = log.view().unlock(&a.key().public(), &a.seal());
+    let mut backup = log.clone();
+    for t in &thieves { log.remove(&a.key(), t.key().public(), &ring, now)?; }
+    // Each removal came with a new key.
+    for _ in 0..4 { backup.invite(&a.key(), Role::Editor, 1, now + 60_000, now)?; }
+    log.merge(backup.ops());
+    log.push_at(u64::MAX - 1, &a.key(), Body::SetCopies { number: 1, copies: None }, now)?;
+    assert_eq!(log.view().undone.len(), 2);
+    assert!(log.clone().redo_removals(&a.key(), &ring, now).is_err());
+
+    let home = Home(std::env::temp_dir().join(format!("puddle-redo-{}", rand::random::<u64>())));
+    a.init(&home.0, &log)?;
+    let _lock = leave::try_lock(&home.0)?.unwrap();
+    let core = home.open(false).await?;
+    let keys = |c: &Config| core.members.read().unwrap().view.unlock(&c.key().public(), &c.seal()).len();
+    until(|| keys(&new) == 1).await;
+    assert!(thieves.iter().all(|t| keys(t) == 0));
+    stop(core).await;
+    Ok(())
+}
+
 fn restore_from_backup(home: &Home) -> Result<()> {
     // A copy of the file is another file, which is how a restored home is recognised.
     let (file, copy) = (home.0.join("life.json"), home.0.join("copy"));

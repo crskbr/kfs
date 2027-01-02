@@ -337,6 +337,7 @@ one before it by the same author.
   members where it stands. If those that answer do not list it, it shows a notice. It only tells, and
   changes nothing: an admin that was away may simply not have heard of it yet. One member
   that does list it is enough, so a single dishonest one cannot cause this while another answers.
+  Once its own list drops it as well, it has no role left and waits with the same text.
 - **Having the key is what makes an admin count.** Such an extra device could hold an admin
   invite. So a new pool key, history setting or copy target only counts from a device given the
   key by the recovery code, or by a device that was itself given it that way. A device let in
@@ -356,7 +357,8 @@ one before it by the same author.
   new key. To read the file list that it saved itself, at the start and when it leaves, a device
   therefore tries every key that was ever sealed to it, also by operations that do not count.
   Otherwise the only copy of a file could not be opened any more. What is encrypted now never
-  depends on those keys.
+  depends on those keys. A storage device opens none, also if its own invite stopped counting: a
+  device off the list needs an invite or admission in the log with a role that gets keys.
 - **A number used twice.** Two operations by one author with the same number are both void, or a
   removed device could rewrite its past. An honest author can do that too: an admin restored from
   a backup does not know what it signed since, and the recovery code can be used on two devices
@@ -366,13 +368,15 @@ one before it by the same author.
   - A copy restored from a backup signs no operation, and does not help with the recovery code,
     until it has merged the log of a member that it hears from live. `restored.json` records that
     across restarts. The only member of a pool has nobody to wait for, and `puddle members --alone` says
-    that no other device is left. This cannot help if that member is behind as well.
+    that no other device is left. This cannot help if that member is behind as well, nor if the
+    backup is from when the device was the only member: it then finds nobody else in its list, and signs.
   - Every device finds the same void removals in the log. While somebody who signed one may still
     remove that device, nobody hands it a key or seals a new one to it. Void removals by others are
     not looked at: a removed admin could otherwise keep the key from everybody.
-  - A device that finds its own removal void signs it again under a new number, with the cut of
-    the first one, and then changes the key. The key always changes, because an older version may have
-    handed it over meanwhile.
+  - A device that finds its own removal void signs it again under a new number and then changes
+    the key. The key always changes, because an older version may have handed it over meanwhile.
+  - Any removal of such a device, also by hand or by another admin, cuts it where the void one
+    did. So nothing counts that it did while it was back, such as its invites and removals.
   - Nobody can do that for the recovery code. `puddle status`, `puddle members`, their `--json` output
     (`removal_undone`), the Mac app and the log name the devices until somebody removes them again. They
     still have the key from before. Changing it at once was rejected: an older version would
