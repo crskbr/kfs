@@ -585,7 +585,7 @@ Snapshots keep their files regardless.
     puddle set --history forever    # never remove them because of their age
 
 This applies to the whole pool, and only an admin can change it, while Puddle is running. In a
-pool made in the console, every device can. A
+pool made in the console, every device except a backup server can. A
 shorter time removes older versions within seconds on every device that is online. Setting
 it back does not return them.
 
@@ -648,7 +648,8 @@ Admins and editors can share. The other person needs Puddle, but no pool:
     puddle get puddle://share/...           # saves the file in the current folder
     puddle get puddle://share/... --to ~/Downloads
 
-A link is for one file, in the version you see when you make it. Later edits are not shared.
+A link is for one file, in the version you see when you make it. Later edits are not shared. If a
+newer version arrives just as you share, Puddle makes no link and asks you to look at the file first.
 You cannot make one for a file whose name starts with a dot.
 It gives no access to anything else in the pool. Send it privately: whoever has it can
 download the file until it expires. `puddle get` never replaces a file that is there already.
@@ -697,7 +698,8 @@ In a pool made in the console, you remove devices there. Only `puddle leave` and
 - An editor or reader can remove only itself, with `puddle leave`.
 - An admin can remove any device that is not an admin. It can remove an admin only if
   it brought that admin in, directly or through admins it brought in.
-- The recovery code can remove any device.
+- The recovery code can remove any device. Use it on a device that you trust with the files: a storage
+  device or backup server refuses it, as whoever runs that could read every file with it.
 
 Removing a device that held the pool key changes the key. The remaining devices get the
 new key from members that hold it. Storage devices and backup servers never hold the key, so

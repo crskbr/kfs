@@ -778,6 +778,14 @@ async fn a_backup_server_holds_every_file_and_can_read_none() {
     state.lock().unwrap().orders.insert("d2".into(), refused.into());
     until("it refuses anything else", &|| ids.iter().all(|id| state.lock().unwrap().results.contains(&(id.clone(), "refused".into())))).await;
 
+    // Nor the recovery code, which would be read by whoever runs it. It is not even looked at.
+    let code = |n: usize| { let home = home(n).unwrap(); async move {
+        let remove = crate::node::control::Request::Remove { device: first_name(&home), recovery: Some("no code".into()) };
+        crate::node::control::request(&home, &remove).await.unwrap_err().to_string()
+    } };
+    assert!(code(2).await.contains("never enter its recovery code here") && !code(0).await.contains("never enter"));
+    assert!(crate::ensure_trusted(&home(2).unwrap()).is_err() && crate::ensure_trusted(&home(0).unwrap()).is_ok());
+
     // The next key does not reach it either, and it goes on holding what is added under it.
     let first = cfg.key().public();
     let old = opened(&home(0).unwrap()).1.view().epoch();
@@ -808,6 +816,12 @@ async fn a_backup_server_holds_every_file_and_can_read_none() {
     let view = opened(&home(0).unwrap()).1.view();
     assert!(view.removed.contains(&server) && view.epoch() == epoch);
     fleet.end().await;
+}
+
+/// Another device of the pool, as `puddle remove` takes it.
+fn first_name(home: &std::path::Path) -> String {
+    let (cfg, log) = opened(home);
+    log.view().members.keys().find(|id| **id != cfg.key().public() && **id != cfg.pool).unwrap().to_string()
 }
 
 /// Every other device is lost. What the backup server holds and the recovery code give back every

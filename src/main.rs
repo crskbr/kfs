@@ -1005,6 +1005,10 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
         Cmd::Recover { from, device, relay, discovery } => {
             let t = Ticket::decode(&from)?;
             layout::validate(&t.name)?;
+            for other in layout::private_homes(&base)? {
+                // One that cannot say which pool it is must not get in the way of others.
+                if puddle::pool_id(&other).is_ok_and(|id| id == t.pool) { puddle::ensure_trusted(&other)?; }
+            }
             let home = layout::new_home(&home, &t.name, selected_pool.as_deref())?;
             let root = SecretKey::from_bytes(&crypto::recovery_decode(&read_code()?)?);
             let mut cfg = Config::new(t.pool, t.name.clone(), device_name(device)?);
@@ -1154,6 +1158,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             }
         }
         Cmd::Remove { device, recovery } => {
+            if recovery { puddle::ensure_trusted(&first)?; }
             let recovery = recovery.then(read_code).transpose()?;
             say(request(&first, &Request::Remove { device, recovery }).await?)
         }

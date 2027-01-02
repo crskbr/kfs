@@ -394,21 +394,29 @@ impl Core {
         // Whoever opens a link must not end up with a file that they cannot see, or that
         // their shell runs, so `puddle get` refuses these names.
         ensure!(!path.rsplit('/').next().is_some_and(|n| n.starts_with('.')), "a link cannot be made for a file whose name starts with a dot");
-        // What is shown can be seconds behind the changes of others. Whoever opens the link keeps what it gives.
-        self.rebuild();
         let path = self.spelled(path);
-        let snapshot = self.checkout();
-        if snapshot.is_none() {
+        // What is at the path, and the names of the other versions shown next to it.
+        let shown = |tree: &Tree| {
+            let mut conflicts: Vec<_> = tree.conflicts.iter().filter(|(_, (of, _))| *of == path).map(|(name, _)| name.clone()).collect();
+            conflicts.sort_unstable();
+            (tree.find(&path).map(|n| match &n.kind { Kind::File(f) => Some(f.clone()), Kind::Dir(_) => None }), conflicts)
+        };
+        let found = if let Some(snapshot) = self.checkout() {
+            shown(&snapshot).0
+        } else {
+            let seen = shown(&self.tree.read().unwrap());
             let same = |p: &String| crate::layout::nfc(p) == crate::layout::nfc(&path);
             ensure!(!self.unsaved().await?.keys().any(same), "the latest version of {path:?} is still being saved; try again in a moment");
-        }
-        let file = {
-            let live = self.tree.read().unwrap();
-            match snapshot.as_deref().unwrap_or(&live).find(&path).map(|n| &n.kind) {
-                Some(Kind::File(f)) => f.clone(),
-                Some(_) => anyhow::bail!("a link is for one file, and {path:?} is a folder"),
-                None => anyhow::bail!("there is no file at {path:?}"),
-            }
+            // What is shown can be seconds behind the changes of others. Whoever opens the link keeps
+            // what it gives, so that is neither an older version nor one that nobody here has seen.
+            self.rebuild();
+            ensure!(shown(&self.tree.read().unwrap()) == seen, "{path:?} just changed. Look at it, then share it again");
+            seen.0
+        };
+        let file = match found {
+            Some(Some(f)) => f,
+            Some(None) => anyhow::bail!("a link is for one file, and {path:?} is a folder"),
+            None => anyhow::bail!("there is no file at {path:?}"),
         };
         ensure!(!file.is_link(), "{path:?} is a symbolic link; share the file it leads to");
         let expires = now_ms() + u64::from(days) * DAY;
@@ -1451,21 +1459,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_link_is_for_the_version_that_the_history_calls_current() {
-        use crate::node::testing::{Solo, stranger};
-        let solo = Solo::new("share-newest").await;
-        let (theirs, body) = (stranger(), |n: u8| FileBody::new(Hash::new([n]), 5000, [n; 32], [n; 32], false));
-        let arrives = |n: u8| solo.receive("log", crate::index::Record {
-            heads: vec![crate::index::Head { vv: crate::index::Vv::from([(1, n.into())]), mtime: 1, time: 1, author: theirs, body: Body::File(body(n)) }], past: vec![],
-        });
-        let shown = || solo.core.with_tree(|t| t.find("log").and_then(|n| match &n.kind { Kind::File(f) => Some(f.hash), _ => None }));
-        arrives(1);
-        wait_until("the first version is shown", || shown() == Some(body(1).hash)).await;
-        // What is shown changes a moment after the next one arrives.
-        arrives(2);
-        assert_eq!(shown(), Some(body(1).hash));
-        let made = solo.core.share("log", 1).await.unwrap();
-        assert_eq!(Link::decode(made["link"].as_str().unwrap()).unwrap().key, body(2).key);
+    async fn a_link_is_never_for_a_version_that_was_not_shown_or_is_not_current() {
+        use crate::{index::{Head, Record, Vv}, node::testing::{Solo, stranger}};
+        let solo = Solo::new("share-seen").await;
+        let (theirs, file) = (stranger(), |n: u8| FileBody::new(Hash::new([n]), 5000, [n; 32], [n; 32], false));
+        let head = |vv: &[(u64, u64)], body| Head { vv: Vv::from_iter(vv.iter().copied()), mtime: 1, time: 1, author: theirs, body };
+        let arrives = |heads: Vec<Head>| solo.receive("log", Record { heads, past: vec![] });
+        let shown = || solo.core.with_tree(|t| (t.find("log").and_then(|n| match &n.kind { Kind::File(f) => Some(f.key[0]), _ => None }), t.conflicts.len()));
+        // What is shown changes a moment after something arrives, so each of these is not shown yet.
+        for (why, heads, then) in [
+            ("it appears", vec![head(&[(1, 1)], Body::File(file(1)))], Some((1, 0))),
+            ("it is replaced", vec![head(&[(1, 2)], Body::File(file(2)))], Some((2, 0))),
+            ("there is another version", vec![head(&[(1, 3)], Body::File(file(2))), head(&[(1, 2), (2, 1)], Body::File(file(3)))], Some((2, 1))),
+            ("that one is gone", vec![head(&[(1, 4), (2, 2)], Body::File(file(2)))], Some((2, 0))),
+            ("it is deleted", vec![head(&[(1, 5), (2, 3)], Body::Deleted)], None),
+        ] {
+            let before = shown();
+            arrives(heads);
+            assert_eq!(shown(), before, "{why}");
+            let refused = solo.core.share("log", 1).await.unwrap_err().to_string();
+            assert!(refused.contains("just changed. Look at it"), "{why}: {refused}");
+            assert!(solo.core.shares.lock().unwrap().is_empty());
+            // Now it is shown, and the answer is for that.
+            let again = solo.core.share("log", 1).await;
+            let Some((version, conflicts)) = then else {
+                assert!(again.unwrap_err().to_string().contains("there is no file"), "{why}");
+                continue;
+            };
+            // Which of two versions has the name does not matter here.
+            assert_eq!(shown().1, conflicts, "{why}");
+            let link = Link::decode(again.unwrap()["link"].as_str().unwrap()).unwrap();
+            assert_eq!(Some(link.key[0]), shown().0, "{why}");
+            assert!(conflicts > 0 || link.key == file(version).key, "{why}");
+            solo.core.shares.lock().unwrap().clear();
+        }
         solo.end().await;
     }
 }

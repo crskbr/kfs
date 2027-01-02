@@ -1910,6 +1910,12 @@ impl View {
         self.governed.is_some()
     }
 
+    /// Whether this device was let in to hold copies that it cannot read. Also if an order says
+    /// that it gets the key, as whoever let it in as a backup server does not trust it.
+    pub fn is_blind(&self, id: &EndpointId) -> bool {
+        self.role(id) == Some(Role::Storage) || self.governed.as_ref().is_some_and(|g| g.both.contains(id))
+    }
+
     /// Whether this device is there to hold copies for the others: a storage device, or a
     /// member that the console told to keep everything.
     pub fn keeps_copies(&self, id: &EndpointId) -> bool {
@@ -4188,7 +4194,7 @@ mod tests {
         two.merge(one.ops());
         assert_eq!(format!("{:?}", one.view()), format!("{:?}", two.view()));
         let v = one.view();
-        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id));
+        assert!(is_both(&v, &x.device.id) && !v.keeps_copies(&x.device.id) && v.is_blind(&x.device.id) && !v.is_blind(&b.device.id));
         assert!(v.needs_rotation(), "it has the current key");
         // It opens what it was given, and gets nothing new.
         assert!(holds_current(&one, &x));

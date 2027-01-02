@@ -381,6 +381,18 @@ impl State {
         self.blobs.get(h).is_some_and(|b| b.complete) && !self.damaged.contains(h)
     }
 
+    /// What the current files need, for a report. A storage device goes by the editors that are
+    /// online. With all of them away it does not know what is old, so it goes by what they last said.
+    #[cfg(feature = "service")]
+    fn current(&self, storage: bool) -> impl Iterator<Item = (&Hash, u64)> {
+        let away = storage && !self.peers.values().any(|p| p.online() && !p.wanted.is_empty());
+        let was_old = move |h: &Hash| {
+            let mut says = self.peers.values().filter(|p| p.wanted.contains_key(h)).peekable();
+            says.peek().is_some() && says.all(|p| p.past.as_ref().is_some_and(|past| past.contains(h)))
+        };
+        self.wanted.iter().filter(move |(h, _)| !self.past.contains(*h) && !(away && was_old(h))).map(|(h, &s)| (h, s))
+    }
+
     /// Whether every blob of `f` has a complete copy on some online, non-transient peer.
     fn file_backed_up(&self, f: &FileBody) -> bool {
         self.all_blobs(f, |h| self.backed_up(h))
@@ -2881,10 +2893,9 @@ impl Core {
                     let (pool_size, stored_size, holds_bytes, complete) = {
                         let holds_bytes = st.blobs.iter().filter(|(h, _)| st.holds_blob(h))
                             .fold(0u64, |n, (_, b)| n.saturating_add(b.bytes));
-                        let stored = || st.wanted.iter().filter(|(h, _)| !st.past.contains(*h))
-                            .fold(0u64, |n, (_, &s)| n.saturating_add(s));
+                        let stored = || st.current(storage).fold(0u64, |n, (_, s)| n.saturating_add(s));
                         if storage {
-                            let complete = st.wanted_known && st.wanted.keys().all(|h| st.past.contains(h) || st.holds_blob(h));
+                            let complete = st.wanted_known && st.current(storage).all(|(h, _)| st.holds_blob(h));
                             (stored(), None, holds_bytes, complete)
                         } else if key.readable {
                             let size = live.iter().fold(0u64, |n, f| n.saturating_add(f.len()));
@@ -3373,6 +3384,30 @@ fn holder(hash: Hash, transient: bool) -> Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The console compares this with what the editors say, also while they are all asleep.
+    #[cfg(feature = "service")]
+    #[test]
+    fn a_storage_device_reports_the_size_of_the_current_files_while_every_editor_is_away() {
+        let [new, old, disputed] = ["new", "old", "disputed"].map(Hash::new);
+        let editor = |past: &[Hash]| Peer {
+            wanted: HashMap::from([(new, 10), (old, 200), (disputed, 3000)]), past: Some(past.iter().copied().collect()),
+            ..holder(new, false)
+        };
+        let mut st = State { wanted: HashMap::from([(new, 10), (old, 200), (disputed, 3000), (Hash::new("departed"), 40000)]), ..Default::default() };
+        let size = |st: &State, storage| st.current(storage).map(|(_, s)| s).sum::<u64>();
+        for past in [&[old, disputed][..], &[old]] {
+            st.peers.insert(testing::stranger(), editor(past));
+        }
+        st.peers.insert(testing::stranger(), holder(new, false));
+        st.past = HashSet::from([old, disputed]);
+        assert_eq!(size(&st, true), 40010, "while one is online, what was worked out from it counts");
+        st.past.clear();
+        assert_eq!(size(&st, true), 43210);
+        for p in st.peers.values_mut() { p.last_seen = None; }
+        assert_eq!(size(&st, true), 43010, "what one of them still needs is not old");
+        assert_eq!(size(&st, false), 43210, "another device works it out from the files");
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn only_new_files_wait_during_a_bulk_import() {

@@ -670,8 +670,12 @@ admin device to lose or to steal.
   bytes from status so spread copies count even without a complete device.
 - **Sizes in reports.** A storage device only knows the sizes of encrypted blobs, and reports their
   sum as the pool's size. The others report the size of the files, and in `stored` what the storage
-  device would count. The console compares a copy only with sizes of its own kind. For a device on an
-  older version, which leaves `stored` out, it uses the size of the files, which is smaller.
+  device would count. The console compares a copy only with sizes of its own kind, and counts it only if nothing any device says
+  speaks against it: it has to match the largest of both sizes, from one device that reported both, and
+  whatever an online device reports. Otherwise each could have heard of a file that the other has not.
+  A device on an older version leaves `stored` out. Beside a storage device nothing is then known
+  of the copies, and the console says which device to update. While every editor is away, a
+  storage device goes by what they last said to leave out old versions.
 - **How long old versions are kept.** Order 12 signs the current and requested days, four bytes
   each, with 0 for ever. It is checked and carried out like order 10 and leaves an ordinary
   `KeepHistory` operation. A report of `history_days` gives the current time and says that the
@@ -916,7 +920,7 @@ count, since its ordinary blob listing can omit copies it may drop. Only the lis
 used for transfers, replication and eviction.
 
 An admin may set `copies` to 1 through 16 in the signed member log, or clear it. In a pool made
-in the console any device may. Selecting
+in the console any device except a backup server may. Selecting
 Extend or lowering the target requires acknowledging possible data loss. Like the
 history setting, the highest change number wins, with the smallest operation hash breaking a
 tie. Wall clocks do not choose the value. Storage devices can read this operation without a

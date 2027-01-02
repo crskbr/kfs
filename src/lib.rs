@@ -123,6 +123,30 @@ pub fn pool_name(home: &Path) -> Result<String> {
     Ok(config::metadata(home)?.name)
 }
 
+/// The pool of a home, readable without access to its key store.
+#[cfg(feature = "cli")]
+pub fn pool_id(home: &Path) -> Result<iroh::EndpointId> {
+    Ok(config::metadata(home)?.pool)
+}
+
+/// Refuses the recovery code on a device that only stores the pool, before anybody types it: whoever
+/// runs that device is not meant to read the files, and the code opens all of them.
+#[cfg(feature = "cli")]
+pub fn ensure_trusted(home: &Path) -> Result<()> {
+    let cfg = Config::load(home)?;
+    let invited = cfg.joining.as_ref().is_some_and(|i| i.role == members::Role::Storage);
+    let blind = match std::fs::read(home.join("members.bin")) {
+        Ok(bytes) => Log::decode(cfg.pool, &bytes)?.view().is_blind(&cfg.key().public()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(anyhow::Error::new(e).context("reading the member list")),
+    };
+    anyhow::ensure!(!invited && !blind, NOT_HERE);
+    Ok(())
+}
+
+pub(crate) const NOT_HERE: &str = "this device only stores encrypted copies of the pool, so never enter its recovery code here. \
+    Whoever controls this device could read every file with it. Do this on a device that you trust with the files";
+
 /// Homes of pools under a base directory, including a pool directly in the base.
 pub use layout::private_homes as pool_homes;
 
