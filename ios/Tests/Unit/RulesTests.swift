@@ -106,10 +106,11 @@ final class RulesTests: XCTestCase {
     }
 
     func testMessages() {
+        XCTAssertTrue(message(EngineError.UnsafeLeave(onlyHere: 0, lastCopies: 0, unindexed: 0, recovery: true)).contains("recovery code"))
         let errors: [EngineError] = [.NotFound, .Exists, .IsFolder, .NotFolder, .NotEmpty, .ReadOnly,
             .DeletesPaused, .Unavailable, .NoSpace, .BadName, .AlreadyRunning, .NotRunning, .BadInvite,
             .ExpiredInvite, .StorageInvite, .KeysMissing, .Cancelled, .Failed,
-            .UnsafeLeave(onlyHere: 1, lastCopies: 2, unindexed: 3), .Other(message: "private")]
+            .UnsafeLeave(onlyHere: 1, lastCopies: 2, unindexed: 3, recovery: true), .Other(message: "private")]
         for error in errors {
             let text = message(error)
             XCTAssertFalse(text.isEmpty || text.contains("private") || text.contains("EngineError") || text.contains("puddle"))

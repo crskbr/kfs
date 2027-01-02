@@ -32,10 +32,11 @@ func message(_ error: Error) -> String {
     case .NotMember: return "This device is no longer in this pool."
     case .Damaged: return "This file is damaged and can’t be opened."
     case .Cancelled: return "Cancelled."
-    case .Waiting: return "Changes made in the Files app are not in the pool yet. Wait for them, or discard them in the pool’s details."
+    case .Waiting: return "Changes made in the Files app are not in the pool yet. Keep Puddle open until they finish. If they’re stuck, save copies in the pool’s details before discarding changes."
     case .Failed: return "The pool stopped unexpectedly. Close the app and try again."
-    case let .UnsafeLeave(only, last, pending):
+    case let .UnsafeLeave(only, last, pending, recovery):
         var warnings: [String] = []
+        if recovery { warnings.append("The only recovery code is on this device. Leaving will delete it. Save it in the console first.") }
         if only > 0 { warnings.append("Only on this device: \(fileCount(only)).") }
         if last > 0 { warnings.append("Last known copies from other devices: \(fileCount(last)).") }
         if pending > 0 { warnings.append("Still being added: \(fileCount(pending)).") }

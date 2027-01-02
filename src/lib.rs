@@ -291,6 +291,9 @@ async fn run(
                         core.farewell().await;
                         break;
                     }
+                    if core.store_gone() {
+                        bail!("the encrypted files of {pool:?} were deleted while it was running; starting again and fetching them from other devices");
+                    }
                     core.set.reload();
                     #[cfg(any(target_os = "macos", target_os = "linux"))]
                     let wanted = !own || core.set.mount();

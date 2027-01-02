@@ -1061,6 +1061,9 @@ def file_info(t):
 
     box = t.node("box", flags=[])
     box.join(a.invite("storage")).start().wait_role("storage")
+    until("one copy is short of two", lambda: info(a.mnt / "docs/one.txt")["state"] == "short", 60)
+    assert info("docs")["stored"] == 0
+    a.cli("set", "--mode", "extend", "--acknowledge-risk")
     until("box reports the file", lambda: info(a.mnt / "docs/one.txt")["state"] == "stored", 60)
     i = info(a.mnt / "docs/one.txt")
     assert i["path"] == "docs/one.txt" and i["pool"] == POOL, i
@@ -3050,17 +3053,23 @@ def storage_policy(t):
     nas = t.admit(laptop, t.node("nas", flags=[]))
     until("one stable copy", lambda: nas.status()["cached"] == sealed(len(data))
           and laptop.status()["copies"]["short_bytes"] == sealed(len(data)), 60)
+    def upload_state():
+        return json.loads(laptop.cli("info", "upload", "--json"))["state"]
+    assert upload_state() == "short"
+    assert json.loads(laptop.cli("info", "", "--json"))["stored"] == 0
     nas.refusal("set", "--mode", "extend", "--acknowledge-risk", contains="only an admin")
     laptop.cli("set", "--mode", "extend", "--acknowledge-risk")
     until("one stable copy satisfies extend", lambda: nas.status()["mode"] == "extend"
           and nas.status()["copies"]["short_items"] == 0 and nas.status()["replicas"] == 1)
     assert "Every file meets the stable copy target" in nas.cli("status")
+    assert upload_state() == "stored"
     laptop.cli("set", "--mode", "replicate", "--replicas", "2")
     until("the laptop still does not count", lambda: nas.status()["mode"] == "replicate"
           and nas.status()["copies"]["short_items"] == 1)
     backup = t.admit(laptop, t.node("backup", flags=[]), "reader")
     until("second stable copy", lambda: backup.status()["cached"] == sealed(len(data))
           and laptop.status()["copies"]["short_bytes"] == 0, 60)
+    assert upload_state() == "stored"
     laptop.stop()
     for device in (nas, backup):
         assert json.loads(device.cli("verify", "--json"))["verified"] == 1
