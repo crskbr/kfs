@@ -246,7 +246,7 @@ jobs:
     runs-on: >-
       ${{ needs.apple-check.result == 'success' && needs.stress.result == 'success' &&
       needs.linux-binary.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     # Holds the signing secrets, and only lets main have them.
     environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
     env:
