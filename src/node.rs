@@ -562,8 +562,8 @@ pub struct Core {
     worklog: Mutex<()>,
     /// Files in `work` that a program has open, by inode number.
     pub pins: Mutex<HashMap<u64, usize>>,
-    /// Copies that failed recently, so one bad file cannot block the rest.
-    skip: Mutex<HashMap<Hash, Instant>>,
+    /// Copies that failed recently, so one bad file cannot block the rest: when, and how often.
+    skip: Mutex<HashMap<Hash, (Instant, u32)>>,
     /// Blobs being copied, with their size. Eviction leaves these alone.
     inflight: Mutex<HashMap<Hash, u64>>,
     /// When this run first announced that its copies do not count. None while they do.

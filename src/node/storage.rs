@@ -2524,16 +2524,20 @@ impl Core {
             self.swarm.fetch_all(hash, real, space).await
         };
         match res.await {
-            Ok(()) => tracing::info!(hash = %hash.fmt_short(), size, "replicated"),
+            Ok(()) => {
+                self.skip.lock().unwrap().remove(&hash);
+                tracing::info!(hash = %hash.fmt_short(), size, "replicated");
+            }
             Err(e) => {
                 let mut skip = self.skip.lock().unwrap();
                 // Copies tend to fail together, so only the first is worth a warning.
-                if skip.is_empty() {
+                if !skip.values().any(|s| skipped(s, Instant::now())) {
                     tracing::warn!(hash = %hash.fmt_short(), "could not copy a file, will try again: {e:#}");
                 } else {
                     tracing::debug!(hash = %hash.fmt_short(), "replication: {e:#}");
                 }
-                skip.insert(hash, Instant::now());
+                let failed = skip.get(&hash).map_or(0, |(_, n)| *n);
+                skip.insert(hash, (Instant::now(), failed + 1));
             }
         }
         // Record the bytes now, so the next batch does not count this space as free.
@@ -2830,9 +2834,10 @@ impl Core {
         let me = self.ep.id();
         let skip = {
             let mut skip = self.skip.lock().unwrap();
-            skip.retain(|_, t| t.elapsed() < Duration::from_secs(60));
+            // Kept for longer than it counts, to know how often it failed in a row.
+            skip.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5 * 60));
             shrink_map(&mut skip);
-            skip.clone()
+            skip.iter().filter(|(_, s)| skipped(s, now)).map(|(h, _)| *h).collect::<HashSet<_>>()
         };
         let st = self.state.read().unwrap();
         let marks = self.marks.read().unwrap();
@@ -2855,7 +2860,7 @@ impl Core {
         for hash in marked {
             let Some(&size) = st.wanted.get(hash) else { continue };
             let needed = remaining(&st, hash, size);
-            if needed > disk || flight.contains_key(hash) || skip.contains_key(hash)
+            if needed > disk || flight.contains_key(hash) || skip.contains(hash)
                 || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || !online.iter().any(|p| p.complete.contains(hash))
             {
@@ -2881,7 +2886,7 @@ impl Core {
             if marked.contains(hash) || st.blobs.get(hash).is_some_and(|b| b.complete)
                 || flight.contains_key(hash)
                 || size > free && (i >= currents || size > limit)
-                || skip.contains_key(hash)
+                || skip.contains(hash)
             {
                 continue;
             }
@@ -2919,6 +2924,12 @@ impl Core {
         }
         batch
     }
+}
+
+/// Whether a copy that failed is left alone for now: for ten seconds at first, since a device
+/// that went away is often back soon or another has the file, and up to a minute if it goes on.
+fn skipped(&(at, failures): &(Instant, u32), now: Instant) -> bool {
+    now.saturating_duration_since(at) < Duration::from_secs((5 << failures.min(4)).min(60))
 }
 
 /// What `export` did.
@@ -3730,6 +3741,15 @@ mod tests {
         write_private(&path, &bytes).unwrap();
         assert_eq!(saved_index(&dir).unwrap(), Some(pointer));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_failed_is_tried_again_soon_and_then_less_often() {
+        let at = Instant::now();
+        for (failures, wait) in [(1, 10), (2, 20), (3, 40), (4, 60), (u32::MAX, 60)] {
+            assert!(skipped(&(at, failures), at + Duration::from_secs(wait - 1)), "{failures}");
+            assert!(!skipped(&(at, failures), at + Duration::from_secs(wait)), "{failures}");
+        }
     }
 
     #[test]
