@@ -353,6 +353,16 @@ pub struct Record {
     pub past: Vec<Past>,
 }
 
+impl Record {
+    /// The current versions that are files.
+    pub fn files(&self) -> impl Iterator<Item = &FileBody> {
+        self.heads.iter().filter_map(|h| match &h.body {
+            Body::File(f) => Some(f),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Index {
     pub records: BTreeMap<String, Record>,

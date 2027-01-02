@@ -501,6 +501,25 @@ impl Pressure {
 const CHUNK_ENTRIES: usize = 32 << 20;
 
 impl State {
+    /// Notes the chunks of several files. Those of `current` ones come first, and take the place
+    /// of others if there is no room. Returns the files without room, and why.
+    fn add_all_chunks(&mut self, mut lists: Vec<(Hash, Vec<(Hash, u64)>)>, current: &HashSet<Hash>) -> Vec<(Hash, anyhow::Error)> {
+        lists.sort_by_key(|(list, _)| !current.contains(list));
+        let mut refused = Vec::new();
+        for (list, chunks) in lists {
+            if current.contains(&list) && !self.chunks.contains_key(&list) {
+                let mut others: Vec<_> = self.chunks.iter().filter(|(h, _)| !current.contains(*h)).map(|(h, c)| (c.len(), *h)).collect();
+                others.sort_unstable();
+                while self.chunk_entries + chunks.len() > CHUNK_ENTRIES && let Some((n, h)) = others.pop() {
+                    self.chunks.remove(&h);
+                    self.chunk_entries -= n;
+                }
+            }
+            if let Err(e) = self.add_chunks(list, || chunks) { refused.push((list, e)) }
+        }
+        refused
+    }
+
     /// Notes the chunks of a file, if there is room for that many.
     fn add_chunks(&mut self, list: Hash, chunks: impl FnOnce() -> Vec<(Hash, u64)>) -> Result<()> {
         if self.chunks.contains_key(&list) { return Ok(()) }
@@ -867,19 +886,13 @@ impl Core {
                         }
                     }
                 };
-                for (path, rec) in &st.index.records {
-                    if path.starts_with(TAG_PREFIX) {
-                        continue;
-                    }
-                    for h in &rec.heads {
-                        if let Body::File(f) = &h.body {
-                            consider(f);
-                        }
-                    }
-                    for p in &rec.past {
-                        consider(&p.body);
-                    }
+                // Current files first, so that old versions do not hold them up.
+                let files = || st.index.records.iter().filter(|(path, _)| !path.starts_with(TAG_PREFIX)).map(|(_, rec)| rec);
+                files().flat_map(Record::files).for_each(&mut consider);
+                for (_, snap) in st.snapshots.iter().filter(|(h, _)| live_manifests.contains(*h)) {
+                    snap.chunked.iter().for_each(&mut consider);
                 }
+                files().flat_map(|rec| &rec.past).for_each(|p| consider(&p.body));
                 st.spared.files().for_each(&mut consider);
                 for (h, snap) in &st.snapshots {
                     if !live_manifests.contains(h) {
@@ -939,8 +952,9 @@ impl Core {
         let m = self.members.read().unwrap();
         let storage = m.role == Some(Role::Storage);
         let mut st = self.state.write().unwrap();
-        for (h, compact) in newly_loaded {
-            if let Err(e) = st.add_chunks(h, || compact) {
+        if !newly_loaded.is_empty() {
+            let current = st.index.records.values().flat_map(Record::files).filter(|f| f.is_chunked()).map(|f| f.hash).collect();
+            for (h, e) in st.add_all_chunks(newly_loaded, &current) {
                 tracing::warn!("{e:#}");
                 self.list_skip.lock().unwrap().insert(h, Instant::now());
                 known = false;
@@ -3049,6 +3063,22 @@ mod tests {
         st.peers.insert(offline, offline_peer);
         assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave);
         st.peers.get_mut(&offline).unwrap().last_seen = Some(Instant::now() - offline_wait() - Duration::from_secs(1));
+    #[test]
+    fn old_versions_leave_room_for_the_chunks_of_current_files() {
+        let [old, older, new, next] = ["old", "older", "new", "next"].map(Hash::new);
+        let chunks = |h: Hash, n| (h, vec![(h, 1); n]);
+        let (current, rest) = (HashSet::from([new, next]), CHUNK_ENTRIES - 4);
+        let mut st = State { chunk_entries: rest, ..Default::default() };
+        // Loaded with the old versions first.
+        assert!(st.add_all_chunks(vec![chunks(older, 1), chunks(old, 3)], &current).is_empty());
+        assert!(st.add_all_chunks(vec![chunks(new, 2)], &current).is_empty());
+        assert!(!st.chunks.contains_key(&old) && st.chunks.contains_key(&older) && st.chunks.contains_key(&new));
+        let refused = st.add_all_chunks(vec![chunks(old, 2), chunks(next, 2)], &current);
+        assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<_>>(), [old]);
+        assert_eq!(st.chunks.keys().copied().collect::<HashSet<_>>(), current);
+        assert_eq!(st.chunk_entries, CHUNK_ENTRIES);
+    }
+
         assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Take);
         st.peers.get_mut(&live).unwrap().last_seen = None;
         assert_eq!(st.storage_place(&h, 10, me, 1, &storage, &HashSet::new(), 2, Instant::now(), true), Place::Leave, "no online source");
