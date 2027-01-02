@@ -787,29 +787,44 @@ impl Core {
                 .collect()
         };
         for (key, root) in lists {
-            let theirs: Result<Index> = async {
-                let mut theirs = Index::default();
-                let root: Root = wire::read(&self.store.blobs().get_bytes(root).await?)?;
-                for hash in root.buckets.into_iter().flatten() {
+            let read = async {
+                anyhow::Ok(wire::read::<Root>(&self.store.blobs().get_bytes(root).await?)?)
+            };
+            let root = match read.await {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!("reading another device's list of files: {e:#}");
+                    continue;
+                }
+            };
+            let mut theirs = Index::default();
+            // A bucket that cannot be read leaves only the files in it unaccounted for.
+            let mut unread = HashSet::new();
+            for (n, hash) in root.buckets.iter().enumerate() {
+                let Some(hash) = *hash else { continue };
+                let records = async {
                     let bytes = self.store.blobs().get_bytes(hash).await?;
-                    for (path, record) in Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)? {
+                    Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)
+                };
+                match records.await {
+                    Ok(records) => for (path, record) in records {
                         if left.contains_key(&path) {
                             theirs.merge(&path, &record);
                         }
+                    },
+                    Err(e) => {
+                        tracing::warn!("reading part of another device's list of files: {e:#}");
+                        unread.insert(n);
                     }
                 }
-                Ok(theirs)
             }
-            .await;
-            match theirs {
-                // They have it if adding ours changes nothing.
-                Ok(mut theirs) => left.retain(|path, mine| match theirs.records.contains_key(path) {
-                    true => theirs.merge(path, mine),
-                    // Nothing to delete on a device that never had the file.
-                    false => mine.heads.iter().any(|h| h.body != Body::Deleted),
-                }),
-                Err(e) => tracing::warn!("reading another device's list of files: {e:#}"),
-            }
+            // They have it if adding ours changes nothing.
+            left.retain(|path, mine| match theirs.records.contains_key(path) {
+                true => theirs.merge(path, mine),
+                // Nothing to delete on a device that never had the file.
+                false => unread.contains(&crate::index::bucket(path, root.buckets.len()))
+                    || mine.heads.iter().any(|h| h.body != Body::Deleted),
+            });
         }
         left.len()
     }

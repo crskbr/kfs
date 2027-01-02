@@ -755,8 +755,9 @@ files. It refuses, and says how many are affected, while any of these is true:
 - Some of your files have no other copy that counts towards replication.
 - Some data kept on behalf of the pool has no other counted copy.
 - Some files are still being indexed.
-- Your latest changes have not reached another device that can read the pool. A storage device
-  cannot. Bring a computer that has the pool online and wait.
+- Your latest changes have not reached another device that can edit the pool. Bring one online
+  and wait. A reader or a storage device cannot pass them on, so if there is no other editor,
+  only `--force` leaves.
 - Puddle does not yet know what the pool still needs, and some data here is on no other device
   it has seen. This passes by itself shortly after a start or a change. It lasts while a list
   from another device is missing: keep Puddle running and bring the other devices online.

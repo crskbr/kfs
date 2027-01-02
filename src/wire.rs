@@ -4,7 +4,7 @@
 //! readers ignore trailing bytes, so fields can be added at the end.
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{LazyLock, Mutex},
+    sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -271,6 +271,22 @@ impl Clocks {
 
 static CLOCKS: LazyLock<Mutex<Clocks>> =
     LazyLock::new(|| Mutex::new(Clocks { mono: Instant::now(), wall: SystemTime::now(), woke: None }));
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// When the machine last woke up, in nanoseconds after `STARTED`, or 0 if it did not. Kept
+/// apart so that `Peer::online`, which is asked about every blob, only reads a number.
+static WOKE: AtomicU64 = AtomicU64::new(0);
+
+/// Compare the clocks. Called every second, and before anything is dropped because of what
+/// an online peer lists, since a sleep may have ended just now.
+pub fn tick() {
+    let started = *STARTED;
+    // Read under the lock, so that the times stay in order.
+    let mut clocks = CLOCKS.lock().unwrap();
+    if let Some(woke) = clocks.woke(Instant::now(), SystemTime::now()) {
+        let after = woke.saturating_duration_since(started).as_nanos();
+        WOKE.store(u64::try_from(after).unwrap_or(u64::MAX).max(1), Ordering::SeqCst);
+    }
+}
 
 /// Another member, as last heard.
 pub struct Peer {
@@ -292,12 +308,10 @@ impl Peer {
     }
 
     pub fn online(&self) -> bool {
-        // Read under the lock, so that the times stay in order.
-        let woke = {
-            let mut clocks = CLOCKS.lock().unwrap();
-            clocks.woke(Instant::now(), SystemTime::now())
-        };
-        self.last_seen.is_some_and(|t| t.elapsed() < OFFLINE_AFTER && woke.is_none_or(|w| t >= w))
+        let woke = WOKE.load(Ordering::SeqCst);
+        self.last_seen.is_some_and(|t| {
+            t.elapsed() < OFFLINE_AFTER && (woke == 0 || t >= *STARTED + Duration::from_nanos(woke))
+        })
     }
 
     /// Online now, or heard from within `KNOWN_FOR`: its copies count.

@@ -898,6 +898,12 @@ impl Core {
             awaited.retain(|id, _| peers.get(id).is_none_or(|p| p.ann.wanted.is_none()));
             // A list missing since the last start may name blobs that no other list does.
             known = !wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty();
+            // Empty and not just unread: every editor is here with its list, and asks for nothing.
+            let mut editors = m.view.members.iter().filter(|(id, m)| **id != self.pool && m.role.edits()).peekable();
+            st.wanted_empty = wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty()
+                && editors.peek().is_some()
+                && editors.all(|(id, _)| !st.pending.contains_key(id)
+                    && st.peers.get(id).is_some_and(|p| p.ann.wanted.is_some()));
         } else {
             wanted.extend(st.index.wanted());
             st.snapshots.retain(|h, _| live_manifests.contains(h));
@@ -2218,6 +2224,7 @@ impl Core {
     async fn evict_at(&self, storage: &(dyn Fn() -> HashSet<EndpointId> + Sync), volume: (u64, u64), now: Instant) -> Result<()> {
         self.refresh_blobs().await?;
         let _gate = self.cache_gate.lock().await;
+        wire::tick();
         let limit = self.set.cache_limit();
         let limited = self.set.cache_limited();
         let me = self.ep.id();
@@ -2353,6 +2360,7 @@ impl Core {
         };
         for (h, used) in drop {
             // Membership, placement and availability can all change between deletions.
+            wire::tick();
             let latest_target = self.copies_target();
             let latest_storage = storage();
             if self.keeps_copies() != storage_member { break }

@@ -139,7 +139,8 @@ pub fn leave(base: &Path, home: &Path, user: &Path, force: bool, files_to: Optio
             None => bail!("start puddle first so it can check that your files are safe, or use --force"),
             Some(s) => {
                 if let Some(risk) = risks(s) {
-                    let risks = risk.describe(s.role.as_deref() == Some("storage"));
+                    let editor = s.peers.iter().any(|p| p.role == "admin" || p.role == "editor");
+                    let risks = risk.describe(s.role.as_deref() == Some("storage"), editor);
                     bail!(
                         "Not leaving {name:?}: {}. Wait for the other members to copy them and for indexing to finish, or add --force to leave anyway",
                         risks.join("; ")
@@ -304,7 +305,8 @@ pub(crate) fn risks(s: &Status) -> Option<Risks> {
 
 #[cfg(feature = "cli")]
 impl Risks {
-    fn describe(&self, storage: bool) -> Vec<String> {
+    /// `editor`: whether another device of the pool can edit it.
+    fn describe(&self, storage: bool, editor: bool) -> Vec<String> {
         let mut out = Vec::new();
         if self.last_copies > 0 {
             let (what, fate) = if storage { ("blob", "LOST") } else { ("file", "gone from the pool") };
@@ -321,10 +323,12 @@ impl Risks {
             out.push(format!("{} still being indexed", plural(self.unindexed, "file")));
         }
         if self.unmerged > 0 {
-            out.push(format!(
-                "the latest changes to {} have not reached another device that can read the pool (a storage device cannot)",
-                plural(self.unmerged, "file")
-            ));
+            let files = plural(self.unmerged, "file");
+            out.push(if editor {
+                format!("the latest changes to {files} have not reached another device that can edit the pool")
+            } else {
+                format!("the latest changes to {files} would be lost to the pool: no other device in it can edit, so none can pass them on")
+            });
         }
         if self.unsure > 0 {
             out.push(format!(
@@ -477,11 +481,26 @@ mod tests {
         std::fs::write(marker(&base), dest.as_os_str().as_bytes()).unwrap();
         assert_eq!(layout::private_home(&base, "family").unwrap(), base);
         assert_eq!(layout::private_home(&base, "other").unwrap(), base.join("pools/other"));
+        // A file among the pools is not one, and does not get in the way.
+        std::fs::create_dir(base.join("pools")).unwrap();
+        std::fs::write(base.join("pools/.DS_Store"), b"").unwrap();
+        assert_eq!(crate::cli::pool_to_leave(&base), Some(base.clone()));
+        std::fs::remove_file(marker(&base)).unwrap();
+        assert_eq!(crate::cli::pool_to_leave(&base), None);
+        std::fs::write(marker(&base), dest.as_os_str().as_bytes()).unwrap();
         let said = leave(&base, &base, &parent, false, None, None).unwrap();
         assert!(said.starts_with("Left \"family\".") && said.contains(dest.to_str().unwrap()), "{said}");
         assert!(!base.join("blobs").exists() && !base.join("members.bin").exists() && !is_leaving(&base));
         assert_eq!(std::fs::read(dest.join("note.txt")).unwrap(), b"saved");
         std::fs::remove_dir_all(&parent).ok();
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn the_message_says_whether_another_editor_exists() {
+        let risk = Risks { only_here: 0, last_copies: 0, unindexed: 0, unsure: 0, unmerged: 1 };
+        assert!(risk.describe(false, true)[0].contains("have not reached another device that can edit"));
+        assert!(risk.describe(false, false)[0].contains("no other device in it can edit"));
     }
 
     #[test]

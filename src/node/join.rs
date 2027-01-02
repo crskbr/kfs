@@ -472,6 +472,10 @@ async fn ask(ep: &Endpoint, pool: &EndpointId, to: EndpointAddr, request: &Reque
 pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, relay: RelayMode, discovery: Discovery) -> Result<()> {
     let pool = root.public();
     ensure!(pool == cfg.pool, "that recovery code belongs to another pool");
+    // What is not there yet is removed again if this fails.
+    let home = &std::path::absolute(home)?;
+    let folders: Vec<_> = home.ancestors().take_while(|p| !p.exists()).collect();
+    let files: Vec<_> = ["members.bin", "pool.lock"].map(|f| home.join(f)).into_iter().filter(|f| !f.exists()).collect();
     // Before any device hears of this one: an admin that could not be saved stays in the pool.
     let _lock = cfg.lock_unused(home)?;
     let key = cfg.key();
@@ -508,6 +512,14 @@ pub async fn recover(cfg: &Config, home: &std::path::Path, root: &SecretKey, rel
     }
     .await;
     ep.close().await;
+    if result.is_err() && !home.join("config.json").exists() {
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
+        for folder in folders {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
     result
 }
 

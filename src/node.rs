@@ -241,6 +241,9 @@ struct State {
     awaited: HashMap<EndpointId, Option<Signed>>,
     /// False while some listing or snapshot could not be read, so `wanted` has gaps.
     wanted_known: bool,
+    /// On a storage device: every editor's list was read and all are empty, so nothing is
+    /// wanted. `wanted_known` stays false then, and eviction keeps everything.
+    wanted_empty: bool,
     /// The index version used for wanted and mine.
     wanted_generation: u64,
     /// Blobs of files this device added or changed last.
@@ -1093,6 +1096,13 @@ pub async fn start(cfg: Config, set: Settings, stop: &mut watch::Receiver<bool>)
     tokio::spawn(core.tasks.track(c.scan_loop()));
     let c = core.clone();
     tokio::spawn(core.tasks.track(async move { c.publish_loop().await }));
+    // Notices that the machine slept. Eviction also looks, right before it relies on peers.
+    spawn_loop(&core, |_| async move {
+        loop {
+            wire::tick();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
     spawn_loop(&core, |c| async move { c.tree_loop().await });
     spawn_loop(&core, |c| async move { c.rejoin_loop().await });
     spawn_loop(&core, |c| async move { c.storage_loop().await });
@@ -1730,10 +1740,20 @@ impl Core {
         }
         drop(parts);
         result?;
-        // Buckets left out are still part of what this peer announces.
-        let st = self.state.read().unwrap();
-        if let Some(had) = st.kept.get(&owner) {
-            keep.extend(root.buckets.iter().flatten().filter(|h| had.contains(*h)).copied());
+        // Buckets left out are still part of what this peer announces. One left out because
+        // it was merged before, say from our own list, has to be kept for this peer too.
+        let left: Vec<(Hash, bool)> = {
+            let st = self.state.read().unwrap();
+            let had = st.kept.get(&owner);
+            root.buckets.iter().flatten().filter(|h| !keep.contains(*h))
+                .map(|h| (*h, had.is_some_and(|had| had.contains(h)))).collect()
+        };
+        for (hash, had) in left {
+            if had {
+                keep.insert(hash);
+            } else if self.store.blobs().has(hash).await? {
+                self.keep_listing(hash, &owner, keep).await?;
+            }
         }
         Ok(())
     }
@@ -2111,6 +2131,13 @@ impl Core {
     async fn release_removed(&self) {
         let gone: Vec<(EndpointId, HashSet<Hash>)> = {
             let m = self.members.read().unwrap();
+            // Nearly always there is nothing to do, and writing would make every cache stale.
+            {
+                let st = self.state.read().unwrap();
+                if st.kept.keys().chain(st.tried.keys()).all(|id| m.view.members.contains_key(id)) {
+                    return;
+                }
+            }
             let mut st = self.state.write().unwrap();
             let st = &mut *st;
             let removed: HashSet<EndpointId> = st.kept.keys().chain(st.tried.keys())
@@ -2257,6 +2284,9 @@ impl Core {
     }
 
     fn status_with(&self, fresh: bool) -> Status {
+        if fresh {
+            wire::tick();
+        }
         let down = self.swarm.downloaded();
         let now = now_ms();
         let waiting = self.waiting();
@@ -2453,7 +2483,8 @@ impl Core {
                     // Until what the pool needs is worked out, and again after a change to the
                     // index, a blob that is left out above may still be needed. Eviction waits
                     // for the same, and so does leaving.
-                    let unsure = if st.wanted_known && st.wanted_generation == st.generation { 0 } else {
+                    let empty = st.wanted_empty && st.peers.values().all(|p| p.wanted.is_empty());
+                    let unsure = if (st.wanted_known || empty) && st.wanted_generation == st.generation { 0 } else {
                         st.blobs.iter().filter(|(h, b)| b.complete && !elsewhere(h)).count()
                     };
                     let files = if storage { st.wanted.len() } else { tree.file_count() };
@@ -3319,6 +3350,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_is_kept_and_read_bucket_by_bucket() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-buckets-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let [alice, bob] = ["alice", "bob"].map(|n| Config::new(root.public(), "test".into(), n.into()));
+        let (mut log, _) = Log::create(&root, alice.as_device(), now_ms())?;
+        log.add(&root, bob.as_device(), Role::Editor, now_ms())?;
+        alice.init(&home, &log)?;
+        let work = crate::layout::work(&home)?;
+        let set = Settings::new(home.clone(), work, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")?;
+
+        // Bob lists what alice has. One part of it is the same as a part merged before, and
+        // another is gone.
+        for name in ["one", "two", "three", "four", "five", "six"] {
+            core.edit(|index, me, now| index.write(name, me, Body::Dir, now, now));
+        }
+        let (pool_key_id, pool_key) = core.pool_key().context("no key")?;
+        let key = listing_key(&pool_key);
+        let parts = core.state.read().unwrap().index.encode(16);
+        let mut root_of = Root { buckets: Vec::new() };
+        for part in parts {
+            root_of.buckets.push(match part {
+                Some(part) => Some(core.store.blobs().add_bytes(crypto::seal_bytes(&key, b"index", &part))
+                    .with_named_tag("test/bucket").await.map(|t| t.hash)?),
+                None => None,
+            });
+        }
+        let merged = root_of.buckets.iter().flatten().next().copied().context("empty")?;
+        let mut keep = HashSet::new();
+        let owner = bob.key().public();
+        core.buckets(&root_of, &[], &owner, &mut keep, MAX_INDEX, |h| *h != merged, |_, _| Ok(())).await?;
+        assert!(core.tagged(&format!("peer/{owner}/")).await.contains(&merged), "a part merged before is not kept");
+
+        let lost = crate::index::bucket("one", 16);
+        let in_lost = ["one", "two", "three", "four", "five", "six"].iter()
+            .filter(|n| crate::index::bucket(n, 16) == lost).count();
+        root_of.buckets[lost] = Some(Hash::new("gone"));
+        let list = core.store.blobs().add_bytes(postcard::to_stdvec(&root_of)?).with_named_tag("test/root").await?.hash;
+        let mut ann = Announcement::new(EndpointAddr::new(owner), now_ms(), Hash::new("log"), Hash::new("holds"));
+        ann.index = Some((pool_key_id, list));
+        core.state.write().unwrap().peers.insert(owner, Peer {
+            signed: Signed::new(&ann, &bob.key(), &root.public()), ann, complete: HashSet::new(),
+            partial: HashSet::new(), wanted: HashMap::new(), past: None, last_seen: Some(Instant::now()),
+        });
+        assert_eq!(core.unmerged().await, in_lost);
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_recovery_that_cannot_be_saved_adds_no_admin() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("puddle-recover-{}", rand::random::<u64>()));
         let (home, taken, fresh) = (dir.join("alice"), dir.join("taken"), dir.join("fresh"));
@@ -3344,8 +3428,18 @@ mod tests {
         let refused = recover(&taken).await.unwrap_err().to_string();
         assert!(refused.contains("already have a pool"), "{refused}");
         assert_eq!(members(), before, "the others heard of an admin that was never saved");
+        // One that gets no answer leaves nothing behind.
+        let nobody = dir.join("none/home");
+        let cfg = Config::new(root.public(), "test".into(), "new".into());
+        assert!(join::recover(&cfg, &nobody, &root, RelayMode::Disabled, Discovery::default()).await.is_err());
+        assert!(!dir.join("none").exists());
         recover(&fresh).await?;
         assert_eq!(members(), before + 1);
+        // With nobody removed, looking for removed members changes nothing.
+        let version = || TrackedRead::version(&core.state.read().unwrap());
+        let before_release = version();
+        core.release_removed().await;
+        assert_eq!(version(), before_release);
         // A removed member's listings are let go of.
         let gone = SecretKey::generate().public();
         let listing = Hash::new("a listing");
@@ -3407,6 +3501,15 @@ mod tests {
         let core = open_box().await?;
         assert!(core.state.read().unwrap().awaited.is_empty(), "a new storage device waits for nobody");
         fill(&core).await?;
+        // Lists that ask for nothing leave the blobs here as leftovers, once every editor's is here.
+        for (cfg, missing) in [(&alice, true), (&bob, false)] {
+            let mut empty = peer(cfg, a);
+            empty.wanted.clear();
+            core.state.write().unwrap().peers.insert(cfg.key().public(), empty);
+            core.refresh_wanted().await;
+            assert_eq!(may_leave(&core), !missing, "with bob's list missing: {missing}");
+            assert!(!core.state.read().unwrap().wanted_known);
+        }
         for (cfg, h) in [(&alice, a), (&bob, b)] {
             core.state.write().unwrap().peers.insert(cfg.key().public(), peer(cfg, h));
         }

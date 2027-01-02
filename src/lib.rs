@@ -48,15 +48,14 @@ pub mod cli {
     pub mod supervisor { pub use crate::supervisor::{last_error, run, running}; }
     /// A pool that a leave was cut off on after it deleted `config.json`, so that it no longer
     /// counts as one of the pools.
-    pub fn pool_to_leave(base: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+    pub fn pool_to_leave(base: &std::path::Path) -> Option<std::path::PathBuf> {
         let mut homes = vec![base.to_owned()];
         if let Ok(list) = std::fs::read_dir(base.join("pools")) {
-            homes.extend(list.flatten().map(|e| e.path()));
+            // A stray file there, such as .DS_Store, is not a pool.
+            homes.extend(list.flatten().map(|e| e.path()).filter(|p| p.is_dir()));
         }
-        for home in homes {
-            if crate::leave::unfinished(&home)?.is_some() { return Ok(Some(home)) }
-        }
-        Ok(None)
+        // One that cannot be looked at is not known to be half left.
+        homes.into_iter().find(|home| matches!(crate::leave::unfinished(home), Ok(Some(_))))
     }
     pub fn pool_metadata(home: &std::path::Path) -> anyhow::Result<(iroh::EndpointId, String)> {
         let meta = crate::config::metadata(home)?;

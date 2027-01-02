@@ -2115,7 +2115,7 @@ def leaving_unmerged(t):
                               env=a.env(), capture_output=True, text=True, timeout=120)
 
     r = leave()
-    assert r.returncode and "have not reached another device" in r.stderr and "--force" in r.stderr, r.stderr
+    assert r.returncode and "have not reached another device that can edit" in r.stderr and "--force" in r.stderr, r.stderr
     assert not (a.home / "leaving").exists()
     t.ok("leave refuses while only a storage device has copies of a new file")
 

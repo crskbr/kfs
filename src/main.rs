@@ -1278,7 +1278,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
         }
         Cmd::Leave { force, files_to } => {
             // A pool that is only half gone counts, so that another one is not left for it.
-            let home = if all { puddle::cli::pool_to_leave(&base)?.map_or_else(|| only_pool(&base), Ok)? } else { home };
+            let home = if all { puddle::cli::pool_to_leave(&base).map_or_else(|| only_pool(&base), Ok)? } else { home };
             println!("{}", puddle::leave(&base, &home, &user, force, files_to.as_deref(), None)?);
         }
         Cmd::Start(args) => {
