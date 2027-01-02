@@ -1602,7 +1602,10 @@ impl Core {
             let seq = a.seq;
             let res = this.load_peer(&a, live, via).await;
             let (mut relay, mut save) = (None, false);
+            let mut refresh = true;
+            let trusted = this.role().is_some_and(Role::trusted);
             {
+                let tree = this.tree.read().unwrap();
                 let mut st = this.state.write().unwrap();
                 match st.loads.get_mut(&id) {
                     Some(n) if *n > 1 => *n -= 1,
@@ -1620,6 +1623,17 @@ impl Core {
                             let seen = old.as_ref().and_then(|p| p.last_seen);
                             if !live {
                                 relay = Some(s.clone());
+                            }
+                            // More holders cannot change an already available, conflict-free tree.
+                            // Storage devices still need to merge their peers' wanted lists.
+                            if trusted && st.wanted_known && st.wanted_generation == st.generation
+                                && tree.unavailable == 0 && tree.conflicts.is_empty()
+                                && let Some(p) = &old
+                                && p.online() && p.ann.log == a.log && p.ann.index == a.index
+                                && p.ann.older == a.older && p.ann.wanted == a.wanted
+                                && p.ann.knows_chunks() == a.knows_chunks() && p.complete.is_subset(&holds.0)
+                            {
+                                refresh = false;
                             }
                             let first = old.is_none();
                             if wanted.is_some() {
@@ -1653,7 +1667,7 @@ impl Core {
             if save {
                 this.save_peers();
             }
-            this.dirty.notify_one();
+            if refresh { this.dirty.notify_one(); }
             if let Some(s) = relay {
                 this.relay(s).await;
             }
@@ -2255,10 +2269,14 @@ impl Core {
 
     /// Change the index because of something the user did here.
     fn edit(&self, f: impl FnOnce(&mut Index, EndpointId, u64)) {
+        self.edit_if(|index, me, now| { f(index, me, now); true });
+    }
+
+    fn edit_if(&self, f: impl FnOnce(&mut Index, EndpointId, u64) -> bool) {
         let now = self.edit_time();
         let mut st = self.state.write().unwrap();
         st.index.slot = Some(self.slot.load(Ordering::Relaxed));
-        f(&mut st.index, self.ep.id(), now);
+        if !f(&mut st.index, self.ep.id(), now) { return }
         st.generation += 1;
         drop(st);
         self.dirty.notify_one();
@@ -2293,12 +2311,13 @@ impl Core {
                 (!st.wanted_known, expired)
             };
             if forced || now_online != online || generation != now_generation || incomplete || departed_expired {
+                let began = Instant::now();
                 let loaded = self.refresh_wanted().await;
                 if forced || now_online != online || generation != now_generation || loaded {
                     self.rebuild();
                 }
                 (online, generation) = (now_online, now_generation);
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep((began.elapsed() * 3).clamp(Duration::from_millis(200), Duration::from_secs(3))).await;
             }
             self.release_removed().await;
             // At the start, every hour, and at once when the setting changes.
@@ -3452,6 +3471,9 @@ mod tests {
         let h = Hash::new("file");
         core.state.write().unwrap().blobs.insert(h, storage::Item { bytes: 1, complete: true, used: Instant::now() });
         core.put_link("f0", FileBody::new(h, 1, [1; 32], [2; 32], false));
+        let generation = core.state.read().unwrap().generation;
+        for i in 0..100 { core.delete(&format!("temp{i}")); }
+        assert_eq!(core.state.read().unwrap().generation, generation);
         let before = REBUILDS.with(|n| n.get());
         for i in 0..64 {
             core.rename(&format!("f{i}"), &format!("f{}", i + 1));

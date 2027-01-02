@@ -1385,7 +1385,8 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn put_dirs(index: &mut Index, path: &str, me: EndpointId, now: u64) {
+    pub(super) fn put_dirs(index: &mut Index, path: &str, me: EndpointId, now: u64) -> bool {
+        let mut changed = false;
         for (i, _) in path.match_indices('/') {
             let dir = &path[..i];
             let known = index
@@ -1393,9 +1394,10 @@ impl Core {
                 .get(dir)
                 .is_some_and(|r| r.heads.iter().any(|h| matches!(h.body, Body::Dir)));
             if !known {
-                index.write_over(dir, None, me, Body::Dir, now, now);
+                changed |= index.write_over(dir, None, me, Body::Dir, now, now);
             }
         }
+        changed
     }
 
     pub fn make_dir(&self, path: &str) {
@@ -1439,10 +1441,10 @@ impl Core {
     }
 
     fn record_delete(&self, record: &str, plain: Option<Key>) {
-        self.edit(|index, me, now| {
+        self.edit_if(|index, me, now| {
             // The folder stays when its last file goes.
-            Self::put_dirs(index, record, me, now);
-            index.write_over(record, plain, me, Body::Deleted, now, now);
+            let dirs = Self::put_dirs(index, record, me, now);
+            index.write_over(record, plain, me, Body::Deleted, now, now) || dirs
         });
     }
 
