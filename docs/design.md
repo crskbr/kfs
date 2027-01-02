@@ -68,10 +68,11 @@ The index has the key of every file, so a device that loses it is left with encr
 nothing can open. `filelist.bin` is therefore a second copy of it outside the `blobs` folder,
 encrypted with the same key. It is written when Puddle stops and at most every ten minutes, since
 it always costs as much as the whole list. Puddle uses it only after finding that the published
-list is missing or damaged, never after an error that may pass. Changes of the last minutes may
+list is missing or damaged, never after an error that may pass. It adds every part of its
+lists that is still in the store, which has the long history too. Changes of the last minutes may
 then be missing until another device sends them. So for 30 days the device drops no blob that the
 list does not name, and it counts its writes under a new name, since it may have used the next
-numbers already. A missing `index.json` beside a `filelist.bin` is a loss too, and not a new pool.
+numbers already. A missing `index.json` is a loss too, and not a new pool, if either is there.
 
 The index has the newest 30 replaced versions of each file. The others are in a second listing, which `history.json` points to. It is split by
 path and by the day a version was replaced, so saving a file with a long history sends that

@@ -3,6 +3,7 @@
 //! every file, so without it the encrypted files are worthless. In a pool with one device
 //! nobody else has it.
 use super::*;
+use iroh_blobs::api::blobs::BlobStatus;
 use verify::intact;
 
 /// How long a change may be missing from the copy. Writing it costs as much as the whole list.
@@ -52,32 +53,55 @@ fn load(home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
     Ok(Some(index))
 }
 
-/// What can still be read of the published list, if parts of it are gone or damaged. None if all
-/// of it is there, so that a passing error is never taken for a loss.
-async fn salvage(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
-    let mut index = Index::default();
-    let (key, root) = match saved_index(home) {
-        Ok(Some(saved)) => saved,
-        Ok(None) => return Ok(Some(index)),
+/// Whether a part of the published list is gone or damaged. An error says nothing about that, so
+/// that one that passes is never taken for a loss.
+async fn lost(store: &Store, home: &std::path::Path) -> Result<bool> {
+    let root = match saved_index(home) {
+        Ok(Some((_, root))) => root,
+        Ok(None) => return Ok(true),
         Err(e) if e.downcast_ref::<std::io::Error>().is_some() => return Err(e),
-        Err(_) => return Ok(Some(index)),
+        Err(_) => return Ok(true),
     };
     if !intact(store, home, root).await? {
-        return Ok(Some(index));
+        return Ok(true);
     }
     let root: Root = wire::read(&store.blobs().get_bytes(root).await?)?;
-    let Some(key) = ring.get(&key).map(listing_key) else { return Ok(None) };
-    let mut lost = false;
     for hash in root.buckets.into_iter().flatten() {
         if !intact(store, home, hash).await? {
-            lost = true;
-            continue;
-        }
-        for (path, record) in Index::decode(&crypto::open_bytes(&key, b"index", &store.blobs().get_bytes(hash).await?)?)? {
-            index.merge(&path, &record);
+            return Ok(true);
         }
     }
-    Ok(lost.then_some(index))
+    Ok(false)
+}
+
+/// Every part of this device's lists that is still in the store and can be read, also without the
+/// root that names them. None if there is none.
+async fn salvage(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
+    let (mut index, mut older, mut found) = (Index::default(), Vec::new(), false);
+    let mut tags = std::pin::pin!(store.tags().list_prefix("own/").await?);
+    while let Some(tag) = tags.next().await {
+        let hash = tag?.hash;
+        if !matches!(store.blobs().status(hash).await?, BlobStatus::Complete { size } if size <= wire::MAX_BUCKET)
+            || !intact(store, home, hash).await?
+        {
+            continue;
+        }
+        let bytes = store.blobs().get_bytes(hash).await?;
+        for key in ring.values().map(listing_key) {
+            if let Ok(part) = crypto::open_bytes(&key, b"index", &bytes) {
+                for (path, record) in Index::decode(&part)? {
+                    index.merge(&path, &record);
+                }
+                found = true;
+            } else if let Ok(part) = crypto::open_bytes(&key, b"history", &bytes) {
+                older.extend(Index::decode_older(&part)?);
+            }
+        }
+    }
+    for (path, past) in older {
+        index.merge_past(&path, past);
+    }
+    Ok(found.then_some(index))
 }
 
 pub(super) struct Loaded {
@@ -88,28 +112,37 @@ pub(super) struct Loaded {
     pub restored: bool,
 }
 
-/// The file list this device saved last, from the copy if the published one is gone.
+/// The file list this device saved last. If that is gone, what is left of it and the copy.
 pub(super) async fn load_list(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<Loaded> {
     let none = saved_index(home).is_ok_and(|i| i.is_none());
     let error = match load_index(store, home, ring).await {
         Ok((index, merged)) if !none => return Ok(Loaded { index, merged, restored: false }),
-        // A new pool has neither.
-        Ok(_) if !copy_path(home).try_exists()? => {
-            return Ok(Loaded { index: Index::default(), merged: HashSet::new(), restored: false });
-        }
         Ok(_) => anyhow::anyhow!("index.json is missing"),
         Err(e) => e,
     };
-    let Some(mut index) = salvage(store, home, ring).await? else { return Err(error) };
+    if !lost(store, home).await? {
+        return Err(error);
+    }
+    let left = salvage(store, home, ring).await?;
     let copy = match load(home, ring) {
-        Ok(Some(copy)) => copy,
-        Ok(None) => return Err(error),
+        Ok(copy) => copy,
+        // Parts of the list do not make up for it.
         Err(e) => return Err(error.context(format!("{e:#}"))),
     };
-    for (path, record) in &copy.records {
-        index.merge(path, record);
-    }
-    tracing::warn!("the file list was damaged or deleted ({error:#}); using the copy of it. Changes of the last minutes may be missing until another device sends them");
+    let index = match (left, copy) {
+        // A new pool has neither.
+        (None, None) if none => return Ok(Loaded { index: Index::default(), merged: HashSet::new(), restored: false }),
+        (_, None) if !none => return Err(error),
+        (Some(index), None) | (None, Some(index)) => index,
+        (Some(mut index), Some(copy)) => {
+            for (path, record) in &copy.records {
+                index.merge(path, record);
+            }
+            index
+        }
+        (None, None) => unreachable!("covered by the first two"),
+    };
+    tracing::warn!("the file list was damaged or deleted ({error:#}); using what is left of it. Changes of the last minutes may be missing until another device sends them");
     Ok(Loaded { index, merged: HashSet::new(), restored: true })
 }
 
@@ -246,6 +279,15 @@ mod tests {
         assert!(loaded.restored && loaded.index.records == old.records);
         std::fs::remove_file(home.join("index.json"))?;
         assert!(load_list(&store, &home, &ring).await?.restored, "a missing index.json is not a new pool");
+        // Not without the copy either, while the parts of the list are there.
+        std::fs::rename(copy_path(&home), home.join("away"))?;
+        assert!(!load_list(&store, &home, &ring).await?.restored, "nothing is left of it");
+        publish(&store, &home, id, &key, &new).await;
+        std::fs::remove_file(home.join("index.json"))?;
+        let loaded = load_list(&store, &home, &ring).await?;
+        assert!(loaded.restored && loaded.index.records == new.records);
+        assert!(!load_list(&store, &home, &Ring::default()).await?.restored, "a storage device has no list");
+        std::fs::rename(home.join("away"), copy_path(&home))?;
 
         // A damaged copy is no list. The pool must not go on with an empty one.
         publish(&store, &home, id, &key, &new).await;
