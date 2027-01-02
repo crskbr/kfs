@@ -11,11 +11,14 @@ pub(crate) mod light;
 mod offline;
 pub mod overwrites;
 mod share;
+mod spared;
 mod stop;
 #[cfg(test)]
 mod stop_tests;
 pub mod storage;
 pub(crate) mod tasks;
+#[cfg(test)]
+pub(crate) mod testing;
 mod verify;
 
 use std::{
@@ -228,6 +231,8 @@ struct Snapshot {
 #[derive(Default)]
 struct State {
     index: Index,
+    /// Versions that others replaced without putting them in the history.
+    spared: spared::Spared,
     /// Counts changes to `index`, so that work derived from it knows when it is stale.
     generation: u64,
     /// The generation that is safely on disk and announced.
@@ -1631,11 +1636,13 @@ impl Core {
 
     fn merge_index(&self, bucket: Hash, mut records: Vec<(String, Record)>) {
         // History this device already let go of must not come back from slower ones.
+        let keep = self.keep_history();
         if let Some(now) = self.expiry_time() {
-            let keep = self.keep_history();
             records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
         }
-        self.merged(bucket, |index| records.iter().fold(false, |any, (path, record)| index.merge(path, record) | any));
+        let members = self.members.read().unwrap().view.members.keys().copied().collect();
+        let judge = spared::Judge { me: self.ep.id(), members, keep, now: self.edit_time() };
+        self.merged(bucket, records, |st, (path, record)| st.join(&path, &record, &judge));
     }
 
     fn merge_older(&self, bucket: Hash, mut records: Vec<(String, Vec<Past>)>) {
@@ -1643,20 +1650,28 @@ impl Core {
             let keep = self.keep_history();
             records.iter_mut().for_each(|(_, past)| past.retain(|p| p.kept(keep, now)));
         }
-        self.merged(bucket, |index| {
-            records.into_iter().fold(false, |any, (path, past)| index.merge_past(&path, past) | any)
-        });
+        self.merged(bucket, records, |st, (path, past)| Ok(st.index.merge_past(&path, past)));
     }
 
-    /// Merge one bucket of a listing. `merge` tells whether it changed anything.
-    fn merged(&self, bucket: Hash, merge: impl FnOnce(&mut Index) -> bool) {
+    /// Merge one bucket of a listing. `merge` tells whether an item changed anything. After an
+    /// error the bucket is merged again with the next announcement that has it.
+    fn merged<T>(&self, bucket: Hash, items: Vec<T>, mut merge: impl FnMut(&mut State, T) -> Result<bool>) {
         let mut st = self.state.write().unwrap();
-        let changed = merge(&mut st.index);
+        let (mut changed, mut refused) = (false, None);
+        for item in items {
+            match merge(&mut st, item) {
+                Ok(c) => changed |= c,
+                Err(e) => refused = Some(e),
+            }
+        }
         if st.merged.len() > 200_000 {
             st.merged.clear();
             st.merged.shrink_to_fit();
         }
-        st.merged.insert(bucket);
+        match refused {
+            None => { st.merged.insert(bucket); }
+            Some(e) => tracing::warn!("some changes of another member were not taken over: {e:#}"),
+        }
         if changed {
             st.generation += 1;
             self.publish.notify_one();
@@ -1801,7 +1816,7 @@ impl Core {
             *self.uncounted_since.lock().unwrap() = None;
         }
         let key = self.pool_key();
-        let (holds, index, held_files) = {
+        let (holds, index, spared, held_files) = {
             let tree = uncounted.then(|| self.tree.read().unwrap());
             let st = self.state.read().unwrap();
             let state_ver = TrackedRead::version(&st);
@@ -1834,6 +1849,8 @@ impl Core {
             let index = key.filter(|k| last.index.is_none_or(|(g, id, ..)| (g, id) != (st.generation, k.0))).map(
                 |(id, key)| (st.generation, id, listing_key(&key), st.index.encode(st.index.buckets()), st.index.encode_older()),
             );
+            let spared = key.map(|(id, key)| ((st.spared.revision(), id), key)).filter(|(at, _)| last.spared != Some(*at))
+                .map(|(at, key)| (at, st.spared.seal(at.1, &listing_key(&key))));
             let held_files = tree.as_ref().filter(|_| !leaving && key.is_some()).map(|tree| {
                 let versions = (TrackedRead::version(tree), state_ver);
                 if last.held_files.is_none_or(|(v, _)| v != versions) {
@@ -1845,7 +1862,7 @@ impl Core {
                 }
                 last.held_files.unwrap().1
             });
-            (holds, index, held_files)
+            (holds, index, spared, held_files)
         };
         if let Some((complete, partial, holds_key)) = holds {
             if last.holds.as_ref().is_none_or(|(c, p, _)| *c != complete || *p != partial) {
@@ -1856,6 +1873,10 @@ impl Core {
                 last.holds = Some((complete, partial, hash));
             }
             last.holds_key = Some(holds_key);
+        }
+        if let Some((at, sealed)) = spared {
+            spared::save(&self.set.home, sealed.as_deref()).context("saving the versions replaced without a history")?;
+            last.spared = Some(at);
         }
         if let Some((generation, id, key, parts, older)) = index {
             let seal = |parts: Vec<Option<Vec<u8>>>, label: &[u8]| {
@@ -2092,7 +2113,8 @@ impl Core {
             {
                 pruned = Some((keep, Instant::now()));
                 let mut st = self.state.write().unwrap();
-                if st.index.prune(keep, now) {
+                let pruned = st.index.prune(keep, now);
+                if st.spared.prune(keep, now) || pruned {
                     st.generation += 1;
                     self.publish.notify_one();
                 }
@@ -2394,6 +2416,7 @@ impl Core {
                                 check_other(&p.body);
                             }
                         }
+                        st.spared.files().for_each(&mut check_other);
                         for snap in st.snapshots.values() {
                             for f in &snap.chunked {
                                 check_other(f);
@@ -2414,6 +2437,9 @@ impl Core {
                             {
                                 distinct.entry(f.hash).or_insert(f);
                             }
+                        }
+                        for f in st.spared.files() {
+                            distinct.entry(f.hash).or_insert(f);
                         }
                         let mut peer_files = HashMap::with_capacity(st.peers.len());
                         for (&id, peer) in &st.peers {
@@ -2710,6 +2736,8 @@ struct Wanted {
 #[allow(clippy::type_complexity)]
 struct Published {
     index: Option<(u64, KeyId, Hash)>,
+    /// The revision of the saved list of spared versions, and its key.
+    spared: Option<(u64, KeyId)>,
     /// Lists the versions that `index` leaves out, if there are any.
     older: Option<Hash>,
     index_blobs: HashSet<Hash>,

@@ -291,7 +291,7 @@ impl Core {
         }
         // A conflict copy has no record of its own.
         let record = tree.conflicts.get(path).map_or(path.as_str(), |(record, _)| record);
-        let versions = control::versions(&st.index, record, &m.view, now);
+        let versions = control::versions(&st, record, &m.view, now);
         let size = local.copied().or(shown.map(|(f, _)| f.len()));
         Ok(json!({
             "path": path, "folder": false, "size": size, "modified": shown.map(|(_, t)| t),

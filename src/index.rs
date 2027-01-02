@@ -391,7 +391,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// `a` strictly covers `b`: it has seen everything `b` has, and more.
-fn covers(a: &Vv, b: &Vv) -> bool {
+pub(crate) fn covers(a: &Vv, b: &Vv) -> bool {
     a != b && b.iter().all(|(k, v)| a.get(k).copied().unwrap_or(0) >= *v)
 }
 
@@ -475,16 +475,19 @@ fn pack<T: Serialize>(groups: &[Vec<T>]) -> Vec<Option<Vec<u8>>> {
 }
 
 impl Index {
-    /// Joins `other` into the record at `path`. Returns true if anything changed.
-    pub fn merge(&mut self, path: &str, other: &Record) -> bool {
+    /// The record at `path` with `other` joined into it. None if that changes nothing.
+    pub fn joined(&self, path: &str, other: &Record) -> Option<Record> {
         if !valid_name(path) {
-            return false;
+            return None;
         }
         let mut merged = self.records.get(path).cloned().unwrap_or_default();
         absorb(&mut merged, other.clone());
-        if merged.heads.is_empty() || self.records.get(path) == Some(&merged) {
-            return false;
-        }
+        (!merged.heads.is_empty() && self.records.get(path) != Some(&merged)).then_some(merged)
+    }
+
+    /// Joins `other` into the record at `path`. Returns true if anything changed.
+    pub fn merge(&mut self, path: &str, other: &Record) -> bool {
+        let Some(merged) = self.joined(path, other) else { return false };
         self.records.insert(path.to_string(), merged);
         true
     }

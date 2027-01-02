@@ -39,6 +39,7 @@ pub const OWN_FILES: &[&str] = &[
     "members.bin",
     "index.json",
     "history.json",
+    "spared.bin",
     "wanted.json",
     "departed.bin",
     "work.json",

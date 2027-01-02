@@ -52,6 +52,21 @@ a program that saves every few seconds pushed out the last good version within m
 number of days is an operation in the member log, so that every device applies the same one. The record of a
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
+The history of a replaced version is part of the change that replaces it, so a member can leave it
+out, and nothing would then keep the contents. Merging still drops the version, or devices would
+disagree. But each device that had it, and finds no readable and recent entry for it in the merged
+record, notes it in `spared.bin`. That list is sealed like the index, is never sent, and is saved
+before the index that lacks the version. Its versions count as old ones: editors name them in the
+list of needed blobs, they show in the history, and they expire with it. Snapshots are spared with
+all their files. They are listed as `name (kept 1a2b3c4d)`, and deleting one only removes it from
+this device's list. Older builds ignore the file and keep nothing. Two cases are limited:
+
+- A file that is still being written is shared every few minutes, and on purpose those versions
+  leave no history. A version that its own author replaced within an hour is spared only by the
+  author's device.
+- The list holds 100,000 versions. When it is full, a change that would drop another one is not taken over
+  until older entries expire, and this device goes on showing the version it had.
+
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
 the time that other members' announcements show. A device drops old versions only while
 members that are online agree on the time, unless it is the only member. The newest

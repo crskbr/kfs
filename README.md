@@ -550,6 +550,10 @@ takes only the space of what changed. If large files change often, a shorter tim
 Any leading part of a version id works. `puddle history --json` prints the same data as JSON.
 A restore is a change like any other, so it shows in the history too.
 
+If a member replaces or deletes a file without recording the old version, as a faulty or hostile
+device could, each device that had that version keeps it just as long. You see and restore it the
+same way, on one of those devices.
+
 ## Where a file is
 
     puddle info docs/cat.jpg        # is it on a storage device, who else has it, its versions
@@ -616,7 +620,9 @@ downloaded.
 
 `puddle snapshot` refuses while changes from this device are still being shared. While a
 snapshot is shown, your mount is read-only. A snapshot keeps its files in the pool. Any
-admin or editor can delete a snapshot, not only the device that made it.
+admin or editor can delete a snapshot, not only the device that made it. One that was replaced or
+deleted without a record stays listed as `holiday (kept 1a2b3c4d)` on devices that had it. Show or delete
+it by that name.
 
 ## Members and removal
 

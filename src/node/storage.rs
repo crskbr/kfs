@@ -634,6 +634,7 @@ impl Core {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        let spared = spared::Spared::load(&self.set.home, &ring);
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
         }
@@ -660,6 +661,7 @@ impl Core {
             st.blobs = blobs;
             st.kept = kept;
             st.index = index;
+            st.spared = spared;
             st.merged = merged;
             st.staged = staged;
             st.departed_wanted = departed_wanted;
@@ -751,6 +753,7 @@ impl Core {
                         Body::File(f) => Some(f.clone()),
                         _ => None,
                     })
+                    .chain(st.spared.tags().map(|(_, f)| f.clone()))
                     // Its files must stay even if the snapshot is deleted meanwhile.
                     .chain(shown)
                     .collect()
@@ -818,6 +821,7 @@ impl Core {
                         consider(&p.body);
                     }
                 }
+                st.spared.files().for_each(&mut consider);
                 for (h, snap) in &st.snapshots {
                     if !live_manifests.contains(h) {
                         continue;
@@ -898,6 +902,7 @@ impl Core {
             known = !wanted.is_empty() && !st.departed_damaged && st.awaited.is_empty();
         } else {
             wanted.extend(st.index.wanted());
+            wanted.extend(st.spared.files().chain(st.spared.tags().map(|(_, f)| f)).map(|f| (f.hash, f.sealed())));
             st.snapshots.retain(|h, _| live_manifests.contains(h));
             shrink_map(&mut st.snapshots);
             wanted.extend(st.snapshots.values().flat_map(|s| s.blobs.iter().copied()));
@@ -915,6 +920,7 @@ impl Core {
                     }
                 }
             }
+            live_lists.extend(st.spared.files().filter(|f| f.is_chunked()).map(|f| f.hash));
             for snap in st.snapshots.values() {
                 for f in &snap.chunked {
                     live_lists.insert(f.hash);
@@ -1571,6 +1577,15 @@ impl Core {
         for dir in found {
             self.make_dir(&dir);
         }
+    }
+
+    /// Lets the cache pass run as if `hash` was not used for a while.
+    #[cfg(test)]
+    pub(super) async fn evict_unused(&self, hash: &Hash) {
+        if let Some(b) = self.state.write().unwrap().blobs.get_mut(hash) {
+            b.used = Instant::now() - RECENT - Duration::from_secs(10);
+        }
+        self.evict_with(&HashSet::new, (500 << 30, 1000 << 30)).await.unwrap();
     }
 
     #[cfg(test)]
@@ -2270,6 +2285,7 @@ impl Core {
                         }
                     }
                 }
+                out.extend(st.spared.files().filter(|f| f.is_chunked()).map(|f| f.hash));
                 for snap in st.snapshots.values() {
                     for f in &snap.chunked {
                         out.insert(f.hash);
