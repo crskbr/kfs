@@ -654,6 +654,25 @@ Changes that a removed device made and no device with the pool key had received 
 the pool, even if a storage device has their contents. Let a computer that still works sync
 before you remove it.
 
+If `puddle status` or the Mac app says that a device was removed but **is still a member**, remove
+it again. This can happen after you use the recovery code on two devices that cannot reach each
+other, or restore an admin device from a backup. Use the recovery code on one device at a time.
+
+A device can also show that the others do not have it in their member list. Start every device of
+the pool once, so that they can catch up. If it still says so, its invite stopped counting because
+the device that made the invite, or the one that accepted it, was removed. Run `puddle leave`, which
+saves the files, and join again with a new invite.
+
+### After restoring a device from a backup
+
+Let the device reach another device of the pool first. Until then it cannot invite, remove or
+change settings of the pool, because it does not know what changed since the backup. Your files
+are available meanwhile. If no other device is left, run:
+
+    puddle members --alone
+
+Never use this while another device still exists, even if it is switched off. It can undo removals.
+
 ## Recover a pool
 
 Use the recovery code when every admin device is lost, or a new device needs to become
@@ -686,7 +705,8 @@ copy from a device that is online. Without a good copy the damaged one stays as 
 most of it may still be readable.
 
 Puddle also does this by itself: it checks every copy about once a month, and one that could not
-be read right away. `puddle status` and the Mac app show damaged copies that still wait for a good
+be read right away. If somebody deletes Puddle's encrypted files, it notices within about a minute
+and fetches them again from the other devices. This works only while another device has them. `puddle status` and the Mac app show damaged copies that still wait for a good
 one. Other devices do not count on them meanwhile. Phones check only when asked.
 
 Uncached files and partial downloads are normal and are counted separately. A copy evicted

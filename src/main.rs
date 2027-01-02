@@ -399,6 +399,10 @@ enum Cmd {
     Members {
         #[arg(long)]
         json: bool,
+        /// On a device restored from a backup, when no other device of the pool is left: let it
+        /// change the members again. Never use it while another device still exists
+        #[arg(long, conflicts_with = "json")]
+        alone: bool,
     },
     /// Remove a device from a pool and change the pool's key
     Remove {
@@ -1127,7 +1131,8 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             ensure!(reply["ok"] == true, "local verification failed");
         }
         Cmd::Address => say(request(&first, &Request::Address).await?),
-        Cmd::Members { json } => {
+        Cmd::Members { alone: true, .. } => say(request(&first, &Request::Alone).await?),
+        Cmd::Members { json, .. } => {
             let mut reply = request(&first, &Request::Members).await?;
             let s = read_status(&first)?;
             if json {
@@ -1141,7 +1146,7 @@ async fn run(#[cfg(feature = "service")] startup_key: StartupKey) -> Result<()> 
             println!("{}  {} ({}), this device{}", s.id, s.device, s.role.as_deref().unwrap_or("waiting"), puddle_note(&s.puddle));
             for p in serde_json::from_value::<Vec<node::PeerStatus>>(reply)? {
                 let online = if p.online { "online" } else { "offline" };
-                let note = if p.withheld { "; no access, because its invite was no longer valid: remove it and invite it again" } else { "" };
+                let note = if p.removal_undone.is_some() { "; was removed, but that does not count: remove it again, see puddle status" } else if p.withheld { "; no access, because its invite was no longer valid: remove it and invite it again" } else { "" };
                 println!("{}  {} ({}), {online}{}{}{note}", p.id, p.name, p.role, connection_note(&p), puddle_note(&p.puddle));
             }
         }
@@ -1844,6 +1849,12 @@ fn print_status(s: &node::Status) {
     }
     if s.settings_damaged {
         println!("settings.json is damaged, so this pool may not be using your settings. Delete it in the pool's folder and set them again with `puddle set`");
+    }
+    if let Some(n) = &s.notice {
+        println!("Note: {n}");
+    }
+    for w in s.peers.iter().filter_map(node::PeerStatus::warning) {
+        println!("Warning: {w}");
     }
     if let Some(n) = s.deletes_paused {
         println!("Deleting is paused after {n} files. Run `puddle deletes undo` to bring them back or `puddle deletes allow` to go on");

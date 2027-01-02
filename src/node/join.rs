@@ -47,6 +47,10 @@ enum Request {
 /// Not an answer: another member has to give one.
 const NOT_A_MEMBER: &str = "this device is not a member itself";
 const REMOVED: &str = "this device was removed from the pool";
+/// Never change this: older versions send it too.
+const NOT_LISTED: &str = "this device is not a member";
+/// How many members are asked at once where this device stands.
+const ASK_STANDING: usize = 8;
 
 /// The encoded member list, or why not.
 type Reply = Result<Vec<u8>, String>;
@@ -341,7 +345,7 @@ impl Core {
                     log.grant(&self.key, from, ring, now_ms())
                 })?;
             }
-            Request::Standing => anyhow::bail!("this device is not a member"),
+            Request::Standing => anyhow::bail!(NOT_LISTED),
             Request::Join(op) => {
                 self.members.read().unwrap().view.check_join(&op, &from, now_ms())?;
                 self.change_members(|log, ring| {
@@ -362,6 +366,8 @@ impl Core {
                     .verify(&recovery_message(&self.pool, &from), &Signature::from_bytes(&sig))
                     .ok()
                     .context("that recovery code does not belong to this pool")?;
+                // Whoever holds the code numbers its changes by the list it gets from here.
+                self.may_sign()?;
                 if !ops.is_empty() {
                     self.change_members(|log, _| {
                         log.merge(ops);
@@ -374,19 +380,34 @@ impl Core {
         Ok(self.members.read().unwrap().log.encode())
     }
 
-    /// Nobody can be reached. Find out whether that is because this device was removed.
+    /// Nobody can be reached. Find out whether that is because this device was removed, or
+    /// because the others do not know it.
     pub(super) async fn check_standing(&self, members: &[EndpointId]) {
-        for id in members.iter().take(4) {
-            if let Ok(Err(reason)) = ask(&self.ep, &self.pool, (*id).into(), &Request::Standing).await
-                && reason == REMOVED
-            {
-                tracing::info!("{reason}");
-                // Changes made here would go nowhere. What is here stays readable.
-                let _writer = self.member_writer.lock().unwrap();
-                self.members.write().unwrap().role = None;
-                *self.waiting.write().unwrap() = Some(reason);
-                return;
+        let mut asked = tokio::task::JoinSet::new();
+        for &id in members.iter().take(ASK_STANDING) {
+            let (ep, pool) = (self.ep.clone(), self.pool);
+            asked.spawn(async move { ask(&ep, &pool, id.into(), &Request::Standing).await });
+        }
+        let (mut listed, mut unlisted) = (false, false);
+        while let Some(answer) = asked.join_next().await {
+            match answer {
+                Ok(Ok(Ok(_))) => listed = true,
+                Ok(Ok(Err(reason))) if reason == REMOVED => {
+                    tracing::info!("{reason}");
+                    // Changes made here would go nowhere. What is here stays readable.
+                    let _writer = self.member_writer.lock().unwrap();
+                    self.members.write().unwrap().role = None;
+                    *self.waiting.write().unwrap() = Some(reason);
+                    return;
+                }
+                Ok(Ok(Err(reason))) if reason == NOT_LISTED => unlisted = true,
+                _ => {}
             }
+        }
+        // One that knows this device is enough to go on, so a single member cannot spread this.
+        // And it is only told, since a member that was away may not have heard of this device yet.
+        if listed || unlisted {
+            self.unlisted.store(!listed, Ordering::Relaxed);
         }
     }
 
@@ -438,10 +459,7 @@ impl Core {
                     // Refused before the member list is kept: it can hold the pool key sealed for this device.
                     ensure!(role == invite.role,
                         "this invite says {}, but the pool let this device in as {role}. Ask for a new invite", invite.role);
-                    return self.change_members(|log, _| {
-                        log.merge(theirs.ops());
-                        Ok(())
-                    });
+                    return self.merge_members(&theirs);
                 }
                 Ok(Err(reason)) if reason == NOT_A_MEMBER => tracing::debug!(peer = %peer.id.fmt_short(), "{reason}"),
                 Ok(Err(reason)) => refused = Some(reason),

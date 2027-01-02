@@ -508,18 +508,31 @@ fn target(action: &Action, id: &Hex32) -> (u8, [u8; 32]) {
     }
 }
 
-/// The caller holds the directory lock. Fails if the order, or a newer one for the same
-/// target, was used here before.
-fn check_used(home: &Path, order: &Order) -> Result<Vec<u8>> {
-    let old = match fs::read(home.join("orders-used.bin")) {
+/// The used orders, whole records only, and how long the file really is. A record is flushed to
+/// disk before its order is acted on, so one that was cut off belongs to an order that did not
+/// run, or that may be repeated. It is filled up with zeros, and any order that its ID could
+/// have named stays refused: a new approval has another ID. Older versions read it too.
+fn read_used(home: &Path) -> Result<(Vec<u8>, u64)> {
+    let mut used = match fs::read(home.join("orders-used.bin")) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e).context("reading used order IDs"),
     };
-    ensure!(old.len() <= MAX_JOURNAL && old.len() % RECORD_LEN == 0, "damaged or full order ID journal");
+    ensure!(used.len() <= MAX_JOURNAL, "damaged or full order ID journal");
+    let len = used.len() as u64;
+    used.resize(used.len().next_multiple_of(RECORD_LEN), 0);
+    Ok((used, len))
+}
+
+/// The caller holds the directory lock. Fails if the order, or a newer one for the same
+/// target, was used here before.
+fn check_used(home: &Path, order: &Order) -> Result<(Vec<u8>, u64)> {
+    let (old, len) = read_used(home)?;
     let (tag, target) = target(&order.action, &order.id);
     for record in old.chunks_exact(RECORD_LEN) {
-        ensure!(record[..32] != order.id.0, "order already used");
+        // No action has tag 0, so that record was cut off, maybe within its ID.
+        let known = if record[40] == 0 { &record[..record[..32].iter().rposition(|b| *b != 0).map_or(0, |i| i + 1)] } else { &record[..32] };
+        ensure!(known.is_empty() || !order.id.0.starts_with(known), "order already used");
         if record[40] == tag && record[41..] == target[..] {
             let prior_time = u64::from_be_bytes(record[32..40].try_into().unwrap());
             ensure!((prior_time, &record[..32]) < (order.issued_ms, &order.id.0[..]),
@@ -527,7 +540,26 @@ fn check_used(home: &Path, order: &Order) -> Result<Vec<u8>> {
         }
     }
     ensure!(old.len() <= MAX_JOURNAL - RECORD_LEN, "order ID journal is full");
-    Ok(old)
+    Ok((old, len))
+}
+
+/// Whether exactly this order was used up here. A service delivers one again if it did not hear
+/// the result.
+pub fn was_used(home: &Path, order: &Order) -> Result<bool> {
+    let dir = File::open(home)?;
+    dir.lock()?;
+    let record = record_of(order);
+    Ok(read_used(home)?.0.chunks_exact(RECORD_LEN).any(|used| used == record))
+}
+
+fn record_of(order: &Order) -> [u8; RECORD_LEN] {
+    let (tag, target) = target(&order.action, &order.id);
+    let mut record = [0; RECORD_LEN];
+    record[..32].copy_from_slice(&order.id.0);
+    record[32..40].copy_from_slice(&order.issued_ms.to_be_bytes());
+    record[40] = tag;
+    record[41..].copy_from_slice(&target);
+    record
 }
 
 /// For an order that can be repeated without harm: look first, and use it up once it is done.
@@ -543,17 +575,27 @@ pub fn consume_order(home: &Path, order: &Order) -> Result<()> {
     order.validate()?;
     let dir = File::open(home)?;
     dir.lock()?;
-    let old = check_used(home, order)?;
+    let (old, len) = check_used(home, order)?;
     let path = home.join("orders-used.bin");
-    let (tag, target) = target(&order.action, &order.id);
-    let new_file = old.is_empty() && !path.exists();
+    let new_file = len == 0 && !path.exists();
+    // The rest of a record that was cut off, and this one, in a single write.
+    let mut record = vec![0; old.len() - len as usize];
+    record.extend_from_slice(&record_of(order));
     let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
-    file.write_all(&order.id.0)?;
-    file.write_all(&order.issued_ms.to_be_bytes())?;
-    file.write_all(&[tag])?;
-    file.write_all(&target)?;
-    file.sync_all()?;
+    append(&mut file, len, &record, |file, record| file.write_all(record))?;
     if new_file { dir.sync_all()?; }
+    Ok(())
+}
+
+/// Adds to the end of the journal, or leaves it as it was, `len` bytes long.
+fn append(file: &mut File, len: u64, record: &[u8], write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    if let Err(e) = write(file, record).and_then(|()| file.sync_all()) {
+        // The order has not run. If this fails too, the next one puts up with what is left.
+        if let Err(e) = file.set_len(len).and_then(|()| file.sync_all()) {
+            tracing::warn!("removing part of a used order ID: {e}");
+        }
+        return Err(e).context("recording the order as used; it was not carried out");
+    }
     Ok(())
 }
 
@@ -745,9 +787,59 @@ mod tests {
         let other = scratch();
         consume_order(&other, &older).unwrap();
         consume_order(&other, &order).unwrap();
-        fs::write(other.join("orders-used.bin"), [1, 2]).unwrap(); // torn append fails closed
-        assert!(consume_order(&other, &newer).is_err());
         fs::remove_dir_all(home).unwrap(); fs::remove_dir_all(other).unwrap();
+    }
+
+    fn numbered(n: u8, pool: u8) -> Order {
+        let (mut order, _, _) = sample();
+        (order.id, order.issued_ms) = (Hex32([n; 32]), order.issued_ms + u64::from(n));
+        order.action = Action::SetStorageLimit { device: iroh::SecretKey::from_bytes(&[pool; 32]).public(), bytes: 1_000_000_000 };
+        order
+    }
+
+    /// Wherever the last record was cut off, as a power cut or a full disk can do.
+    #[test]
+    fn a_record_that_was_cut_off_blocks_only_its_own_order() {
+        let (first, torn, next, after) = (numbered(20, 2), numbered(21, 3), numbered(22, 4), numbered(23, 5));
+        for kept in 1..RECORD_LEN {
+            let home = scratch();
+            let path = home.join("orders-used.bin");
+            consume_order(&home, &first).unwrap();
+            consume_order(&home, &torn).unwrap();
+            let whole = fs::read(&path).unwrap();
+            fs::write(&path, &whole[..RECORD_LEN + kept]).unwrap();
+            check_unused(&home, &next).unwrap();
+            assert_eq!(fs::read(&path).unwrap().len(), RECORD_LEN + kept, "only looking changes nothing");
+            for _ in 0..2 {
+                assert!(consume_order(&home, &first).is_err() && consume_order(&home, &torn).is_err(), "{kept}");
+                // The second time round the record is whole again.
+                let _ = consume_order(&home, &next);
+            }
+            assert!(consume_order(&home, &next).is_err());
+            consume_order(&home, &after).unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), 4 * RECORD_LEN, "an older version reads whole records only");
+            assert_eq!(bytes[..RECORD_LEN], whole[..RECORD_LEN]);
+            assert_eq!(bytes[2 * RECORD_LEN..][..32], next.id.0);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_full_disk_does_not_stop_later_orders() {
+        let home = scratch();
+        let path = home.join("orders-used.bin");
+        consume_order(&home, &numbered(20, 2)).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        let full = append(&mut file, before.len() as u64, &[1; RECORD_LEN], |file, record| {
+            file.write_all(&record[..40])?;
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert!(full.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        consume_order(&home, &numbered(21, 3)).unwrap();
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

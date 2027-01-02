@@ -26,6 +26,10 @@ pub struct WaitingWelcome {
     pub sealed: String,
 }
 
+/// What the service answers when it refuses.
+#[derive(Deserialize)]
+struct Refusal { error: String }
+
 #[derive(Deserialize)]
 struct Welcomes { welcomes: Vec<WaitingWelcome> }
 
@@ -208,9 +212,15 @@ impl HttpMailbox<'_> {
         for (device, sealed) in list {
             let body = serde_json::to_vec(&serde_json::json!({ "order_id": order, "device_key": device, "sealed": sealed }))?;
             let call = self.client.post(format!("{}/v1/welcomes", self.base_url));
-            let (status, _) = self.send(call, Some(body), super::MAX_RESPONSE_BYTES).await?;
-            // It has one already: this was cut off before.
-            ensure!(status.is_success() || status == reqwest::StatusCode::CONFLICT, "service refused a welcome: {status}");
+            let (status, body) = self.send(call, Some(body), super::MAX_RESPONSE_BYTES).await?;
+            if status.is_success() { continue }
+            // It has one already, as this was cut off before, or the service no longer knows the
+            // device or the order, as one was unlinked since. The others still need theirs. A 404
+            // that is not by the service, such as a proxy's, says nothing about the device.
+            let reason = serde_json::from_slice::<Refusal>(&body).ok().map(|r| r.error.chars().take(200).collect::<String>());
+            ensure!(status == reqwest::StatusCode::CONFLICT || status == reqwest::StatusCode::NOT_FOUND && reason.is_some(),
+                "service refused a welcome: {status}");
+            tracing::warn!("the console took no welcome for device {device:?}, so it is skipped: {status}, {:?}", reason.unwrap_or_default());
         }
         pools::told(home, order)
     }

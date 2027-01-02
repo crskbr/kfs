@@ -72,6 +72,15 @@ impl Core {
 
     async fn finish(&self, deadline: Instant) {
         self.tasks.drained().await;
+        // The encrypted copies are gone, so the readable ones have to stay, and a list written to
+        // the store would be gone as well.
+        if self.store_gone() {
+            if let Err(e) = self.copy_list(true).await {
+                tracing::warn!("saving the copy of the file list: {e:#}");
+            }
+            self.save_peers();
+            return self.close().await;
+        }
         self.settle_on_stop().await;
         if Instant::now() < deadline && (self.role().is_some() || self.leaving.load(Ordering::Relaxed)) {
             let mut last = self.last.lock().await;
@@ -80,6 +89,9 @@ impl Core {
             }
             // The last publication can itself make more files safe to remove.
             self.settle_on_stop().await;
+        }
+        if !self.leaving.load(Ordering::Relaxed) && let Err(e) = self.copy_list(true).await {
+            tracing::warn!("saving the copy of the file list: {e:#}");
         }
         self.save_peers();
         self.close().await;

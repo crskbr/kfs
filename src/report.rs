@@ -2,7 +2,7 @@
 //! What a running pool says in the log: enough to follow from `docker compose logs`
 //! whether it was let in, which members it can reach and how copying is going.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,9 @@ pub struct Reporter {
     started: bool,
     role: Option<String>,
     waiting: Option<String>,
+    notice: Option<String>,
+    /// Devices that were removed in vain.
+    warned: HashSet<String>,
     /// Whether each member was online, by id.
     peers: HashMap<String, bool>,
     totals: Option<(Instant, String)>,
@@ -48,7 +51,15 @@ impl Reporter {
             out.extend(s.waiting.clone());
             self.waiting.clone_from(&s.waiting);
         }
+        if s.notice != self.notice {
+            out.extend(s.notice.clone());
+            self.notice.clone_from(&s.notice);
+        }
         for p in &s.peers {
+            match p.warning() {
+                Some(w) => if self.warned.insert(p.id.clone()) { out.push(format!("WARNING: {w}")) },
+                None => { self.warned.remove(&p.id); }
+            }
             // A member never seen online is not worth a line; the totals count it.
             if self.peers.insert(p.id.clone(), p.online).unwrap_or(false) != p.online {
                 let state = if p.online { "online" } else { "offline" };
@@ -126,6 +137,7 @@ mod tests {
             online: true,
             connection: None,
             withheld: false,
+            removal_undone: None,
             removable: false,
             files: 0,
             downloaded: 0,
@@ -137,6 +149,16 @@ mod tests {
         assert_eq!(r.changes(&s, t), ["this device is now a member, as storage", "alice (admin, a1) is online"]);
         s.peers[0].online = false;
         assert_eq!(r.changes(&s, t), ["alice (admin, a1) is offline"]);
+
+        s.peers[0].removal_undone = Some("Recovery code".into());
+        let lines = r.changes(&s, t);
+        assert!(lines.len() == 1 && lines[0].starts_with("WARNING: alice (a1) was removed but is STILL A MEMBER")
+            && lines[0].ends_with("puddle remove --recovery a1"), "{lines:?}");
+        assert!(r.changes(&s, t).is_empty());
+        s.peers[0].removal_undone = None;
+        s.notice = Some("restored".into());
+        assert_eq!(r.changes(&s, t), ["restored"]);
+        assert!(r.changes(&s, t).is_empty());
 
         s.uptime = 20;
         assert_eq!(r.changes(&s, t), ["0 of 1 other members online, 0 blobs in the pool, holding 0 B"]);

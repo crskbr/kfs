@@ -24,6 +24,8 @@ clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
 data-encoding = "2.11.1"
 hpke = { version = "0.15", default-features = false, features = ["aes", "alloc", "getrandom", "x25519", "chacha", "hkdfsha2", "nistp"] }
 iroh = "1.7"
+# The version iroh-blobs uses, for its number type.
+bao-tree = { version = "0.17.0", default-features = false }
 iroh-blobs = "0.105"
 iroh-gossip = "0.103"
 n0-future = "0.3.2"

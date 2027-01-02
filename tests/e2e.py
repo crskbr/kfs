@@ -1936,6 +1936,128 @@ def recovery(t):
     t.ok("the recovered admin removes the lost creator with the code")
 
 
+def names(n):
+    return {p["name"] for p in (n.status() or {}).get("peers", [])}
+
+
+def paused(*nodes):
+    """Out of contact. Stopped for good they would forget nobody, and take longer to be heard again."""
+    class Paused:
+        def __enter__(self):
+            for n in nodes:
+                n.proc.send_signal(signal.SIGSTOP)
+
+        def __exit__(self, *_):
+            for n in nodes:
+                n.proc.send_signal(signal.SIGCONT)
+    return Paused()
+
+
+def recovery_twice(t):
+    """The code used on two devices out of contact undoes both removals: that is said, and made good."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"), "admin")
+    thieves = [t.admit(a, t.node(n)) for n in ("thief-one", "thief-two")]
+    until("bob knows both", lambda: names(b) == {"alice", "thief-one", "thief-two"})
+    for n in thieves:
+        n.stop()
+    for node, other, name in [(a, b, "thief-one"), (b, a, "thief-two")]:
+        with paused(other):
+            node.cli("remove", name, "--recovery", input=a.recovery + "\n")
+            until(f"{node.name} removed it", lambda: name not in names(node))
+            # Nobody has it from here yet.
+            node.proc.send_signal(signal.SIGSTOP)
+    for n in (a, b):
+        n.proc.send_signal(signal.SIGCONT)
+    for n in (a, b):
+        until(f"{n.name} says that both are back", lambda: {p["name"] for p in n.status()["peers"] if p.get("removal_undone")}
+              == {"thief-one", "thief-two"}, 60)
+        text = n.cli("status")
+        assert text.count("STILL A MEMBER") == 2 and "thief-one" in text and "thief-two" in text, text
+        assert "remove it again" in n.cli("members")
+        until(f"{n.name} logs it", lambda: n.log.read_text().count("STILL A MEMBER") == 2)
+    t.ok("both devices name the two removals that were undone, in the status and the log")
+    for name in ("thief-one", "thief-two"):
+        a.cli("remove", name)
+    until("both are gone everywhere", lambda: names(a) == {"bob"} and names(b) == {"alice"}, 60)
+    assert "STILL A MEMBER" not in b.cli("status")
+    t.ok("removed again, they stay out and the warning goes")
+
+
+def restored_admin(t):
+    """An admin back from a backup does not undo what it did since, and makes good what it did undo."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"), "admin")
+    thief = t.admit(a, t.node("thief"))
+    until("bob knows the thief", lambda: "thief" in names(b))
+    thief.stop()
+    a.stop()
+    backup = a.dir / "backup"
+    shutil.copytree(a.home, backup, symlinks=True, copy_function=shutil.copy2, ignore=shutil.ignore_patterns("*.sock"))
+
+    def restore():
+        a.stop()
+        shutil.rmtree(a.home)
+        shutil.copytree(backup, a.home, symlinks=True, copy_function=shutil.copy2)
+
+    a.start().hears("bob")
+    a.cli("remove", "thief")
+    until("bob hears of the removal", lambda: "thief" not in names(b))
+    with paused(b):
+        restore()
+        a.start()
+        assert "thief" in names(a)
+        a.refusal("invite", contains="restored from a backup")
+        assert "restored from a backup" in a.status()["notice"] and "restored from a backup" in a.cli("status")
+        carol = t.node("carol")
+        carol.refusal("recover", "--from", a.cli("address"), "--name", "carol", "--relay", "none", "--no-discovery",
+                      input=a.recovery + "\n", contains="restored from a backup")
+        t.ok("a restored admin signs nothing while it has heard from nobody")
+    until("alice hears of her own removal", lambda: "thief" not in names(a) and "notice" not in a.status(), 60)
+    a.invite()
+    time.sleep(3)
+    assert "thief" not in names(a) | names(b)
+    t.ok("it does once it has heard from another member, and the removal stands")
+
+    with paused(b):
+        restore()
+        a.start()
+        a.cli("members", "--alone")  # which is not true, so the next number was used before
+        a.invite()
+    until("alice removes the thief again", lambda: "removal made on this device did not count" in a.log.read_text(), 60)
+    until("both agree", lambda: names(a) == {"bob"} and names(b) == {"alice"})
+    (a.work / "after.txt").write_text("after")
+    until("bob has the new key", lambda: b.status()["files"] == 1)
+    t.ok("a removal that it undid all the same is made again by itself")
+
+
+def unlisted(t):
+    """Let in by a device that is removed before the admin heard of it: the new device is told."""
+    a = t.node("alice").create().start()
+    b = t.admit(a, t.node("bob"))
+    a.hears("bob")
+    ticket = a.invite()
+    until("bob knows the invite", lambda: (a.home / "members.bin").read_bytes() == (b.home / "members.bin").read_bytes())
+    # Paused keeps the address that carol gets with the invite.
+    with paused(a):
+        c = t.node("carol").join(ticket).start().wait_role("editor")
+        until("carol has the key", lambda: not c.status().get("waiting"))
+        (c.work / "mine.txt").write_text("mine")
+        c.settled()
+        c.stop()
+        b.stop(signal.SIGKILL)
+    a.cli("remove", "bob")
+    c.start()
+    until("carol is told", lambda: "do not have it in their member list" in c.status().get("notice", ""), 60)
+    assert "do not have it in their member list" in c.cli("status")
+    assert c.status()["role"] == "editor" and not c.status()["waiting"], "it goes on, as bob might still come back"
+    t.ok("a device that the others do not know is told that its changes are not shared")
+    # Waits for nothing when told to, and nothing is lost.
+    c.cli("leave", "--force")
+    assert [p.read_text() for p in c.dir.rglob("mine.txt")] == ["mine"]
+    t.ok("leaving saves its files")
+
+
 def storage_full(t):
     """A full storage member retains a required history copy until its limit increases."""
     if not knows("PUDDLE_TEST_RECENT_SECS"):
@@ -3744,7 +3866,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_unmerged, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, recovery_twice, restored_admin, unlisted, leaving, leaving_unmerged, leaving_interrupted,
              every_pool, sign_in_key, join_at_start, docker_entrypoint, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
