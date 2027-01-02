@@ -18,7 +18,7 @@ struct TransferBar: View {
                 }
             } else { ProgressView("Preparing…") }
             Spacer()
-            Button("Cancel") { control.cancel() }
+            Button("Cancel") { control.cancel(byUser: true) }
         }
         .padding().background(.regularMaterial)
         .task {
@@ -111,7 +111,11 @@ extension Model {
     }
 
     func retry(_ items: [Pending], pool: String) async {
-        await transferring(total: items.count) { control in
+        await submit(items.map { var item = $0; item.tries = nil; return item }, pool: pool, asked: true)
+    }
+
+    func submit(_ items: [Pending], pool: String, asked: Bool) async {
+        await transferring(total: items.count, addingTo: pool, asked: asked) { control in
             let (handle, storage) = try await owner.withPool(pool) { ($0, $1) }
             let imports = owner.imports
             await withTaskGroup(of: Void.self) { group in
@@ -129,7 +133,7 @@ extension Model {
     }
 
     func add(_ files: [Selection], pool: String, folder: String) async {
-        await transferring(total: files.count) { control in
+        await transferring(total: files.count, addingTo: pool) { control in
             let (handle, storage, device) = try await owner.withPool(pool) { ($0, $1, try $0.status().importID) }
             let imports = owner.imports
             // Keep at most eight requests in flight, including the provider
@@ -171,6 +175,7 @@ extension Model {
                             }
                         }
                     } catch {
+                        control.fail()
                         control.finish(UUID())
                         failures.append(name + " — " + message(error))
                     }
@@ -209,7 +214,7 @@ private struct Original: Transferable {
         FileRepresentation(importedContentType: .data) { received in
             try await EngineOwner.files.perform {
                 let dir = Storage.picked.appending(component: UUID().uuidString)
-                try Storage.prepare(dir, protection: .complete)
+                try Storage.prepare(dir, protection: Storage.waiting)
                 let url = dir.appending(component: try childPath("", received.file.lastPathComponent))
                 do {
                     try protectedCopy(received.file, to: url)

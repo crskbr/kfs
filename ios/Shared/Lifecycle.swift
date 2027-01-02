@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /// A trip through the background always owes a stop, even if we are already
-/// back in front when the previous start completes.
+/// back in front when the previous start completes. Only coming back before the work
+/// that `stay` allows has ended leaves the engine running.
 struct Lifecycle {
     enum Phase { case stopped, starting, running, stopping }
     enum Action { case start, stop }
@@ -24,6 +25,15 @@ struct Lifecycle {
         syncing = on && !foreground
         if !syncing && !foreground && phase != .stopped { owesStop = true }
         return next()
+    }
+
+    /// The app leaves the front, but goes on with its work for a while. That ends like a sync.
+    /// False if it has to close, or is closing already.
+    mutating func stay() -> Bool {
+        guard foreground, !owesStop, phase == .running || phase == .starting else { return false }
+        foreground = false
+        syncing = true
+        return true
     }
 
     mutating func finished(_ action: Action) -> Action? {

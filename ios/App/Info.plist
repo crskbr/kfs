@@ -14,6 +14,7 @@
     <array>
         <string>com.puddlefs.ios.refresh</string>
         <string>com.puddlefs.ios.sync</string>
+        <string>com.puddlefs.ios.add.*</string>
     </array>
     <key>UIApplicationSceneManifest</key>
     <dict>

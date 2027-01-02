@@ -35,6 +35,14 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
     private var refreshing = false
     private var dirty = false
     private var watcher: Task<Void, Never>?
+    /// Each time the app starts to work in the background, and each time it comes to the front.
+    private var round = 0
+    private var staying: Task<Void, Never>?
+    private var yielding = false
+    private var resuming = false
+    /// Once in each round, in case it cannot be written down that one failed.
+    private var resumed: Set<UUID> = []
+    private let longAdd = LongAdd()
     var rows: [Summary] = []
     var loaded = false
     var issue: String?
@@ -42,35 +50,90 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
     var changes = 0
     var transfer: TransferControl?
     var preview: URL?
-    var ready: Bool { life.foreground && life.phase == .running && issue == nil }
+    var ready: Bool { life.foreground && working }
+    /// Also in the background, until the app closes its pools.
+    private var working: Bool { (life.foreground || life.syncing) && life.phase == .running && issue == nil }
+    var inFront: Bool { life.foreground }
+    var closed: Bool { life.phase == .stopped }
+
+    init() { longAdd.stop = { [weak self] in self?.stopStaying() ?? false } }
 
     func scene(_ phase: ScenePhase) {
         if phase == .active {
             let syncing = life.syncing
+            // Ends the work in the background, and leaves the pools open.
+            round += 1
+            resumed = []
             let action = life.request(true)
-            if syncing { owner.allow(true) }
+            if syncing {
+                owner.allow(true)
+                if life.phase != .stopping { endAssertion() }
+            }
+            longAdd.opened()
+            if transfer != nil { UIApplication.shared.isIdleTimerDisabled = true }
             advance(action)
-            // A sync had opened the pools already.
+            // The pools were open already.
             if syncing && ready { Task { await arrived() } }
+        } else if phase == .inactive {
+            // The last moment in which iOS takes a request for more time.
+            if life.foreground { longAdd.leaving() }
         } else if phase == .background {
             // iOS also says this when it starts the app only to sync.
             guard !life.syncing else { return }
             console.pause()
             BackgroundSync.schedule()
-            owner.allow(false)
             revision += 1
-            if let transfer {
-                transfer.cancel()
-                UIApplication.shared.isIdleTimerDisabled = false
-            }
+            UIApplication.shared.isIdleTimerDisabled = false
+            if let transfer, !transfer.adding { transfer.cancel() }
             preview = nil
             if assertion == .invalid && life.phase != .stopped {
-                assertion = UIApplication.shared.beginBackgroundTask { [weak self] in
-                    self?.endAssertion()
-                }
+                assertion = UIApplication.shared.beginBackgroundTask { [weak self] in self?.expired() }
             }
+            if assertion != .invalid && issue == nil && life.stay() {
+                owner.allow(true, background: true)
+                stay()
+                return
+            }
+            owner.allow(false)
+            transfer?.cancel()
             advance(life.request(false))
         }
+    }
+
+    /// iOS gives about half a minute after the user leaves, and more to an add that it shows.
+    private func stay() {
+        let end = ContinuousClock.now + .seconds(25)
+        staying = Task {
+            // The pools are open and connected, so what is new elsewhere is mostly here.
+            let watch = await settle(SyncWatch(patience: .seconds(5), hearing: .seconds(3)), large: true) { [self] in
+                longAdd.active || (.now < end && UIApplication.shared.backgroundTimeRemaining > 8)
+            }
+            if !life.foreground { BackgroundSync.goOn(watch) }
+        }
+    }
+
+    /// The time is up sooner than expected. The pools should be closed before iOS suspends the app.
+    private func expired() {
+        let current = assertion
+        if longAdd.active { return endAssertion() }
+        staying?.cancel()
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            if assertion == current { endAssertion() }
+        }
+    }
+
+    /// Someone opens a file in the Files app, which needs the pool.
+    func letGo() {
+        guard life.syncing && !longAdd.active else { return }
+        yielding = true
+    }
+
+    /// The user stopped an add in what iOS shows of it, or iOS did.
+    private func stopStaying() -> Bool {
+        guard life.syncing || life.phase == .stopping else { return false }
+        staying?.cancel()
+        return true
     }
 
     private func endAssertion() {
@@ -92,7 +155,13 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
                 }
             } catch is CancellationError {
             } catch { issue = message(error) }
-            if action == .stop { endAssertion() }
+            if action == .stop {
+                // What stopped is written down next, and why. iOS may end the app right after this.
+                let end = ContinuousClock.now + .seconds(1)
+                while transfer != nil && .now < end { try? await Task.sleep(for: .milliseconds(20)) }
+                endAssertion()
+                longAdd.closed()
+            }
             advance(life.finished(action))
             if ready { await arrived() }
         }
@@ -106,19 +175,33 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
     }
 
     /// Pass on what was changed here, mostly in the Files app, and hear what others changed.
-    /// Says whether every change from the Files app is in its pool, and whether another device
-    /// of every pool was online. Ends early when everything is done, when the task is
-    /// cancelled, and when the app comes to the front.
-    func sync(for limit: Duration) async -> (applied: Bool, met: Bool) {
-        guard !life.foreground && !life.syncing else { return (false, false) }
-        let start = ContinuousClock.now
+    /// Ends early when everything is done, when the task is cancelled, and when the app
+    /// comes to the front.
+    func sync(for limit: Duration, large: Bool) async -> SyncWatch {
+        let watch = SyncWatch(patience: .seconds(15), hearing: .seconds(8))
+        guard !life.foreground && !life.syncing else { return watch }
+        let end = ContinuousClock.now + limit
         advance(life.sync(true))
-        var met: ContinuousClock.Instant?
-        var done = false
+        return await settle(watch, large: large) { .now < end }
+    }
+
+    /// Work on with nothing on screen for as long as `goOn` says and there is something to do,
+    /// then close the pools.
+    private func settle(_ start: SyncWatch, large: Bool, while goOn: () -> Bool) async -> SyncWatch {
+        // The app may have come to the front before this began.
+        guard life.syncing else { return start }
+        round += 1
+        resumed = []
+        yielding = false
+        let (mine, began) = (round, ContinuousClock.now)
+        var watch = start
         var consoleWork: Task<Void, Never>?
         var consolePolled = false
-        while life.syncing && !Task.isCancelled && start.duration(to: .now) < limit {
+        var filesWork: Task<Void, Never>?
+        func going() -> Bool { round == mine && !Task.isCancelled && !yielding && goOn() }
+        while going() {
             try? await Task.sleep(for: .milliseconds(500))
+            guard going() else { break }
             guard life.phase == .running, issue == nil else {
                 if issue != nil { break }
                 continue
@@ -130,28 +213,56 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
                 }
             }
             guard let rows = try? await owner.refresh() else { continue }
-            await applyConsoleFiles(rows)
-            let open = rows.filter { $0.status != nil && !$0.waiting }
-            done = rows.allSatisfy { $0.leaving || ($0.status != nil && ($0.filesWaiting?.changes ?? 0) == 0) }
-            if open.isEmpty && consolePolled && rows.isEmpty {
+            guard going() else { break }
+            // iOS may take seconds to hand over its edits, which must not hold up the end.
+            if filesWork == nil {
+                filesWork = Task {
+                    await applyConsoleFiles(rows)
+                    filesWork = nil
+                }
+            }
+            if rows.isEmpty {
                 // The poll may have just delivered a pool. Give the engine a chance to open it.
-                if (try? await owner.refresh().isEmpty) == true { break }
+                if consolePolled, (try? await owner.refresh().isEmpty) == true { break }
                 continue
             }
-            if open.isEmpty { continue }
-            if met == nil, open.allSatisfy({ ($0.status?.onlinePeers ?? 0) > 0 }) { met = .now }
-            // The others need a moment to say what is new.
-            let shared = open.allSatisfy { $0.status?.onlyHere == 0 && $0.status?.unindexed == 0 }
-            if done, shared, let met, met.duration(to: .now) > .seconds(8) { break }
+            let over = watch.note(rows.map { SyncWatch.Look($0) }, at: began.duration(to: .now))
+            for row in rows where watch.synced.contains(row.id) {
+                if let id = row.status?.importID { BackgroundSync.note(id) }
+            }
+            resumeAdds(rows, large: large)
+            if over && transfer == nil && !resuming && !longAdd.active { break }
         }
         consoleWork?.cancel()
-        if !life.foreground { owner.allow(false) }
+        filesWork?.cancel()
+        guard round == mine else { return watch }
+        transfer?.cancel()
+        owner.allow(false)
+        revision += 1
         advance(life.sync(false))
         // Of its own, as waiting in a cancelled task returns at once.
         await Task {
-            while !life.foreground && life.phase != .stopped { try? await Task.sleep(for: .milliseconds(50)) }
+            while round == mine && life.phase != .stopped { try? await Task.sleep(for: .milliseconds(50)) }
         }.value
-        return (done, met != nil)
+        return watch
+    }
+
+    /// Go on with files whose adding stopped because the app had to. One pool at a time.
+    private func resumeAdds(_ rows: [Summary], large: Bool) {
+        guard transfer == nil, !resuming,
+              let row = rows.first(where: { $0.canEdit && $0.pending.contains { $0.resumes(large: large) && !resumed.contains($0.id) } }) else { return }
+        resuming = true
+        Task {
+            let found = (try? await owner.interrupted(row.id, large: large)) ?? []
+            let items = found.filter { !resumed.contains($0.id) }
+            defer { resuming = false }
+            // The user has started another. This is looked at again after it.
+            guard transfer == nil, working else { return }
+            resumed.formUnion((items.isEmpty ? row.pending : items).map(\.id))
+            if !items.isEmpty { await submit(items, pool: row.id, asked: false) }
+            // Looks for more.
+            invalidate()
+        }
     }
 
     /// After a pool was left, or an earlier attempt was interrupted.
@@ -221,6 +332,7 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
                 guard revision == before && ready else { continue }
                 await applyConsoleFiles(next)
                 guard revision == before && ready else { continue }
+                resumeAdds(next, large: true)
                 if quiet && loaded && rows == next { continue }
                 rows = next
                 loaded = true
@@ -249,14 +361,18 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
         invalidate()
     }
 
-    func transferring(total: Int = 1, _ work: (TransferControl) async throws -> Void) async {
-        guard transfer == nil, ready else {
+    /// `asked` is false for an add that goes on by itself. iOS only lets what the user started
+    /// go on for longer after they leave.
+    func transferring(total: Int = 1, addingTo pool: String? = nil, asked: Bool = true,
+                      _ work: (TransferControl) async throws -> Void) async {
+        guard transfer == nil, working else {
             notice = "Puddle wasn’t ready. Nothing was changed. Please try again."
             return
         }
-        let control = TransferControl(total: total)
+        let control = TransferControl(total: total, adding: pool != nil)
         transfer = control
-        UIApplication.shared.isIdleTimerDisabled = true
+        UIApplication.shared.isIdleTimerDisabled = life.foreground
+        if let pool, asked { longAdd.start(self, pool, control) }
         defer {
             UIApplication.shared.isIdleTimerDisabled = false
             transfer = nil
@@ -271,11 +387,14 @@ let uiTesting = filesTesting || CommandLine.arguments.contains("-test-pool")
 struct PuddleApp: App {
     @State private var model: Model
     @Environment(\.scenePhase) private var phase
+    private static weak var current: Model?
 
     init() {
         let model = Model()
         _model = State(initialValue: model)
         BackgroundSync.register(model)
+        Self.current = model
+        Turn.app.onAsk { Task { @MainActor in PuddleApp.current?.letGo() } }
     }
 
     var body: some Scene {

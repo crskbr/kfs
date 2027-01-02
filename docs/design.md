@@ -324,7 +324,9 @@ iPhone or iPad the app and the extension share the work:
   pieces, straight into a file for iOS. It checks and decrypts each piece as the engine does.
 - **They take turns.** Both lock the pool's folder to use it. When the app opens it asks the
   extension to stop. While the app has the pool, the Files app can list files but not fetch
-  them, and iOS tries again when the app lets go.
+  them, and iOS tries again when the app lets go. If someone opens a file while the app works with
+  nothing on screen, the extension asks for the pool and the app closes it, except during an
+  add that iOS shows.
 - **The list is as new as the app's last run.** The extension does not hear of changes from
   other devices. A file that changed since then is fetched as it was, if a device still has it.
 - **Edits go into a journal.** The extension encrypts what was changed, and it is on the disk
@@ -354,12 +356,26 @@ as when this device may no longer edit, so the user can go on without those edit
 remove a place and keep what it still holds. For the same reason no place is removed while
 a pool that is turned on cannot be read.
 
-iOS also wakes the app now and then to sync: for about half a minute, and for some minutes while
-the device is idle. The app opens its pools, makes the changes waiting in the journals, and
-closes them again once other devices have the files and it has heard what is new, or when the
-time is up. It leaves a pool alone that the extension is using. iOS decides when this happens,
-and it never does after the user closes Puddle in the app switcher or turns off Background App
-Refresh. So a phone cannot be counted on to hold a copy for others.
+The app does as much as iOS allows with nothing on screen:
+
+- **When the user leaves** it keeps its pools open until other devices have what was changed,
+  for at most about 25 seconds.
+- **Files the user adds** may take longer. iOS then shows the progress and a way to stop it, and
+  the app goes on until another device has them, nobody takes them, or iOS or the user stops it.
+- **iOS wakes the app now and then to sync:** for about half a minute, and for some minutes while
+  the device is idle. The app opens its pools, makes the changes waiting in the journals, and
+  closes them again once other devices have the files and it has heard what is new, or when the
+  time is up. It leaves a pool alone that the extension is using. After an edit the extension
+  asks iOS to do this soon, if iOS lets it ask.
+
+Each pool counts on its own, so one that nobody else has open does not hold up the others. Adding
+that stopped because the app had to close goes on by itself the next time, up to five times. A file
+over 100 MB waits for a longer run or for the app to be opened. What the user stopped waits for
+them. iOS does not say who stopped an add that it showed, so that waits as well. Files that wait are kept as they are, with the same protection as the pool's keys, as the
+device is often locked when iOS runs the app.
+
+iOS decides when it wakes the app, and never does after the user closes Puddle in the app switcher
+or turns off Background App Refresh. So a phone cannot be counted on to hold a copy for others.
 
 ## Members
 

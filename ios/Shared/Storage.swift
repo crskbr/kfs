@@ -13,6 +13,9 @@ struct Storage: Sendable {
     /// For a test of what depends on it.
     private let inFiles: Bool
     private static var group: URL? { FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) }
+    /// For files that wait to be added, also while the device is locked. The keys of the pools
+    /// have the same protection.
+    static let waiting = FileProtectionType.completeUntilFirstUserAuthentication
     static var picked: URL { URL.temporaryDirectory.appending(component: "Picked") }
 
     static func live() throws -> Storage {
@@ -30,13 +33,23 @@ struct Storage: Sendable {
         uploads = root.appending(component: "Uploads")
         previews = temporary.appending(component: "Previews")
         let files = FileManager.default
-        for dir in [previews, staging] {
+        for (dir, protection) in [(previews, FileProtectionType.complete), (staging, Self.waiting)] {
             if files.fileExists(atPath: dir.path) { try files.removeItem(at: dir) }
-            try Self.prepare(dir, protection: .complete)
+            try Self.prepare(dir, protection: protection)
         }
-        try Self.prepare(inbox, protection: .complete)
+        try Self.prepare(inbox, protection: Self.waiting)
         try Self.prepare(uploads, protection: .completeUntilFirstUserAuthentication)
         try Self.prepare(pools, protection: .completeUntilFirstUserAuthentication)
+    }
+
+    /// Requests of older versions can only be read while the device is unlocked, and only changed then.
+    /// So try again each time the pools open.
+    func migrate() {
+        let files = FileManager.default
+        for case let url as URL in files.enumerator(at: inbox, includingPropertiesForKeys: nil) ?? .init()
+        where (try? Self.protectionClass(url)) == .complete {
+            try? files.setAttributes([.protectionKey: Self.waiting], ofItemAtPath: url.path)
+        }
     }
 
     static func prepare(_ directory: URL, protection: FileProtectionType) throws {
