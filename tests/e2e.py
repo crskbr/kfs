@@ -25,7 +25,7 @@ Files are written into a node's work folder when the node is not mounted: they a
 imported and shared, and the readable copy goes away about a minute later. Files
 written through a mount are shared the same way.
 """
-import base64, errno, hashlib, json, os, pathlib, pty, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback
+import base64, errno, hashlib, json, os, pathlib, pty, re, select, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, traceback, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
@@ -621,6 +621,28 @@ def conflicts(t):
     until("the edit survives the deletion on bob", lambda: (b.mnt / "doomed.txt").read_text() == "edited without seeing the delete")
     until("the edit survives the deletion on alice", lambda: (a.mnt / "doomed.txt").read_text() == "edited without seeing the delete")
     t.ok("an edit made without seeing a deletion wins over it")
+
+    # Round three: a program has a file open when bob changes it, and writes to it after that.
+    (b.mnt / "open.txt").write_text("as alice opened it")
+    until("alice has the file", lambda: (a.mnt / "open.txt").read_text() == "as alice opened it")
+    fd = os.open(a.mnt / "open.txt", os.O_RDWR)
+    try:
+        assert os.pread(fd, 100, 0) == b"as alice opened it"
+        (b.mnt / "open.txt").write_text("changed by bob")
+        until("alice's folder shows bob's change", lambda: (a.mnt / "open.txt").read_text() == "changed by bob", 60)
+        assert os.pread(fd, 100, 0) == b"as alice opened it", "the open file changed under its reader"
+        os.pwrite(fd, b"AS ALICE", 0)
+    finally:
+        os.close(fd)
+    versions = {"changed by bob", "AS ALICE opened it"}
+
+    def both(node):
+        names = [n for n in os.listdir(node.mnt) if n.startswith("open")]
+        return len(names) == 2 and {(node.mnt / n).read_text() for n in names} == versions
+
+    for n in (a, b):
+        until(f"{n.name} reads both versions of the open file", lambda: both(n), 90)
+    t.ok("a write to a file that was open when another device changed it is kept beside that change")
 
 
 # ---- history ----
@@ -3427,20 +3449,75 @@ def mac_volume(t):
             assert got == data, "read: contents differ from what bob wrote"
             t.ok("a file bob adds is found by LOOKUP, reads back, and changes the root for the client")
 
+            def named(name, size=None):
+                err, found = v.lookup(1, name)
+                assert err in (0, errno.ENOENT), f"lookup: errno {err}"
+                return found if err == 0 and size in (None, found.size) else None
+
+            # A program has a file open when bob changes it, and writes to it after that.
+            old, new = os.urandom(90_000), os.urandom(70_000)
+            (b.work / "open.bin").write_bytes(old)
+            opened = until("alice has the file to open", lambda: named("open.bin", len(old)), 60)
+            assert v.call(8, struct.pack(">Q", opened.id))[0] == 0, "open"
+            until("alice reads the open file", lambda: v.read(opened.id) == (0, old), 120)
+            (b.work / "open.bin").write_bytes(new)
+            shown = until("alice's folder shows bob's change", lambda: named("open.bin", len(new)), 60)
+            assert shown.id != opened.id, "the name still leads to the file as it was opened"
+            assert v.read(opened.id) == (0, old), "the open file changed under its reader"
+            err, _ = v.call(11, struct.pack(">QQI", opened.id, 0, 5) + b"alice")
+            assert err == 0, f"write: errno {err}"
+            assert v.call(9, struct.pack(">Q", opened.id))[0] == 0, "close"
+
+            def both():
+                names = [n for n in v.list(1) if n.startswith("open")]
+                return len(names) == 2 and sorted(v.read(named(n).id)[1] for n in names) == sorted([new, b"alice" + old[5:]])
+
+            until("alice keeps both versions", both, 90)
+            until("bob has both versions", lambda: b.status()["conflicts"] == 1, 60)
+            t.ok("a write to a file that was open when bob changed it is kept beside his change")
+
+            # A Mac program may write an accented letter in another way than the pool does.
+            accent = unicodedata.normalize("NFC", "caf\u00e9.txt")
+            (b.work / accent).write_text("accent")
+            composed = until("alice has the accented name", lambda: named(accent), 60)
+            other = named(unicodedata.normalize("NFD", accent))
+            assert other and other.id == composed.id, "the other way of writing the name is another file"
+            t.ok("a name is found under either way of writing its accent")
+            until("both have shared everything", lambda: a.status()["unindexed"] == b.status()["unindexed"] == 0)
+            shared, files = a.status()["shared"], b.status()["files"]
+
             for name, target in (("in", "from-bob.txt"), ("sub", ".")):
                 err, _ = v.call(16, struct.pack(">Q", 1) + wire_str(name) + wire_str(target))
                 assert err == 0, f"symlink: errno {err}"
             # The status is written once a second, so alice's may be from before she had the links.
-            until("alice shares the links", lambda: a.status()["shared"] == 2)
-            until("bob has the links", lambda: b.status()["files"] == 3 and a.status()["only_here"] == 0, 60)
+            until("alice shares the links", lambda: a.status()["shared"] == shared + 2)
+            until("bob has the links", lambda: b.status()["files"] == files + 2 and a.status()["only_here"] == 0, 60)
             b.stop()
             out = subprocess.run([BIN, "--home", str(b.home), "leave", "--force"], capture_output=True, text=True, env=b.env(), timeout=60)
             assert out.returncode == 0, out.stderr
             saved = next(p.parent for p in b.dir.rglob("in") if p.is_symlink())
             assert os.readlink(saved / "in") == "from-bob.txt" and (saved / "in").read_bytes() == data and os.readlink(saved / "sub") == "."
             t.ok("symbolic links arrive, and are saved as links when a device leaves")
+
+            # A program saves by renaming a new file over the old one, and puddle is killed right after.
+            conflicts = a.status()["conflicts"]
+            err, made = v.call(5, struct.pack(">Q", 1) + wire_str("save.tmp") + struct.pack(">BI", 0, 0o644))
+            assert err == 0, f"create: errno {err}"
+            saved = b"saved by alice"
+            err, _ = v.call(11, struct.pack(">QQI", Reader(made).attr().id, 0, len(saved)) + saved)
+            assert err == 0, f"write: errno {err}"
+            err, _ = v.call(7, struct.pack(">Q", 1) + wire_str("save.tmp") + struct.pack(">Q", 1) + wire_str("from-bob.txt"))
+            assert err == 0, f"rename: errno {err}"
+            a.stop(signal.SIGKILL)
         finally:
             v.close()
+
+        a.start()
+        current = lambda: [x["size"] for x in json.loads(a.cli("history", "from-bob.txt", "--json"))["versions"] if x.get("current")]
+        until("the save is shared after the restart", lambda: current() == [len(saved)], 60)
+        a.settled()
+        assert a.status()["conflicts"] == conflicts, "the version that was saved over came back as a conflict copy"
+        t.ok("a save by renaming survives a kill right after it, with no conflict copy")
 
         a.stop()
         assert a.proc.returncode == 0, "shutdown failed"
