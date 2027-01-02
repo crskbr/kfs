@@ -110,6 +110,13 @@ const BUSY: Duration = Duration::from_secs(5 * 60);
 const BUSY_RATE: u64 = 256 << 10;
 /// Changes through the mount can wait while a file up to this size is copied.
 const QUICK: u64 = 64 << 20;
+/// How long a file that could not be shared waits for the next try, and at most.
+const RETRY: Duration = Duration::from_secs(10);
+const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// Files that could not be shared: as what they were found, when to try again, and the wait
+/// that led there.
+type Failed = HashMap<String, (Meta, Instant, Duration)>;
 /// Copies in flight share this many units, one unit per piece (see `units`).
 const BUDGET: u64 = 32;
 /// Candidates looked up in one pass over the wanted list.
@@ -1552,6 +1559,7 @@ impl Core {
         let mut adopted = false;
         // Since when files have been changing without a pause long enough to share them.
         let mut busy: HashMap<String, Instant> = HashMap::new();
+        let mut failed = Failed::new();
         while !self.tasks.stopping() {
             // Only editors publish. A storage member has no key, and a reader's files
             // would be ignored by everyone.
@@ -1562,7 +1570,7 @@ impl Core {
                 let work = self.set.work.clone();
                 match self.tasks.blocking(move || scan(&work)).await {
                     Ok(Ok(found)) => {
-                        self.import(&found, &previous).await;
+                        self.import(&found, &previous, &mut failed).await;
                         self.import_busy(&found, &mut busy).await;
                         self.unindexed.store(self.count_unindexed(&found), Ordering::Relaxed);
                         self.settle(&found, false).await;
@@ -1590,7 +1598,7 @@ impl Core {
     #[cfg(test)]
     pub(super) async fn import_now(self: &Arc<Self>) {
         let found = scan(&self.set.work).unwrap();
-        self.import(&found, &found).await;
+        self.import(&found, &found, &mut Failed::new()).await;
     }
 
     /// As when another device's version of a file arrives, replacing `over`.
@@ -1606,7 +1614,12 @@ impl Core {
         f.plain
     }
 
-    async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>) {
+    /// Share the files that are new or changed. Returns how many were tried.
+    async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>, failed: &mut Failed) -> usize {
+        // One that changed since is tried afresh.
+        failed.retain(|p, (meta, ..)| found.get(p) == Some(meta));
+        shrink_map(failed);
+        let now = Instant::now();
         let ready: Vec<(String, Meta)> = {
             let st = self.state.read().unwrap();
             found
@@ -1615,32 +1628,49 @@ impl Core {
                 // Wait until a file is unchanged for one full scan: it may still be in
                 // the middle of being copied.
                 .filter(|(p, meta)| previous.get(*p) == Some(meta))
+                .filter(|(p, _)| failed.get(*p).is_none_or(|(_, next, _)| *next <= now))
                 .map(|(p, m)| (p.clone(), *m))
                 .collect()
         };
         if ready.is_empty() {
-            return;
+            return 0;
         }
+        let tried = ready.len();
+        // Reading and encrypting a file again every two seconds helps nobody, for example
+        // while the disk is full. Each failure doubles the wait.
+        let mut note = |done: Option<Result<(String, Meta, bool), tokio::task::JoinError>>| match done {
+            Some(Ok((path, _, true))) => drop(failed.remove(&path)),
+            Some(Ok((path, meta, false))) => {
+                let wait = failed.get(&path).map_or(RETRY, |(.., wait)| (*wait * 2).min(RETRY_MAX));
+                failed.insert(path, (meta, Instant::now() + wait, wait));
+            }
+            _ => {}
+        };
         let mut running = JoinSet::new();
         for (path, meta) in ready {
             while running.len() >= 8 {
-                running.join_next().await;
+                note(running.join_next().await);
             }
             if self.tasks.stopping() {
                 break;
             }
             let this = self.clone();
             running.spawn(self.tasks.track(async move {
-                if let Err(e) = this.import_scanned(&path, meta).await
+                let result = this.import_scanned(&path, meta).await;
+                if let Err(e) = &result
                     && !this.tasks.stopping()
                 {
                     tracing::warn!(path, "cannot share file: {e:#}");
                 }
+                (path, meta, result.is_ok())
             }));
         }
-        while running.join_next().await.is_some() {}
+        while let Some(done) = running.join_next().await {
+            note(Some(done));
+        }
         let _gate = self.mount_gate.write().await;
         self.save_staged();
+        tried
     }
 
     /// Encrypt a work file seen in two successive scans.
@@ -3213,6 +3243,40 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_ne!(stat(&replacement.metadata().unwrap()), clean);
         assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&clean).unwrap()).unwrap(), clean);
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_shared_is_not_tried_at_every_scan() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("puddle-retry-{}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("one".into()), None)?;
+        let work = crate::layout::work(&home)?;
+        let locked = work.join("locked");
+        std::fs::write(&locked, b"one")?;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        let set = Settings::new(home.clone(), work.clone(), RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.unwrap();
+        // The test may run as a user that can read anything.
+        if std::fs::read(&locked).is_err() {
+            let (found, mut failed) = (scan(&work)?, Failed::new());
+            assert_eq!(core.import(&found, &found, &mut failed).await, 1);
+            assert_eq!(core.import(&found, &found, &mut failed).await, 0, "tried again at the next scan");
+            assert_eq!(failed["locked"].2, RETRY);
+            failed.get_mut("locked").unwrap().1 = Instant::now();
+            assert_eq!(core.import(&found, &found, &mut failed).await, 1);
+            assert_eq!(failed["locked"].2, RETRY * 2);
+            assert!(failed["locked"].1 > Instant::now() + RETRY);
+            // Once it changes it is tried at once.
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644))?;
+            let found = scan(&work)?;
+            core.import(&found, &found, &mut failed).await;
+            assert!(failed.is_empty());
+            assert!(core.already_imported("locked", found["locked"]));
+        }
+        core.stop(Instant::now()).await;
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
     }
 
     #[tokio::test]
