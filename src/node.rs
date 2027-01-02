@@ -559,7 +559,17 @@ pub struct Core {
     started: Instant,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A wrong clock, for what a test runs on its own thread.
+    static TEST_NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.get() {
+        return now;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     // Lets tests run a device whose clock is wrong.
     #[cfg(debug_assertions)]
@@ -3013,6 +3023,76 @@ mod tests {
         assert_eq!(resume_at(&index, me, 5_000, built), Some(built + 30 * day));
         assert_eq!(resume_at(&Index::default(), me, 5_000, built), Some(built));
         assert_eq!(resume_at(&index, me, built + day, built), None, "it may be right");
+    }
+
+    #[tokio::test]
+    async fn loading_sets_a_clock_far_behind() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-test-clock-{:016x}", rand::random::<u64>()));
+        crate::create_pool(&home, None, "test", Some("board".into()), None)?;
+        let open = async || {
+            let set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled, Discovery::default(), Default::default());
+            let (_tx, mut stop) = watch::channel(false);
+            start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")
+        };
+        let core = open().await?;
+        let last = now_ms() + 30 * crate::share::DAY;
+        core.clock.store(last, Ordering::Relaxed);
+        core.edit(|index, me, now| index.write("d", me, Body::Dir, now, now));
+        core.stop(Instant::now() + Duration::from_secs(10)).await;
+        drop(core);
+
+        TEST_NOW.set(Some(5_000));
+        let core = open().await?;
+        assert!(core.state.read().unwrap().index.records.contains_key("d"));
+        assert!(core.edit_time() > last, "changes would be dated to 1970");
+        core.stop(Instant::now() + Duration::from_secs(10)).await;
+        TEST_NOW.set(None);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_is_shown_in_full_until_the_time_is_confirmed() -> Result<()> {
+        let home = std::env::temp_dir().join(format!("puddle-test-history-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home)?;
+        let root = SecretKey::generate();
+        let [alice, bob] = ["alice", "bob"].map(|n| Config::new(root.public(), "test".into(), n.into()));
+        let now = now_ms();
+        let (mut log, _) = Log::create(&root, alice.as_device(), now)?;
+        log.add(&root, bob.as_device(), Role::Editor, now + 1)?;
+        alice.init(&home, &log)?;
+        let set = Settings::new(home.clone(), crate::layout::work(&home)?, RelayMode::Disabled, Discovery::default(), Default::default());
+        let (_tx, mut stop) = watch::channel(false);
+        let core = start(Config::load_with(&home, None)?, set, &mut stop).await?.context("stopped")?;
+        let long_ago = now - 200 * crate::share::DAY;
+        core.edit(|index, me, _| {
+            for text in ["old", "new"] {
+                let body = FileBody::new(Hash::new(text), 3, [5; 32], *blake3::hash(text.as_bytes()).as_bytes(), false);
+                index.write("f", me, Body::File(body), long_ago, long_ago);
+            }
+        });
+        let versions = || match core.history("f", 0, 10).unwrap() {
+            control::History::File { versions, .. } => versions.len(),
+            _ => 0,
+        };
+        assert_eq!((core.history_time(), versions()), (0, 2), "nobody can confirm the time");
+
+        let id = bob.key().public();
+        let ann = Announcement::new(EndpointAddr::new(id), now_ms(), Hash::new("l"), Hash::new("h"));
+        core.state.write().unwrap().peers.insert(id, Peer {
+            signed: Signed::new(&ann, &bob.key(), &root.public()),
+            ann,
+            complete: HashSet::new(),
+            partial: HashSet::new(),
+            wanted: HashMap::new(),
+            past: None,
+            last_seen: Some(Instant::now()),
+        });
+        assert!(core.history_time() >= now);
+        assert_eq!(versions(), 1, "the other one has expired");
+        core.stop(Instant::now() + Duration::from_secs(2)).await;
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
     }
 
     #[test]

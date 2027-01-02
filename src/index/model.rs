@@ -81,7 +81,7 @@ fn write_over_before(index: &mut Index, path: &str, over: Option<Key>, me: Endpo
     }
     let (now, mine) = (stamp(rec, now), index.slot.unwrap());
     let seen = rec.heads.iter().filter_map(|h| h.vv.get(&mine)).max().copied().unwrap_or(0);
-    let mut vv = union(&gone);
+    let mut vv = union(gone.iter().map(|h| &h.vv));
     let mut next = vv.clone();
     next.insert(mine, seen + 1);
     if stay.iter().any(|h| covers(&next, &h.vv)) {
@@ -101,11 +101,11 @@ fn write_over_before(index: &mut Index, path: &str, over: Option<Key>, me: Endpo
 impl World {
     fn new(seed: u64) -> Self {
         let mut rng = StdRng::seed_from_u64(seed);
-        let old = rng.random_bool(0.3);
+        let old = [0, 0, 0, 0, 0, 0, 0, 1, 1, 2][rng.random_range(0..10)];
         let devices = (0..4u8).map(|n| {
             let index = Index { slot: Some(u64::from(n) + 1), ..Index::default() };
             let (id, clock) = (SecretKey::from_bytes(&[n + 1; 32]).public(), rng.random_range(0..2 * SKEW));
-            Device { backup: index.clone(), index, id, clock, open: None, interim: None, old: old && n == 3 }
+            Device { backup: index.clone(), index, id, clock, open: None, interim: None, old: n >= 4 - old }
         }).collect();
         Self { rng, now: 1_800_000_000_000, devices, wrote: BTreeMap::new(), replaced: BTreeMap::new(), slots: 100, count: 0 }
     }
@@ -135,9 +135,14 @@ impl World {
     /// What device `n` listed in `before` and not now may be gone. Another device may still have
     /// such a version as a current one, but drops it on hearing that it was replaced, and the
     /// history that should have it then is no longer anywhere.
+    ///
+    /// It is the same when it has the version as a current one again, and nobody else ever
+    /// heard from it what was in the history.
     fn forgive(&mut self, n: usize, before: &Index) {
         let now = &self.devices[n].index;
-        self.wrote.retain(|plain, _| !names(before, plain) || names(now, plain));
+        let past = |index: &Index, plain: &Key| index.records.values().any(|r| r.past.iter().any(|p| p.body.plain == *plain));
+        let kept = |plain: &Key| names(now, plain) && (!past(before, plain) || self.devices.iter().any(|d| past(&d.index, plain)));
+        self.wrote.retain(|plain, _| !names(before, plain) || kept(plain));
     }
 
     fn write_over(&mut self, n: usize, path: &str, over: Option<Key>, body: Body) {
@@ -166,6 +171,10 @@ impl World {
             self.wrote.remove(&over);
         } else {
             self.write_over(n, path, base, Body::File(f));
+        }
+        if self.devices[n].old && !names(&self.devices[n].index, &plain) {
+            // Two changes at the same time got the same name there, so the other one covers this.
+            self.wrote.remove(&plain);
         }
         if stands_in && record == path {
             self.devices[n].interim = Some((path.to_string(), plain));
@@ -294,7 +303,8 @@ impl World {
 
     fn run(mut self) {
         let mut seen: Vec<Record> = vec![];
-        for _ in 0..self.rng.random_range(10..120) {
+        let steps = if self.rng.random_bool(0.3) { 120..400 } else { 10..120 };
+        for _ in 0..self.rng.random_range(steps) {
             self.step();
             let n = self.rng.random_range(0..self.devices.len());
             seen.extend(self.devices[n].index.records.get("a").cloned());
@@ -305,7 +315,7 @@ impl World {
         }
 
         // Everybody hears everything.
-        let old = self.devices.iter_mut().any(|d| std::mem::take(&mut d.old));
+        let old = self.devices.iter_mut().fold(false, |any, d| std::mem::take(&mut d.old) | any);
         for _ in 0..2 {
             for (from, to) in (0..16).map(|i| (i / 4, i % 4)) {
                 self.sync(from, to, 0.0);
@@ -349,17 +359,22 @@ fn laws(a: &Record, b: &Record, c: &Record) {
     assert_eq!(join(&ab, &ab), ab);
 }
 
+/// Of the first 2000 runs, these also noticed when versions that others claimed to have seen were
+/// counted wrongly or not at all. What `World` does for a seed changes with this file, so look for
+/// others then.
+const KNOWN: [u64; 2] = [537, 1019];
+
 #[test]
 fn random_pools_lose_nothing_and_agree() {
-    let seeds = std::env::var("PUDDLE_MODEL_SEEDS").unwrap_or_else(|_| "300".into());
+    let seeds = std::env::var("PUDDLE_MODEL_SEEDS").unwrap_or_else(|_| "120".into());
     let (from, to) = seeds.split_once("..").unwrap_or(("0", &seeds));
     let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
-    let next = std::sync::atomic::AtomicU64::new(from);
+    let seeds: Vec<u64> = (from..to).chain(KNOWN.into_iter().filter(|n| from == 0 && *n >= to)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| loop {
-                let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if seed >= to { return }
+                let Some(&seed) = seeds.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { return };
                 if std::panic::catch_unwind(|| World::new(seed).run()).is_err() {
                     panic!("run it again with PUDDLE_MODEL_SEEDS={seed}..{}", seed + 1);
                 }

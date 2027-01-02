@@ -48,7 +48,9 @@ copy of the pool's data: a copy restored from a backup gets a new one, or it wou
 numbers and others would take its edits for ones they have already replaced. It is recognised
 by the inode of `life.json`. A number says that its author had seen all lower ones. So a change
 that leaves a version of the same name alone, such as deleting one of two conflict copies, is
-counted under a second name, which that device uses for that file only.
+counted under a second name, which that device uses for that file only. Puddle up to 0.4.1 did
+not do that. Where its numbers claim too much, a version may come back as a conflict copy after
+it was replaced, which is better than losing one.
 
 **Rolling back a whole disk or virtual machine is not noticed, and can lose edits without a trace.** The
 device reuses its old numbers, so others take what is written there for versions they have
@@ -64,7 +66,9 @@ deletion is kept for good: forgetting it would let a device that was away bring 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
 the time that other members' announcements show. A clock that is before the time this Puddle was
 built is plainly wrong, as on a board without a battery. The device then goes on from its own
-last change. A device drops old versions only while
+last change. This does not help a device without a change of its own here that hears from nobody,
+if its build is older than the keep time: what is replaced there is dated to the build, and expires
+once the time is right. A device drops old versions only while
 members that are online agree on the time, unless it is the only member. Until then it also
 shows and restores all of them. The newest
 announcement of a device wins, so one whose clock was ahead continues from its own last
