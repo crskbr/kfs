@@ -12,13 +12,15 @@ pub use crate::index::FileBody;
 pub use crate::crypto::{open_bytes, open_file, seal_bytes, seal_file};
 use crate::index::{Kind, ROOT, Tree};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Problem {
     AlreadyRunning, BadInvite, ExpiredInvite, StorageInvite, Exists, BadName, NotRunning,
     /// From `Light`: nobody online has the file; the pool no longer has this device.
     Unavailable, NotMember, NoSpace, Cancelled, Damaged,
     /// From `Light`: the file's chunk list is larger than the light client reads at once.
     TooLarge,
+    /// The copies here of some files are damaged, so leaving cannot save them. Has some names.
+    Unsaved { files: usize, names: Vec<String> },
     UnsafeLeave { only_here: usize, last_copies: usize, unindexed: usize, recovery: bool },
 }
 
@@ -322,8 +324,8 @@ impl Session {
     pub fn address(&self) -> String { self.core.ticket(None).encode() }
     pub fn invite(&self, role: Role, uses: u32, days: u32) -> Result<String> { self.core.invite(role, uses, days) }
     pub fn remove(&self, device: &str, recovery: Option<String>) -> Result<String> { self.core.remove_member(device, recovery).map(|(name, _)| name) }
-    pub fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
-        self.core.history(&self.core.spelled(path), offset, limit)
+    pub async fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
+        self.core.history(&self.core.spelled(path), offset, limit).await
     }
     pub async fn restore(&self, path: &str, version: Option<String>) -> Result<usize> {
         Ok(self.core.restore(&self.core.spelled(path), version).await?.len())
@@ -390,14 +392,15 @@ fn outside(home: &Path, parent: &Path) -> Result<PathBuf> {
     Ok(parent)
 }
 
-/// Resume from the durable marker, even if the keys have already gone.
-pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) -> Result<Option<PathBuf>> {
+/// Resume from the durable marker, even if the keys have already gone. Fails with `Unsaved` and
+/// deletes nothing if the copies of some files are damaged, unless `lose_unsaved` is set.
+pub fn finish_leave(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, lose_unsaved: bool) -> Result<Option<PathBuf>> {
     let dir = home(base, name)?;
     ensure!(leave::is_leaving(&dir), Problem::NotRunning);
     let _lock = lock(&dir)?;
     #[cfg(feature = "phone-service")]
     crate::service::phone::before_leaving(base, &*store)?;
-    finish(&dir, name, parent, store, false)
+    finish(&dir, name, parent, store, false, lose_unsaved)
 }
 
 /// Remove a pool whose keys are gone, as after restoring a phone from a backup. It cannot
@@ -414,11 +417,11 @@ pub fn forget(base: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>) 
         }
         leave::prepare(&dir, name, &outside(&dir, parent)?)?;
     }
-    finish(&dir, name, parent, store, true)
+    finish(&dir, name, parent, store, true, false)
 }
 
 /// The caller holds the lock, and the pool is marked as leaving.
-fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_up: bool) -> Result<Option<PathBuf>> {
+fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_up: bool, lose_unsaved: bool) -> Result<Option<PathBuf>> {
     let mut dest = leave::previous(dir)?.ok_or(Problem::NotRunning)?;
     if !dest.try_exists()? {
         // iOS may move the app's folders when it updates the app. The folder then has the
@@ -433,7 +436,13 @@ fn finish(dir: &Path, name: &str, parent: &Path, store: Arc<dyn KeyStore>, give_
         fs::remove_file(leave::marker(dir))?;
         dest.exists().then_some(dest)
     } else {
-        leave::finish(dir, name, dest, Some(store), give_up)?.0.filter(|d| d.exists())
+        leave::finish(dir, name, dest, Some(store), give_up, lose_unsaved).map_err(|e| match e.downcast_ref::<leave::Unsaved>() {
+            Some(unsaved) => {
+                tracing::warn!("some files could not be saved: {unsaved}");
+                Problem::Unsaved { files: unsaved.0.len(), names: unsaved.0.iter().take(3).map(|f| f.0.clone()).collect() }.into()
+            }
+            None => e,
+        })?.0.filter(|d| d.exists())
     };
     let _ = fs::remove_dir(dir);
     Ok(result)

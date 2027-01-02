@@ -141,7 +141,7 @@ impl Pool {
     pub fn history(&self, path: String, offset: u32, limit: u32) -> Result<Vec<Revision>> {
         self.call(|s| {
             if s.role().is_none() { return Err(EngineError::Unavailable) }
-            let rows = match s.history(&path, offset as usize, page(limit)).map_err(|_| EngineError::NotFound)? {
+            let rows = match self.wait(s.history(&path, offset as usize, page(limit)))?.map_err(|_| EngineError::NotFound)? {
                 embedded::History::File { versions, .. } => versions,
                 embedded::History::Folder { files, .. } => files,
             };

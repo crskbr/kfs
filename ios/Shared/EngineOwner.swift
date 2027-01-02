@@ -276,7 +276,7 @@ final class EngineOwner: @unchecked Sendable {
         }
     }
 
-    func leave(_ name: String, force: Bool) async throws -> Bool {
+    func leave(_ name: String, force: Bool, loseUnsaved: Bool = false) async throws -> Bool {
         if let base = try await filesBase(), try filesPools(base: base).contains(where: { $0.name == name }),
            !(await FilesApp.shared.handOver(base, name)) { throw EngineError.Waiting }
         return try await run { [self] engine, storage in
@@ -286,7 +286,7 @@ final class EngineOwner: @unchecked Sendable {
                 else { throw StorageError.pending }
                 uploads = try Uploads(storage, device: status.importID)
             }
-            let saved = try engine.leave(name: name, destination: URL.documentsDirectory.path, force: force)
+            let saved = try engine.leave(name: name, destination: URL.documentsDirectory.path, force: force, loseUnsaved: loseUnsaved)
             handles[name] = nil
             if let uploads { try? FileManager.default.removeItem(at: uploads.file) }
             return saved != nil

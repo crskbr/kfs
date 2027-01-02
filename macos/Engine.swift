@@ -945,8 +945,8 @@ final class Engine: ObservableObject {
     }
 
     /// Leaves the pool and returns puddle's line saying where the files went.
-    func leave(_ pool: Pool, force: Bool) async throws -> String {
-        let text = try await run(["--pool=\(pool.name)", "leave"] + (force ? ["--force"] : []))
+    func leave(_ pool: Pool, force: Bool, loseUnsaved: Bool = false) async throws -> String {
+        let text = try await run(["--pool=\(pool.name)", "leave"] + (force ? ["--force"] : []) + (loseUnsaved ? ["--lose-unsaved"] : []))
         await refresh()
         return text
     }

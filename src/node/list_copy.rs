@@ -61,9 +61,9 @@ fn load(home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
     let saved: Saved = postcard::from_bytes(body)?;
     // Of a pool that was here before, if an older puddle left that.
     let Some(key) = ring.get(&saved.key).map(listing_key) else { return Ok(None) };
-    let mut index = Index::default();
+    let (mut index, now) = (Index::default(), now_ms());
     for part in saved.parts {
-        for (path, record) in Index::decode(&crypto::open_bytes(&key, b"copy", &part)?)? {
+        for (path, record) in Index::decode_own(&crypto::open_bytes(&key, b"copy", &part)?, now)? {
             index.merge(&path, &record);
         }
     }
@@ -99,7 +99,7 @@ async fn lost(store: &Store, home: &std::path::Path) -> Result<bool> {
 /// Every part of this device's lists that is still in the store and can be read, also without the
 /// root that names them. None if there is none.
 async fn salvage(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<Option<Index>> {
-    let (mut index, mut older, mut found) = (Index::default(), Vec::new(), false);
+    let (mut index, mut older, mut found, now) = (Index::default(), Vec::new(), false, now_ms());
     let mut tags = std::pin::pin!(store.tags().list_prefix("own/").await?);
     while let Some(tag) = tags.next().await {
         let hash = tag?.hash;
@@ -111,7 +111,7 @@ async fn salvage(store: &Store, home: &std::path::Path, ring: &Ring) -> Result<O
         let bytes = store.blobs().get_bytes(hash).await?;
         for key in ring.values().map(listing_key) {
             if let Ok(part) = crypto::open_bytes(&key, b"index", &bytes) {
-                for (path, record) in Index::decode(&part)? {
+                for (path, record) in Index::decode_own(&part, now)? {
                     index.merge(&path, &record);
                 }
                 found = true;
@@ -212,7 +212,7 @@ fn database(home: &std::path::Path) -> Option<u64> {
 #[derive(Default)]
 pub(super) struct Copied {
     /// The generation in the copy, and when it was written.
-    last: Mutex<Option<(u64, KeyId, Instant)>>,
+    pub(super) last: Mutex<Option<(u64, KeyId, Instant)>>,
     database: std::sync::OnceLock<Option<u64>>,
     /// The list came from the copy, and others may still have the one this device announced last.
     recover: Mutex<Option<Recover>>,
@@ -253,6 +253,11 @@ impl Recover {
 impl Copied {
     pub(super) fn recover(&self) {
         *self.recover.lock().unwrap() = Some(Recover::default());
+    }
+
+    #[cfg(test)]
+    pub(super) fn recovered(&self) {
+        *self.recover.lock().unwrap() = None;
     }
 
     pub(super) fn met(&self) {
@@ -337,8 +342,9 @@ impl Core {
     async fn read_own(self: &Arc<Self>, a: &Announcement, via: &[EndpointId]) -> Result<()> {
         let (id, index) = a.index.context("it had none")?;
         let key = self.members.read().unwrap().ring.get(&id).map(listing_key).context("its key is missing")?;
+        let now = now_ms();
         for part in self.own_parts(index, via).await? {
-            self.merge_index(part.0, Index::decode(&crypto::open_bytes(&key, b"index", &part.1)?)?);
+            self.merge_index(self.ep.id(), part.0, Index::decode_own(&crypto::open_bytes(&key, b"index", &part.1)?, now)?);
         }
         if let Some(older) = a.older {
             for part in self.own_parts(older, via).await? {
@@ -390,21 +396,25 @@ impl Core {
             .try_collect().await
     }
 
-    /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`.
+    /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`, and only
+    /// once what others dropped from it without a history is saved. It does not wait for the list
+    /// itself to be saved, which is hardly ever up to date while many files are added.
     pub(super) async fn copy_list(&self, now: bool) -> Result<()> {
         let Some((id, key)) = self.pool_key().filter(|_| !self.set.transient) else { return Ok(()) };
         let (generation, parts, older) = {
             let st = self.state.read().unwrap();
+            if !now && !st.spared.is_saved() { return Ok(()) }
             if let Some((generation, key, at)) = *self.copied.last.lock().unwrap()
                 && ((generation, key) == (st.generation, id) || !now && at.elapsed() < EVERY)
             {
                 return Ok(());
             }
-            (st.generation, st.index.encode(st.index.buckets()), st.index.encode_older())
+            (st.generation, st.index.parts(), st.index.encode_older())
         };
         let home = self.set.home.clone();
         self.tasks.blocking(move || save(&home, id, &key, parts, older)).await??;
         *self.copied.last.lock().unwrap() = Some((generation, id, Instant::now()));
+        self.settle_spared(generation);
         Ok(())
     }
 }
@@ -567,6 +577,23 @@ mod tests {
         assert!(keep_unknown(&home, 2000, built).unwrap() > now);
         assert_eq!(keep_unknown(&home, now, built).unwrap(), now + KEEP_UNKNOWN);
         assert_eq!(keep_unknown(&home, now + 5, built).unwrap(), now + KEEP_UNKNOWN, "and only once");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_copy_with_records_over_the_limits_loses_no_file() {
+        let home = temp();
+        let (id, key): (KeyId, Key) = ([1; 16].into(), [2; 32]);
+        let mut index = list(&["f"]);
+        let head = index.records["f"].heads[0].clone();
+        // An earlier version could save this.
+        index.records.get_mut("f").unwrap().heads = (0..1500u64).map(|i| {
+            let body = FileBody::new(Hash::new(i.to_le_bytes()), 1, [0; 32], *blake3::hash(&i.to_le_bytes()).as_bytes(), false);
+            crate::index::Head { vv: crate::index::Vv::from([(i + 1, 1)]), body: Body::File(body), ..head.clone() }
+        }).collect();
+        save(&home, id, &key, index.encode(1), None).unwrap();
+        let loaded = load(&home, &[(id, key)].into_iter().collect()).unwrap().unwrap();
+        assert_eq!(loaded.wanted(), index.wanted());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

@@ -517,6 +517,8 @@ If two members change the same file before either sees the other's change, Puddl
 both. The version with the newest modification time keeps the name. The other appears
 next to it as `name (conflict 1a2b3c4d).ext`. The eight hex digits come from the
 contents, so every device shows the same name. A long name is cut short to make room.
+The same happens when a program had the file open while another member changed it, and
+writes to it after that.
 
 ## History and restore
 
@@ -550,6 +552,10 @@ takes only the space of what changed. If large files change often, a shorter tim
 Any leading part of a version id works. `puddle history --json` prints the same data as JSON.
 A restore is a change like any other, so it shows in the history too. Conflict copies of the file
 stay.
+
+If a member replaces or deletes a file without recording the old version, as a faulty or hostile
+device could, each device that had that version keeps it just as long. You see and restore it the
+same way, on one of those devices.
 
 ## Where a file is
 
@@ -617,7 +623,9 @@ downloaded.
 
 `puddle snapshot` refuses while changes from this device are still being shared. While a
 snapshot is shown, your mount is read-only. A snapshot keeps its files in the pool. Any
-admin or editor can delete a snapshot, not only the device that made it.
+admin or editor can delete a snapshot, not only the device that made it. One that was replaced or
+deleted without a record stays listed as `holiday (kept 1a2b3c4d)` on devices that had it. Show or delete
+it by that name.
 
 ## Members and removal
 
@@ -793,6 +801,12 @@ and `notes.txt` on a Mac, the second is saved as `notes (conflict 1a2b3c4d).txt`
 index, cache and snapshots from this device. Other pools are not touched. If leaving is
 interrupted, Puddle will not start that pool until you finish with
 `puddle --pool family leave --force`.
+
+If a file cannot be saved, for example because the disk is full, Puddle saves all the others,
+lists the ones it could not save, and deletes nothing. The same command tries again. If the
+copies here of some files are damaged, trying again does not help.
+`puddle --pool family leave --force --lose-unsaved` then deletes those with the rest. It never
+deletes a file that could still be saved.
 
 ## Storage devices
 
@@ -1062,6 +1076,10 @@ closes its open connections.
 - **Files that systems make for themselves stay on the device,** such as `.DS_Store` and
   trash folders. macOS keeps tags and other extra data in files that start with `._`; those
   stay too. Owners and permissions other than the executable bit are not shared.
+- **A Mac takes `README.md` and `Readme.md` for one name.** A pool can hold both, for example
+  from a Linux computer, and a Mac can read both. It can edit only one of them at a time:
+  saving the second waits a few seconds for the first to be shared, and fails if that takes
+  longer. Try again then.
 - **Symbolic links only work within the pool.** One that leads elsewhere, or that starts with
   `/`, is refused, because it would lead to something else on another computer. On an iPhone,
   a link is a small file that holds the path.

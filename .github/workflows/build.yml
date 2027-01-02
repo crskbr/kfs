@@ -170,7 +170,9 @@ jobs:
         with:
           name: stress-logs
           # Only process logs, as above.
-          path: /var/tmp/puddle-e2e-*/*/*/log
+          path: |
+            /var/tmp/puddle-e2e-*/*/*/log
+            /var/tmp/puddle-e2e-*/random_pool/*/*/log
           retention-days: 3
 
   # Skipped on branches, which GitHub counts as passed. But when apple-check or stress fails this

@@ -39,7 +39,9 @@ calls off the main thread. The engine owns the runtime and the running pools.
   Force only with informed consent. Even force refuses unapplied Files edits with
   `Waiting`. Let them finish or save them before explicitly discarding them.
   The result names the folder of saved files, or nil when empty. If `pools`
-  reports `leaving`, repeat `leave` without starting. The original destination
+  reports `leaving`, repeat `leave` without starting. `Unsaved` means that the copies
+  of some files are damaged. It has their number and some names, and nothing was deleted.
+  Repeat with `lose_unsaved` only once the user has agreed to lose those. The original destination
   is recorded in the marker. Keep it intact until leave finishes. If iOS has moved the
   app's folders since, it is looked for by name in the destination given now.
 - `start` throws `KeysMissing` when the key store has no record for a pool, as on a phone
