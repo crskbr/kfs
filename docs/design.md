@@ -1030,7 +1030,8 @@ each other, whatever the number of servers is believed to be. The order is what 
 could stop listing its copy for the other, find the other's gone and list its own again.
 
 The wait covers one device that relied on the computer, and nobody relies on that one in turn
-unless it is a server with an older build. A chain of three, each dropping a copy
+unless it is a server that took the computer for one: it has an older build, or had not yet heard
+of the computer's tier. A chain of three, each dropping a copy
 while relying on a proof from the one before that had just dropped its own, and each not hearing
 of that drop for most of 30 seconds, could outlast it. Announcements normally arrive within
 seconds, and this is accepted.
