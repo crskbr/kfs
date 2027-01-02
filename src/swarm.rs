@@ -426,18 +426,24 @@ impl Swarm {
     }
 
     /// The size that the last chunk of a blob proves, from here or from an online peer.
-    async fn proven_size(&self, hash: Hash) -> Result<Option<u64>> {
+    async fn proven_size(self: &Arc<Self>, hash: Hash) -> Result<Option<u64>> {
         let (full, partial) = self.find.read().unwrap().clone()(&hash);
-        let mut peers = full.into_iter().chain(partial).take(4);
+        // Some may list what they do not have, so go on until one proves it.
+        let mut peers: Vec<_> = partial.into_iter().chain(full).collect();
+        peers.shuffle(&mut rand::rng());
+        let mut asking = JoinSet::new();
         loop {
             if let Some(size) = self.have(hash).await?.validated_size() {
                 return Ok(Some(size));
             }
-            let Some(peer) = peers.next() else { return Ok(None) };
+            while asking.len() < 4 && let Some(peer) = peers.pop() {
+                let this = self.clone();
+                asking.spawn(self.gate.tasks().track(async move { timeout(Duration::from_secs(10), this.ask(peer, hash)).await }));
+            }
             if self.gate.tasks().stopping() {
                 bail!("stopping");
             }
-            timeout(Duration::from_secs(10), self.ask(peer, hash)).await.ok();
+            if asking.join_next().await.is_none() { return Ok(None) }
         }
     }
 
@@ -767,6 +773,11 @@ mod tests {
         let from = a.id();
         let router = Router::builder(a).accept(iroh_blobs::ALPN, iroh_blobs::BlobsProtocol::new(&has, None)).spawn();
         let swarm = Swarm::new(wants.clone(), b, Gate::default(), iroh_blobs::ALPN.to_vec());
+        // Many list it, and only the last has it.
+        let claims: Vec<_> = (0..20).map(|_| iroh::SecretKey::generate().public()).collect();
+        swarm.set_providers(Arc::new(move |_| (claims.clone(), vec![from])));
+        let hash = has.blobs().add_bytes(vec![9; real as usize]).await.unwrap().hash;
+        assert_eq!(swarm.proven_size(hash).await.unwrap(), Some(real));
         swarm.set_providers(Arc::new(move |_| (vec![from], vec![])));
         for (i, claim) in [0, PIECE, real + 1, 9 * PIECE, 1 << 50].into_iter().enumerate() {
             let hash = has.blobs().add_bytes(vec![i as u8; real as usize]).await.unwrap().hash;
