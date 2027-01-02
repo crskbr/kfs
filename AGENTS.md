@@ -77,8 +77,10 @@ A change often works in one place and is missing in another. Check each of these
 - The unit tests include some random pools on the index alone (`src/index/model.rs`). For a change
   to merging, versions or history run some thousands with `PUDDLE_MODEL_SEEDS`, about 50 s for
   2000. A failure names its seed; `PUDDLE_MODEL_SEEDS=41..42` repeats that one.
-- `tests/stress.py` takes about ten minutes in full and CI runs all of it. Run what fits your
-  change: anything that stores, drops, repairs or publishes copies needs it.
+- `tests/stress.py` takes about fifteen minutes in full. Each push runs it with `--quick`, and
+  `nightly.yml` runs the slower scenarios. `upgrade` needs `PUDDLE_PREVIOUS`, a puddle built
+  from the last release, and `burst_mounted` a mounted folder. Run what fits your change:
+  anything that stores, drops, repairs or publishes copies needs it.
 - While editing, run the unit tests and the scenarios your change affects. Run the full
   suite once before pushing.
 - Run one full suite at a time on a machine. First check that no other session is
@@ -127,8 +129,8 @@ Every push runs the Linux tests, then the Docker image. The `apple-check` job ty
 Rust code for macOS and iOS on Linux, and `stress` loses disks and devices on purpose. The
 `macos` job, with the Mac tests and both apps, runs only on `main` and for releases. On a
 branch it is skipped, or fails if `apple-check` or `stress` failed.
-`nightly.yml` runs the randomised tests for an hour each on `main`, and this version together with the
-last release. If one fails, its log has the seed to repeat it: fix it before other work.
+`nightly.yml` runs the randomised tests for an hour each on `main`, the slower stress scenarios,
+and this version together with the last release. If one fails, its log has the seed to repeat it: fix it before other work.
 Only a numbered release dispatched from `main` publishes the app and the `latest` image
 (see [docs/releases.md](docs/releases.md)). Each push to `main` publishes the `edge` image. A new push cancels the same branch's older run,
 except on `main`. A branch that changes only Markdown files skips the tests and builds, and

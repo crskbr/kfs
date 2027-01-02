@@ -49,6 +49,18 @@ jobs:
             /var/tmp/puddle-e2e-*/random_pool/*/*/log
           retention-days: 7
 
+  # The stress scenarios that a push cannot wait for. upgrade runs with the last release below.
+  stress:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *fuse
+      - *cache
+      - run: cargo build --locked
+      - run: python3 tests/stress.py flapping disk_full big_file_overwritten burst_mounted
+      - *logs
+
   # Merging, versions and history alone, with many more pools than the unit tests take.
   index:
     runs-on: ubuntu-24.04
@@ -74,5 +86,8 @@ jobs:
           echo "last release: ${tag:?there is none}"
           git worktree add --detach "$RUNNER_TEMP/release" "$tag"
           cargo build --locked --manifest-path "$RUNNER_TEMP/release/Cargo.toml" --target-dir "$RUNNER_TEMP/release-target"
-      - run: PUDDLE_BIN="$RUNNER_TEMP/candidate" PUDDLE_PREVIOUS="$RUNNER_TEMP/release-target/debug/puddle" python3 tests/e2e.py mixed_versions
+      - run: |
+          export PUDDLE_BIN="$RUNNER_TEMP/candidate" PUDDLE_PREVIOUS="$RUNNER_TEMP/release-target/debug/puddle"
+          python3 tests/e2e.py mixed_versions
+          python3 tests/stress.py upgrade
       - *logs
