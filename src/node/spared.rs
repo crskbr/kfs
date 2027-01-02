@@ -6,10 +6,9 @@
 use super::*;
 use crate::index::{DAY_MS, Head, covers};
 
-/// How many are kept, besides one for each path of the pool.
-const MAX: usize = 100_000;
 /// A file that is being written is shared every few minutes, and each such version replaces
-/// the last without a trace on purpose. Only its author spares one that lived less than this.
+/// the last without a trace on purpose. One that lived less than this is not spared if its own
+/// author announces the change.
 const BRIEF: u64 = 60 * 60 * 1000;
 const FILE: &str = "spared.bin";
 /// The start of the name of a list that could not be read.
@@ -20,8 +19,6 @@ type Items = BTreeMap<String, Vec<Past>>;
 #[derive(Default)]
 pub(super) struct Spared {
     items: Items,
-    /// How many versions are in it.
-    count: usize,
     /// Counts changes, so that only they are saved.
     revision: u64,
     /// Lists set aside because their key was missing.
@@ -32,8 +29,8 @@ pub(super) struct Spared {
 
 /// What decides whether a version that a merge drops has to be spared.
 pub(super) struct Judge {
-    pub me: EndpointId,
-    pub members: HashSet<EndpointId>,
+    /// The member whose list is merged. Who made a change is only a claim in the list.
+    pub from: EndpointId,
     pub keep: Keep,
     pub now: u64,
 }
@@ -52,26 +49,33 @@ impl Judge {
         self.keep.days().is_none_or(|d| age.saturating_mul(2) <= u64::from(d) * DAY_MS)
     }
 
-    /// The versions in `old` that are gone from `new`, and whether none of them can be missing
-    /// for an honest reason. To a device that was away for long, deletions come with a history
-    /// that is old or has expired. Authors leave out the versions of a file still being written.
-    fn lost(&self, old: &[Head], new: &Record) -> (Vec<Past>, bool) {
-        let mut wrong = true;
-        let lost = old.iter().filter_map(|h| {
+    /// The versions in `old` that are gone from `new`.
+    fn lost(&self, old: &[Head], new: &Record) -> Vec<Past> {
+        old.iter().filter_map(|h| {
             let Body::File(f) = &h.body else { return None };
             if self.has(new, f) { return None }
+            if h.author == self.from && self.now.saturating_sub(h.time) < BRIEF { return None }
             let by = new.heads.iter().find(|n| covers(&n.vv, &h.vv)).map_or(h.author, |n| n.author);
-            let brief = self.now.saturating_sub(h.time) < BRIEF;
-            if brief && by == h.author && by != self.me && self.members.contains(&by) { return None }
-            wrong &= by != h.author && self.recent(h.time) && !new.past.iter().any(|p| same(&p.body, f));
             Some(Past { body: f.clone(), mtime: h.mtime, author: h.author, replaced: self.now, by })
-        }).collect();
-        (lost, wrong)
+        }).collect()
     }
 }
 
+/// All that it takes to read a file. A member may claim the contents of a file with another key or
+/// blob, and that must not pass for the one that can be read.
+type Same = (Hash, Key, Key, u64);
+
+fn id(f: &FileBody) -> Same {
+    (f.hash, f.key, f.plain, f.blob_size())
+}
+
+/// What tells a version from all others.
+pub(super) fn digest(f: &FileBody) -> Key {
+    *blake3::hash(&postcard::to_stdvec(&id(f)).expect("it serializes")).as_bytes()
+}
+
 fn same(a: &FileBody, b: &FileBody) -> bool {
-    (a.hash, a.key, a.plain, a.blob_size()) == (b.hash, b.key, b.plain, b.blob_size())
+    id(a) == id(b)
 }
 
 impl Spared {
@@ -79,27 +83,16 @@ impl Spared {
         self.revision
     }
 
-    /// In a full list, one path cannot take the room of others, and what looks honest is never
-    /// refused. `paths` is the number of paths in the pool.
-    fn add(&mut self, path: &str, lost: Vec<Past>, wrong: bool, paths: usize) -> Result<()> {
-        if lost.is_empty() { return Ok(()) }
-        if self.count + lost.len() > MAX + paths {
-            ensure!(!wrong, "too many versions were replaced without a history");
-            tracing::warn!("the list of versions that were replaced without a history is full; keeping only the first of each file");
-            self.items.values_mut().for_each(|list| drop(list.drain(..list.len() - 1)));
-            self.count = self.items.len();
-        }
+    fn add(&mut self, path: &str, lost: Vec<Past>) {
+        if lost.is_empty() { return }
         let list = self.items.entry(path.to_string()).or_default();
-        self.count -= list.len();
         for p in lost {
             tracing::info!("keeping the version of {path:?} that a change by {} dropped without a history", p.by.fmt_short());
-            list.retain(|q| q.body != p.body);
+            list.retain(|q| !same(&q.body, &p.body));
             list.push(p);
         }
         list.sort_by_key(|p| std::cmp::Reverse(p.replaced));
-        self.count += list.len();
         self.revision += 1;
-        Ok(())
     }
 
     /// Drops what is older than the pool keeps. Returns true if anything went.
@@ -108,22 +101,24 @@ impl Spared {
     }
 
     /// Lets go of one version. Returns true if it was here.
-    pub fn forget(&mut self, path: &str, plain: &Key) -> bool {
-        self.retain(|at, p| at != path || p.body.plain != *plain)
+    pub fn forget(&mut self, path: &str, f: &FileBody) -> bool {
+        self.retain(|at, p| at != path || !same(&p.body, f))
     }
 
-    pub fn forget_all(&mut self, named: &HashSet<(String, Key)>) {
-        self.retain(|at, p| !named.contains(&(at.to_string(), p.body.plain)));
+    /// Lets go of the versions that `index` names itself. Older versions arrive after the change
+    /// that replaced them, so a long history is not complete at first.
+    pub fn settle(&mut self, index: &Index, judge: &Judge) {
+        self.retain(|path, p| !index.records.get(path).is_some_and(|rec| judge.has(rec, &p.body)));
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&str, &Past) -> bool) -> bool {
-        let before = self.count;
+        let mut changed = false;
         self.items.retain(|path, list| {
+            let before = list.len();
             list.retain(|p| keep(path, p));
+            changed |= list.len() != before;
             !list.is_empty()
         });
-        self.count = self.items.values().map(Vec::len).sum();
-        let changed = self.count != before;
         if changed { self.revision += 1 }
         changed
     }
@@ -137,16 +132,6 @@ impl Spared {
     pub fn tags(&self) -> impl Iterator<Item = (&str, &FileBody)> {
         self.items.iter().filter_map(|(path, list)| Some((path.strip_prefix(TAG_PREFIX)?, list)))
             .flat_map(|(name, list)| list.iter().map(move |p| (name, &p.body)))
-    }
-
-    /// The entries that `index` names itself. Older versions arrive after the change that
-    /// replaced them, so a long history is not complete at first.
-    pub fn named(&self, index: &Index, judge: &Judge) -> Vec<(String, Key)> {
-        self.items.iter().filter_map(|(path, list)| Some((path, list, index.records.get(path)?)))
-            .flat_map(|(path, list, rec)| {
-                list.iter().filter(|p| judge.has(rec, &p.body)).map(|p| (path.clone(), p.body.plain))
-            })
-            .collect()
     }
 
     /// The list as it is saved, or None if it is empty.
@@ -199,9 +184,8 @@ impl Spared {
             here.extend(list);
             here.sort_by_key(|p| std::cmp::Reverse(p.replaced));
             let mut seen = HashSet::new();
-            here.retain(|p| seen.insert(p.body.plain));
+            here.retain(|p| seen.insert(id(&p.body)));
         }
-        self.count = self.items.values().map(Vec::len).sum();
         self.revision += 1;
     }
 }
@@ -232,8 +216,7 @@ impl State {
     pub(super) fn join(&mut self, path: &str, other: &Record, judge: &Judge) -> Result<bool> {
         let Some(new) = self.index.joined(path, other)? else { return Ok(false) };
         let old = self.index.records.get(path).map_or(&[][..], |r| &r.heads);
-        let (lost, wrong) = judge.lost(old, &new);
-        self.spared.add(path, lost, wrong, self.index.records.len())?;
+        self.spared.add(path, judge.lost(old, &new));
         self.index.records.insert(path.to_string(), new);
         Ok(true)
     }
@@ -241,7 +224,7 @@ impl State {
     /// The replaced versions of a file, newest first, with those that only this device kept.
     pub(super) fn replaced<'a>(&'a self, path: &str, rec: &'a Record) -> Vec<&'a Past> {
         let known = |f: &FileBody| {
-            rec.heads.iter().any(|h| matches!(&h.body, Body::File(g) if g == f)) || rec.past.iter().any(|p| p.body == *f)
+            rec.files().any(|g| same(g, f)) || rec.past.iter().any(|p| same(&p.body, f))
         };
         let spared = self.spared.items.get(path).into_iter().flatten().filter(|p| !known(&p.body));
         let mut all: Vec<_> = rec.past.iter().chain(spared).collect();
@@ -251,9 +234,8 @@ impl State {
 }
 
 impl Core {
-    pub(super) fn judge(&self) -> Judge {
-        let members = self.members.read().unwrap().view.members.keys().copied().collect();
-        Judge { me: self.ep.id(), members, keep: self.keep_history(), now: self.edit_time() }
+    pub(super) fn judge(&self, from: EndpointId) -> Judge {
+        Judge { from, keep: self.keep_history(), now: self.edit_time() }
     }
 
     /// Looks again at the lists that were set aside, if the key of one has arrived.
@@ -267,6 +249,18 @@ impl Core {
             st.spared.open(path, &ring);
         }
         st.generation += 1;
+    }
+
+    /// The index of this generation is saved, and so is its copy.
+    pub(super) fn settle_spared(&self, generation: u64) {
+        let judge = self.judge(self.ep.id());
+        let st = self.state.read().unwrap();
+        if st.spared.items.is_empty() { return }
+        drop(st);
+        let mut st = self.state.write().unwrap();
+        if (st.generation, st.published) != (generation, generation) { return }
+        let State { spared, index, .. } = &mut *st;
+        spared.settle(index, &judge);
     }
 
     /// The list is saved, with what was in those set aside.
@@ -295,8 +289,8 @@ mod tests {
         Head { vv: Vv::from([(1, counter)]), mtime: 1, time, author, body }
     }
 
-    fn judge(me: EndpointId, members: &[EndpointId]) -> Judge {
-        Judge { me, members: members.iter().copied().collect(), keep: Keep::Days(90), now: NOW }
+    fn judge(from: EndpointId) -> Judge {
+        Judge { from, keep: Keep::Days(90), now: NOW }
     }
 
     /// What is spared when `new` arrives where `old` was.
@@ -311,7 +305,7 @@ mod tests {
     #[test]
     fn spares_what_the_history_of_a_change_does_not_name() {
         let (me, other) = (stranger(), stranger());
-        let j = judge(me, &[me, other]);
+        let j = judge(other);
         let past = |body: FileBody, replaced| Past { body, mtime: 1, author: me, replaced, by: other };
         let change = |past| Record { heads: vec![head(2, other, NOW, Body::Deleted)], past };
         let old = || head(1, me, NOW - DAY, Body::File(file("a")));
@@ -327,73 +321,78 @@ mod tests {
     }
 
     #[test]
-    fn a_file_being_written_does_not_fill_the_list() {
-        let (me, other, gone) = (stranger(), stranger(), stranger());
-        let j = judge(me, &[me, other]);
+    fn only_the_author_can_say_that_a_version_was_of_no_use() {
+        let (me, other) = (stranger(), stranger());
         let next = |by| Record { heads: vec![head(2, by, NOW, Body::File(file("b")))], past: vec![] };
         let old = |by, age| head(1, by, NOW - age, Body::File(file("a")));
-        assert_eq!(spared(old(other, BRIEF / 2), next(other), &j), []);
-        assert_eq!(spared(old(other, BRIEF), next(other), &j), [file("a")], "it was there for long");
-        assert_eq!(spared(old(other, 0), next(me), &j), [file("a")], "somebody else replaced it");
-        assert_eq!(spared(old(me, 0), next(me), &j), [file("a")], "this device knows that it did not do this");
-        assert_eq!(spared(old(gone, 0), next(gone), &j), [file("a")], "not a member");
-    }
-
-    #[test]
-    fn a_full_list_refuses_the_change_instead_of_losing_the_version() {
-        let (me, other) = (stranger(), stranger());
-        let j = judge(me, &[me, other]);
+        assert_eq!(spared(old(other, BRIEF / 2), next(other), &judge(other)), [], "a file being written");
+        assert_eq!(spared(old(other, BRIEF), next(other), &judge(other)), [file("a")], "it was there for long");
+        assert_eq!(spared(old(me, 0), next(other), &judge(other)), [file("a")], "somebody else replaced it");
+        for claimed in [me, other] {
+            assert_eq!(spared(old(me, 0), next(claimed), &judge(other)), [file("a")], "anybody can write a name in a list");
+        }
+        // Two at once, one of them by the member that announces it.
         let mut st = State::default();
-        let old = Record { heads: vec![head(1, me, NOW - DAY, Body::File(file("a")))], past: vec![] };
-        st.join("f", &old, &j).unwrap();
-        fill(&mut st, other);
-        let change = Record { heads: vec![head(2, other, NOW, Body::Deleted)], past: vec![] };
-        assert!(st.join("f", &change, &j).is_err());
-        assert_eq!(st.index.records["f"], old);
-        assert!(st.spared.prune(Keep::Days(90), NOW + 91 * DAY));
-        assert!(st.join("f", &change, &j).unwrap());
+        let second = Head { vv: Vv::from([(2, 1)]), ..head(1, other, NOW, Body::File(file("own"))) };
+        st.join("f", &Record { heads: vec![old(me, 0), second], past: vec![] }, &judge(other)).unwrap();
+        let both = Head { vv: Vv::from([(1, 2), (2, 2)]), ..head(2, other, NOW, Body::Deleted) };
+        st.join("f", &Record { heads: vec![both], past: vec![] }, &judge(other)).unwrap();
         assert_eq!(st.spared.files().collect::<Vec<_>>(), [&file("a")]);
     }
 
-    /// Fills the list with versions of one path.
-    fn fill(st: &mut State, by: EndpointId) {
-        let full = MAX + st.index.records.len();
-        let past = |i: usize| Past { body: file("x"), mtime: 1, author: by, replaced: NOW - i as u64, by };
-        st.spared.items.insert("x".into(), (0..full).map(past).collect());
-        st.spared.count = full;
-    }
-
     #[test]
-    fn changes_heard_of_late_are_taken_over_however_many_there_are() {
+    fn no_number_of_versions_stops_a_change_or_pushes_out_another_version() {
         let (me, other) = (stranger(), stranger());
-        let j = judge(me, &[me, other]);
-        let past = |days, by| vec![Past { body: file("a"), mtime: 1, author: me, replaced: NOW - days * DAY, by }];
-        // Deleted while this device was away: the history is old, or has expired. Or by its author.
-        for (author, age, past) in [(me, 200, past(50, other)), (me, 200, past(95, other)), (me, 200, vec![]), (me, 60, vec![]), (other, 1, vec![])] {
-            let mut st = State::default();
-            st.join("f", &Record { heads: vec![head(1, author, NOW - age * DAY, Body::File(file("a")))], past: vec![] }, &j).unwrap();
-            fill(&mut st, other);
-            let change = Record { heads: vec![head(2, other, NOW, Body::Deleted)], past };
-            assert!(st.join("f", &change, &j).unwrap(), "{age} days");
-            assert_eq!(st.index.records["f"].heads, change.heads);
-            assert_eq!(st.spared.files().collect::<Vec<_>>(), [&file("a"), &file("x")], "one path took all the room");
-            assert_eq!(st.spared.items["x"][0].replaced, NOW - MAX as u64, "the first stays");
-        }
-    }
-
-    #[test]
-    fn a_pool_with_more_files_than_the_list_holds_loses_none() {
-        let (me, other) = (stranger(), stranger());
-        let j = judge(me, &[me, other]);
+        let j = judge(other);
         let mut st = State::default();
-        let n = MAX + 10;
-        for i in 0..n {
-            let old = Record { heads: vec![head(1, me, 1, Body::File(file("a")))], past: vec![] };
-            st.index.records.insert(format!("{i}"), old);
+        let past = |body, i| Past { body, mtime: 1, author: other, replaced: NOW - i, by: other };
+        st.spared.items.insert("f".into(), vec![past(file("x1"), DAY)]);
+        st.join("f", &Record { heads: vec![head(1, me, NOW - DAY, Body::File(file("a")))], past: vec![] }, &j).unwrap();
+        st.join("g", &Record { heads: vec![head(1, me, 1, Body::File(file("g")))], past: vec![] }, &j).unwrap();
+        let gone = |past| Record { heads: vec![head(2, other, NOW, Body::Deleted)], past };
+        assert!(st.join("f", &gone(vec![]), &j).unwrap());
+        st.spared.items.insert("x".into(), (0..300_000).map(|i| past(file("x"), i)).collect());
+        // Deleted long ago, while this device was away.
+        assert!(st.join("g", &gone(vec![past(file("g"), 50 * DAY)]), &j).unwrap());
+        for i in 0..1000 {
+            let path = format!("{i}");
+            st.join(&path, &Record { heads: vec![head(1, me, 1, Body::File(file("a")))], past: vec![] }, &j).unwrap();
+            assert!(st.join(&path, &gone(vec![]), &j).unwrap());
+            assert_eq!(st.index.records[&path].heads, gone(vec![]).heads);
         }
-        let gone = Record { heads: vec![head(2, other, NOW - 100 * DAY, Body::Deleted)], past: vec![] };
-        for i in 0..n { assert!(st.join(&format!("{i}"), &gone, &j).unwrap()) }
-        assert_eq!((st.spared.count, st.spared.items.len()), (n, n));
+        assert!(st.spared.items["f"].iter().any(|p| p.body == file("a")));
+        assert_eq!(st.spared.files().count(), 301_003);
+    }
+
+    #[test]
+    fn a_version_with_the_same_contents_that_cannot_be_read_does_not_take_its_place() {
+        let (me, other) = (stranger(), stranger());
+        let j = judge(other);
+        let real = file("a");
+        let past = |body: &FileBody| Past { body: body.clone(), mtime: 1, author: me, replaced: NOW, by: other };
+        let twins = [
+            FileBody::new(Hash::new("junk"), 5, [0; 32], real.plain, false),
+            FileBody::new(real.hash, 5, [0; 32], real.plain, false),
+            FileBody::new(real.hash, 6, real.key, real.plain, false),
+        ];
+        for twin in &twins {
+            let change = |past| Record { heads: vec![head(2, other, NOW, Body::Deleted)], past };
+            let mut st = State::default();
+            st.join("f", &Record { heads: vec![head(1, me, NOW - DAY, Body::File(real.clone()))], past: vec![] }, &j).unwrap();
+            st.join("f", &change(vec![past(twin)]), &j).unwrap();
+            let State { spared, index, .. } = &mut st;
+            spared.settle(index, &j);
+            assert_eq!(st.spared.files().collect::<Vec<_>>(), [&real], "the history names only the twin");
+            assert_eq!(st.replaced("f", &st.index.records["f"]).len(), 2);
+
+            st.spared.add("f", vec![past(twin)]);
+            assert_eq!(st.spared.files().count(), 2);
+            let mut read = Spared::default();
+            for p in [twin, &real] { read.take(Items::from([("f".into(), vec![past(p)])])); }
+            assert_eq!(read.files().count(), 2);
+            assert!(read.forget("f", twin));
+            assert_eq!(read.files().collect::<Vec<_>>(), [&real]);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -449,11 +448,14 @@ mod tests {
         core.drop_staged("taxes").unwrap();
         let other = stranger();
         solo.cover("taxes", other, Body::Deleted);
-        let spared = || core.state.read().unwrap().spared.count;
+        let spared = || core.state.read().unwrap().spared.files().count();
         let history = |replaced| core.merge_older(Hash::new(b"bucket"), vec![("taxes".into(), vec![Past { body: f.clone(), mtime: 1, author: me, replaced, by: other }])]);
         for (replaced, left) in [(now_ms() - 80 * DAY, 1), (now_ms(), 0)] {
             history(replaced);
             solo.published().await;
+            let saved = core.state.read().unwrap().generation;
+            core.settle_spared(saved - 1);
+            assert_eq!(spared(), 1, "not in the list that is saved");
             core.copy_list(true).await.unwrap();
             assert_eq!(spared(), left, "{replaced}");
         }

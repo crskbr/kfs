@@ -1627,7 +1627,7 @@ impl Core {
                 let key = listing_key(&key.context("this device does not have the key of that listing yet")?);
                 let seen = self.state.read().unwrap().merged.clone();
                 self.buckets(&root, &from, &id, keep, MAX_INDEX, |h| !seen.contains(h), |hash, part| {
-                    self.merge_index(hash, Index::decode(&crypto::open_bytes(&key, b"index", &part)?)?);
+                    self.merge_index(id, hash, Index::decode(&crypto::open_bytes(&key, b"index", &part)?)?);
                     Ok(())
                 })
                 .await?;
@@ -1673,13 +1673,13 @@ impl Core {
         Ok(((complete, holds.partial.into_iter().collect()), wanted))
     }
 
-    fn merge_index(&self, bucket: Hash, mut records: Vec<(String, Record)>) {
+    fn merge_index(&self, from: EndpointId, bucket: Hash, mut records: Vec<(String, Record)>) {
         // History this device already let go of must not come back from slower ones.
         let keep = self.keep_history();
         if let Some(now) = self.expiry_time() {
             records.iter_mut().for_each(|(_, r)| r.past.retain(|p| p.kept(keep, now)));
         }
-        let judge = self.judge();
+        let judge = self.judge(from);
         self.merged(bucket, records, |st, (path, record)| st.join(&path, &record, &judge));
     }
 

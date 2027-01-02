@@ -177,7 +177,7 @@ fn version_id(plain: &Key) -> String {
 
 /// The name for a snapshot that another member replaced or deleted without a history.
 fn spared_tag(name: &str, f: &FileBody) -> String {
-    format!("{name} (kept {})", version_id(&f.plain))
+    format!("{name} (kept {})", version_id(&spared::digest(f)))
 }
 
 impl Core {
@@ -460,9 +460,9 @@ impl Core {
         if st.index.records.get(&format!("{TAG_PREFIX}{name}")).is_some_and(|r| r.heads.iter().any(|h| h.body != Body::Deleted)) {
             return false;
         }
-        let found = st.spared.tags().find(|(tag, f)| spared_tag(tag, f) == name).map(|(tag, f)| (format!("{TAG_PREFIX}{tag}"), f.plain));
-        let Some((path, plain)) = found else { return false };
-        st.spared.forget(&path, &plain);
+        let found = st.spared.tags().find(|(tag, f)| spared_tag(tag, f) == name).map(|(tag, f)| (format!("{TAG_PREFIX}{tag}"), f.clone()));
+        let Some((path, f)) = found else { return false };
+        st.spared.forget(&path, &f);
         st.generation += 1;
         drop(st);
         self.dirty.notify_one();

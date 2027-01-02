@@ -65,7 +65,8 @@ impl Solo {
     pub fn receive(&self, path: &str, rec: Record) {
         let i = Index { records: BTreeMap::from([(path.to_string(), rec)]), slot: None };
         let bytes = i.encode(1).remove(0).unwrap();
-        self.core.merge_index(Hash::new(&bytes), Index::decode(&bytes).unwrap());
+        let from = i.records[path].heads[0].author;
+        self.core.merge_index(from, Hash::new(&bytes), Index::decode(&bytes).unwrap());
     }
 
     /// A change by another member that covers the current version, without a history.

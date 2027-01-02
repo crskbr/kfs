@@ -74,17 +74,24 @@ index and `filelist.bin` are saved with a recent entry of their own for that ver
 history arrives later than the change. A list that cannot be read is set aside as `spared-….bin`.
 If only its key was missing, it is taken in again when the key is there. Snapshots are spared with
 all their files. They are listed as `name (kept 1a2b3c4d)`, and deleting one only removes it from
-this device's list. Older builds ignore the file and keep nothing. Two cases are limited:
+this device's list. Older builds ignore the file and keep nothing.
 
-- A file that is still being written is shared every few minutes, and on purpose those versions
-  leave no history. A version that its own author replaced within an hour is spared only by the
-  author's device.
-- The list holds 100,000 versions, and one more for each path of the pool. A device that was away
-  for long cannot tell an honest deletion from a bad one, since the history of both is old or has
-  expired. It notes those versions too and always takes the changes over. If the list is full, it
-  keeps only the first version of each path to make room. A change that left out a recent
-  version of somebody else has no honest reason. While the list is full it is not taken over,
-  and this device goes on showing the version it had.
+A file that is still being written is shared every few minutes, and on purpose those versions
+leave no history. So a version that lived less than an hour is not spared when its own author
+announces the change, and then only the author's device may still have it. The author is the member
+whose list is being merged. Who made a change is only a claim in the list, and an honest member
+passes on the claims of others, so nothing else is concluded from it. At worst a copy of such a
+version is kept for a while.
+
+The list has no limit, and no change is ever refused because of it. A limit has to refuse changes
+or drop versions when it is reached. To a device that was away for long an honest deletion looks
+like a bad one, since the history of both is old or has expired, so it would refuse honest changes.
+And whoever can fill the list could choose which versions are dropped. A limit would not protect
+anything either: a member has to send a version before it can be spared, which costs as much as
+an entry in the history, and that has no limit. Both expire.
+
+An entry is one version: the same encrypted file, key, contents and size. A member can claim the
+contents of a file with a key or blob that nobody can read, and that is another version.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
 the time that other members' announcements show. The time of the only other member is believed up to a year ahead, or in

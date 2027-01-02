@@ -324,7 +324,7 @@ async fn stop_during_download() -> Result<()> {
     let core = dest.open(false).await?;
     connect(&core);
     until(|| dest.0.join("index.json").exists()).await;
-    core.merge_index(Hash::new(b"bucket"), vec![("draft".into(), record)]);
+    core.merge_index(id, Hash::new(b"bucket"), vec![("draft".into(), record)]);
     let f = file(&core);
     let size = f.sealed();
     core.keep(f.hash).await?;

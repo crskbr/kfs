@@ -330,7 +330,7 @@ impl Core {
         let key = self.members.read().unwrap().ring.get(&id).map(listing_key).context("its key is missing")?;
         let now = now_ms();
         for part in self.own_parts(index, via).await? {
-            self.merge_index(part.0, Index::decode_own(&crypto::open_bytes(&key, b"index", &part.1)?, now)?);
+            self.merge_index(self.ep.id(), part.0, Index::decode_own(&crypto::open_bytes(&key, b"index", &part.1)?, now)?);
         }
         if let Some(older) = a.older {
             for part in self.own_parts(older, via).await? {
@@ -385,24 +385,19 @@ impl Core {
     /// Write the copy if the list changed since. Without `now`, at most once in `EVERY`.
     pub(super) async fn copy_list(&self, now: bool) -> Result<()> {
         let Some((id, key)) = self.pool_key().filter(|_| !self.set.transient) else { return Ok(()) };
-        let judge = self.judge();
-        let (generation, parts, older, named) = {
+        let (generation, parts, older) = {
             let st = self.state.read().unwrap();
             if let Some((generation, key, at)) = *self.copied.last.lock().unwrap()
                 && ((generation, key) == (st.generation, id) || !now && at.elapsed() < EVERY)
             {
                 return Ok(());
             }
-            // Only what is in both lists on disk then.
-            let named = if st.published == st.generation { st.spared.named(&st.index, &judge) } else { vec![] };
-            (st.generation, st.index.parts(), st.index.encode_older(), named)
+            (st.generation, st.index.parts(), st.index.encode_older())
         };
         let home = self.set.home.clone();
         self.tasks.blocking(move || save(&home, id, &key, parts, older)).await??;
         *self.copied.last.lock().unwrap() = Some((generation, id, Instant::now()));
-        if !named.is_empty() {
-            self.state.write().unwrap().spared.forget_all(&named.into_iter().collect());
-        }
+        self.settle_spared(generation);
         Ok(())
     }
 }
