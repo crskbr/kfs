@@ -175,14 +175,77 @@ jobs:
             /var/tmp/puddle-e2e-*/random_pool/*/*/log
           retention-days: 3
 
-  # Skipped on branches, which GitHub counts as passed. But when apple-check or stress fails this
+  # What install.sh downloads. Linked with musl and static, so that one file runs on every
+  # distribution, whatever its C library.
+  linux-binary:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      PACKAGE: puddle-linux-${{ matrix.arch }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - *changes
+      - if: steps.changes.outputs.code == 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y fuse3 musl-tools
+          rustup target add "$TARGET"
+      - if: steps.changes.outputs.code == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - if: steps.changes.outputs.code == 'true'
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Package it and install it with install.sh
+        if: steps.changes.outputs.code == 'true'
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/puddle" LICENSE SOURCE.txt dist
+          tar -C dist -czf "$PACKAGE" --owner=0 --group=0 puddle LICENSE SOURCE.txt
+          tests/install.sh "$PACKAGE"
+      # The linux job tests the debug build. This tests the one that ships.
+      - id: e2e
+        if: steps.changes.outputs.code == 'true'
+        run: python3 tests/e2e.py
+        env:
+          PUDDLE_BIN: dist/puddle
+          TMPDIR: /var/tmp
+      - name: Upload failed end-to-end test logs
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-logs-musl-${{ matrix.arch }}
+          # Only process logs, as above.
+          path: |
+            /var/tmp/puddle-e2e-*/*/*/log
+            /var/tmp/puddle-e2e-*/*/*/root.log
+          retention-days: 3
+      - if: steps.changes.outputs.code == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.PACKAGE }}
+          archive: false
+          if-no-files-found: error
+
+  # Skipped on branches, which GitHub counts as passed. But when one of the other jobs fails this
   # job runs anyway and fails, to block the merge, on Linux to leave the Mac runners alone.
   macos:
-    needs: [linux, apple-check, stress]
+    needs: [linux, apple-check, stress, linux-binary]
     if: >-
       ${{ !cancelled() && needs.linux.result == 'success' && needs.linux.outputs.code == 'true' &&
-      (github.ref == 'refs/heads/main' || needs.apple-check.result != 'success' || needs.stress.result != 'success') }}
-    runs-on: ${{ needs.apple-check.result == 'success' && needs.stress.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
+      (github.ref == 'refs/heads/main' || needs.apple-check.result != 'success' || needs.stress.result != 'success' ||
+      needs.linux-binary.result != 'success') }}
+    runs-on: >-
+      ${{ needs.apple-check.result == 'success' && needs.stress.result == 'success' &&
+      needs.linux-binary.result == 'success' && 'xcode-27' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     # Holds the signing secrets, and only lets main have them.
     environment: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'release' || '' }}
@@ -197,6 +260,10 @@ jobs:
       - if: needs.stress.result != 'success'
         run: |
           echo "::error::A stress test failed. See the stress job."
+          exit 1
+      - if: needs.linux-binary.result != 'success'
+        run: |
+          echo "::error::The Linux download failed to build or its tests failed. See the linux-binary job."
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -273,7 +340,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: macos
+    needs: [macos, linux-binary]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -289,20 +356,31 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: Puddle.dmg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: puddle-linux-x86_64.tar.gz
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: puddle-linux-aarch64.tar.gz
       - run: |
           tag="v$RELEASE_VERSION"
+          # puddlefs.com/install.sh and /compose.yaml lead to the copies in the latest release.
+          linux=(puddle-linux-x86_64.tar.gz puddle-linux-aarch64.tar.gz SHA256SUMS install.sh compose.yaml)
           if gh release view "$tag" > /dev/null 2>&1; then
             # A retry uses the original numbered assets, including their checksum.
             [ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" ]
-            gh release download "$tag" --pattern Puddle.dmg --pattern Puddle.json --clobber
+            gh release download "$tag" --clobber
           else
             build=$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA" --jq '.commit.committer.date | fromdate')
             sha256=$(sha256sum Puddle.dmg | cut -d ' ' -f 1)
             jq -n --argjson build "$build" --arg sha256 "$sha256" \
               --arg version "$RELEASE_VERSION" '{$build, $sha256, $version}' > Puddle.json
-            gh release create "$tag" Puddle.dmg Puddle.json --prerelease --target "$GITHUB_SHA" \
-              --title "Puddle $RELEASE_VERSION alpha" --notes "Built from $GITHUB_SHA. Requires Apple silicon and macOS 27 or later."
+            sha256sum puddle-linux-*.tar.gz > SHA256SUMS
+            gh release create "$tag" Puddle.dmg Puddle.json "${linux[@]}" --prerelease --target "$GITHUB_SHA" \
+              --title "Puddle $RELEASE_VERSION alpha" \
+              --notes "Built from $GITHUB_SHA. The Mac app requires Apple silicon and macOS 27 or later. The Linux downloads run on any distribution."
           fi
+          gh release upload latest "${linux[@]}" --clobber
           # Existing apps read these fixed URLs. Replace the feed after the DMG.
           gh release upload latest Puddle.dmg --clobber
           gh release upload latest Puddle.json --clobber
@@ -323,8 +401,18 @@ jobs:
         with:
           context: .
           build-args: PUDDLE_BUILD=${{ env.PUDDLE_BUILD }}
+          load: true
+          tags: ghcr.io/puddlefs/puddle:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Start the image with compose.yaml
+        run: |
+          docker compose up -d --pull never --wait --wait-timeout 60
+          sleep 5
+          docker compose exec -T puddle puddle pools
+          docker compose logs
+          [ "$(docker compose ps --status running --quiet | wc -l)" = 1 ]
+          docker compose down --volumes
 
   # What is on main, for devices that do not wait for a numbered release.
   docker-edge:

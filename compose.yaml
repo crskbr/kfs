@@ -1,33 +1,33 @@
 # SPDX-License-Identifier: MPL-2.0
-# An always-on storage member: keeps encrypted copies of files, as many as the storage policy of
-# each pool asks for, so they stay available while other devices are off. Joined with a storage
-# invite as below, it cannot read any of them.
+# An always-on device that keeps encrypted copies of files, so they stay available while your
+# other devices are off.
 #
-# Make an invite on an admin device with `puddle invite --role storage`. Put it in a file
-# named .env next to this one, as PUDDLE_JOIN=<invite>, and run
-#
+#   curl -fsSLO https://puddlefs.com/compose.yaml
 #   docker compose up -d
+#   docker compose exec puddle puddle up      # sign in to the console
 #
-# To join another pool later, add its invite after a space and run that again, or use
-#   docker compose exec puddle puddle join <invite>
+# Then add it to a pool in the console as a storage box. To sign in without a browser, put a
+# sign-in key from the console in a file named .env next to this one, as PUDDLE_KEY=<key>.
 #
-# To print this storage device's public address for offline-admin approval forwarding:
-#   docker compose exec puddle puddle [--pool NAME] address
+# Without the console: make an invite on an admin device with `puddle invite --role storage` and
+# put it in .env as PUDDLE_JOIN=<invite>. A device that joins this way cannot read any file.
+#
+# To update: docker compose pull && docker compose up -d
 services:
   puddle:
-    build: .
-    image: puddle
+    image: ghcr.io/puddlefs/puddle:latest
     restart: unless-stopped
     # Use the host network for direct connections. Discovery stays off by default.
     network_mode: host
-    # Store up to 100 GB per pool.
-    command: start --no-mount --cache 100G
+    # Limit the space per pool here instead of in the console:
+    # command: start --no-mount --cache 100G
     environment:
+      # The user and group that own the data.
       PUID: 1000
+      PGID: 1000
       # Optional console sign-in on first start. Keep /data across restarts.
       PUDDLE_KEY: ${PUDDLE_KEY:-}
       PUDDLE_SERVICE: ${PUDDLE_SERVICE:-}
-      PGID: 1000
       # Invites to the pools to join, separated by spaces. Pools already joined are skipped.
       PUDDLE_JOIN: ${PUDDLE_JOIN:-}
       # What other members see this device as. Without it, the machine's name.
@@ -35,14 +35,15 @@ services:
       # How much to log. For connection problems try error,puddle=debug, or debug for everything.
       PUDDLE_LOG: ${PUDDLE_LOG:-error,puddle=info}
     volumes:
+      # The device's keys and its copies. To use another disk: /mnt/disk/puddle:/data
       - data:/data
 
-    # For a trusted console server, choose "Storage box with folder" and set
-    # command: start above so the console controls mounting and space limits.
-    # With invites, use an editor or reader invite and remove --no-mount.
-    # Create /srv/puddle owned by PUID:PGID and uncomment the lines below.
+    # To also show pools as folders, for other containers to use, create /srv/puddle owned by
+    # PUID:PGID, uncomment the lines below and choose "Storage box with folder" in the console.
+    # With invites, use an editor or reader invite instead.
     # See "Give another Docker container access to a pool" in the README.
     #  - /srv/puddle:/data/puddle:rshared
+    # command: start
     # devices: [/dev/fuse]
     # cap_add: [SYS_ADMIN]
     # security_opt: ["apparmor:unconfined"]
