@@ -394,6 +394,8 @@ impl Core {
         // Whoever opens a link must not end up with a file that they cannot see, or that
         // their shell runs, so `puddle get` refuses these names.
         ensure!(!path.rsplit('/').next().is_some_and(|n| n.starts_with('.')), "a link cannot be made for a file whose name starts with a dot");
+        // What is shown can be seconds behind the changes of others. Whoever opens the link keeps what it gives.
+        self.rebuild();
         let path = self.spelled(path);
         let snapshot = self.checkout();
         if snapshot.is_none() {
@@ -1446,5 +1448,24 @@ mod tests {
         box_node.stop(Instant::now() + Duration::from_secs(2)).await;
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_link_is_for_the_version_that_the_history_calls_current() {
+        use crate::node::testing::{Solo, stranger};
+        let solo = Solo::new("share-newest").await;
+        let (theirs, body) = (stranger(), |n: u8| FileBody::new(Hash::new([n]), 5000, [n; 32], [n; 32], false));
+        let arrives = |n: u8| solo.receive("log", crate::index::Record {
+            heads: vec![crate::index::Head { vv: crate::index::Vv::from([(1, n.into())]), mtime: 1, time: 1, author: theirs, body: Body::File(body(n)) }], past: vec![],
+        });
+        let shown = || solo.core.with_tree(|t| t.find("log").and_then(|n| match &n.kind { Kind::File(f) => Some(f.hash), _ => None }));
+        arrives(1);
+        wait_until("the first version is shown", || shown() == Some(body(1).hash)).await;
+        // What is shown changes a moment after the next one arrives.
+        arrives(2);
+        assert_eq!(shown(), Some(body(1).hash));
+        let made = solo.core.share("log", 1).await.unwrap();
+        assert_eq!(Link::decode(made["link"].as_str().unwrap()).unwrap().key, body(2).key);
+        solo.end().await;
     }
 }
