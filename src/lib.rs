@@ -166,6 +166,8 @@ pub fn ensure_may_recover(base: &Path, pool: iroh::EndpointId) -> Result<()> {
         let other = match home.join("config.json").try_exists() {
             Ok(false) => continue,
             Ok(true) => pool_id(&home),
+            // A file, such as the .DS_Store that Finder leaves.
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => continue,
             Err(e) => Err(e.into()),
         };
         let other = other.with_context(|| format!("the pool in {} cannot be read, so it is not known whether this device only stores \
@@ -496,6 +498,8 @@ mod tests {
 
         // Every pool here is asked, and one that cannot say which it is could be the one.
         let all = base.join("all");
+        std::fs::create_dir_all(all.join("pools")).unwrap();
+        std::fs::write(all.join("pools/.DS_Store"), b"finder").unwrap();
         let other = iroh::SecretKey::generate().public();
         for (name, cfg) in [("first", &admin), ("second", &store)] {
             let home = all.join("pools").join(name);
