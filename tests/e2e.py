@@ -1043,6 +1043,21 @@ def repairing(t):
     assert paths[box].read_bytes() == good
     t.ok("a missing file is brought back")
 
+    if (a.work / "photo.raw").exists():
+        damage(a, 5), damage(box, MB)
+        for n in (a, box):
+            n.run("verify", "--json")
+        until("alice makes a good copy from the readable one", lambda: paths[a].read_bytes() == good, 30)
+        until("it counts", lambda: a.status()["damaged"] == 0 and box.peer("alice")["files"] == 1, 30)
+        assert json.loads(box.cli("verify", "--repair", "--json"))["repaired"] == 1
+        t.ok("the readable copy of a file replaces a damaged encrypted one")
+        # Puddle removes the readable copy when it stops.
+        until("the copy counts again", lambda: a.peer("box")["files"] == 1)
+        a.stop()
+        a.start()
+        assert not (a.work / "photo.raw").exists()
+        until("they see each other", lambda: a.peer("box")["files"] == box.peer("alice")["files"] == 1, 30)
+
     damaged = {n: damage(n, at) for n, at in ((a, 5), (box, MB))}
     for n in (a, box):
         assert json.loads(n.run("verify", "--json").stdout)["corrupt"] == 1

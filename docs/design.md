@@ -241,11 +241,18 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   file there, or on one that stays. A version that the list had once, which `work.json` notes, and
   no longer has was replaced: its copy goes too, or an old or deleted file would come back for
   everybody. The note does not count for a list that came from its copy. A copy of a version
-  that the list never had is all there is of it, and is shared again like a changed file. Failed publications are retried. A file that cannot be
+  that the list never had is all there is of it, and is shared again like a changed file. If no
+  whole encrypted copy of a current version is known, here or on a device that is online, the
+  readable one is encrypted again, with the pool key that the listed copy was made with, so the
+  list does not change. Until then it counts as not shared, also for `puddle leave`. A copy of which
+  only the time changed, while others replaced or deleted its version, is no edit.
+  Failed publications are retried. A file that cannot be
   encrypted, as when the disk is full, is tried again after ten seconds and then after twice
   as long each time, up to ten minutes, or at once when it changes.
 - `work.json` lists the files in `work` with the version each started from, which is the
-  one its next version replaces. A change to one file is added to `work.log`, so that the
+  one its next version replaces. It also names the versions imported since the last one that is
+  known to be in `index.json`. After a crash the newest of them that the saved list has is what
+  the file started from. A change to one file is added to `work.log`, so that the
   list is not written in full for each file. The log starts with the hash of the `work.json`
   that it continues and counts for no other, so a version without it reads the list as it was
   last written in full. A clean stop writes the list in full and removes the log, which such

@@ -75,7 +75,7 @@ impl ListCache {
 pub(crate) struct SealGuard(#[allow(dead_code)] Vec<iroh_blobs::api::TempTag>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SealKind {
+pub(super) enum SealKind {
     File,
     Link,
     Manifest,
@@ -383,8 +383,15 @@ pub struct Staged {
 #[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     previous: Option<Key>,
+    /// The versions imported after `previous` and before this one, the oldest first. A
+    /// publication under way may have saved any of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    between: Vec<Key>,
     exec: bool,
 }
+
+/// More imports of one file than this during a single publication are not remembered.
+const BETWEEN_MAX: usize = 64;
 
 impl Staged {
     /// Whether the file was equal to `base` when it was last looked at.
@@ -407,21 +414,24 @@ impl Staged {
     /// As before the list with the last import was saved.
     #[cfg(test)]
     pub(super) fn unpublish(&mut self, previous: Option<Key>) {
-        self.pending = Some(Pending { previous, exec: false });
+        self.pending = Some(Pending { previous, between: vec![], exec: false });
     }
 
     fn recover(&mut self, record: Option<&Record>) {
         let Some(pending) = self.pending.take() else { return };
+        // What the list has of the versions that this one replaced in turn.
+        let current = |p: &&Key| record.is_some_and(|r| r.files().any(|f| f.plain == **p));
+        let started = pending.between.iter().rev().chain(&pending.previous).find(current).copied();
         // A crash may have occurred on either side of the index rename.
         let committed = record.is_some_and(|r| {
             let is = |f: &FileBody| Some(f.plain) == self.base && f.exec == pending.exec;
             // Others may have replaced it since. If what it replaced is still current, it is an
             // older version with the same contents that is in the history.
-            let replaced = pending.previous.is_some_and(|p| !r.files().any(|f| f.plain == p));
+            let replaced = pending.previous.is_some() && started.is_none();
             r.files().any(is) || replaced && r.past.iter().any(|p| is(&p.body))
         });
         if !committed {
-            self.base = pending.previous;
+            self.base = started.or(pending.previous);
             self.clean = None;
             self.known = false;
         }
@@ -1899,10 +1909,12 @@ impl Core {
     }
 
     /// The files that are not shared as they are, with the paths that the last scan passed
-    /// over: whatever is below those is not shared either.
+    /// over: whatever is below those is not shared either. One without an encrypted copy
+    /// counts too, or this device could leave the pool with all there is of it.
     fn count_unindexed(&self, found: &HashMap<String, Meta>) -> usize {
+        let gone = self.unencrypted(found).len();
         let st = self.state.read().unwrap();
-        found.iter().filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta))).count()
+        gone + found.iter().filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta))).count()
             + self.passed.load(Ordering::Relaxed)
     }
 
@@ -2018,7 +2030,7 @@ impl Core {
         let mut adopted = false;
         // Since when files have been changing without a pause long enough to share them.
         let mut busy: HashMap<String, Instant> = HashMap::new();
-        let mut failed = Failed::new();
+        let (mut failed, mut again) = (Failed::new(), Failed::new());
         while !self.tasks.stopping() {
             // Only editors publish. A storage member has no key, and a reader's files
             // would be ignored by everyone.
@@ -2030,6 +2042,7 @@ impl Core {
                     Ok(Ok(found)) => {
                         self.import(&found, &previous, &mut failed).await;
                         self.import_busy(&found, &mut busy).await;
+                        self.encrypt_again(&found, &mut again).await;
                         self.unindexed.store(self.count_unindexed(&found), Ordering::Relaxed);
                         self.settle(&found, false).await;
                         previous = found;
@@ -2151,10 +2164,91 @@ impl Core {
         let (f, _guard) = self.seal(&full).await?;
         let _gate = self.mount_gate.write().await;
         let Ok(now) = std::fs::symlink_metadata(&full) else { return Ok(()) };
-        if stat(&now) == meta && f.len() == meta.0 && !self.already_imported(path, meta) {
+        if stat(&now) == meta && f.len() == meta.0 && !self.already_imported(path, meta)
+            && !self.unchanged_and_replaced(path, meta, f.plain)
+        {
             self.import_one(path, &now, f, false);
         }
         Ok(())
+    }
+
+    /// Whether only the metadata of the copy at `path` changed, while others replaced or deleted
+    /// the version it holds. It then gives way like any other copy: written as an edit, it would
+    /// bring that version back for everybody.
+    fn unchanged_and_replaced(&self, path: &str, meta: Meta, plain: Key) -> bool {
+        let record = self.shown(path).0;
+        let mut st = self.state.write().unwrap();
+        let Some(file) = st.staged.get(path).filter(|s| s.base == Some(plain) && s.lost.is_none()) else { return false };
+        let exec = |m: &Meta| m.2.map(|(.., mode)| mode & 0o100 != 0);
+        let Some(r) = st.index.records.get(&record) else { return false };
+        if r.files().any(|f| f.plain == plain) { return false }
+        let old = st.replaced(&record, r).into_iter().find(|p| p.body.plain == plain).map(|p| p.body.exec);
+        // The history may have ended.
+        let was = old.or_else(|| file.clean.as_ref().filter(|_| file.known).and_then(exec));
+        if was.is_none() || was != exec(&meta) { return false }
+        let file = st.staged.get_mut(path).expect("just seen");
+        file.clean = Some(meta);
+        file.interim = None;
+        file.known = true;
+        true
+    }
+
+    /// The clean copies in the work folder of which no encrypted copy is known, here or on a
+    /// device that is online: the store was lost, or files were deleted from it. Only
+    /// current versions count. Each comes with the version as the list has it.
+    fn unencrypted(&self, found: &HashMap<String, Meta>) -> Vec<(String, Meta, FileBody)> {
+        let shown: Vec<String> = found.keys().map(|p| self.shown(p).0).collect();
+        let st = self.state.read().unwrap();
+        found.iter().zip(shown).filter_map(|((path, meta), record)| {
+            let base = st.staged.get(path).filter(|s| s.clean == Some(*meta))?.base?;
+            let f = st.index.records.get(&record)?.files().find(|f| f.plain == base && !f.is_link())?;
+            let there = |h: &Hash| st.holds_blob(h) || st.backed_up(h);
+            // Until its list of chunks is read, nothing is known of them.
+            let unread = f.is_chunked() && !st.chunks.contains_key(&f.hash);
+            let gone = if unread { !there(&f.hash) } else { !st.has_file(f) && !st.file_backed_up(f) };
+            gone.then(|| (path.clone(), *meta, f.clone()))
+        }).collect()
+    }
+
+    /// Encrypt again what only the work folder still has.
+    async fn encrypt_again(&self, found: &HashMap<String, Meta>, failed: &mut Failed) {
+        failed.retain(|p, (meta, ..)| found.get(p) == Some(meta));
+        for (path, meta, listed) in self.unencrypted(found) {
+            if self.tasks.stopping() { return }
+            let wait = match failed.get(&path) {
+                Some((_, next, _)) if *next > Instant::now() => continue,
+                Some((.., wait)) => (*wait * 2).min(RETRY_MAX),
+                None => RETRY,
+            };
+            if let Err(e) = self.encrypt_one_again(&path, &listed).await {
+                if !self.tasks.stopping() { tracing::warn!(path, "cannot encrypt a file again: {e:#}") }
+                failed.insert(path, (meta, Instant::now() + wait, wait));
+            } else {
+                failed.remove(&path);
+            }
+        }
+    }
+
+    /// The list names the encrypted copy made with the pool key of that time, so each key is
+    /// tried, the current one first. Nothing changes in the list.
+    async fn encrypt_one_again(&self, path: &str, listed: &FileBody) -> Result<()> {
+        let keys: Vec<Key> = {
+            let current = self.pool_key();
+            let members = self.members.read().unwrap();
+            let older = members.ring.iter().filter(|(id, _)| current.is_none_or(|c| c.0 != **id)).map(|(_, k)| *k);
+            current.iter().map(|c| c.1).chain(older).collect()
+        };
+        let full = self.set.work.join(path);
+        for key in keys {
+            let (f, _guard) = self.seal_with(&full, SealKind::File, &key).await?;
+            if f.hash == listed.hash {
+                tracing::info!(path, "encrypted a file again, since its encrypted copy was gone");
+                self.publish_soon();
+                return Ok(());
+            }
+            ensure!(f.plain == listed.plain, "it is changing");
+        }
+        anyhow::bail!("no key of this pool makes the encrypted copy that the list names")
     }
 
     /// Share files that have been changing for long. Otherwise a recording or a log would be
@@ -2300,11 +2394,19 @@ impl Core {
         st.mine.extend(blobs);
         // Several imports can finish while the same publication is failing.
         // Replay against the last published base, not an intermediate edit.
-        let previous = st.staged.get(path).and_then(|s| s.pending.as_ref()).map_or(base, |p| p.previous);
+        let (previous, between) = match st.staged.get(path).and_then(|s| s.pending.as_ref()) {
+            Some(p) => {
+                let mut between = p.between.clone();
+                between.extend(base.filter(|b| between.last() != Some(b) && *b != f.plain));
+                if between.len() > BETWEEN_MAX { between.remove(0); }
+                (p.previous, between)
+            }
+            None => (base, vec![]),
+        };
         let staged = Staged {
             base: Some(f.plain),
             clean: Some(meta),
-            pending: Some(Pending { previous, exec: f.exec }),
+            pending: Some(Pending { previous, between, exec: f.exec }),
             // Finished with the same contents, it is still a version that only stood in.
             interim: None,
             since: Instant::now(),
@@ -2341,7 +2443,11 @@ impl Core {
 
     async fn seal_as(&self, src: &Path, kind: SealKind) -> Result<(FileBody, SealGuard)> {
         let (_, key) = self.pool_key().context("this device does not have the pool's key")?;
-        let secret = crypto::derive(&key, "files");
+        self.seal_with(src, kind, &key).await
+    }
+
+    pub(super) async fn seal_with(&self, src: &Path, kind: SealKind, key: &Key) -> Result<(FileBody, SealGuard)> {
+        let secret = crypto::derive(key, "files");
         if kind == SealKind::File {
             let len = std::fs::metadata(src).with_context(|| format!("stat {}", src.display()))?.len();
             if chunks::average(len).is_some() {
@@ -2373,7 +2479,12 @@ impl Core {
         self.store.tags().set(blob_tag(&hash), raw(hash)).await?;
         let bytes = crypto::sealed_size(sealed.size);
         let item = Item { bytes, complete: true, used: Instant::now() };
-        self.state.write().unwrap().blobs.insert(hash, item);
+        {
+            let mut st = self.state.write().unwrap();
+            st.blobs.insert(hash, item);
+            // The store put the new file in the place of the old one.
+            st.damaged.remove(&hash);
+        }
         anyhow::Ok((FileBody::new(hash, sealed.size, sealed.key, sealed.plain, false), SealGuard(vec![tag])))
     }
 
@@ -4231,7 +4342,7 @@ mod tests {
         let staged = Staged {
             base: Some([2; 32]),
             clean: Some(meta),
-            pending: Some(Pending { previous: Some([1; 32]), exec: true }),
+            pending: Some(Pending { previous: Some([1; 32]), between: vec![], exec: true }),
             since: Instant::now(),
             interim: None,
             generation: 5,
@@ -4283,6 +4394,34 @@ mod tests {
     fn missing_work_folder_is_not_an_empty_scan() {
         let root = std::env::temp_dir().join(format!("puddle-missing-{}", rand::random::<u64>()));
         assert!(scan(&root).is_err());
+    }
+
+    #[test]
+    fn a_crash_after_several_imports_finds_the_one_that_was_saved() {
+        let file = |n: u8| FileBody::new(Hash::new([n]), 4, [n; 32], [n; 32], false);
+        let me = SecretKey::generate().public();
+        let imported = |base: u8| Staged {
+            base: Some([base; 32]),
+            clean: Some(Meta(4, 12, None)),
+            pending: Some(Pending { previous: Some([1; 32]), between: vec![[2; 32], [3; 32]], exec: false }),
+            since: Instant::now(),
+            interim: None,
+            generation: 5,
+            known: true,
+            lost: None,
+        };
+        for saved in 1..=3u8 {
+            // The last save is new, or had the contents of an older version again.
+            for base in [4, 9] {
+                let mut index = Index::default();
+                for (n, over) in [(9, None), (1, Some([9; 32])), (2, Some([1; 32])), (3, Some([2; 32]))] {
+                    if n == 9 || n <= saved { index.write_over("f", over, me, Body::File(file(n)), 1, 1); }
+                }
+                let mut staged = imported(base);
+                staged.recover(index.records.get("f"));
+                assert_eq!((staged.base, staged.is_clean()), (Some([saved; 32]), false), "version {saved} saved, then {base}");
+            }
+        }
     }
 
     #[test]
