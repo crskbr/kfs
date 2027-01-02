@@ -274,7 +274,7 @@ struct State {
     /// Blobs named by each snapshot manifest read so far.
     snapshots: HashMap<Hash, Snapshot>,
     /// Unique `(chunk hash, sealed size)` pairs named by each chunk list read so far.
-    chunks: HashMap<Hash, Vec<(Hash, u64)>>,
+    chunks: storage::ChunkRefs,
     /// Wanted blobs of editors who left or were removed, kept on storage devices for at
     /// least 30 days and while any remaining editor might not understand chunked files.
     departed_wanted: HashMap<Hash, u64>,

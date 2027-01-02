@@ -220,6 +220,61 @@ pub struct Item {
     pub used: Instant,
 }
 
+/// Count shared chunks once when rebuilding wanted, including chunks that
+/// occur repeatedly in the same list. List contents are immutable after insertion.
+#[derive(Default)]
+pub(super) struct ChunkRefs {
+    lists: HashMap<Hash, Vec<(Hash, u64)>>,
+    refs: HashMap<Hash, (u64, usize)>,
+    inconsistent: bool,
+}
+
+impl std::ops::Deref for ChunkRefs {
+    type Target = HashMap<Hash, Vec<(Hash, u64)>>;
+    fn deref(&self) -> &Self::Target { &self.lists }
+}
+
+impl ChunkRefs {
+    fn forget(refs: &mut HashMap<Hash, (u64, usize)>, chunks: &[(Hash, u64)]) {
+        for (hash, _) in chunks {
+            let count = &mut refs.get_mut(hash).expect("indexed chunk").1;
+            *count -= 1;
+            if *count == 0 { refs.remove(hash); }
+        }
+    }
+
+    pub(super) fn insert(&mut self, list: Hash, chunks: Vec<(Hash, u64)>) {
+        if let Some(old) = self.lists.get(&list) { Self::forget(&mut self.refs, old); }
+        for &(hash, size) in &chunks {
+            let (known, n) = self.refs.entry(hash).or_insert((size, 0));
+            self.inconsistent |= *known != size;
+            *n += 1;
+        }
+        self.lists.insert(list, chunks);
+    }
+
+    fn keep_lists(&mut self, live: &HashSet<Hash>) {
+        self.lists.retain(|h, chunks| {
+            if live.contains(h) { return true }
+            Self::forget(&mut self.refs, chunks);
+            false
+        });
+        shrink_map(&mut self.lists);
+        shrink_map(&mut self.refs);
+        if self.lists.is_empty() { self.inconsistent = false; }
+    }
+
+    fn add_wanted(&self, wanted: &mut HashMap<Hash, u64>) -> usize {
+        // With disagreeing sizes preserve the full computation's iteration order.
+        if self.inconsistent {
+            wanted.extend(self.lists.values().flatten().copied());
+            return self.lists.values().map(Vec::len).sum();
+        }
+        wanted.extend(self.refs.iter().map(|(&h, &(size, _))| (h, size)));
+        self.refs.len()
+    }
+}
+
 /// Keep the accounting beside the map. Only timestamps may change in place.
 #[derive(Default)]
 pub(super) struct Blobs {
@@ -1002,12 +1057,11 @@ impl Core {
                     live_lists.insert(f.hash);
                 }
             }
-            st.chunks.retain(|h, _| live_lists.contains(h));
-            shrink_map(&mut st.chunks);
+            st.chunks.keep_lists(&live_lists);
             if live_lists.iter().any(|h| !st.chunks.contains_key(h)) {
                 known = false;
             }
-            wanted.extend(st.chunks.values().flatten().copied());
+            st.chunks.add_wanted(&mut wanted);
         }
         wanted.retain(|_, size| *size <= MAX_FILE);
         let past: HashSet<Hash> = if storage {
@@ -1090,7 +1144,7 @@ impl Core {
         let list = Arc::new(chunks::decode(&plain, f.len())?);
         self.chunk_lists.lock().unwrap().insert(f.hash, list.clone());
         let mut st = self.state.write().unwrap();
-        st.chunks.entry(f.hash).or_insert_with(|| list.compact());
+        if !st.chunks.contains_key(&f.hash) { st.chunks.insert(f.hash, list.compact()); }
         Ok(list)
     }
 
@@ -3046,6 +3100,31 @@ mod tests {
         }
         assert_eq!(batches.len(), 101);
         assert_eq!(batches.concat(), files);
+    }
+
+    #[test]
+    fn historical_lists_visit_shared_chunks_once() {
+        let mut lists = ChunkRefs::default();
+        let shared = Hash::new("shared");
+        let mut live = HashSet::new();
+        for i in 0..100u64 {
+            let h = Hash::new(i.to_le_bytes());
+            lists.insert(h, vec![(shared, 10); 100]);
+            if i % 2 == 0 { live.insert(h); }
+        }
+        let check = |lists: &ChunkRefs| {
+            let mut wanted = HashMap::new();
+            let visits = lists.add_wanted(&mut wanted);
+            assert_eq!(wanted, lists.values().flatten().copied().collect());
+            visits
+        };
+        assert_eq!(check(&lists), 1);
+        lists.keep_lists(&live);
+        assert_eq!(check(&lists), 1);
+        lists.insert(*live.iter().next().unwrap(), vec![(shared, 9)]);
+        assert!(check(&lists) > 1);
+        lists.keep_lists(&HashSet::new());
+        assert_eq!(check(&lists), 0);
     }
 
     #[test]
