@@ -448,6 +448,20 @@ fn waiting_for_an_offline_admin_is_unavailable() {
 }
 
 #[test]
+fn leave_warns_about_unsaved_recovery_code() {
+    let app = App::new();
+    app.create();
+    app.start();
+    let code = app.home().join("recovery.key");
+    fs::write(&code, b"test").unwrap();
+    let leave = |force| app.engine.leave("test".into(), text(app.dir.path()), force);
+    assert!(matches!(leave(false), Err(UnsafeLeave { recovery: true, .. })));
+    assert!(code.exists());
+    leave(true).unwrap();
+    assert!(!code.exists());
+}
+
+#[test]
 fn leave_empty_pool_without_force() {
     let app = App::new();
     app.create();

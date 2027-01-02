@@ -336,9 +336,9 @@ impl Engine {
         let name = embedded::nfc(&name);
         let pool = self.sessions.lock().unwrap().get(&name).cloned();
         // Nothing can be added from here on, unless the pool stays.
-        let journal = if force { None } else { self.waiting(&name).ok().flatten() };
+        let journal = if embedded::retired(&self.base, &name)? { None } else { self.waiting(&name)? };
         if let Some(journal) = &journal && !journal.close()? {
-            return Err(EngineError::UnsafeLeave { only_here: 0, last_copies: 0, unindexed: journal.count()? });
+            return Err(EngineError::Waiting);
         }
         if let Some(pool) = pool {
             pool.guard(|| {

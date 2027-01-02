@@ -29,7 +29,7 @@ struct FileInfo: Decodable {
     let kept: Bool?
     let inherited: Bool?
     let keepStatus: String?
-    /// "stored", "copying", "saving" or "missing".
+    /// "stored", "short", "copying", "saving" or "missing".
     let state: String
     let summary: String
     let detail: String

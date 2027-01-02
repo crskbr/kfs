@@ -552,12 +552,12 @@ A restore is a change like any other, so it shows in the history too.
 
 ## Where a file is
 
-    puddle info docs/cat.jpg        # is it on a storage device, who else has it, its versions
+    puddle info docs/cat.jpg        # does it meet the copy target, who has it, its versions
     puddle info ~/puddle/family/docs   # a full path works too; a folder lists what is not there yet
 
-A file counts as on a storage device once one reports a full copy of the exact version you
-see. A storage device that is offline still counts, for 30 days after it was last heard
-from; Puddle says when that was. An edit you just made does not count until it is copied too.
+File Info counts a version as stored when every part has the pool’s required number of
+stable copies. It counts reports from offline devices for 30 days after they were last
+heard from. An edit you just made does not count until it meets the target too.
 
 In the Mac app, drop a file on the window or choose File Info from the pool's menu. To
 right-click a file in Finder and choose Puddle Info and History, first click Turn On in the Puddle
