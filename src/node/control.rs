@@ -516,7 +516,7 @@ impl Core {
 
     /// The versions of one file, or what was deleted or replaced below a folder.
     pub(crate) fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
-        let now = now_ms();
+        let now = self.history_time();
         let m = self.members.read().unwrap();
         let keep = m.view.keep();
         let st = self.state.read().unwrap();
@@ -542,7 +542,7 @@ impl Core {
     /// Bring back a version of a file, or every deleted file below a folder.
     pub(crate) async fn restore(&self, path: &str, version: Option<String>) -> Result<Vec<String>> {
         self.must_edit()?;
-        let (keep, now) = (self.keep_history(), now_ms());
+        let (keep, now) = (self.keep_history(), self.history_time());
         // No change may be made through the mount meanwhile.
         let _gate = self.mount_gate.write().await;
         let chosen: Vec<(String, FileBody, u64)> = {
@@ -575,10 +575,11 @@ impl Core {
         for (p, ..) in chosen {
             self.drop_staged(p)?;
         }
+        let shown: Vec<_> = chosen.iter().map(|(p, ..)| self.shown(p)).collect();
         self.edit(|index, me, now| {
-            for (p, f, mtime) in chosen {
+            for ((p, f, mtime), (record, plain)) in chosen.iter().zip(&shown) {
                 Self::put_dirs(index, p, me, now);
-                index.write(p, me, Body::File(f.clone()), *mtime, now);
+                index.restore(p, plain.filter(|_| record == p), me, f.clone(), *mtime, now);
             }
         });
         self.rebuild();

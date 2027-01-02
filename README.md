@@ -548,7 +548,8 @@ file is large. A large file shares its unchanged parts with the versions before 
 takes only the space of what changed. If large files change often, a shorter time saves space.
 
 Any leading part of a version id works. `puddle history --json` prints the same data as JSON.
-A restore is a change like any other, so it shows in the history too.
+A restore is a change like any other, so it shows in the history too. Conflict copies of the file
+stay.
 
 ## Where a file is
 

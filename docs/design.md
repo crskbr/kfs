@@ -40,13 +40,24 @@ modified time, an author, and a file, a folder or a deletion. When records merge
 Clocks never decide which edit survives. They only choose which conflicting version keeps the
 plain name: the newest, except that a version some online device can serve goes before one
 that none can. A conflict name that would be too long, or that a file already has, is changed
-until the version can be shown.
+until the version can be shown. Restoring an old version replaces the one that is shown, and
+other conflicting ones stay. The restored one keeps the plain name, so it may get a later time than it had.
 
 A device counts its own edits in version vectors under a random name. The name belongs to one
 copy of the pool's data: a copy restored from a backup gets a new one, or it would reuse old
 numbers and others would take its edits for ones they have already replaced. It is recognised
-by the inode of `life.json`. Rolling back a whole disk or virtual machine is not noticed. The
-same copy must not sign member operations either, see [Members](#members).
+by the inode of `life.json`. A number says that its author had seen all lower ones. So a change
+that leaves a version of the same name alone, such as deleting one of two conflict copies, is
+counted under a second name, which that device uses for that file only. Puddle up to 0.4.1 did
+not do that. Where its numbers claim too much, a version may come back as a conflict copy after
+it was replaced, which is better than losing one.
+
+**Rolling back a whole disk or virtual machine is not noticed, and can lose edits without a trace.** The
+device reuses its old numbers, so others take what is written there for versions they have
+already replaced, and it is not in the history either. That lasts until the device has heard
+from a member that has its latest numbers. After a rollback, let it connect before anything writes to
+the pool. Files that other devices have are not affected. A copy of the pool's folder put back from a backup is safe. It must not
+sign member operations before it has heard from another member, see [Members](#members).
 
 Replaced and deleted versions are kept for 90 days, without a limit on their number: with one,
 a program that saves every few seconds pushed out the last good version within minutes. The
@@ -54,8 +65,13 @@ number of days is an operation in the member log, so that every device applies t
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
-the time that other members' announcements show. A device drops old versions only while
-members that are online agree on the time, unless it is the only member. The newest
+the time that other members' announcements show. A clock that is before the time this Puddle was
+built is plainly wrong, as on a board without a battery. The device then goes on from its own
+last change. This does not help a device without a change of its own here that hears from nobody,
+if its build is older than the keep time: what is replaced there is dated to the build, and expires
+once the time is right. A device drops old versions only while
+members that are online agree on the time, unless it is the only member. Until then it also
+shows and restores all of them. The newest
 announcement of a device wins, so one whose clock was ahead continues from its own last
 announcement, which other members send back to it.
 
