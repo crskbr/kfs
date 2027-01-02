@@ -650,6 +650,25 @@ A removed device gets no further changes and keeps every file it already had. It
 it was removed when it next tries to reach the pool. It can save its files with
 `puddle leave`.
 
+If `puddle status` or the Mac app says that a device was removed but **is still a member**, remove
+it again. This can happen after you use the recovery code on two devices that cannot reach each
+other, or restore an admin device from a backup. Use the recovery code on one device at a time.
+
+A device can also show that the others do not have it in their member list. Start every device of
+the pool once, so that they can catch up. If it still says so, its invite stopped counting because
+the device that made the invite, or the one that accepted it, was removed. Run `puddle leave`, which
+saves the files, and join again with a new invite.
+
+### After restoring a device from a backup
+
+Let the device reach another device of the pool first. Until then it cannot invite, remove or
+change settings of the pool, because it does not know what changed since the backup. Your files
+are available meanwhile. If no other device is left, run:
+
+    puddle members --alone
+
+Never use this while another device still exists, even if it is switched off. It can undo removals.
+
 ## Recover a pool
 
 Use the recovery code when every admin device is lost, or a new device needs to become

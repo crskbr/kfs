@@ -55,6 +55,7 @@ pub const OWN_FILES: &[&str] = &[
     "nfs.sock",
     "life.json",
     "life.tmp",
+    "restored.json",
     "recovery.key",
     "backup.json",
     "orders-passkeys.json",

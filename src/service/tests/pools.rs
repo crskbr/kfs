@@ -432,6 +432,63 @@ fn answer(state: &Mutex<Fake>, req: &TestReq) -> TestReply {
     }
 }
 
+#[derive(Clone)]
+struct Written(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Written {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+/// One that has a welcome already, and one that was unlinked since the order was signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_takes_no_welcome_does_not_keep_it_from_the_others() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let (url, server) = start_server(move |req| {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let device = body["device_key"].as_str().unwrap().to_owned();
+        let reply = match device.as_str() {
+            "known" => TestReply::status(409, "Conflict"),
+            "unlinked" => TestReply::json(404, "Not Found", &serde_json::json!({ "error": "Not found." })),
+            "proxy" => TestReply::bytes(404, "Not Found", "text/html", b"<h1>Not found</h1>"),
+            "busy" => TestReply::status(503, "Service Unavailable"),
+            _ => TestReply::status(204, "OK"),
+        };
+        seen.lock().unwrap().push(device);
+        async move { reply }
+    }).await;
+    let home = scratch("skips");
+    std::fs::create_dir_all(&home).unwrap();
+    let client = build_client().unwrap();
+    let mailbox = orders_client::HttpMailbox { client: &client, base_url: &url, token: "t" };
+    let id = Hex32([5; 32]);
+    let list = |names: &[&str]| names.iter().map(|n| (n.to_string(), "sealed".to_string())).collect::<Vec<_>>();
+    pools::mark_due(&home, &id).unwrap();
+    // Anything else is tried again later.
+    for name in ["busy", "proxy"] {
+        assert!(mailbox.send_welcomes(&home, &id, list(&[name])).await.is_err());
+        assert_eq!(pools::due(&home), [id]);
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let out = Written(log.clone());
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || out.clone()).finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+    mailbox.send_welcomes(&home, &id, list(&["known", "unlinked", "new"])).await.unwrap();
+    drop(logging);
+    assert_eq!(*sent.lock().unwrap(), ["busy", "proxy", "known", "unlinked", "new"]);
+    // Nobody tries those again, so the log says which they were.
+    let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+    let warned = |name: &str| log.lines().any(|l| l.contains("WARN") && l.contains(&format!("{name:?}")));
+    assert!(warned("known") && warned("unlinked") && !warned("new"), "{log}");
+    assert!(pools::due(&home).is_empty());
+    server.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// Four devices that run the whole time without a pool. One order makes a pool on the first
 /// and puts the next two in it, another adds the fourth, and a third removes a device.
 #[tokio::test(flavor = "multi_thread")]
