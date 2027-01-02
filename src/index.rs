@@ -1110,6 +1110,9 @@ impl Tree {
 }
 
 #[cfg(test)]
+mod model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use iroh::SecretKey;
