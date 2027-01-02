@@ -2101,6 +2101,34 @@ def leaving(t):
         b.stop()
 
 
+def leaving_unmerged(t):
+    """A storage device holds the contents but cannot name them: `puddle leave` waits for a device with the key."""
+    a = t.node("alice").create().start()
+    box = t.admit(a, t.node("box"), "storage")
+    b = t.admit(a, t.node("bob", flags=[]))
+    b.stop()
+    (a.work / "note.txt").write_text("written while bob is away")
+    until("the box holds a copy", lambda: a.status()["only_here"] == 0 and a.status()["unindexed"] == 0, 60)
+
+    def leave():
+        return subprocess.run([BIN, "--home", str(a.home), "leave", "--files-to", str(a.dir)],
+                              env=a.env(), capture_output=True, text=True, timeout=120)
+
+    r = leave()
+    assert r.returncode and "have not reached another device" in r.stderr and "--force" in r.stderr, r.stderr
+    assert not (a.home / "leaving").exists()
+    t.ok("leave refuses while only a storage device has copies of a new file")
+
+    b.start()
+    left = []
+    until("bob has the list, and alice can leave", lambda: left.append(leave()) or left[-1].returncode == 0, 90)
+    assert (a.dir / "e2e (left puddle)/note.txt").read_text() == "written while bob is away"
+    a.proc.wait(30)
+    a.proc = None
+    until("bob still knows the file", lambda: b.status()["files"] == 1 and len(b.status()["peers"]) == 1)
+    t.ok("once another editor has them, leave goes ahead and the pool keeps the file")
+
+
 def leaving_interrupted(t):
     """A leave that is killed halfway loses nothing, nor do names a disk cannot tell apart."""
     a = t.node("alice").create().start()
@@ -3716,7 +3744,7 @@ def shared_root(t):
             shutil.rmtree(sockdir, ignore_errors=True)
 
 
-SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_interrupted,
+SCENARIOS = [enrollment, enrollment_approval, enrollment_via_storage, shared_root, chunked, phone, storage_policy, offloading, keeping, sharing, editing, conflicts, history, long_history, storage, spread_storage, growing_storage, repairing, dot_names, open_files, file_info, links, invites, removing, recovery, leaving, leaving_unmerged, leaving_interrupted,
              every_pool, sign_in_key, join_at_start, docker_entrypoint, snapshots, tag_replication, swarming, crashing, coming_back, publication_crash, replicating, replicating_many,
              offline_files, offline_partial, storage_full, settings, mass_deletion, mass_overwrite]
 if sys.platform == "linux":
