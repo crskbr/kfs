@@ -734,7 +734,9 @@ fn damage_journal(app: &App, pages: std::ops::Range<usize>) {
     let mut bytes = fs::read(&path).unwrap();
     let end = bytes.len().min(pages.end * 4096);
     if let Some(part) = bytes.get_mut(pages.start * 4096..end) { part.fill(0xa5) }
-    fs::write(&path, bytes).unwrap();
+    // In place: a running app that finds the file empty for a moment would start a new one in it.
+    use std::os::unix::fs::FileExt;
+    fs::File::options().write(true).open(&path).unwrap().write_all_at(&bytes, 0).unwrap();
 }
 
 #[test]
@@ -752,7 +754,12 @@ fn a_damaged_journal_is_set_aside_and_new_changes_go_on() {
         let waiting = || app.engine.files_waiting("test".into()).unwrap();
         // Also before the pool runs.
         let lost = if running { 1 } else { 2 };
-        assert_eq!(waiting(), FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged), only_damaged: true });
+        until(|| {
+            let now = waiting();
+            // A running app may be setting it aside right now, but never hides that something is lost.
+            assert_eq!(now.changes, lost, "{now:?}");
+            now == FilesWaiting { changes: lost, problem: Some(EngineError::ChangeDamaged), only_damaged: true }
+        });
         assert!(asides() > 0);
         let p = if running { app.engine.sessions.lock().unwrap()["test"].clone() } else { app.start() };
         app.create_in(&c, "root", "later", Some(b"later")).unwrap();
