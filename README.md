@@ -1030,13 +1030,13 @@ file. What differs is how each is set up, which you also choose in the console:
 - **Computer** shows the folder too, and stores copies for the pool only when there aren't enough
   servers that hold them or have room. It is for a computer that stays in one place and is usually
   on. Files move from it to the servers: a server with room makes its own copy, and the computer
-  keeps its copy until enough servers have one. In Replicate it then keeps the file while it has
+  gives up its copy only once enough **servers** have shown theirs, a few minutes after it stops
+  counting it. Servers that are nearly full can leave files on computers. In Replicate it then keeps the file while it has
   room, for quick access, and drops it when it needs the space; in Extend it drops it at once. Its
   copies count toward the target meanwhile. Choose Portable for a computer that is often off or
   moves around. A device added as a computer stores copies like a server until you choose **Leave
   copies to servers** on its page, which appears once it has joined. A computer whose Puddle is too
-  old to know this works like an Always-on server. While any device that keeps copies runs such a
-  version, computers keep more than they need.
+  old to know this works like an Always-on server.
 - **Portable** shows the folder and keeps recently used files until it needs space and enough other
   devices report copies. Its own copies do not count. Phones are always Portable.
   On a computer, turn on **Download every file** on the device's page to have the whole pool there

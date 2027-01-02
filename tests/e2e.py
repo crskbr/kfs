@@ -807,6 +807,7 @@ def spread_storage(t):
     writer.cli("set", "--availability", "unstable", "--mode", "extend", "--acknowledge-risk")
     def holder(name, computer):
         node = t.node(name, flags=["--cache", "20M"])
+        node.extra_env.update({"PUDDLE_TEST_RECENT_SECS": "2", "PUDDLE_TEST_WITHDRAWN_SECS": "5"})
         t.admit(writer, node, "storage")
         if computer:
             node.stop()
@@ -822,6 +823,9 @@ def spread_storage(t):
     until("the server holds every file too", lambda: server.status()["cached"] == total, 60)
     assert writer.peer("computer")["fallback"] and not writer.peer("server")["fallback"]
     t.ok("a server takes its own copy of what a computer holds")
+    until("the computer lets the files go", lambda: computer.status()["cached"] == 0, 60)
+    assert server.status()["cached"] == total and writer.status()["copies"]["short_bytes"] == 0
+    t.ok("and the computer then gives up its own")
 
 def growing_storage(t):
     """Two boxes are nearly full. A third one makes room for new files with two copies each."""

@@ -37,10 +37,6 @@ pub struct Saved {
     /// Older puddle versions ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<bool>,
-    /// A change of `fallback` that other members may not all have heard. Kept, so that a restart
-    /// does not forget that nothing may be dropped yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_pending: Option<bool>,
 }
 
 pub fn valid_cache_days(days: u32) -> bool {

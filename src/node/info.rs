@@ -216,7 +216,7 @@ impl Core {
                 let peers = boxes.iter().filter_map(|b| b.peer)
                     .filter(|p| p.remembered(now) && !st.pending.contains_key(&p.ann.addr.id));
                 let least = blobs.iter().map(|(h, _)| {
-                    usize::from(stable && mine(h)) + st.copies(peers.clone(), h).count()
+                    usize::from(stable && mine(h) && !st.withdrawn.contains_key(h)) + st.copies(peers.clone(), h).count()
                 }).min().unwrap_or(0);
                 let (state, detail) = if stable && blobs.iter().all(|(h, _)| mine(h)) {
                     (Safety::Stored, "This device has this exact version.".into())
