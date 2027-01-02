@@ -6,7 +6,7 @@
 //!
 //! A version of Puddle that does not know the log reads the list as it was last written in
 //! full. That is what a crash left behind before there was a log.
-use std::{collections::HashMap, fs::File, io::Write, path::Path};
+use std::{collections::HashMap, fs::File, io::Write, path::Path, time::Duration};
 
 use anyhow::Result;
 
@@ -15,6 +15,9 @@ use crate::{config::{write_durable, write_private}, crypto::Key};
 
 /// When the log is longer than this, the list is written in full again.
 const LOG_MAX: u64 = 1 << 20;
+
+/// How long files that a restored list does not know wait for the lists of other devices.
+const LOST_WAIT: Duration = Duration::from_secs(120);
 
 fn header(list: &[u8]) -> String {
     format!("{}\n", blake3::hash(list).to_hex())
@@ -75,26 +78,36 @@ impl Core {
     /// version the list does not know under its name is then all there is of it. It counts
     /// as changed from here on: it is shared again, and is not a copy that may go. That is
     /// on the disk before anything else happens, for a start after this one.
+    ///
+    /// Any other list can lack a version too, if a crash undid its last change. Then a version
+    /// counts that is there under another name, as after the renaming of a folder.
+    ///
+    /// What the list has now is marked as known. Changes from others can take it out later.
     pub(super) fn recover_staged(&self) {
-        if !super::list_copy::unfinished(&self.set.home) {
-            return;
-        }
+        let restored = super::list_copy::unfinished(&self.set.home);
         let clean: Vec<(String, Key)> = {
             let st = self.state.read().unwrap();
             st.staged.iter().filter(|(_, s)| s.is_clean()).filter_map(|(path, s)| Some((path.clone(), s.base?))).collect()
         };
-        let unknown: Vec<String> = clean.into_iter().filter(|(path, base)| {
-            let record = self.shown(path).0;
-            let st = self.state.read().unwrap();
-            !st.index.records.get(&record).is_some_and(|r| super::storage::kept(&st, [r], *base).is_some())
-        }).map(|(path, _)| path).collect();
+        let mut elsewhere = None;
+        let (known, unknown): (Vec<_>, Vec<_>) = clean.into_iter().partition(|(path, base)| {
+            if restored { self.list_has(path, *base) } else { self.copy_kept(path, &mut elsewhere).is_some() }
+        });
+        {
+            let mut st = self.state.write().unwrap();
+            for (path, _) in &known {
+                if let Some(file) = st.staged.get_mut(path) {
+                    file.known = true;
+                }
+            }
+        }
         if unknown.is_empty() {
             return;
         }
-        tracing::warn!(files = unknown.len(), "the restored file list does not know some files in the work folder; sharing them again");
+        tracing::warn!(files = unknown.len(), "the file list does not know some files in the work folder; sharing them again");
         {
             let mut st = self.state.write().unwrap();
-            for path in &unknown {
+            for (path, _) in &unknown {
                 if let Some(file) = st.staged.get_mut(path) {
                     file.forget_clean();
                 }
@@ -103,6 +116,35 @@ impl Core {
         self.unindexed.fetch_add(unknown.len(), std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = self.persist_staged(true) {
             tracing::warn!("saving the list of files being edited: {e:#}");
+        }
+    }
+
+    /// Whether the file list has a version under the name of the file at `path`.
+    fn list_has(&self, path: &str, plain: Key) -> bool {
+        let record = self.shown(path).0;
+        let st = self.state.read().unwrap();
+        st.index.records.get(&record).is_some_and(|r| {
+            r.files().chain(st.replaced(&record, r).into_iter().map(|p| &p.body)).any(|f| f.plain == plain)
+        })
+    }
+
+    /// Look again at the files whose versions the list did not have at the start. The list of
+    /// another device can have them, or say that they were deleted. So for a while they wait
+    /// for the lists of the others; after that they are shared.
+    pub(super) fn review_lost(&self) {
+        let lost: Vec<(String, Key)> = {
+            let st = self.state.read().unwrap();
+            st.staged.iter().filter(|(_, s)| s.lost.is_some()).filter_map(|(path, s)| Some((path.clone(), s.base?))).collect()
+        };
+        if lost.is_empty() {
+            return;
+        }
+        let wait = self.copied.recovering() && self.started.elapsed() < LOST_WAIT;
+        for (path, base) in lost {
+            let found = self.list_has(&path, base);
+            if let Some(file) = self.state.write().unwrap().staged.get_mut(&path) {
+                if found { file.found() } else if !wait { file.lost = None }
+            }
         }
     }
 
@@ -379,6 +421,9 @@ mod tests {
             let mut st = core.state.write().unwrap();
             st.index.records.remove("g");
             st.index.records.insert("f".into(), old);
+            for file in st.staged.values_mut() {
+                file.known = false;
+            }
         }
         core.rebuild();
         assert!(core.drop_staged("g").is_err() && core.drop_staged("f").is_err(), "the only copies");
@@ -453,5 +498,128 @@ mod tests {
         assert_eq!(std::fs::read_to_string(work.join("moved/g")).unwrap(), "changed");
         assert!(core.with_tree(|t| t.find("dir/f").is_some()));
         end(home, core).await;
+    }
+
+    /// Contents that the store keeps in a file, and which its name decides.
+    fn big(name: &str) -> Vec<u8> {
+        blake3::hash(name.as_bytes()).as_bytes().repeat(2000)
+    }
+
+    /// Replace the record of `f` by one that says nothing of the version it had.
+    fn forget(core: &Core, body: crate::index::Body) {
+        let mut st = core.state.write().unwrap();
+        let record = st.index.records.get_mut("f").unwrap();
+        record.heads[0].body = body;
+        record.past.clear();
+        st.generation += 1;
+        drop(st);
+        core.rebuild();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_that_the_pool_replaced_does_not_come_back() {
+        use crate::index::Body;
+        // Others changed the file more often than the list says at first, or so long ago that
+        // the history has ended. Both before the copy here went, and both also after a crash.
+        for (crashed, deleted) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (home, work, mut core, stop) = pool(&[("f", "old"), ("other", "newer")]).await;
+            let mut again = None;
+            if crashed {
+                crash(core, &work).await;
+                core = {
+                    let (core, stop) = open(&home, &work).await;
+                    again = Some(stop);
+                    core
+                };
+            }
+            assert!(work.join("f").exists());
+            let other = core.state.read().unwrap().index.records["other"].heads[0].body.clone();
+            forget(&core, if deleted { Body::Deleted } else { other });
+            assert!(core.saved().await);
+            core.settle_on_stop().await;
+            assert!(!work.join("f").exists(), "crashed {crashed}, deleted {deleted}");
+            core.import_now().await;
+            {
+                let st = core.state.read().unwrap();
+                assert_eq!(st.index.records["f"].heads.len(), 1);
+                assert_eq!(st.index.records["f"].heads[0].body == Body::Deleted, deleted);
+            }
+            end(home, core).await;
+            drop((stop, again));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_dropped_by_others_and_kept_here_lets_its_copy_go() {
+        use crate::{index::Body, node::testing::{Solo, stranger}};
+        let solo = Solo::new("spared-staged").await;
+        let core = &solo.core;
+        let old = solo.share("f", b"old").await;
+        let other = solo.share("other", b"newer").await;
+        solo.cover("f", stranger(), Body::File(other));
+        core.state.write().unwrap().staged.get_mut("f").unwrap().known = false;
+        {
+            let st = core.state.read().unwrap();
+            assert!(st.index.records["f"].past.iter().all(|p| p.body.plain != old.plain), "the list has it, so this tests nothing");
+        }
+        assert_eq!(core.copy_kept("f", &mut None), Some(true));
+        solo.published().await;
+        core.settle_on_stop().await;
+        assert!(!core.set.work.join("f").exists());
+        solo.end().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_readable_copy_stays_when_the_file_of_the_encrypted_one_is_gone() {
+        use crate::{index::Body, node::testing::{Solo, stranger}};
+        for old in [false, true] {
+            let solo = Solo::new("blob-gone").await;
+            let core = &solo.core;
+            let other = solo.share("other", b"newer").await;
+            let f = solo.share("f", &big("f")).await;
+            std::fs::remove_file(solo.home.join("blobs/data").join(format!("{}.data", f.hash.to_hex()))).unwrap();
+            if old {
+                solo.cover("f", stranger(), Body::File(other));
+                solo.published().await;
+                core.settle_on_stop().await;
+            }
+            assert!(core.drop_staged("f").is_err(), "old version {old}");
+            assert_eq!(std::fs::read(core.set.work.join("f")).unwrap(), big("f"));
+            solo.end().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_a_restored_list_lacks_wait_for_the_lists_of_others() {
+        use crate::node::testing::Solo;
+        let solo = Solo::new("lost-wait").await;
+        let core = &solo.core;
+        solo.share("f", b"one").await;
+        solo.share("g", b"two").await;
+        let (f, g) = {
+            let mut st = core.state.write().unwrap();
+            for name in ["f", "g"] {
+                st.staged.get_mut(name).unwrap().forget_clean();
+            }
+            (st.index.records.remove("f").unwrap(), st.index.records.remove("g").unwrap())
+        };
+        core.rebuild();
+        core.copied.recover();
+        core.import_now().await;
+        assert!(core.state.read().unwrap().index.records.get("f").is_none(), "shared before the others were asked");
+        // Another device has the list with f, and deleted it since.
+        let mut gone = f;
+        let crate::index::Body::File(body) = gone.heads[0].body.clone() else { panic!() };
+        gone.past.push(crate::index::Past { body, mtime: 1, author: gone.heads[0].author, replaced: crate::node::now_ms(), by: gone.heads[0].author });
+        gone.heads[0].body = crate::index::Body::Deleted;
+        core.state.write().unwrap().index.records.insert("f".into(), gone);
+        core.rebuild();
+        core.copied.recovered();
+        core.import_now().await;
+        let st = core.state.read().unwrap();
+        assert!(matches!(st.index.records["f"].heads[..], [crate::index::Head { body: crate::index::Body::Deleted, .. }]), "the deletion is undone");
+        assert!(st.index.records["g"].heads[0].body == g.heads[0].body, "nobody has it, so it is shared again");
+        drop(st);
+        solo.end().await;
     }
 }

@@ -14,7 +14,7 @@ use bao_tree::ChunkNum;
 use iroh::{Endpoint, EndpointId, endpoint::{Connection, ConnectionError}};
 use iroh_blobs::{
     Hash,
-    api::{Store, blobs::Bitfield, remote::GetProgressItem},
+    api::{Store, blobs::{BlobStatus, Bitfield}, remote::GetProgressItem},
     get::GetError,
     protocol::{ChunkRanges, ChunkRangesExt, GetRequest, ObserveRequest},
 };
@@ -25,6 +25,8 @@ use tokio::{sync::{Semaphore, watch}, task::JoinSet, time::timeout};
 use crate::gate::Gate;
 
 pub const PIECE: u64 = 1 << 20;
+/// Above this size, a blob's size is proved before its pieces are counted.
+const PROVE_ABOVE: u64 = 256 << 20;
 /// Pieces fetched at once when copying a whole file.
 const PARALLEL: usize = 32;
 /// Pieces requested from one peer at a time; more would only queue at its uplink.
@@ -145,6 +147,18 @@ pub struct Swarm {
     next_download: AtomicU64,
 }
 
+/// The blob has another size than the one given. Its last chunk proves that.
+#[derive(Debug)]
+pub struct WrongSize(pub u64);
+
+impl std::fmt::Display for WrongSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the file list has the wrong size for a blob of {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for WrongSize {}
+
 pub fn piece_range(piece: u64, size: u64) -> Range<u64> {
     piece * PIECE..((piece + 1) * PIECE).min(size)
 }
@@ -232,10 +246,31 @@ impl Swarm {
         self.conns.lock().unwrap().remove(&peer);
     }
 
+    /// The size of a blob that is stored here in full.
+    async fn stored_size(&self, hash: Hash) -> Result<Option<u64>> {
+        Ok(match self.store.blobs().status(hash).await? {
+            BlobStatus::Complete { size } => Some(size),
+            _ => None,
+        })
+    }
+
+    /// Read a listing that is stored here.
+    pub async fn read_small(&self, hash: Hash, max: u64) -> Result<Vec<u8>> {
+        self.fetch_small(hash, &[], max).await
+    }
+
     /// Fetch a small blob (an index listing) in full, refusing oversized ones
     /// before downloading them.
     pub async fn fetch_small(&self, hash: Hash, from: &[EndpointId], max: u64) -> Result<Vec<u8>> {
-        if !self.store.blobs().has(hash).await? {
+        self.store_small(hash, from, max).await?;
+        Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
+    }
+
+    /// The same without reading it into memory. Returns its size. One that is already here may
+    /// be a file of any size, which a listing names.
+    pub async fn store_small(&self, hash: Hash, from: &[EndpointId], max: u64) -> Result<u64> {
+        let fits = |size: u64| if size <= max { Ok(size) } else { Err(anyhow!("listing of {size} bytes is too large")) };
+        let Some(size) = self.stored_size(hash).await? else {
             let mut last = anyhow!("no peer to fetch from");
             for peer in from {
                 let attempt = async {
@@ -251,15 +286,15 @@ impl Swarm {
                     Ok(())
                 };
                 match timeout(Duration::from_secs(60), attempt).await {
-                    Ok(Ok(())) => return Ok(self.store.blobs().get_bytes(hash).await?.to_vec()),
+                    Ok(Ok(())) => return fits(self.stored_size(hash).await?.context("the listing is gone")?),
                     Ok(Err(e)) => last = e,
                     Err(_) => last = anyhow!("timed out"),
                 }
                 self.disconnect(*peer);
             }
             return Err(last);
-        }
-        Ok(self.store.blobs().get_bytes(hash).await?.to_vec())
+        };
+        fits(size)
     }
 
     /// Fetch a whole blob into another store. Every byte is checked against the hash as it
@@ -361,18 +396,65 @@ impl Swarm {
         Ok(())
     }
 
-    /// Copy a whole blob. Pieces go in random order so that peers downloading at
-    /// the same time end up with different parts to trade.
+    /// Copy a whole blob. `size` comes from another member, who may be wrong: then this fails
+    /// with `WrongSize`, and the caller decides whether there is room for the real one.
     pub async fn fetch_all(self: &Arc<Self>, hash: Hash, size: u64, space: impl Fn() -> bool) -> Result<()> {
         let have = self.have(hash).await?;
-        if size == 0 && !have.is_complete() {
-            // Empty files have no pieces to request. Verify their content ID.
-            let empty = self.store.blobs().add_bytes(Vec::<u8>::new()).temp_tag().await?;
-            if empty.hash() != hash {
-                bail!("invalid empty file hash");
-            }
+        if have.is_complete() {
             return Ok(());
         }
+        if size == 0 && hash == Hash::EMPTY {
+            // Empty files have no pieces to request.
+            drop(self.store.blobs().add_bytes(Vec::<u8>::new()).temp_tag().await?);
+            return Ok(());
+        }
+        let wrong = |proven: Option<u64>| proven.filter(|real| *real != size).map(|real| anyhow!(WrongSize(real)));
+        if let Some(e) = wrong(have.validated_size()) {
+            return Err(e);
+        }
+        if size > PROVE_ABOVE {
+            let proven = self.proven_size(hash).await?;
+            if let Some(e) = wrong(proven) {
+                return Err(e);
+            }
+            proven.context("no online device can prove the size of this blob")?;
+        }
+        let result = self.fetch_pieces(hash, size, &have, space).await;
+        if result.is_ok() && self.store.blobs().has(hash).await? {
+            return Ok(());
+        }
+        // Only now, so that an ordinary copy does not take longer.
+        Err(match (wrong(self.proven_size(hash).await?), result) {
+            (Some(e), _) | (None, Err(e)) => e,
+            (None, Ok(())) => anyhow!("blob incomplete after download"),
+        })
+    }
+
+    /// The size that the last chunk of a blob proves, from here or from an online peer.
+    async fn proven_size(self: &Arc<Self>, hash: Hash) -> Result<Option<u64>> {
+        let (full, partial) = self.find.read().unwrap().clone()(&hash);
+        // Some may list what they do not have, so go on until one proves it.
+        let mut peers: Vec<_> = partial.into_iter().chain(full).collect();
+        peers.shuffle(&mut rand::rng());
+        let mut asking = JoinSet::new();
+        loop {
+            if let Some(size) = self.have(hash).await?.validated_size() {
+                return Ok(Some(size));
+            }
+            while asking.len() < 4 && let Some(peer) = peers.pop() {
+                let this = self.clone();
+                asking.spawn(self.gate.tasks().track(async move { timeout(Duration::from_secs(10), this.ask(peer, hash)).await }));
+            }
+            if self.gate.tasks().stopping() {
+                bail!("stopping");
+            }
+            if asking.join_next().await.is_none() { return Ok(None) }
+        }
+    }
+
+    /// Pieces go in random order so that peers downloading at the same time end up with
+    /// different parts to trade.
+    async fn fetch_pieces(self: &Arc<Self>, hash: Hash, size: u64, have: &Bitfield, space: impl Fn() -> bool) -> Result<()> {
         let mut pieces = missing(&have.ranges, 0..size, size);
         let remaining: u64 = pieces.iter().map(|&piece| {
             let range = piece_range(piece, size);
@@ -399,9 +481,6 @@ impl Swarm {
         }
         while let Some(r) = running.join_next().await {
             download.verified(r??);
-        }
-        if !self.store.blobs().has(hash).await? {
-            bail!("blob incomplete after download");
         }
         Ok(())
     }
@@ -668,6 +747,57 @@ mod tests {
 
         drop(download);
         assert!(active.lock().unwrap().is_empty());
+    }
+
+    async fn open(name: &str) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("puddle-{name}-{:016x}", rand::random::<u64>()));
+        (dir.clone(), iroh_blobs::store::fs::FsStore::load(&dir).await.unwrap().into())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_over_the_limit_is_refused_even_if_it_is_stored_here() {
+        let (dir, store) = open("small").await;
+        let hash = store.blobs().add_bytes(vec![7; 2 << 20]).await.unwrap().hash;
+        let ep = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let swarm = Swarm::new(store.clone(), ep, Gate::default(), vec![]);
+        assert!(swarm.fetch_small(hash, &[], (2 << 20) - 1).await.is_err());
+        assert_eq!(swarm.fetch_small(hash, &[], 2 << 20).await.unwrap().len(), 2 << 20);
+        store.shutdown().await.ok();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_learns_the_real_size_from_the_blob() {
+        use iroh::{address_lookup::memory::MemoryLookup, protocol::Router};
+        let ((d1, has), (d2, wants)) = (open("has").await, open("wants").await);
+        let real = 3 * PIECE;
+        let a = Endpoint::builder(iroh::endpoint::presets::Minimal).bind().await.unwrap();
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(a.addr());
+        let b = Endpoint::builder(iroh::endpoint::presets::Minimal).address_lookup(lookup).bind().await.unwrap();
+        let from = a.id();
+        let router = Router::builder(a).accept(iroh_blobs::ALPN, iroh_blobs::BlobsProtocol::new(&has, None)).spawn();
+        let swarm = Swarm::new(wants.clone(), b, Gate::default(), iroh_blobs::ALPN.to_vec());
+        // Many list it, and only the last has it.
+        let claims: Vec<_> = (0..20).map(|_| iroh::SecretKey::generate().public()).collect();
+        swarm.set_providers(Arc::new(move |_| (claims.clone(), vec![from])));
+        let hash = has.blobs().add_bytes(vec![9; real as usize]).await.unwrap().hash;
+        assert_eq!(swarm.proven_size(hash).await.unwrap(), Some(real));
+        swarm.set_providers(Arc::new(move |_| (vec![from], vec![])));
+        for (i, claim) in [0, PIECE, real + 1, 9 * PIECE, 1 << 50].into_iter().enumerate() {
+            let hash = has.blobs().add_bytes(vec![i as u8; real as usize]).await.unwrap().hash;
+            let copy = |size| timeout(Duration::from_secs(20), swarm.fetch_all(hash, size, || true));
+            // With a size that is close the copy can succeed at once.
+            if let Err(e) = copy(claim).await.expect("timed out") {
+                assert_eq!(e.downcast_ref::<WrongSize>().map(|w| w.0), Some(real), "claimed {claim}: {e:#}");
+                copy(real).await.unwrap().unwrap();
+            }
+            assert_eq!(wants.blobs().get_bytes(hash).await.unwrap().len() as u64, real);
+            copy(claim).await.unwrap().unwrap();
+        }
+        router.shutdown().await.ok();
+        for s in [has, wants] { s.shutdown().await.ok(); }
+        for d in [d1, d2] { std::fs::remove_dir_all(d).ok(); }
     }
 
     /// The store fails calls beyond ten waiting for one blob, and a kernel reads ahead with more.

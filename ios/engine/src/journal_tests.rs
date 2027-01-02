@@ -395,7 +395,7 @@ fn leave_propagates_a_missing_journal_key() {
     let (id, key) = app.memory.all().into_iter().find(|(id, _)| id.starts_with("journal-")).unwrap();
     app.memory.delete(id.clone()).unwrap();
     for force in [false, true] {
-        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), force), Err(EngineError::KeysMissing));
+        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), force, false), Err(EngineError::KeysMissing));
     }
     app.memory.save(id, key).unwrap();
     assert_eq!(app.waiting(), 1);
@@ -410,7 +410,7 @@ fn waiting_changes_can_be_saved_or_dropped() {
     app.create_in(&c, &d.id, "a.txt", Some(b"new")).unwrap();
     assert_eq!(app.waiting(), 3);
     for force in [false, true] {
-        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), force), Err(EngineError::Waiting));
+        assert_eq!(app.engine.leave("test".into(), text(app.dir.path()), force, false), Err(EngineError::Waiting));
         assert_eq!(app.waiting(), 3);
     }
     let out = app.dir.path().join("out");

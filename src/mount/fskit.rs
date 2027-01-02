@@ -40,7 +40,7 @@ use super::{
     Item, Puddle, MAX_TRANSFER, Type,
     open::{Changes, Files, Opened, id},
     root::{RootAttr, RootFs, RootKind},
-    write::{Moved, naming},
+    write::{FETCHES, Moved, naming},
 };
 use crate::index::ROOT;
 
@@ -670,6 +670,7 @@ impl Conn {
                 // Fetching it on the way out of the pool changes its attributes.
                 let _busy = self.busy(moving);
                 let attempts = naming(|| async {
+                    let mut fetched = 0;
                     loop {
                         // Let go between attempts, and before a download or a file of another
                         // spelling is waited for: reading a folder needs `books` too.
@@ -683,10 +684,16 @@ impl Conn {
                         match fs.move_once(&id(from), &old_name, &id(to), &new_name).await? {
                             Moved::Done => {}
                             Moved::InTheWay => return Ok(None),
+                            // Making way for it took it out again.
+                            Moved::Fetch(..) if fetched == FETCHES => return Err(NFS3ERR_IO),
                             Moved::Fetch(path, body, mtime) => {
                                 drop(books);
                                 match fs.fetch_to_move(&path, body, mtime).await {
-                                    Ok(()) | Err(NFS3ERR_JUKEBOX) => continue,
+                                    Ok(()) => {
+                                        fetched += 1;
+                                        continue;
+                                    }
+                                    Err(NFS3ERR_JUKEBOX) => continue,
                                     Err(e) => return Err(e),
                                 }
                             }

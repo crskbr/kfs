@@ -151,6 +151,12 @@ impl Item {
 /// The longest path that the disk of the work folder takes, counted from its root.
 pub(crate) const DISK_PATH_MAX: usize = if cfg!(any(target_os = "macos", target_os = "ios")) { 1023 } else { 4095 };
 
+/// Whether a link that the pool shares may lead from `path` to `target`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn shared_link_ok(path: &str, target: &str) -> bool {
+    link_stays(path, target) && !hidden(target)
+}
+
 pub(crate) fn mtime_ms(meta: &fs::Metadata) -> u64 {
     (meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000).max(0) as u64
 }
@@ -313,7 +319,7 @@ impl Files {
     /// and made here, so it may lead anywhere. For that reason no shared link may lead to one.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn link_ok(&self, path: &str, target: &str) -> bool {
-        hidden(path) || link_stays(path, target) && !hidden(target)
+        hidden(path) || shared_link_ok(path, target)
     }
 
     /// Encrypt a new link's target. None if the link is to stay on this device. The guard

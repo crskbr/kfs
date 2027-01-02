@@ -250,6 +250,7 @@ struct LeaveButton: View {
     let row: Summary
     @State private var confirm = false
     @State private var risks: String?
+    @State private var unsaved: String?
     @State private var busy = false
     @State private var problem: String?
 
@@ -270,22 +271,29 @@ struct LeaveButton: View {
             Button("Leave anyway", role: .destructive) { leave(force: true) }
             Button("Cancel", role: .cancel) {}
         } message: { Text(risks ?? "") }
+        .alert("Some files can’t be saved", isPresented: Binding(
+            get: { unsaved != nil }, set: { if !$0 { unsaved = nil } }
+        )) {
+            Button("Leave without them", role: .destructive) { leave(force: true, loseUnsaved: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text(unsaved ?? "") }
         if busy { ProgressView("Leaving…") }
         if !row.pending.isEmpty { Text(message(StorageError.pending)) }
         if let problem { Text(problem).foregroundStyle(.red) }
     }
 
-    private func leave(force: Bool) {
+    private func leave(force: Bool, loseUnsaved: Bool = false) {
         busy = true
         Task {
             defer { busy = false }
             do {
-                let saved = try await model.owner.leave(row.id, force: force)
+                let saved = try await model.owner.leave(row.id, force: force, loseUnsaved: loseUnsaved)
                 await model.refresh()
                 await model.matchFiles()
                 if saved { model.notice = "Find your saved files in Files under On My \(deviceKind) → Puddle." }
             } catch let error as EngineError {
                 if case .UnsafeLeave = error { risks = message(error) }
+                else if case .Unsaved = error { unsaved = message(error); model.invalidate() }
                 else { problem = message(error); model.invalidate() }
             } catch { problem = message(error); model.invalidate() }
         }

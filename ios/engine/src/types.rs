@@ -10,6 +10,9 @@ pub enum EngineError {
     NotMember, Damaged,
     /// Changes from the Files app are not in the pool yet.
     Waiting,
+    /// The copies on this device of some files are damaged, so they cannot be saved. Has some of
+    /// their names.
+    Unsaved { files: u64, names: Vec<String> },
     UnsafeLeave { only_here: u64, last_copies: u64, unindexed: u64, recovery: bool },
     Other { message: String },
 }
@@ -38,12 +41,13 @@ impl From<files::Error> for EngineError {
     }
 }
 
-// Never include the underlying message, path, peer reply or callback error.
+// Never include the underlying message, path, peer reply or callback error. Only `Unsaved` has
+// names of files, which the user has to decide about.
 impl From<anyhow::Error> for EngineError {
     fn from(error: anyhow::Error) -> Self {
         if error.is::<puddle::MissingKeys>() { return Self::KeysMissing }
         if let Some(e) = error.downcast_ref::<Problem>() {
-            return match *e {
+            return match e.clone() {
                 Problem::AlreadyRunning => Self::AlreadyRunning,
                 Problem::NotRunning => Self::NotRunning,
                 Problem::BadInvite => Self::BadInvite,
@@ -57,6 +61,7 @@ impl From<anyhow::Error> for EngineError {
                 Problem::Cancelled => Self::Cancelled,
                 Problem::Damaged => Self::Damaged,
                 Problem::TooLarge => Self::other("This file is too large to fetch while the app is closed. Open the app to get it."),
+                Problem::Unsaved { files, names } => Self::Unsaved { files: files as u64, names },
                 Problem::UnsafeLeave { only_here, last_copies, unindexed, recovery } => Self::UnsafeLeave {
                     only_here: only_here as u64, last_copies: last_copies as u64, unindexed: unindexed as u64, recovery,
                 },

@@ -37,6 +37,18 @@ modified time, an author, and a file, a folder or a deletion. When records merge
 - An edit made without seeing a deletion wins over it. Losing an edit is worse than seeing a
   file come back.
 
+A record has limits, because devices refuse what is over them: 1,024 current versions, 4,096
+entries in a version vector, and 8,192 in all of those with more than 16 entries. Only a hostile
+member comes near. If merging would go over a limit, the device keeps what it had and
+does not take over that record, so for this one path the result depends on what came first. No rule
+was found that drops some of the versions, loses none and gives the same result in any order. An
+edit or deletion covers the versions that its device has, which makes room there. Two devices that
+are both at the limit agree again once the path was edited on each of them. An edit that would make its own vector too long covers only the versions that fit, and the others stay as
+conflicts. Records over the limits in another device's list are left out, and the rest of the list is read. Older
+builds refuse the whole bucket of 1 to 4,096 that such a record is in, so a device never sends one.
+Versions before this could save one. At the start it is brought within the limits, with the files for
+which there is no room in the history.
+
 Clocks never decide which edit survives. They only choose which conflicting version keeps the
 plain name: the newest, except that a version some online device can serve goes before one
 that none can. A conflict name that would be too long, or that a file already has, is changed
@@ -64,8 +76,45 @@ a program that saves every few seconds pushed out the last good version within m
 number of days is an operation in the member log, so that every device applies the same one. The record of a
 deletion is kept for good: forgetting it would let a device that was away bring the file back.
 
+The history of a replaced version is part of the change that replaces it, so a member can leave it
+out, and nothing would then keep the contents. Merging still drops the version, or devices would
+disagree. But each device that had it, and finds no readable and recent entry for it in the merged
+record, notes it in `spared.bin`. That list is sealed like the index, is never sent, and is saved
+before the index that lacks the version. Its versions count as old ones: editors name them in the
+list of needed blobs, they show in the history, and they expire with it. An entry goes once the
+index and `filelist.bin` are saved with a recent entry of their own for that version, as when older
+history arrives later than the change. A list that cannot be read is set aside as `spared-….bin`.
+If only its key was missing, it is taken in again when the key is there. Snapshots are spared with
+all their files. They are listed as `name (kept 1a2b3c4d)`, and deleting one only removes it from
+this device's list. Older builds ignore the file and keep nothing.
+
+A file that is still being written is shared every few minutes, and on purpose those versions
+leave no history. So a version is not spared if it came here less than an hour ago from the same
+member that now replaces it, and was not known here under that name before, in any form. Then only
+that member may still have it. Who made a change and when is only a claim in the list, so it does
+not count: a member could announce an old version of somebody else as its own, and then delete it.
+Each device goes by what it saw itself, and by a clock of its own that nobody can set and that goes
+on during sleep. It remembers up to 50,000 such versions, in memory. Without room, and after a
+restart, the version is spared. At worst a copy of it is kept for a while.
+
+The list has no limit, and no change is ever refused because of it. A limit has to refuse changes
+or drop versions when it is reached. To a device that was away for long an honest deletion looks
+like a bad one, since the history of both is old or has expired, so it would refuse honest changes.
+And whoever can fill the list could choose which versions are dropped. A limit would not protect
+anything either: a member has to send a version before it can be spared, which costs as much as
+an entry in the history, and that has no limit. Both expire.
+
+An entry is one version: the same encrypted file, key, contents and size. A member can claim the
+contents of a file with a key or blob that nobody can read, and that is another version. Both have
+the same ID, which comes from the contents. The history then shows the one that can be read, and
+restoring by ID takes it. Best is one whose key opens the blob here, with all its chunks here or on
+a device that is online. Next is one that another device offers, since a key cannot be tried on a
+blob that is not here. Of a large file only the chunk list is opened, so this does not notice other
+contents in its chunks.
+
 A wrong clock must not cost history. An edit is never dated before what it replaces or before
-the time that other members' announcements show. A clock that is before the time this Puddle was
+the time that other members' announcements show. The time of the only other member is believed up to a year ahead, or in
+full on a device whose own clock says it is before 2025. A clock that is before the time this Puddle was
 built is plainly wrong, as on a board without a battery. The device then goes on from its own
 last change. This does not help a device without a change of its own here that hears from nobody,
 if its build is older than the keep time: what is replaced there is dated to the build, and expires
@@ -74,6 +123,12 @@ members that are online agree on the time, unless it is the only member. Until t
 shows and restores all of them. The newest
 announcement of a device wins, so one whose clock was ahead continues from its own last
 announcement, which other members send back to it.
+
+A device counts as online only after a live announcement with a higher number than any before.
+The same signed bytes prove nothing, since anyone can repeat them: a lost device could seem to
+still hold its copies. So a device that was first heard of second-hand shows as online from its
+next heartbeat, within about ten seconds. A member can still hold back an announcement that
+others did not hear and pass it on later, which makes its author look online for that moment once.
 
 Each device saves its index as blobs. Before replacing `index.json`, it commits the local
 file blobs, index buckets, root and their tags to the store in its power-loss mode. The
@@ -165,7 +220,8 @@ is a plain file in `work`. Anything else is decrypted as it is read.
   have a program there change any file of the user. Puddle refuses to make one, and to say where
   it leads if another device made it or it was moved. ".." may only come first in a target, as
   after another link it goes up from an unknown place. Links in a trash stay on the device and
-  may lead anywhere, so a shared one may not lead to a name that stays on the device.
+  may lead anywhere, so a shared one may not lead to a name that stays on the device. A member can
+  still share a link under such a name, so only a link found on this disk may lead out.
 - A new link goes straight into the index and never into `work`, where Puddle itself could follow
   it. When a device leaves the pool, links are saved as links.
 - Changed contents are found by a scan every two seconds, and published once the file has
@@ -719,6 +775,9 @@ blob of its own.
   old versions need. A device copies those only once every current file it should hold fits.
   Old versions still have the pool's copy target. A device that cannot free enough space
   without losing a required copy reports the shortage in `puddle status` and its log.
+- **Limits.** Anyone who can edit may list files with any number of chunks, so a device keeps track of
+  32 million chunks at most, about 1.3 GB in memory and enough for 32 TB in the smallest ones. With more it says so in its
+  log, evicts nothing as unneeded, and keeps the last published `wanted` list with what it knows added.
 - **Copies.** A large file counts as held on a device only with its list and every chunk.
 - **Links.** A link to a large file holds the list's key and two grants with the same id,
   maker and expiry. The first names the list. The second names a commitment: a BLAKE3 hash of
@@ -761,8 +820,9 @@ number of paths. A device fetches a small root that names each bucket's hash, th
 buckets that changed. The list of blobs a device holds works the same way. Storage devices
 cannot read the index, so they get a separate list of the blobs the pool needs, which names
 every chunk of a large file. Buckets are
-handled one by one as they arrive, and a member's lists are refused beyond 4 GB for the index
-and 256 MB for each of the others.
+handled one by one as they arrive, and the mount gets its turn every 50 ms while one is merged. A member's lists are refused beyond 4 GB for the index
+and 256 MB for each of the others. Each bucket is refused beyond 64 MB, so an index whose buckets would be
+larger is split into more of them.
 
 The pool sets how many distinct stable devices should hold each encrypted blob. Extend
 asks for one copy, so losing its holder can lose the data. Replicate asks for two to
@@ -801,6 +861,11 @@ console told to keep every file, with no limit set, has only its volume as a lim
 the stable marker still supplies downloads but does not count toward the target. Free space is
 announced separately and can change often. Both the size of a wanted blob and a peer's claim
 to free space are untrusted. The existing limits and local disk check still apply.
+
+Only a blob itself proves its size, by its last chunk. Of several claimed sizes the smallest
+is used, and a complete copy on the device that makes the list corrects it. If a copy turns out to have another size, the device
+checks that there is room for that one and goes on. Above 256 MB it asks for the last chunk first. Older builds
+copy a blob only if the size in the list is right.
 
 For each blob, stable devices use a rendezvous score `-ln(U) / capacity`, where U is made
 from the blob hash and device ID. The N lowest eligible scores win. A complete holder is

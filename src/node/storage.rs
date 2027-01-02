@@ -11,7 +11,7 @@ use super::*;
 use crate::{
     chunks::{self, ChunkList},
     index::FileBody,
-    swarm::{self, PIECE},
+    swarm::{self, PIECE, WrongSize},
 };
 
 /// Memory budget for cached decoded chunk lists used by reads.
@@ -231,7 +231,7 @@ pub struct Item {
 // time so those writes, replacements and chmod do not look clean. Old work.json
 // entries lack this fingerprint and must be checked again before eviction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Meta(u64, u128, #[serde(default)] Option<(u64, i64, i64, u32)>);
+pub(super) struct Meta(u64, u128, #[serde(default)] Option<(u64, i64, i64, u32)>);
 
 /// A readable file in the work folder.
 #[derive(Clone, Serialize, Deserialize)]
@@ -251,6 +251,13 @@ pub struct Staged {
     /// The index generation that includes it.
     #[serde(skip)]
     generation: u64,
+    /// Since this start, the file list has had the version that the file was last equal to.
+    /// If it is not there any more, the pool has replaced it.
+    #[serde(skip)]
+    pub(super) known: bool,
+    /// What `clean` was before a restored list turned out not to have the version.
+    #[serde(skip)]
+    pub(super) lost: Option<Meta>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -267,7 +274,13 @@ impl Staged {
 
     /// Have the file count as changed, so that it is shared again.
     pub(super) fn forget_clean(&mut self) {
-        self.clean = None;
+        self.lost = self.clean.take();
+    }
+
+    /// The list has the version after all: another device had it.
+    pub(super) fn found(&mut self) {
+        self.clean = self.lost.take();
+        self.known = true;
     }
 
     fn recover(&mut self, record: Option<&Record>) {
@@ -447,6 +460,14 @@ impl Drop for Flight {
     }
 }
 
+/// Adds blobs to those the pool needs. Of several sizes for one, the smallest counts, as in
+/// `Index::wanted`.
+fn need(wanted: &mut HashMap<Hash, u64>, blobs: impl IntoIterator<Item = (Hash, u64)>) {
+    for (hash, size) in blobs {
+        wanted.entry(hash).and_modify(|n| *n = (*n).min(size)).or_insert(size);
+    }
+}
+
 pub(super) fn remaining(st: &State, hash: &Hash, size: u64) -> u64 {
     size.saturating_sub(st.blobs.get(hash).map_or(0, |b| b.bytes))
 }
@@ -553,7 +574,42 @@ impl Pressure {
     }
 }
 
+/// Chunks that the lists in memory may name in all, at 40 bytes each. They are enough for
+/// 32 TB in the smallest chunks.
+const CHUNK_ENTRIES: usize = 32 << 20;
+
 impl State {
+    /// Notes the chunks of several files. Those of `current` ones come first, and take the place
+    /// of others if there is no room. Returns the files without room, and why.
+    fn add_all_chunks(&mut self, mut lists: Vec<(Hash, Vec<(Hash, u64)>)>, current: &HashSet<Hash>) -> Vec<(Hash, anyhow::Error)> {
+        lists.sort_by_key(|(list, _)| !current.contains(list));
+        let mut refused = Vec::new();
+        for (list, chunks) in lists {
+            let over = self.chunk_entries + chunks.len() > CHUNK_ENTRIES;
+            if over && current.contains(&list) && !self.chunks.contains_key(&list) {
+                let mut others: Vec<_> = self.chunks.iter().filter(|(h, _)| !current.contains(*h)).map(|(h, c)| (c.len(), *h)).collect();
+                others.sort_unstable();
+                while self.chunk_entries + chunks.len() > CHUNK_ENTRIES && let Some((n, h)) = others.pop() {
+                    self.chunks.remove(&h);
+                    self.chunk_entries -= n;
+                }
+            }
+            if let Err(e) = self.add_chunks(list, || chunks) { refused.push((list, e)) }
+        }
+        refused
+    }
+
+    /// Notes the chunks of a file, if there is room for that many.
+    fn add_chunks(&mut self, list: Hash, chunks: impl FnOnce() -> Vec<(Hash, u64)>) -> Result<()> {
+        if self.chunks.contains_key(&list) { return Ok(()) }
+        let chunks = chunks();
+        let total = self.chunk_entries + chunks.len();
+        ensure!(total <= CHUNK_ENTRIES, "the files of this pool have too many chunks to keep track of all");
+        self.chunk_entries = total;
+        self.chunks.insert(list, chunks);
+        Ok(())
+    }
+
     /// The devices whose copy counts now.
     fn holders<'a>(&'a self, hash: &'a Hash, storage: &'a HashSet<EndpointId>) -> impl Iterator<Item = &'a Peer> {
         self.copies(self.peers.values().filter(|p| p.online()
@@ -638,7 +694,7 @@ impl State {
         }
     }
 
-    fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
+    pub(super) fn backed_up_by_n(&self, hash: &Hash, keepers: &HashSet<EndpointId>, target: usize) -> bool {
         self.holders(hash, keepers).take(target).count() >= target
     }
 }
@@ -646,6 +702,13 @@ impl State {
 impl Core {
     pub(crate) fn disk_available(&self) -> u64 {
         rustix::fs::statvfs(&self.set.home).map_or(0, |v| v.f_bavail.saturating_mul(v.f_frsize))
+    }
+
+    /// Fails if a file to open cannot fit on the disk. It may use the space that copies leave free.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn can_store(&self, bytes: u64) -> Result<()> {
+        ensure!(bytes <= self.disk_available(), "not enough disk space");
+        Ok(())
     }
 
     /// Free and total bytes of the volume holding the pool. Zeros if it cannot say. Tests
@@ -726,6 +789,7 @@ impl Core {
         }
         let keep_unknown = list_copy::keep_unknown(&self.set.home, now_ms(), wire::Puddle::local().build * 1000);
         let mut staged = self.load_staged();
+        let spared = spared::Spared::load(&self.set.home, &ring)?;
         for (path, file) in &mut staged {
             file.recover(index.records.get(path));
         }
@@ -753,6 +817,7 @@ impl Core {
             st.damaged.extend(lost);
             st.kept = kept;
             st.index = index;
+            st.spared = spared;
             st.keep_unknown = keep_unknown;
             st.merged = merged;
             st.staged = staged;
@@ -792,11 +857,14 @@ impl Core {
         ensure!(f.is_chunked() && f.blob_size() <= chunks::LIST_MAX, "invalid chunked file");
         let complete = self.state.read().unwrap().blobs.get(&f.hash).is_some_and(|b| b.complete);
         if !complete {
+            let space = || disk_budget(self.disk_available()) > 0;
+            ensure!(disk_budget(self.disk_available()) > f.sealed(), "not enough disk space");
             self.keep(f.hash).await?;
-            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
+            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), space);
             self.tasks.until_stop(fetch).await.context("stopping")??;
+            let bytes = self.swarm.have(f.hash).await?.total_bytes();
             let mut st = self.state.write().unwrap();
-            st.blobs.insert(f.hash, Item { bytes: f.sealed(), complete: true, used: Instant::now() });
+            st.blobs.insert(f.hash, Item { bytes, complete: true, used: Instant::now() });
             st.damaged.remove(&f.hash);
             self.publish.notify_one();
         }
@@ -832,6 +900,7 @@ impl Core {
                         Body::File(f) => Some(f.clone()),
                         _ => None,
                     })
+                    .chain(st.spared.tags().map(|(_, f)| f.clone()))
                     // Its files must stay even if the snapshot is deleted meanwhile.
                     .chain(shown)
                     .collect()
@@ -886,27 +955,14 @@ impl Core {
                         }
                     }
                 };
-                for (path, rec) in &st.index.records {
-                    if path.starts_with(TAG_PREFIX) {
-                        continue;
-                    }
-                    for h in &rec.heads {
-                        if let Body::File(f) = &h.body {
-                            consider(f);
-                        }
-                    }
-                    for p in &rec.past {
-                        consider(&p.body);
-                    }
+                // Current files first, so that old versions do not hold them up.
+                let files = || st.index.records.iter().filter(|(path, _)| !path.starts_with(TAG_PREFIX)).map(|(_, rec)| rec);
+                files().flat_map(Record::files).for_each(&mut consider);
+                for (_, snap) in st.snapshots.iter().filter(|(h, _)| live_manifests.contains(*h)) {
+                    snap.chunked.iter().for_each(&mut consider);
                 }
-                for (h, snap) in &st.snapshots {
-                    if !live_manifests.contains(h) {
-                        continue;
-                    }
-                    for f in &snap.chunked {
-                        consider(f);
-                    }
-                }
+                files().flat_map(|rec| &rec.past).for_each(|p| consider(&p.body));
+                st.spared.files().for_each(&mut consider);
                 (local, remote)
             };
 
@@ -957,8 +1013,13 @@ impl Core {
         let m = self.members.read().unwrap();
         let storage = m.role == Some(Role::Storage);
         let mut st = self.state.write().unwrap();
-        for (h, compact) in newly_loaded {
-            st.chunks.insert(h, compact);
+        if !newly_loaded.is_empty() {
+            let current = st.index.records.values().flat_map(Record::files).filter(|f| f.is_chunked()).map(|f| f.hash).collect();
+            for (h, e) in st.add_all_chunks(newly_loaded, &current) {
+                tracing::warn!("{e:#}");
+                self.list_skip.lock().unwrap().insert(h, Instant::now());
+                known = false;
+            }
         }
         let mut clear_departed = false;
         let mut wanted: HashMap<Hash, u64> = HashMap::new();
@@ -971,8 +1032,8 @@ impl Core {
                 clear_departed = true;
             }
             // Every editor lists what the pool needs. Keep what any active or departed editor asks for.
-            wanted.extend(st.peers.values().flat_map(|p| p.wanted.iter().map(|(h, s)| (*h, *s))));
-            wanted.extend(st.departed_wanted.iter().map(|(h, s)| (*h, *s)));
+            need(&mut wanted, st.peers.values().flat_map(|p| p.wanted.iter().map(|(h, s)| (*h, *s))));
+            need(&mut wanted, st.departed_wanted.iter().map(|(h, s)| (*h, *s)));
             let State { awaited, peers, .. } = &mut *st;
             awaited.retain(|id, _| peers.get(id).is_none_or(|p| p.ann.wanted.is_none()));
             // A list missing since the last start may name blobs that no other list does.
@@ -984,10 +1045,11 @@ impl Core {
                 && editors.all(|(id, _)| !st.pending.contains_key(id)
                     && st.peers.get(id).is_some_and(|p| p.ann.wanted.is_some()));
         } else {
-            wanted.extend(st.index.wanted());
+            need(&mut wanted, st.index.wanted());
+            need(&mut wanted, st.spared.files().chain(st.spared.tags().map(|(_, f)| f)).map(|f| (f.hash, f.sealed())));
             st.snapshots.retain(|h, _| live_manifests.contains(h));
             shrink_map(&mut st.snapshots);
-            wanted.extend(st.snapshots.values().flat_map(|s| s.blobs.iter().copied()));
+            need(&mut wanted, st.snapshots.values().flat_map(|s| s.blobs.iter().copied()));
             // Compute the live list set under the write lock after pruning deleted snapshots.
             let mut live_lists = HashSet::new();
             for (path, rec) in &st.index.records {
@@ -1002,6 +1064,7 @@ impl Core {
                     }
                 }
             }
+            live_lists.extend(st.spared.files().filter(|f| f.is_chunked()).map(|f| f.hash));
             for snap in st.snapshots.values() {
                 for f in &snap.chunked {
                     live_lists.insert(f.hash);
@@ -1009,10 +1072,15 @@ impl Core {
             }
             st.chunks.retain(|h, _| live_lists.contains(h));
             shrink_map(&mut st.chunks);
+            st.chunk_entries = st.chunks.values().map(Vec::len).sum();
             if live_lists.iter().any(|h| !st.chunks.contains_key(h)) {
                 known = false;
             }
-            wanted.extend(st.chunks.values().flatten().copied());
+            need(&mut wanted, st.chunks.values().flatten().copied());
+        }
+        // A copy that is here in full settles the size.
+        for (hash, size) in &mut wanted {
+            if let Some(b) = st.blobs.get(hash).filter(|b| b.complete) { *size = b.bytes }
         }
         wanted.retain(|_, size| *size <= MAX_FILE);
         let past: HashSet<Hash> = if storage {
@@ -1092,8 +1160,8 @@ impl Core {
         };
         let list = Arc::new(chunks::decode(&plain, f.len())?);
         self.chunk_lists.lock().unwrap().insert(f.hash, list.clone());
-        let mut st = self.state.write().unwrap();
-        st.chunks.entry(f.hash).or_insert_with(|| list.compact());
+        // Without room for it the file can still be read.
+        self.state.write().unwrap().add_chunks(f.hash, || list.compact()).ok();
         Ok(list)
     }
 
@@ -1277,6 +1345,7 @@ impl Core {
                 let clean = stat(&file.metadata()?);
                 if let Some(s) = self.state.write().unwrap().staged.get_mut(path) {
                     s.clean = Some(clean);
+                    s.known = true;
                 }
                 self.save_one(path);
             }
@@ -1301,8 +1370,9 @@ impl Core {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn fetch_file(&self, f: &FileBody, dst: &Path) -> Result<()> {
         if !f.is_chunked() {
+            self.can_store(remaining(&self.state.read().unwrap(), &f.hash, f.sealed()))?;
             self.keep(f.hash).await?;
-            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || true);
+            let fetch = self.swarm.fetch_all(f.hash, f.sealed(), || self.can_store(PIECE).is_ok());
             self.tasks.until_stop(fetch).await.context("stopping")??;
             let sealed = self.temp("sealed");
             let result = async {
@@ -1339,10 +1409,11 @@ impl Core {
             }
         }
         if !missing.is_empty() {
+            self.can_store(missing.iter().fold(0, |n, (_, size)| n.saturating_add(*size)))?;
             let mut fetches = n0_future::stream::iter(missing)
                 .map(|(hash, sealed_size)| async move {
                     self.keep(hash).await?;
-                    let fetch = self.swarm.fetch_all(hash, sealed_size, || true);
+                    let fetch = self.swarm.fetch_all(hash, sealed_size, || self.can_store(PIECE).is_ok());
                     self.tasks.until_stop(fetch).await.context("stopping")??;
                     anyhow::Ok(())
                 })
@@ -1402,7 +1473,7 @@ impl Core {
     /// The same, and tell whether it was saved. A file that a crash leaves without this note
     /// counts as new, and what it replaced is kept beside it as a conflict.
     fn note_staged(&self, path: &str, base: Option<Key>) -> Result<()> {
-        let staged = Staged { base, clean: None, pending: None, interim: None, since: Instant::now(), generation: 0 };
+        let staged = Staged { base, clean: None, pending: None, interim: None, since: Instant::now(), generation: 0, known: false, lost: None };
         let was = self.state.write().unwrap().staged.insert(path.to_string(), staged);
         // A file that is not listed counts as new too.
         if base.is_none() && was.is_none() {
@@ -1602,7 +1673,9 @@ impl Core {
             st.staged.get(path).is_some_and(|s| s.clean == Some(stat(&meta)) && s.generation <= st.published)
         };
         ensure!(shared && !self.pins.lock().unwrap().contains_key(&meta.ino()), "{path:?} is being edited; try again in a moment");
-        // Nor the only copy of a version that the pool does not have, or not in full.
+        // Nor the only copy of a version that the pool does not have, or not in full. What is
+        // listed as complete may have lost its file.
+        self.look_for_files(path);
         ensure!(self.copy_kept(path, &mut None) == Some(true), "the pool does not have {path:?} in full yet; try again in a moment");
         std::fs::remove_file(&full)?;
         self.unstage(path);
@@ -1640,15 +1713,60 @@ impl Core {
         }))
     }
 
+    /// The encrypted copies here of the versions that the copies at `paths` hold, with their
+    /// sizes: what `copy_kept` goes by.
+    fn encrypted<'a>(&self, paths: impl IntoIterator<Item = &'a String>) -> HashMap<Hash, u64> {
+        let records: Vec<(String, &String)> = paths.into_iter().map(|p| (self.shown(p).0, p)).collect();
+        let st = self.state.read().unwrap();
+        let mut copies = HashMap::new();
+        let mut add = |f: &FileBody| {
+            st.all_blobs(f, |h| {
+                copies.extend(st.blobs.get(h).filter(|b| b.complete).map(|b| (*h, b.bytes)));
+                true
+            });
+        };
+        let mut elsewhere = HashSet::new();
+        for (record, path) in records {
+            let Some(base) = st.staged.get(path).and_then(|s| s.base) else { continue };
+            match st.index.records.get(&record) {
+                Some(r) => r.files().chain(st.replaced(&record, r).into_iter().map(|p| &p.body)).filter(|f| f.plain == base).for_each(&mut add),
+                None => drop(elsewhere.insert(base)),
+            }
+        }
+        if !elsewhere.is_empty() {
+            let all = st.index.records.values().flat_map(|r| r.files().chain(r.past.iter().map(|p| &p.body)));
+            all.chain(st.spared.files()).filter(|f| elsewhere.contains(&f.plain)).for_each(&mut add);
+        }
+        copies
+    }
+
+    /// Notice encrypted copies of the version at `path` whose files are gone from the store.
+    fn look_for_files(&self, path: &str) {
+        let copies: Vec<(Hash, u64)> = self.encrypted([&path.to_string()]).into_iter().collect();
+        // In parts, because for many at once the whole folder would be read.
+        for part in copies.chunks(255) {
+            match super::verify::without_file(&self.set.home.join("blobs/data"), part.to_vec(), true) {
+                Ok(lost) => lost.into_iter().for_each(|hash| self.suspect(hash)),
+                Err(e) => tracing::warn!("looking for the files of the copies here: {e}"),
+            }
+        }
+    }
+
     /// Whether the version that the copy at `path` holds is in the pool for good: see `kept`.
     /// `elsewhere` is filled when needed, for the copies after this one.
-    fn copy_kept(&self, path: &str, elsewhere: &mut Option<HashMap<Key, bool>>) -> Option<bool> {
+    pub(super) fn copy_kept(&self, path: &str, elsewhere: &mut Option<HashMap<Key, bool>>) -> Option<bool> {
         let record = self.shown(path).0;
         let st = self.state.read().unwrap();
         // Nothing says what it was equal to, so it stays.
-        let Some(base) = st.staged.get(path).and_then(|s| s.base) else { return Some(false) };
-        if let Some(record) = st.index.records.get(&record) {
-            return kept(&st, [record], base);
+        let Some((base, known)) = st.staged.get(path).and_then(|s| Some((s.base?, s.known))) else { return Some(false) };
+        // One that was in the list went the way of all old versions: others changed the file
+        // often, or the history has ended. Shared again, it would come back for everybody.
+        let replaced = known.then_some(true);
+        let whole = |f: &FileBody| st.has_file(f) || st.file_backed_up(f);
+        if let Some(r) = st.index.records.get(&record) {
+            // A version that a change dropped without a trace is an old version all the same.
+            return kept(&st, [r], base).or_else(|| st.replaced(&record, r).into_iter()
+                .filter(|p| p.body.plain == base).map(|p| whole(&p.body)).reduce(|a, b| a || b)).or(replaced);
         }
         // Nothing is shared under this name: a crash undid the renaming of its folder, or it
         // was a conflict name. The version may be in the pool under another name.
@@ -1660,13 +1778,15 @@ impl Core {
                     _ => None,
                 });
                 for f in heads.chain(record.past.iter().map(|p| &p.body)) {
-                    let whole = st.has_file(f) || st.file_backed_up(f);
-                    *held.entry(f.plain).or_default() |= whole;
+                    *held.entry(f.plain).or_default() |= whole(f);
                 }
+            }
+            for f in st.spared.files() {
+                *held.entry(f.plain).or_default() |= whole(f);
             }
             held
         });
-        held.get(&base).copied()
+        held.get(&base).copied().or(replaced)
     }
 
     /// Files on disk whose latest contents are not what the pool shows, with their sizes.
@@ -1731,6 +1851,15 @@ impl Core {
         }
     }
 
+    /// Lets the cache pass run as if `hash` was not used for a while.
+    #[cfg(test)]
+    pub(super) async fn evict_unused(&self, hash: &Hash) {
+        if let Some(b) = self.state.write().unwrap().blobs.get_mut(hash) {
+            b.used = Instant::now() - RECENT - Duration::from_secs(10);
+        }
+        self.evict_with(&HashSet::new, (500 << 30, 1000 << 30)).await.unwrap();
+    }
+
     #[cfg(test)]
     pub(super) async fn import_now(self: &Arc<Self>) {
         let found = scan(&self.set.work).unwrap().0;
@@ -1752,6 +1881,7 @@ impl Core {
 
     /// Share the files that are new or changed. Returns how many were tried.
     async fn import(self: &Arc<Self>, found: &HashMap<String, Meta>, previous: &HashMap<String, Meta>, failed: &mut Failed) -> usize {
+        self.review_lost();
         // Report newly discovered edits before hashing or encrypting any of them.
         self.unindexed.store(self.count_unindexed(found), Ordering::Relaxed);
         // One that changed since is tried afresh.
@@ -1762,7 +1892,7 @@ impl Core {
             let st = self.state.read().unwrap();
             found
                 .iter()
-                .filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta)))
+                .filter(|(p, meta)| st.staged.get(*p).is_none_or(|s| s.clean != Some(**meta) && s.lost != Some(**meta)))
                 // Wait until a file is unchanged for one full scan: it may still be in
                 // the middle of being copied.
                 .filter(|(p, meta)| previous.get(*p) == Some(meta))
@@ -1975,6 +2105,8 @@ impl Core {
             interim: None,
             since: Instant::now(),
             generation,
+            known: true,
+            lost: None,
         };
         st.staged.insert(path.to_string(), staged);
         drop(st);
@@ -2152,6 +2284,7 @@ impl Core {
             st.blobs.insert(body.hash, Item { bytes: list_size, complete: true, used: now });
             st.damaged.remove(&body.hash);
             chunks_meta.shrink_to_fit();
+            st.chunk_entries += chunks_meta.len();
             st.chunks.insert(body.hash, chunks_meta);
         }
         Ok((body, SealGuard(tags)))
@@ -2193,20 +2326,7 @@ impl Core {
             return;
         }
         // What is listed as complete may have lost its file, and this is the only other copy.
-        let copies = {
-            let st = self.state.read().unwrap();
-            let mut copies = HashMap::new();
-            for (path, _) in &done {
-                let heads = st.index.records.get(path).into_iter().flat_map(|r| &r.heads);
-                for f in heads.filter_map(|h| match &h.body { Body::File(f) => Some(f), _ => None }) {
-                    st.all_blobs(f, |h| {
-                        copies.extend(st.blobs.get(h).filter(|b| b.complete).map(|b| (*h, b.bytes)));
-                        true
-                    });
-                }
-            }
-            copies
-        };
+        let copies = self.encrypted(done.iter().map(|(path, _)| path));
         for hash in self.without_file(copies.into_iter().collect(), true).await {
             self.suspect(hash);
         }
@@ -2226,9 +2346,9 @@ impl Core {
             match self.copy_kept(&path, &mut elsewhere) {
                 Some(true) => {}
                 Some(false) => continue,
-                // The file list does not know this version: it came from an older copy of
-                // itself, or the version was replaced without a trace. This is then all
-                // there is of it, and it is shared again like a file that changed.
+                // The file list has not had this version since the start: it came from an older
+                // copy of itself. This is then all there is of the version, and it is shared
+                // again like a file that changed.
                 None => {
                     if let Some(file) = self.state.write().unwrap().staged.get_mut(&path) {
                         file.clean = None;
@@ -2370,7 +2490,7 @@ impl Core {
                 let this = self.clone();
                 running.spawn(self.tasks.until_stop(async move {
                     let _flight = flight;
-                    this.copy(hash, size).await;
+                    this.copy(Candidate { hash, size, marked }).await;
                 }));
             }
             tokio::select! {
@@ -2381,10 +2501,15 @@ impl Core {
     }
 
     /// Copy one wanted blob and announce it.
-    async fn copy(self: &Arc<Self>, hash: Hash, size: u64) {
+    async fn copy(self: &Arc<Self>, c: Candidate) {
+        let Candidate { hash, size, .. } = c;
         let res = async {
             self.keep(hash).await?;
-            self.swarm.fetch_all(hash, size, || disk_budget(self.disk_available()) > 0).await
+            let space = || disk_budget(self.disk_available()) > 0;
+            let first = self.swarm.fetch_all(hash, size, space).await;
+            let Some(&WrongSize(real)) = first.as_ref().err().and_then(|e| e.downcast_ref()) else { return first };
+            self.reserve(c, real)?;
+            self.swarm.fetch_all(hash, real, space).await
         };
         match res.await {
             Ok(()) => tracing::info!(hash = %hash.fmt_short(), size, "replicated"),
@@ -2402,6 +2527,20 @@ impl Core {
         // Record the bytes now, so the next batch does not count this space as free.
         self.refresh_blobs().await.ok();
         self.publish.notify_one();
+    }
+
+    /// Corrects the space set aside for a copy that is being made, if there is room.
+    fn reserve(&self, c: Candidate, real: u64) -> Result<()> {
+        let st = self.state.read().unwrap();
+        let mut flight = self.inflight.lock().unwrap();
+        let before = flight.insert(c.hash, real);
+        let disk = disk_budget(self.disk_available());
+        let room = if c.marked { disk } else { disk.min(self.copy_room(&st)) };
+        if real > MAX_FILE || owed(&st, &flight) > room {
+            if let Some(size) = before { flight.insert(c.hash, size); }
+            anyhow::bail!("its size is {real} bytes, for which there is no room");
+        }
+        Ok(())
     }
 
     pub(super) async fn evict_loop(&self) {
@@ -2494,6 +2633,7 @@ impl Core {
                         }
                     }
                 }
+                out.extend(st.spared.files().filter(|f| f.is_chunked()).map(|f| f.hash));
                 for snap in st.snapshots.values() {
                     for f in &snap.chunked {
                         out.insert(f.hash);
@@ -2769,11 +2909,21 @@ impl Core {
     }
 }
 
+/// What `export` did.
+#[derive(Default)]
+pub struct Exported {
+    /// How many files got another name because the disk takes theirs for the name of a
+    /// different file, as macOS does when names differ only in capitals.
+    pub renamed: usize,
+    /// Files that nobody can read from what is stored here, and why.
+    pub damaged: Vec<(String, String)>,
+    /// Files and folders that could not be saved for another reason, as when the disk is full.
+    pub failed: Vec<(String, anyhow::Error)>,
+}
+
 /// Decrypt every file stored in full on this device into `dest`, except those already
-/// there. For a pool that is not running. Returns how many files got another name because
-/// the disk takes theirs for the name of a different file, as macOS does when names
-/// differ only in capitals.
-pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
+/// there. For a pool that is not running. Goes on after a file that cannot be saved.
+pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<Exported> {
     let log = Log::decode(cfg.pool, &std::fs::read(home.join("members.bin"))?)?;
     let ring = log.every_key(&cfg.key().public(), &cfg.seal());
     let store = open_store(home, true).await?;
@@ -2781,81 +2931,132 @@ pub async fn export(home: &Path, dest: &Path, cfg: &Config) -> Result<usize> {
         let index = list_copy::load_list(&store, home, &ring).await?.index;
         let records = index.records.iter().filter(|(p, _)| !p.starts_with(TAG_PREFIX));
         let tree = Tree::build(records, &HashSet::new(), &Tree::empty(), now_ms());
+        let mut out = Exported::default();
         for dir in tree.dirs_under("") {
-            real_folder(dest, &dir)?;
+            if let Err(e) = real_folder(dest, &dir) {
+                out.failed.push((dir, e));
+            }
         }
         std::fs::create_dir_all(home.join("tmp"))?;
         // A file appears under its own name only once it is complete: trying again after an
         // interruption takes what is there for finished, and then deletes the pool's copy.
         let id = blake3::hash(home.as_os_str().as_encoded_bytes()).to_hex();
         let part = dest.join(format!(".puddle-unfinished-{}", &id[..16]));
-        let mut renamed = 0;
         for (path, f, mtime) in tree.files_under("") {
-            if !store.blobs().has(f.hash).await? {
-                continue;
-            }
-            // For a chunked file, decode its list and ensure every chunk is present locally.
-            let chunk_list = if f.is_chunked() {
-                let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
-                ensure!(raw.len() as u64 == f.sealed(), "chunk list size mismatch");
-                let plain = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw)?;
-                let list = chunks::decode(&plain, f.len())?;
-                let mut seen = HashSet::new();
-                let mut complete = true;
-                for c in list.chunks() {
-                    if seen.insert(c.hash) && !store.blobs().has(c.hash).await? {
-                        complete = false;
-                        break;
+            match export_one(&store, home, dest, &part, &path, f, mtime).await {
+                Ok(renamed) => out.renamed += usize::from(renamed),
+                Err(e) => {
+                    let full = e.chain().any(|e| e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull));
+                    if !full && unreadable(&store, home, f).await.unwrap_or(false) {
+                        out.damaged.push((path, format!("{e:#}")));
+                    } else {
+                        out.failed.push((path, e));
                     }
                 }
-                if !complete {
-                    continue;
-                }
-                Some(list)
-            } else {
-                None
-            };
-            let Some(target) = free_place(dest, &path, f)? else { continue };
-            renamed += usize::from(target != dest.join(&path));
-            let sealed = home.join("tmp").join(format!("export-{:016x}", rand::random::<u64>()));
-            std::fs::remove_file(&part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-            let written = async {
-                if let Some(list) = chunk_list {
-                    export_chunked(&store, f, &list, &part, mtime).await?;
-                } else {
-                    store.blobs().export(f.hash, &sealed).finish().await?;
-                    let (path, f, sealed, to) = (path.clone(), f.clone(), sealed.clone(), part.clone());
-                    tokio::task::spawn_blocking(move || {
-                        crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
-                        // One that leads out of the pool is saved as a file that says where to.
-                        if f.is_link()
-                            && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
-                            && crate::index::link_stays(&path, &goal)
-                        {
-                            std::fs::remove_file(&to)?;
-                            return Ok(std::os::unix::fs::symlink(goal, &to)?);
-                        }
-                        finish_exported(&to, f.exec, mtime)
-                    })
-                    .await??;
-                }
-                std::fs::rename(&part, &target)?;
-                std::fs::File::open(target.parent().context("no parent folder")?)?.sync_all()?;
-                anyhow::Ok(())
             }
-            .await;
-            std::fs::remove_file(&sealed).ok();
-            if written.is_err() {
-                std::fs::remove_file(&part).ok();
-            }
-            written.with_context(|| format!("writing {}", target.display()))?;
         }
         std::fs::remove_file(&part).ok();
-        anyhow::Ok(renamed)
+        anyhow::Ok(out)
     }
     .await;
     store.shutdown().await.ok();
     result.context("saving your files")
+}
+
+/// Save one file, by way of `part`. Does nothing if it is not stored in full, or saved already.
+/// Returns whether it got another name.
+async fn export_one(store: &Store, home: &Path, dest: &Path, part: &Path, path: &str, f: &FileBody, mtime: u64) -> Result<bool> {
+    if !store.blobs().has(f.hash).await? {
+        return Ok(false);
+    }
+    // For a chunked file, decode its list and ensure every chunk is present locally.
+    let chunk_list = if f.is_chunked() {
+        let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
+        ensure!(raw.len() as u64 == f.sealed(), "chunk list size mismatch");
+        let plain = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw)?;
+        let list = chunks::decode(&plain, f.len())?;
+        let mut seen = HashSet::new();
+        for c in list.chunks() {
+            if seen.insert(c.hash) && !store.blobs().has(c.hash).await? {
+                return Ok(false);
+            }
+        }
+        Some(list)
+    } else {
+        None
+    };
+    let Some(target) = free_place(dest, path, f)? else { return Ok(false) };
+    let sealed = home.join("tmp").join(format!("export-{:016x}", rand::random::<u64>()));
+    std::fs::remove_file(part).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    let written = async {
+        if let Some(list) = chunk_list {
+            export_chunked(store, f, &list, part, mtime).await?;
+        } else {
+            store.blobs().export(f.hash, &sealed).finish().await?;
+            let (dest, target, f, sealed, to) = (dest.to_owned(), target.clone(), f.clone(), sealed.clone(), part.to_owned());
+            tokio::task::spawn_blocking(move || {
+                crypto::open_file(&f.key, f.blob_size(), &sealed, &to, || false)?;
+                // One that leads out of the pool is saved as a file that says where to.
+                if f.is_link()
+                    && let Ok(goal) = String::from_utf8(std::fs::read(&to)?)
+                    && saved_link_stays(&dest, &target, &goal)
+                {
+                    std::fs::remove_file(&to)?;
+                    return Ok(std::os::unix::fs::symlink(goal, &to)?);
+                }
+                finish_exported(&to, f.exec, mtime)
+            })
+            .await??;
+        }
+        std::fs::rename(part, &target)?;
+        std::fs::File::open(target.parent().context("no parent folder")?)?.sync_all()?;
+        anyhow::Ok(())
+    }
+    .await;
+    std::fs::remove_file(&sealed).ok();
+    if written.is_err() {
+        std::fs::remove_file(part).ok();
+    }
+    written?;
+    Ok(target != dest.join(path))
+}
+
+/// Whether the copy of `f` here is certainly of no use: a blob is damaged or gone, or does not
+/// decrypt to the file. Writes nothing. An error says nothing about the copy.
+async fn unreadable(store: &Store, home: &Path, f: &FileBody) -> Result<bool> {
+    let fits = async |hash: Hash, size: u64| {
+        let whole = matches!(store.blobs().status(hash).await?, BlobStatus::Complete { size: real } if real == crypto::sealed_size(size));
+        anyhow::Ok(whole && verify::intact(store, home, hash).await?)
+    };
+    let mut parts = vec![(f.hash, f.key, f.blob_size())];
+    if !fits(f.hash, f.blob_size()).await? { return Ok(true) }
+    if f.is_chunked() {
+        let raw = store.blobs().export_ranges(f.hash, 0..f.sealed()).concatenate().await?;
+        let list = crypto::open_range(&f.key, f.blob_size(), 0..f.blob_size(), &raw).and_then(|plain| chunks::decode(&plain, f.len()));
+        let Ok(list) = list else { return Ok(true) };
+        parts = list.chunks().iter().map(|c| (c.hash, c.key, c.size)).collect();
+    }
+    let mut hasher = blake3::Hasher::new();
+    for (hash, key, size) in parts {
+        if f.is_chunked() && !fits(hash, size).await? { return Ok(true) }
+        let mut off = 0;
+        while off < size {
+            let end = (off + DECRYPT_SLICE).min(size);
+            let range = crypto::sealed_range(off..end, size);
+            let raw = store.blobs().export_ranges(hash, range.clone()).concatenate().await?;
+            ensure!(raw.len() as u64 == range.end - range.start, "short read");
+            let Ok(plain) = crypto::open_range(&key, size, off..end, &raw) else { return Ok(true) };
+            hasher.update(&plain);
+            off = end;
+        }
+    }
+    Ok(f.is_chunked() && hasher.finalize().as_bytes() != &f.plain)
+}
+
+/// Whether a link saved as `target` leads to something in `dest`. A file whose name is taken can
+/// end up in a folder further up than its path in the pool.
+fn saved_link_stays(dest: &Path, target: &Path, goal: &str) -> bool {
+    target.strip_prefix(dest).ok().and_then(Path::to_str).is_some_and(|path| crate::index::link_stays(path, goal))
 }
 
 /// Set permissions, mtime and flush a decrypted file before renaming it into place.
@@ -2863,7 +3064,8 @@ fn finish_exported(to: &Path, exec: bool, mtime: u64) -> Result<()> {
     let file = std::fs::File::options().write(true).open(to)?;
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))?;
-    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime))?;
+    // Another member may have set a time that this disk cannot store.
+    file.set_modified(UNIX_EPOCH + Duration::from_millis(mtime)).ok();
     rustix::fs::fsync(&file)?;
     Ok(())
 }
@@ -2956,6 +3158,163 @@ fn free_place(dest: &Path, path: &str, f: &FileBody) -> Result<Option<PathBuf>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{index::Head, node::testing::{Solo, stranger}};
+
+    /// A head from another member that covers nothing here.
+    fn foreign(body: Body) -> Record {
+        Record { heads: vec![Head { vv: crate::index::Vv::from([(7, 1)]), mtime: u64::MAX, time: 1, author: stranger(), body }], past: vec![] }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_saves_every_other_file_and_deletes_nothing_if_one_is_bad() {
+        let solo = Solo::new("export").await;
+        for i in 0..20 {
+            std::fs::write(solo.core.set.work.join(format!("{i}-good")), format!("good {i}")).unwrap();
+        }
+        let good = solo.share("3-good", b"good 3").await;
+        let mut big = vec![0; 900_000];
+        blake3::Hasher::new().finalize_xof().fill(&mut big);
+        let damaged = solo.share("m-damaged", &big).await;
+        solo.receive("m-wrong-key", foreign(Body::File(FileBody::new(good.hash, good.blob_size(), [3; 32], [4; 32], false))));
+        solo.receive("m-odd-time", foreign(Body::File(good)));
+        solo.published().await;
+        let home = solo.stop().await;
+        let blob = home.join("blobs/data").join(format!("{}.data", damaged.hash.to_hex()));
+        let mut raw = std::fs::read(&blob).unwrap();
+        raw[5000] ^= 1;
+        std::fs::write(&blob, raw).unwrap();
+
+        let user = home.with_extension("user");
+        std::fs::create_dir(&user).unwrap();
+        let (saved, cfg) = (user.join("test (left puddle)"), home.join("config.json"));
+        let leave = |lose| crate::leave(&home, &home, &user, true, lose, None, None);
+        for _ in 0..2 {
+            let e = format!("{:#}", leave(false).unwrap_err());
+            assert!(e.contains("m-damaged") && e.contains("m-wrong-key") && e.contains("--lose-unsaved") && !e.contains("-good"), "{e}");
+            assert!(cfg.exists() && blob.exists());
+        }
+        for i in 0..20 {
+            assert_eq!(std::fs::read(saved.join(format!("{i}-good"))).unwrap(), format!("good {i}").as_bytes());
+        }
+        assert_eq!(std::fs::read(saved.join("m-odd-time")).unwrap(), b"good 3");
+        let done = leave(true).unwrap();
+        assert!(done.contains("Deleted without saving: ") && done.contains("\"m-damaged\" ("), "{done}");
+        assert!(!cfg.exists() && !blob.exists() && !saved.join("m-damaged").exists() && saved.join("0-good").exists());
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_damaged_files_can_be_given_up_when_leaving() {
+        use std::os::unix::fs::PermissionsExt;
+        let solo = Solo::new("export-full").await;
+        let good = solo.share("good", b"good").await;
+        solo.published().await;
+        let home = solo.stop().await;
+        let user = home.with_extension("user");
+        std::fs::create_dir(&user).unwrap();
+        // Any way to keep this from writing will do.
+        let writable = |yes| std::fs::set_permissions(home.join("tmp"), std::fs::Permissions::from_mode(if yes { 0o700 } else { 0o500 })).unwrap();
+        std::fs::remove_dir_all(home.join("work")).unwrap();
+        std::fs::create_dir_all(home.join("tmp")).unwrap();
+        let leave = || crate::leave(&home, &home, &user, true, true, None, None);
+        writable(false);
+        if std::fs::write(home.join("tmp/probe"), b"").is_err() {
+            let e = format!("{:#}", leave().unwrap_err());
+            assert!(e.contains("\"good\" (") && e.contains("nothing was deleted") && !e.contains("--lose-unsaved"), "{e}");
+            assert!(home.join("config.json").exists() && home.join("blobs").exists());
+        }
+        writable(true);
+        let store = open_store(&home, true).await.unwrap();
+        assert!(!unreadable(&store, &home, &good).await.unwrap());
+        let other = FileBody::new(good.hash, good.blob_size(), [3; 32], good.plain, false);
+        let sized = FileBody::new(good.hash, good.blob_size() + 1, good.key, good.plain, false);
+        let gone = FileBody::new(Hash::new("gone"), 4, good.key, good.plain, false);
+        for f in [other, sized, gone] { assert!(unreadable(&store, &home, &f).await.unwrap()) }
+        store.shutdown().await.unwrap();
+        leave().unwrap();
+        assert_eq!(std::fs::read(user.join("test (left puddle)/good")).unwrap(), b"good");
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn leaving_names_what_was_deleted_also_if_nothing_was_saved() {
+        let solo = Solo::new("export-none").await;
+        let f = solo.share("photo", b"photo").await;
+        solo.core.drop_staged("photo").unwrap();
+        solo.receive("photo", foreign(Body::File(FileBody::new(f.hash, f.blob_size(), [3; 32], [4; 32], false))));
+        solo.core.edit(|i, me, now| i.records.get_mut("photo").unwrap().heads.retain(|h| h.author != me || h.time > now));
+        solo.published().await;
+        let home = solo.stop().await;
+        let user = home.with_extension("user");
+        std::fs::create_dir(&user).unwrap();
+        let done = crate::leave(&home, &home, &user, true, true, None, None).unwrap();
+        assert!(done.contains("Deleted without saving: \"photo\" (") && !done.contains("No files"), "{done}");
+        for dir in [home, user] { std::fs::remove_dir_all(dir).ok(); }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_size_of_a_needed_blob_comes_from_the_copy_here_or_else_the_smallest_claim() {
+        let solo = Solo::new("sizes").await;
+        let f = solo.share("photo", &[1; 5000]).await;
+        // Other members list the same blobs with wrong sizes.
+        let claim = |f: &FileBody, size| foreign(Body::File(FileBody::new(f.hash, size, f.key, f.plain, false)));
+        let away = FileBody::new(Hash::new("away"), 700, [1; 32], [2; 32], false);
+        for (path, rec) in [("a", claim(&f, 3)), ("b", claim(&away, 700)), ("z", claim(&f, 1 << 49)), ("y", claim(&away, 1 << 49))] {
+            solo.receive(path, rec);
+        }
+        solo.core.refresh_wanted().await;
+        {
+            let st = solo.core.state.read().unwrap();
+            assert_eq!((st.wanted[&f.hash], st.wanted[&away.hash]), (f.sealed(), away.sealed()));
+        }
+        // A copy that turns out larger than claimed is made only if there is room.
+        let c = Candidate { hash: away.hash, size: 700, marked: true };
+        let _flight = Flight::new(solo.core.clone(), c.hash, c.size);
+        assert!(solo.core.reserve(c, 1 << 49).is_err());
+        assert_eq!(solo.core.inflight.lock().unwrap()[&c.hash], 700);
+        solo.core.reserve(c, 800).unwrap();
+        assert_eq!(solo.core.inflight.lock().unwrap()[&c.hash], 800);
+        drop(_flight);
+        solo.end().await;
+    }
+
+    #[test]
+    fn the_chunks_kept_track_of_have_a_limit() {
+        let mut st = State { chunk_entries: CHUNK_ENTRIES - 1, ..Default::default() };
+        let chunk = |s: &str| (Hash::new(s), 1);
+        assert!(st.add_chunks(Hash::new("long"), || vec![chunk("a"), chunk("b")]).is_err());
+        st.add_chunks(Hash::new("short"), || vec![chunk("a")]).unwrap();
+        st.add_chunks(Hash::new("short"), || unreachable!()).unwrap();
+        assert!(st.add_chunks(Hash::new("next"), || vec![chunk("c")]).is_err());
+        assert_eq!(st.chunks.len(), 1);
+    }
+
+    #[test]
+    fn old_versions_leave_room_for_the_chunks_of_current_files() {
+        let [old, older, new, next] = ["old", "older", "new", "next"].map(Hash::new);
+        let chunks = |h: Hash, n| (h, vec![(h, 1); n]);
+        let (current, rest) = (HashSet::from([new, next]), CHUNK_ENTRIES - 4);
+        let mut st = State { chunk_entries: rest, ..Default::default() };
+        // Loaded with the old versions first.
+        assert!(st.add_all_chunks(vec![chunks(older, 1), chunks(old, 3)], &current).is_empty());
+        assert!(st.add_all_chunks(vec![chunks(new, 2)], &current).is_empty());
+        assert!(!st.chunks.contains_key(&old) && st.chunks.contains_key(&older) && st.chunks.contains_key(&new));
+        let refused = st.add_all_chunks(vec![chunks(old, 2), chunks(next, 2)], &current);
+        assert_eq!(refused.iter().map(|r| r.0).collect::<Vec<_>>(), [old]);
+        assert_eq!(st.chunks.keys().copied().collect::<HashSet<_>>(), current);
+        assert_eq!(st.chunk_entries, CHUNK_ENTRIES);
+    }
+
+    #[test]
+    fn a_link_saved_further_up_does_not_lead_out_of_the_folder() {
+        let (dest, dir) = (Path::new("/home/a/test (left puddle)"), vec!["d".repeat(250); 4].join("/"));
+        let (path, goal) = (format!("{dir}/link"), "../../../../notes");
+        assert!(crate::index::link_stays(&path, goal) && saved_link_stays(dest, &dest.join(&path), goal));
+        let moved = crate::index::conflict_name(&path, &[1; 32], 0);
+        assert!(!moved.contains('/'), "{moved}");
+        assert!(!saved_link_stays(dest, &dest.join(&moved), goal));
+        assert!(saved_link_stays(dest, &dest.join(&moved), "notes"));
+    }
 
     #[test]
     fn weighted_placement_balances_and_moves_only_new_owners() {
@@ -3371,6 +3730,8 @@ mod tests {
             since: Instant::now(),
             interim: None,
             generation: 5,
+            known: false,
+            lost: None,
         };
         let bytes = serde_json::to_vec(&staged).unwrap();
         let restart = |record: Option<&Record>| {
@@ -3820,7 +4181,7 @@ mod tests {
             core.evict_at(&HashSet::new, HEALTHY_DISK, later).await?;
             assert_eq!(present(), (true, true, true), "no safe backup");
             core.state.write().unwrap().staged.insert("old".into(), Staged {
-                base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0,
+                base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0, known: false, lost: None,
             });
             core.evict_at(&|| storage.clone(), HEALTHY_DISK, later).await?;
             assert_eq!(present(), (true, true, true), "unsettled upload");
@@ -3866,7 +4227,7 @@ mod tests {
 
         // A file being edited keeps its copy, even when the cache is far over its limit.
         core.state.write().unwrap().staged.insert("recent".into(), Staged {
-            base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0,
+            base: None, clean: None, since: Instant::now(), pending: None, interim: None, generation: 0, known: false, lost: None,
         });
         settings::save(&home, settings::Saved { cache: Some(1), ..Default::default() })?;
         core.set.reload();

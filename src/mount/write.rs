@@ -31,6 +31,9 @@ pub(super) async fn naming<T, F: Future<Output = Res<Option<T>>>>(mut once: impl
     Err(NFS3ERR_EXIST)
 }
 
+/// How often a rename fetches the file before it fails.
+pub(super) const FETCHES: usize = 5;
+
 /// What one attempt to rename came to.
 pub(super) enum Moved {
     Done,
@@ -331,11 +334,17 @@ impl NfsFileSystem for Puddle {
 
     async fn rename<'a>(&self, from: &Handle, name: &filename3<'a>, to: &Handle, new: &filename3<'a>) -> Res<()> {
         naming(|| async {
+            let mut fetched = 0;
             loop {
                 match self.move_once(from, name, to, new).await? {
                     Moved::Done => return Ok(Some(())),
                     Moved::InTheWay => return Ok(None),
-                    Moved::Fetch(path, body, mtime) => self.fetch_to_move(&path, body, mtime).await?,
+                    // Making way for it took it out again.
+                    Moved::Fetch(..) if fetched == FETCHES => return Err(NFS3ERR_IO),
+                    Moved::Fetch(path, body, mtime) => {
+                        self.fetch_to_move(&path, body, mtime).await?;
+                        fetched += 1;
+                    }
                 }
             }
         }).await

@@ -16,8 +16,11 @@ use tokio::{
 #[cfg(feature = "cli")]
 use tokio::net::UnixStream;
 
+use iroh_blobs::api::blobs::BlobStatus;
+
 use super::*;
 use crate::{
+    chunks,
     config::{Invite, Ticket},
     index::{FileBody, Head, Keep, Past},
 };
@@ -179,6 +182,11 @@ fn version_id(plain: &Key) -> String {
     data_encoding::HEXLOWER.encode(&plain[..4])
 }
 
+/// The name for a snapshot that another member replaced or deleted without a history.
+fn spared_tag(name: &str, f: &FileBody) -> String {
+    format!("{name} (kept {})", version_id(&spared::digest(f)))
+}
+
 impl Core {
     pub(super) fn start_control(self: &Arc<Self>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -219,7 +227,7 @@ impl Core {
         Ok(())
     }
 
-    async fn command(&self, request: Request) -> Result<Value> {
+    pub(super) async fn command(&self, request: Request) -> Result<Value> {
         if matches!(request, Request::Status) {
             let mut status = self.fresh_status();
             if self.edits() {
@@ -371,7 +379,9 @@ impl Core {
             Request::DeleteTag { name } => {
                 self.must_edit()?;
                 ensure!(self.tags().contains_key(&name), "there is no snapshot named {name:?}");
-                self.edit(|index, me, now| index.write(&format!("{TAG_PREFIX}{name}"), me, Body::Deleted, now, now));
+                if !self.forget_spared(&name) {
+                    self.edit(|index, me, now| index.write(&format!("{TAG_PREFIX}{name}"), me, Body::Deleted, now, now));
+                }
                 Ok(json!(format!("Deleted snapshot {name:?}")))
             }
             Request::Checkout { name } if name.eq_ignore_ascii_case("HEAD") => {
@@ -391,7 +401,7 @@ impl Core {
                 Ok(json!(format!("Showing snapshot {name:?}, read-only. `puddle checkout HEAD` returns to the live pool")))
             }
             Request::History { path } => {
-                let mut history = self.history(&self.spelled(path.trim_matches('/')), 0, usize::MAX)?;
+                let mut history = self.history(&self.spelled(path.trim_matches('/')), 0, usize::MAX).await?;
                 if let History::Folder { files, .. } = &mut history { files.truncate(MAX_LISTED) }
                 Ok(serde_json::to_value(history)?)
             }
@@ -440,7 +450,7 @@ impl Core {
         self.checkout.read().unwrap().as_ref().map(|c| c.tree.clone())
     }
 
-    fn tags(&self) -> BTreeMap<String, Vec<FileBody>> {
+    pub(super) fn tags(&self) -> BTreeMap<String, Vec<FileBody>> {
         let st = self.state.read().unwrap();
         let mut out: BTreeMap<String, Vec<FileBody>> = BTreeMap::new();
         for (path, record) in st.index.records.range(TAG_PREFIX.to_string()..) {
@@ -451,7 +461,26 @@ impl Core {
                 }
             }
         }
+        for (name, f) in st.spared.tags() {
+            out.entry(spared_tag(name, f)).or_insert_with(|| vec![f.clone()]);
+        }
         out
+    }
+
+    /// Deletes a snapshot that only this device kept. False if there is none by that name.
+    fn forget_spared(&self, name: &str) -> bool {
+        let mut st = self.state.write().unwrap();
+        if st.index.records.get(&format!("{TAG_PREFIX}{name}")).is_some_and(|r| r.heads.iter().any(|h| h.body != Body::Deleted)) {
+            return false;
+        }
+        let found = st.spared.tags().find(|(tag, f)| spared_tag(tag, f) == name).map(|(tag, f)| (format!("{TAG_PREFIX}{tag}"), f.clone()));
+        let Some((path, f)) = found else { return false };
+        st.spared.forget(&path, &f);
+        st.generation += 1;
+        drop(st);
+        self.dirty.notify_one();
+        self.publish.notify_one();
+        true
     }
 
     pub(super) async fn tag(&self, name: String) -> Result<Value> {
@@ -459,7 +488,10 @@ impl Core {
         crate::layout::validate(&name)?;
         ensure!(!name.eq_ignore_ascii_case("HEAD"), "HEAD is the name of the live pool");
         ensure!(!self.tags().contains_key(&name), "there already is a snapshot named {name:?}");
-        ensure!(self.unshared().await? == 0, "recent changes are still being shared; try again in a moment");
+        let unshared = self.unshared().await?;
+        let passed = self.passed.load(Ordering::Relaxed);
+        ensure!(passed == 0, "{passed} files or folders cannot be shared because of their names, so a snapshot would lack them; give them shorter, plain names");
+        ensure!(unshared == 0, "recent changes are still being shared; try again in a moment");
         let files: Vec<(String, FileBody, u64)> = {
             let tree = self.tree.read().unwrap();
             let mut all: Vec<_> = tree.files_under("").into_iter().map(|(p, f, m)| (p, f.clone(), m)).collect();
@@ -514,19 +546,74 @@ impl Core {
 
     // ---- history ----
 
+    /// The old versions of `path` and below it that cannot be read as well as another with the
+    /// same ID. Anybody can claim the contents of a version with a useless key or blob, and then
+    /// the ID has to mean the one that can be read.
+    pub(super) async fn useless(&self, path: &str) -> Useless {
+        let (keep, now) = (self.keep_history(), self.history_time());
+        let mut twins = vec![];
+        {
+            let st = self.state.read().unwrap();
+            let own = st.index.records.get_key_value(path);
+            for (p, r) in own.into_iter().chain(below(&st.index, path)) {
+                let mut by_id: HashMap<String, HashMap<spared::Same, &FileBody>> = HashMap::new();
+                for v in st.replaced(p, r).into_iter().filter(|v| v.kept(keep, now)) {
+                    by_id.entry(version_id(&v.body.plain)).or_default().insert(spared::id(&v.body), &v.body);
+                }
+                let several = by_id.into_values().filter(|t| t.len() > 1);
+                twins.extend(several.map(|t| (p.clone(), t.into_values().cloned().collect::<Vec<_>>())));
+            }
+        }
+        let mut out = Useless::new();
+        for (path, files) in twins {
+            let mut rated = Vec::with_capacity(files.len());
+            for f in &files { rated.push((self.rate(f).await, f)) }
+            let best = rated.iter().map(|(r, _)| *r).max();
+            out.extend(rated.iter().filter(|(r, _)| Some(*r) < best).map(|(_, f)| (path.clone(), spared::id(f))));
+        }
+        out
+    }
+
+    /// How sure it is that a version can be read. Downloads nothing.
+    async fn rate(&self, f: &FileBody) -> Readable {
+        let offered = |h: &Hash| {
+            let st = self.state.read().unwrap();
+            st.holds_blob(h) || st.peers.values().any(|p| p.online() && p.complete.contains(h))
+        };
+        if !self.state.read().unwrap().holds_blob(&f.hash) {
+            return if offered(&f.hash) { Readable::Offered } else { Readable::Away };
+        }
+        let (size, chunked) = (f.blob_size(), f.is_chunked());
+        // All of a chunk list, and all of a file that is too small to have one.
+        let some = size.min(if chunked { chunks::LIST_MAX } else { chunks::THRESHOLD });
+        let plain = async {
+            let status = self.store.blobs().status(f.hash).await?;
+            ensure!(matches!(status, BlobStatus::Complete { size: real } if real == crypto::sealed_size(size)), "another size");
+            let raw = self.store.blobs().export_ranges(f.hash, crypto::sealed_range(0..some, size)).concatenate().await?;
+            crypto::open_range(&f.key, size, 0..some, &raw)
+        };
+        let Ok(plain) = plain.await else { return Readable::No };
+        if chunked {
+            let Ok(list) = chunks::decode(&plain, f.len()) else { return Readable::No };
+            return if list.chunks().iter().all(|c| offered(&c.hash)) { Readable::Here } else { Readable::Away };
+        }
+        if some == size && blake3::hash(&plain).as_bytes() != &f.plain { Readable::No } else { Readable::Here }
+    }
+
     /// The versions of one file, or what was deleted or replaced below a folder.
-    pub(crate) fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
+    pub(crate) async fn history(&self, path: &str, offset: usize, limit: usize) -> Result<History> {
+        let useless = self.useless(path).await;
         let now = self.history_time();
         let m = self.members.read().unwrap();
         let keep = m.view.keep();
         let st = self.state.read().unwrap();
-        let versions = versions(&st.index, path, &m.view, now);
+        let versions = versions(&st, path, &m.view, now, &useless);
         if !versions.is_empty() {
             return Ok(History::File { path: path.into(), versions: versions.into_iter().skip(offset).take(limit).collect() });
         }
         let mut files: Vec<Revision> = below(&st.index, path)
             .filter_map(|(p, r)| {
-                let newest = r.past.iter().find(|x| x.kept(keep, now))?;
+                let newest = st.replaced(p, r).into_iter().find(|x| x.kept(keep, now) && of_use(&useless, p, x))?;
                 let deleted = !r.heads.iter().any(|h| matches!(h.body, Body::File(_)));
                 let mut v = past(newest, &m.view);
                 v.path = Some(p.clone());
@@ -543,13 +630,14 @@ impl Core {
     pub(crate) async fn restore(&self, path: &str, version: Option<String>) -> Result<Vec<String>> {
         self.must_edit()?;
         let (keep, now) = (self.keep_history(), self.history_time());
+        let useless = self.useless(path).await;
         // No change may be made through the mount meanwhile.
         let _gate = self.mount_gate.write().await;
         let chosen: Vec<(String, FileBody, u64)> = {
             let st = self.state.read().unwrap();
-            let own = st.index.records.get(path).filter(|r| r.past.iter().any(|p| p.kept(keep, now)));
-            if let Some(r) = own {
-                let mut matching = r.past.iter().filter(|p| p.kept(keep, now)).filter(|p| {
+            let own = st.index.records.get(path).map_or(vec![], |r| st.replaced(path, r));
+            if own.iter().any(|p| p.kept(keep, now)) {
+                let mut matching = own.into_iter().filter(|p| p.kept(keep, now) && of_use(&useless, path, p)).filter(|p| {
                     version.as_ref().is_none_or(|v| version_id(&p.body.plain).starts_with(&v.to_lowercase()))
                 });
                 let p = matching.next().with_context(|| format!("{path:?} has no such version; see `puddle history`"))?;
@@ -559,7 +647,7 @@ impl Core {
                 below(&st.index, path)
                     .filter(|(_, r)| r.heads.iter().all(|h| matches!(h.body, Body::Deleted)))
                     .filter_map(|(p, r)| {
-                        let last = r.past.iter().find(|x| x.kept(keep, now))?;
+                        let last = st.replaced(p, r).into_iter().find(|x| x.kept(keep, now) && of_use(&useless, p, x))?;
                         Some((p.clone(), last.body.clone(), last.mtime))
                     })
                     .collect()
@@ -845,7 +933,7 @@ impl Core {
         };
         for (key, root) in lists {
             let read = async {
-                anyhow::Ok(wire::read::<Root>(&self.store.blobs().get_bytes(root).await?)?)
+                wire::read::<Root>(&self.swarm.read_small(root, wire::MAX_ROOT).await?)
             };
             let root = match read.await {
                 Ok(root) => root,
@@ -860,7 +948,7 @@ impl Core {
             for (n, hash) in root.buckets.iter().enumerate() {
                 let Some(hash) = *hash else { continue };
                 let records = async {
-                    let bytes = self.store.blobs().get_bytes(hash).await?;
+                    let bytes = self.swarm.read_small(hash, wire::MAX_BUCKET).await?;
                     Index::decode(&crypto::open_bytes(&key, b"index", &bytes)?)
                 };
                 match records.await {
@@ -877,7 +965,7 @@ impl Core {
             }
             // They have it if adding ours changes nothing.
             left.retain(|path, mine| match theirs.records.contains_key(path) {
-                true => theirs.merge(path, mine),
+                true => !theirs.knows(path, mine),
                 // Nothing to delete on a device that never had the file.
                 false => unread.contains(&crate::index::bucket(path, root.buckets.len()))
                     || mine.heads.iter().any(|h| h.body != Body::Deleted),
@@ -957,20 +1045,39 @@ pub struct Revision {
     pub deleted: Option<bool>,
 }
 
+/// Versions by path that `Core::useless` found.
+pub(super) type Useless = HashSet<(String, spared::Same)>;
+
+fn of_use(useless: &Useless, path: &str, p: &Past) -> bool {
+    useless.is_empty() || !useless.contains(&(path.to_string(), spared::id(&p.body)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Readable {
+    /// Its key does not open it, or it has other contents.
+    No,
+    /// Nobody that is online has all of it.
+    Away,
+    /// Another device offers it, so its key cannot be tried here.
+    Offered,
+    /// Its key opens what is here, and the rest is here or offered.
+    Here,
+}
+
 fn past(p: &Past, view: &View) -> Revision {
     Revision { version: version_id(&p.body.plain), size: p.body.len(), modified: p.mtime,
         by: author(&p.author, view), replaced: Some(p.replaced), replaced_by: Some(author(&p.by, view)), ..Default::default() }
 }
 
 /// Every version of one file that can still be had, the current one first.
-pub(super) fn versions(index: &Index, path: &str, view: &View, now: u64) -> Vec<Revision> {
-    let Some(r) = index.records.get(path) else { return vec![] };
+pub(super) fn versions(st: &State, path: &str, view: &View, now: u64, useless: &Useless) -> Vec<Revision> {
+    let Some(r) = st.index.records.get(path) else { return vec![] };
     let current = r.heads.iter().filter_map(|h| match &h.body {
         Body::File(f) => Some(Revision { version: version_id(&f.plain), size: f.len(), modified: h.mtime,
             by: author(&h.author, view), current: Some(true), ..Default::default() }),
         _ => None,
     });
-    current.chain(r.past.iter().filter(|p| p.kept(view.keep(), now)).map(|p| past(p, view))).collect()
+    current.chain(st.replaced(path, r).into_iter().filter(|p| p.kept(view.keep(), now) && of_use(useless, path, p)).map(|p| past(p, view))).collect()
 }
 
 /// Records at or below a folder, without snapshots.
