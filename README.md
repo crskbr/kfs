@@ -859,11 +859,12 @@ Check `puddle status` for files that still need space.
 
 On an admin device, `puddle invite --role storage`. On the storage device,
 `puddle join <ticket> --name server`, or run it in [Docker](#docker). There, put the invite in a
-file named `.env` next to `compose.yaml`, then run `docker compose up -d`. To limit the space for
-each pool, uncomment the `--cache` line in `compose.yaml`.
+file named `.env` next to `compose.yaml`, then run `docker compose up -d`:
 
     PUDDLE_JOIN=<ticket>
     PUDDLE_NAME=server
+
+To limit the space for each pool, uncomment the `--cache` line in `compose.yaml`.
 
 `PUDDLE_JOIN` takes several invites separated by spaces, and also works for `puddle start`
 outside Docker. Pools the device is already in are skipped, so it can stay set after the
