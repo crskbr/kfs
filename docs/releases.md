@@ -7,13 +7,16 @@
    and that the commit is newer than the build currently offered to installed apps.
 3. After the tests and notarization pass, the workflow publishes the GitHub prerelease
    as `vVERSION` and updates the Mac download and updater at `releases/download/latest/`.
+   The same release gets the Linux downloads with their `SHA256SUMS`, `install.sh` and `compose.yaml`.
+   `puddlefs.com/install.sh` and `puddlefs.com/compose.yaml` redirect to those last two, so a
+   change to either reaches people with the next release.
    It then publishes the Docker image as `ghcr.io/puddlefs/puddle:vVERSION`,
    `:sha-<short-commit>`, and `:latest`. Share the numbered prerelease link to point
    someone at that specific version.
 
 Each push to `main` publishes the image as `:edge` once the Linux tests pass.
 
-Push CI builds the Docker image, and on `main` also a locally signed Mac artifact. Publishing uses the
+Push CI builds the Docker image and the Linux downloads, and on `main` also a locally signed Mac artifact. Publishing uses the
 protected `release` environment, which must allow deployments only from the `main`
 branch. Its `VOLUME_PROFILE_B64` secret is the base64 of a Developer ID provisioning profile
 for `com.puddlefs.fs` with the FSKit Module capability. It lets the file system extension

@@ -69,6 +69,7 @@ A change often works in one place and is missing in another. Check each of these
     cargo build && python3 tests/e2e.py               # all of them, about 80 s on the Mac mini
     python3 tests/stress.py store_removed burst       # lost disks, dead servers, fast overwrites
     python3 tests/scale.py --files 10000              # CPU, memory and disk after cargo build --release
+    tests/install.sh puddle-linux-x86_64.tar.gz       # install.sh with a packaged build, on Linux with Docker
     macos/build.sh                                    # dist/Puddle.app and dist/Puddle.dmg
     ios/release.sh                                    # signed iOS build; see docs/releases.md
     scripts/check-apple.sh                            # type-check for macOS and iOS, also on Linux
@@ -124,13 +125,14 @@ files in `/var/tmp`. Tests that have to run on the server puddle run alone, with
 
 ## CI
 
-Every push runs the Linux tests, then the Docker image. The `apple-check` job type-checks the
+Every push runs the Linux tests, then the Docker image. The `linux-binary` job builds the static
+Linux downloads for x86-64 and ARM and runs the e2e suite on them. The `apple-check` job type-checks the
 Rust code for macOS and iOS on Linux, and `stress` loses disks and devices on purpose. The
 `macos` job, with the Mac tests and both apps, runs only on `main` and for releases. On a
-branch it is skipped, or fails if `apple-check` or `stress` failed.
+branch it is skipped, or fails if `apple-check`, `stress` or `linux-binary` failed.
 `nightly.yml` runs the randomised tests for an hour each on `main`, and this version together with the
 last release. If one fails, its log has the seed to repeat it: fix it before other work.
-Only a numbered release dispatched from `main` publishes the app and the `latest` image
+Only a numbered release dispatched from `main` publishes the app, the Linux downloads and the `latest` image
 (see [docs/releases.md](docs/releases.md)). Each push to `main` publishes the `edge` image. A new push cancels the same branch's older run,
 except on `main`. A branch that changes only Markdown files skips the tests and builds, and
 GitHub counts the skipped jobs as passed. `main` always runs everything.
